@@ -50,7 +50,11 @@ pub fn lapack_handle_create() -> Result<i64, BackendError>:
 
 pub fn lapack_handle_destroy(handle: i64) -> Result<i64, BackendError>:
     """Destroy a LAPACK handle obtained from lapack_handle_create."""
+    if handle == 0:
+        return Err(BackendError.BackendExecutionFailed("lapack_handle_destroy: null handle"))
     val rc = _scilib_call_n("rt_lapack_handle_destroy", [handle])
+    if rc != 0:
+        return Err(BackendError.BackendExecutionFailed("rt_lapack_handle_destroy failed: " + rc.to_text()))
     Ok(rc)
 
 # ---------------------------------------------------------------------------
@@ -93,7 +97,11 @@ pub fn scilib_cuda_malloc(bytes: i64) -> Result<i64, BackendError>:
 
 pub fn scilib_cuda_free(ptr: i64) -> Result<i64, BackendError>:
     """Free device memory via rt_cuda_free."""
+    if ptr == 0:
+        return Err(BackendError.BackendExecutionFailed("scilib_cuda_free: null pointer"))
     val rc = _scilib_call_n("rt_cuda_free", [ptr])
+    if rc != 0:
+        return Err(BackendError.BackendExecutionFailed("rt_cuda_free failed: " + rc.to_text()))
     Ok(rc)
 
 pub fn scilib_memcpy_htod(dev_dst: i64, values: [f64]) -> Result<i64, BackendError>:
@@ -124,9 +132,13 @@ pub fn scilib_memcpy_dtoh(dev_src: i64, count: i64) -> Result<[f64], BackendErro
 
     Returns a freshly allocated [f64] slice of length `count`.
     """
-    val bytes = count * 8
-    if bytes <= 0:
+    if count < 0 or count > 9223372036854775807 / 8:
+        return Err(BackendError.BackendExecutionFailed("scilib_memcpy_dtoh: invalid count"))
+    if count == 0:
         return Ok([])
+    if dev_src == 0:
+        return Err(BackendError.BackendExecutionFailed("scilib_memcpy_dtoh: null device pointer"))
+    val bytes = count * 8
     val host = rt_alloc(bytes)
     if host == 0:
         return Err(BackendError.BackendExecutionFailed("scilib_memcpy_dtoh: staging alloc failed"))
@@ -151,8 +163,10 @@ pub fn blas_ddot(n: i64, x: [f64], y: [f64]) -> Result<f64, BackendError>:
 
     Allocates host staging buffers, calls the shim, returns the scalar result.
     """
-    if x.len() < n or y.len() < n:
-        return Err(BackendError.BackendExecutionFailed("blas_ddot: vector too short"))
+    if n < 0 or n > 9223372036854775807 / 8 or x.len() < n or y.len() < n:
+        return Err(BackendError.BackendExecutionFailed("blas_ddot: invalid length or vector too short"))
+    if n == 0:
+        return Ok(0.0)
     val bytes = n * 8
     val x_buf = rt_alloc(bytes)
     if x_buf == 0:
@@ -183,22 +197,18 @@ pub fn blas_dnrm2(n: i64, x: [f64]) -> Result<f64, BackendError>:
     Note: uses pure-Simple fallback (no direct rt_blas_dnrm2 symbol in v1 shim).
     Returns sqrt(sum(x[i]^2)) computed on host.
     """
-    if x.len() < n:
-        return Err(BackendError.BackendExecutionFailed("blas_dnrm2: vector too short"))
+    if n < 0 or x.len() < n:
+        return Err(BackendError.BackendExecutionFailed("blas_dnrm2: invalid length or vector too short"))
     var sum = 0.0
     var i = 0
     while i < n:
         sum = sum + x[i] * x[i]
         i = i + 1
-    # simple integer sqrt approximation via Newton-Raphson (20 iterations)
-    if sum <= 0.0:
-        return Ok(0.0)
-    var est = sum
-    var iter = 0
-    while iter < 20:
-        est = 0.5 * (est + sum / est)
-        iter = iter + 1
-    Ok(est)
+    if not (sum > 0.0):
+        return Ok(if sum == sum: 0.0 else: sum)
+    if sum > 1.7976931348623157e308:
+        return Ok(sum)
+    Ok(sum.sqrt())
 
 # ---------------------------------------------------------------------------
 # BLAS Level-3: dgemm (double-precision matrix multiply)
@@ -225,11 +235,17 @@ pub fn blas_dgemm_values(
 
     Returns the output C matrix as a flat row-major [f64] slice of size m*n.
     """
+    if m < 0 or n < 0 or k < 0:
+        return Err(BackendError.BackendExecutionFailed("blas_dgemm_values: negative dimension"))
+    if (m > 0 and k > 9223372036854775807 / m) or (k > 0 and n > 9223372036854775807 / k) or (m > 0 and n > 9223372036854775807 / m):
+        return Err(BackendError.BackendExecutionFailed("blas_dgemm_values: dimension overflow"))
     val a_size = m * k
     val b_size = k * n
     val c_size = m * n
     if a.len() < a_size or b.len() < b_size or c_in.len() < c_size:
         return Err(BackendError.BackendExecutionFailed("blas_dgemm_values: buffer too small"))
+    if a_size > 9223372036854775807 / 8 or b_size > 9223372036854775807 / 8 or c_size > 9223372036854775807 / 8:
+        return Err(BackendError.BackendExecutionFailed("blas_dgemm_values: byte size overflow"))
 
     val a_bytes = a_size * 8
     val b_bytes = b_size * 8
@@ -298,10 +314,11 @@ pub fn blas_dgemm_values(
     ])
 
     var out: [f64] = []
-    i = 0
-    while i < c_size:
-        out.push(spl_bits_to_f64(rt_ptr_read_i64(out_buf, i * 8)))
-        i = i + 1
+    if rc == 1:
+        i = 0
+        while i < c_size:
+            out.push(spl_bits_to_f64(rt_ptr_read_i64(out_buf, i * 8)))
+            i = i + 1
 
     rt_free(a_buf)
     rt_free(b_buf)

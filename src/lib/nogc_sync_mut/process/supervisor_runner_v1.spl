@@ -44,6 +44,18 @@ fn _timeout_ms_from_policy(policy: SupervisorPolicyV1) -> i64:
     val ms = if rem > 0 and base_ms < 9223372036854775807: base_ms + 1 else: base_ms
     if ms <= 0: 1 else: ms
 
+fn _valid_command_spec(spec: SupervisedCommandSpecV1) -> bool:
+    if spec.program == "":
+        return false
+    for i in 0..spec.program.byte_len():
+        val b = spec.program.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return false
+    for arg in spec.args:
+        if arg.contains("\u{0}"):
+            return false
+    true
+
 pub fn supervisor_run_command_v1(
     spec: SupervisedCommandSpecV1,
     sink: SpoolIncidentSinkV1?
@@ -57,6 +69,30 @@ pub fn supervisor_run_command_v1(
     var attempt = supervisor_init_v1(exec_id, "att_1", "", spec.policy, start_ts)
     attempt = supervisor_mark_ready_v1(attempt, start_ts)
     attempt = supervisor_start_work_v1(attempt, "exec:" + spec.program, start_ts)
+
+    if not _valid_command_spec(spec):
+        val cleanup = SupervisorCleanupReceiptV1(
+            status: SupervisorCleanupStatusV1.Verified,
+            remaining_children: SupervisorCountV1(value: 0),
+            note: "invalid_command_spec"
+        )
+        val outcome = supervisor_commit_terminal_v1(
+            attempt,
+            SupervisorTerminalWinnerV1.Fault,
+            SupervisorFaultKindV1.UnexpectedDeath,
+            SupervisorExitCodeV1(value: -1),
+            SupervisorOutputRequirementV1.Optional,
+            cleanup,
+            start_ts
+        )
+        if sink.?:
+            val inc_opt = supervisor_to_incident_v1(
+                outcome.attempt, outcome, spec.build_id, spec.component, spec.rule
+            )
+            if inc_opt.?:
+                var s = sink.unwrap()
+                val _emit: IncidentEmitOutcomeV1 = s.emit(inc_opt.unwrap())
+        return SupervisedRunResultV1(outcome: outcome, stdout: "", stderr: "invalid command spec")
 
     val timeout_ms = _timeout_ms_from_policy(spec.policy)
     val (stdout, stderr, exit_code) = process_run_bounded(

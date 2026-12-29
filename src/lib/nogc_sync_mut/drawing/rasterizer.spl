@@ -24,6 +24,13 @@ pub struct StampPoint:
 # Point interpolation
 # ============================================================================
 
+val MAX_INTERPOLATE_STEPS: i32 = 100000
+val MAX_STAMP_RADIUS: f64 = 4096.0
+val _F64_MAX_COORD: f64 = 1.0e15
+
+fn _is_finite_coord(v: f64) -> bool:
+    v >= -_F64_MAX_COORD and v <= _F64_MAX_COORD
+
 pub fn interpolate_points(from: StampPoint, to: StampPoint, spacing: f64) -> [StampPoint]:
     """Generate intermediate stamp points between from and to.
 
@@ -31,20 +38,25 @@ pub fn interpolate_points(from: StampPoint, to: StampPoint, spacing: f64) -> [St
     (a caller with a BrushConfig passes spacing * effective size). Returns
     points including 'to' but not 'from'.
     """
-    if spacing <= 0.0:
+    if not (spacing > 0.0 and spacing <= _F64_MAX_COORD):
+        return [to]
+    if not (_is_finite_coord(from.x) and _is_finite_coord(from.y) and _is_finite_coord(to.x) and _is_finite_coord(to.y)):
         return [to]
 
     val dx = to.x - from.x
     val dy = to.y - from.y
     val dist_sq = dx * dx + dy * dy
+    if not (dist_sq >= 0.0 and dist_sq <= 1.0e300):
+        return [to]
     val dist = dist_sq ** 0.5
 
     if dist < spacing:
         return [to]
 
     # Rounded up: rounding down left gaps of almost two spacings.
-    var steps = (dist / spacing).to_i32()
-    if steps.to_f64() * spacing < dist:
+    val raw_steps = dist / spacing
+    var steps = if raw_steps >= MAX_INTERPOLATE_STEPS.to_f64(): MAX_INTERPOLATE_STEPS else: raw_steps.to_i32()
+    if steps < MAX_INTERPOLATE_STEPS and steps.to_f64() * spacing < dist:
         steps = steps + 1
 
     var result: [StampPoint] = []
@@ -66,16 +78,24 @@ fn _stamp_subpixel(cx: f64, cy: f64, radius: f64, hardness: f64, opacity: f64, b
     """Stamp a tip that can miss every pixel centre: the pixel its centre lies
     in, covered by the tip's area. A soft tip counts as the volume of its
     falloff, a cone frustum of radii `radius` and `radius * hardness`."""
+    if buf_width <= 0 or buf_height <= 0:
+        return []
     if not (cx >= 0.0 and cy >= 0.0 and cx < buf_width.to_f64() and cy < buf_height.to_f64()):
         return []
-    val core = if hardness < 0.0: 0.0 elif hardness > 1.0: 1.0 else: hardness
+    if not (opacity > 0.0):
+        return []
+    val safe_opacity = if opacity > 1.0: 1.0 else: opacity
+    val core = if hardness < 0.0: 0.0 elif hardness > 1.0: 1.0 elif hardness == hardness: hardness else: 0.0
     val area = MATH_PI * radius * radius * (1.0 + core + core * core) / 3.0
-    var alpha = ((if area < 1.0: area else: 1.0) * opacity * 255.0).to_i64()
+    var alpha = ((if area < 1.0: area else: 1.0) * safe_opacity * 255.0).to_i64()
     if alpha > 255:
         alpha = 255
     if alpha <= 0:
         return []
-    [(cy.to_i64() * buf_width.to_i64() + cx.to_i64()) * 256 + alpha]
+    val idx = cy.to_i64() * buf_width.to_i64() + cx.to_i64()
+    if idx < 0 or idx > (9223372036854775807 - 255) / 256:
+        return []
+    [idx * 256 + alpha]
 
 pub fn stamp_round(cx: f64, cy: f64, radius: f64, hardness: f64, opacity: f64, color: i64, buf_width: i32, buf_height: i32) -> [i64]:
     """Stamp a round brush tip at (cx, cy).
@@ -84,45 +104,60 @@ pub fn stamp_round(cx: f64, cy: f64, radius: f64, hardness: f64, opacity: f64, c
     each entry = (y * buf_width + x) * 256 + alpha
     """
     var result: [i64] = []
-    if radius <= 0.0:
+    if buf_width <= 0 or buf_height <= 0:
+        return result
+    if not (radius > 0.0 and radius <= MAX_STAMP_RADIUS):
+        return result
+    if not (_is_finite_coord(cx) and _is_finite_coord(cy) and opacity > 0.0):
+        return result
+    val safe_opacity = if opacity > 1.0: 1.0 else: opacity
+    val safe_hardness = if hardness < 0.0: 0.0 elif hardness > 1.0: 1.0 elif hardness == hardness: hardness else: 0.0
+    val max_px = (9223372036854775807 - 255) / 256
+    if buf_height.to_i64() > max_px / buf_width.to_i64():
         return result
     # Every point lies within sqrt(1/2) of a pixel centre, so only a smaller
     # tip can miss them all.
     if radius * radius < 0.5:
-        return _stamp_subpixel(cx, cy, radius, hardness, opacity, buf_width, buf_height)
+        return _stamp_subpixel(cx, cy, radius, safe_hardness, safe_opacity, buf_width, buf_height)
 
-    val r_int = radius.to_i32() + 1
-    val cx_int = cx.to_i32()
-    val cy_int = cy.to_i32()
+    val w64 = buf_width.to_i64()
+    val h64 = buf_height.to_i64()
+    val y_min_f = cy - radius - 1.0
+    val y_max_f = cy + radius + 1.0
+    val x_min_f = cx - radius - 1.0
+    val x_max_f = cx + radius + 1.0
+    var y0: i64 = if y_min_f <= 0.0: 0 else: y_min_f.to_i64()
+    var y1: i64 = if y_max_f >= (h64 - 1).to_f64(): h64 - 1 else: y_max_f.to_i64()
+    var x0: i64 = if x_min_f <= 0.0: 0 else: x_min_f.to_i64()
+    var x1: i64 = if x_max_f >= (w64 - 1).to_f64(): w64 - 1 else: x_max_f.to_i64()
+    if y0 > y1 or x0 > x1:
+        return result
 
-    var dy_i = -r_int
-    while dy_i <= r_int:
-        val py = cy_int + dy_i
-        if py >= 0 and py < buf_height:
-            var dx_i = -r_int
-            while dx_i <= r_int:
-                val px = cx_int + dx_i
-                if px >= 0 and px < buf_width:
-                    val fdx = px.to_f64() - cx + 0.5
-                    val fdy = py.to_f64() - cy + 0.5
-                    val dist = (fdx * fdx + fdy * fdy) ** 0.5
-                    if dist <= radius:
-                        # Compute alpha from hardness falloff
-                        var alpha_f = opacity
-                        if hardness < 1.0:
-                            val edge = radius * hardness
-                            if dist > edge:
-                                val falloff = (dist - edge) / (radius - edge)
-                                alpha_f = opacity * (1.0 - falloff)
-                        var alpha = (alpha_f * 255.0).to_i32()
-                        if alpha > 255:
-                            alpha = 255
-                        if alpha > 0:
-                            val idx = py.to_i64() * buf_width.to_i64() + px.to_i64()
-                            val packed = idx * 256 + alpha.to_i64()
-                            result.push(packed)
-                dx_i = dx_i + 1
-        dy_i = dy_i + 1
+    var py = y0
+    while py <= y1:
+        var px = x0
+        while px <= x1:
+            val fdx = px.to_f64() - cx + 0.5
+            val fdy = py.to_f64() - cy + 0.5
+            val dist = (fdx * fdx + fdy * fdy) ** 0.5
+            if dist <= radius:
+                # Compute alpha from hardness falloff
+                var alpha_f = safe_opacity
+                if safe_hardness < 1.0:
+                    val edge = radius * safe_hardness
+                    val denom = radius - edge
+                    if dist > edge and denom > 0.0:
+                        val falloff = (dist - edge) / denom
+                        alpha_f = safe_opacity * (1.0 - falloff)
+                var alpha = if alpha_f <= 0.0: 0 elif alpha_f >= 1.0: 255 else: (alpha_f * 255.0).to_i32()
+                if alpha > 255:
+                    alpha = 255
+                if alpha > 0:
+                    val idx = py * w64 + px
+                    val packed = idx * 256 + alpha.to_i64()
+                    result.push(packed)
+            px = px + 1
+        py = py + 1
     result
 
 # ============================================================================
@@ -136,13 +171,18 @@ pub fn stamp_square(cx: f64, cy: f64, half_size: f64, opacity: f64, color: i64, 
     each entry = (y * buf_width + x) * 256 + alpha
     """
     var result: [i64] = []
-    if half_size <= 0.0:
+    if buf_width <= 0 or buf_height <= 0:
+        return result
+    if not (half_size > 0.0 and half_size <= MAX_STAMP_RADIUS):
+        return result
+    if not (_is_finite_coord(cx) and _is_finite_coord(cy) and opacity > 0.0):
+        return result
+    val max_px = (9223372036854775807 - 255) / 256
+    if buf_height.to_i64() > max_px / buf_width.to_i64():
         return result
 
-    val hs_int = half_size.to_i32() + 1
-    val cx_int = cx.to_i32()
-    val cy_int = cy.to_i32()
-    var alpha = (opacity * 255.0).to_i32()
+    val safe_opacity = if opacity > 1.0: 1.0 else: opacity
+    var alpha = (safe_opacity * 255.0).to_i32()
     if alpha > 255:
         alpha = 255
 
@@ -150,23 +190,31 @@ pub fn stamp_square(cx: f64, cy: f64, half_size: f64, opacity: f64, color: i64, 
         return result
 
     val alpha_i64 = alpha.to_i64()
+    val w64 = buf_width.to_i64()
+    val h64 = buf_height.to_i64()
+    val y_min_f = cy - half_size - 1.0
+    val y_max_f = cy + half_size + 1.0
+    val x_min_f = cx - half_size - 1.0
+    val x_max_f = cx + half_size + 1.0
+    val y0: i64 = if y_min_f <= 0.0: 0 else: y_min_f.to_i64()
+    val y1: i64 = if y_max_f >= (h64 - 1).to_f64(): h64 - 1 else: y_max_f.to_i64()
+    val x0: i64 = if x_min_f <= 0.0: 0 else: x_min_f.to_i64()
+    val x1: i64 = if x_max_f >= (w64 - 1).to_f64(): w64 - 1 else: x_max_f.to_i64()
+    if y0 > y1 or x0 > x1:
+        return result
 
-    var dy_i = -hs_int
-    while dy_i <= hs_int:
-        val py = cy_int + dy_i
-        if py >= 0 and py < buf_height:
-            var dx_i = -hs_int
-            while dx_i <= hs_int:
-                val px = cx_int + dx_i
-                if px >= 0 and px < buf_width:
-                    val fdx = px.to_f64() - cx + 0.5
-                    val fdy = py.to_f64() - cy + 0.5
-                    # Half-open, so a tip of n pixels covers n columns even when
-                    # its edge falls exactly on a pixel centre.
-                    if fdx > -half_size and fdx <= half_size and fdy > -half_size and fdy <= half_size:
-                        val idx = py.to_i64() * buf_width.to_i64() + px.to_i64()
-                        val packed = idx * 256 + alpha_i64
-                        result.push(packed)
-                dx_i = dx_i + 1
-        dy_i = dy_i + 1
+    var py = y0
+    while py <= y1:
+        var px = x0
+        while px <= x1:
+            val fdx = px.to_f64() - cx + 0.5
+            val fdy = py.to_f64() - cy + 0.5
+            # Half-open, so a tip of n pixels covers n columns even when
+            # its edge falls exactly on a pixel centre.
+            if fdx > -half_size and fdx <= half_size and fdy > -half_size and fdy <= half_size:
+                val idx = py * w64 + px
+                val packed = idx * 256 + alpha_i64
+                result.push(packed)
+            px = px + 1
+        py = py + 1
     result

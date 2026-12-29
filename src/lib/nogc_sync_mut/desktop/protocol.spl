@@ -4,29 +4,104 @@
 use common.ui.capability.{NotSupported}
 use std.nogc_sync_mut.sffi.system.{process_run, env_home}
 
-use std.io_runtime.{platform_name}
+use std.io_runtime.{platform_name, dir_create_all, file_exists, file_write, file_delete}
+
+val PROTOCOL_MAX_SCHEME_BYTES: i64 = 64
+val PROTOCOL_MAX_PATH_BYTES: i64 = 4096
 
 struct ProtocolConfig:
     scheme: text
     app_name: text
     binary_path: text
 
+fn is_valid_protocol_scheme(scheme: text) -> bool:
+    val n = scheme.byte_len()
+    if n <= 0 or n > PROTOCOL_MAX_SCHEME_BYTES:
+        return false
+    val first = scheme.byte_at(0)
+    val first_ok = (first >= 65 and first <= 90) or (first >= 97 and first <= 122)
+    if not first_ok:
+        return false
+    if scheme.contains(".."):
+        return false
+    var i = 1
+    while i < n:
+        val b = scheme.byte_at(i)
+        val is_alpha = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        val is_digit = b >= 48 and b <= 57
+        val is_punct = b == 43 or b == 45 or b == 46
+        if not is_alpha and not is_digit and not is_punct:
+            return false
+        i = i + 1
+    true
+
+fn sanitize_desktop_value(value: text, max_bytes: i64) -> text:
+    val total = value.byte_len()
+    val limit = if max_bytes <= 0: 0 elif total < max_bytes: total else: max_bytes
+    if limit == 0:
+        return ""
+    var i = 0
+    while i < limit:
+        val b = value.byte_at(i)
+        if b < 32 or b == 127:
+            break
+        i = i + 1
+    if i == limit:
+        if limit == total:
+            return value
+        return value.slice(0, limit)
+    var parts: [text] = []
+    if i > 0:
+        parts.push(value.slice(0, i))
+    var span_start = i
+    while i < limit:
+        val b = value.byte_at(i)
+        if b < 32 or b == 127:
+            if i > span_start:
+                parts.push(value.slice(span_start, i))
+            span_start = i + 1
+        i = i + 1
+    if span_start < limit:
+        parts.push(value.slice(span_start, limit))
+    parts.join("")
+
+fn is_safe_binary_path(path: text) -> bool:
+    val n = path.byte_len()
+    if n <= 0 or n > PROTOCOL_MAX_PATH_BYTES:
+        return false
+    if path.starts_with("-"):
+        return false
+    if path == ".." or path.starts_with("../") or path.contains("/../") or path.ends_with("/.."):
+        return false
+    var i = 0
+    while i < n:
+        val b = path.byte_at(i)
+        if b < 32 or b == 127 or b == 34 or b == 39:
+            return false
+        i = i + 1
+    true
+
 fn register_protocol(config: ProtocolConfig) -> Result<bool, NotSupported>:
+    val scheme = config.scheme
+    if not is_valid_protocol_scheme(scheme):
+        return Err(NotSupported.new("invalid protocol scheme"))
+    if not is_safe_binary_path(config.binary_path):
+        return Err(NotSupported.new("invalid protocol handler binary path"))
     val platform = platform_name()
     if platform == "linux":
         val home = env_home()
-        val scheme = config.scheme
-        val app_name = config.app_name
+        if home == "" or home.contains("\n") or home.contains("\r"):
+            return Err(NotSupported.new("invalid home directory for protocol registration"))
+        val app_name = sanitize_desktop_value(config.app_name, 256)
         val bin_path = config.binary_path
         val desktop_dir = home + "/.local/share/applications"
         val desktop_filename = "simple-" + scheme + ".desktop"
         val desktop_file = desktop_dir + "/" + desktop_filename
-        val content = "[Desktop Entry]\nType=Application\nName=" + app_name + "\nExec=" + bin_path + " %u\nMimeType=x-scheme-handler/" + scheme + ";\nNoDisplay=true\nTerminal=false"
-        val write_cmd = "mkdir -p " + desktop_dir + " && printf '%s' '" + content + "' > " + desktop_file
-        val write_result = process_run("/bin/sh", ["-c", write_cmd])
-        if write_result.2 != 0:
-            val err = write_result.1
-            return Err(NotSupported.new("failed to write desktop file: " + err))
+        val content = "[Desktop Entry]\nType=Application\nName=" + app_name + "\nExec=" + bin_path + " %u\nMimeType=x-scheme-handler/" + scheme + ";\nNoDisplay=true\nTerminal=false\n"
+        if not dir_create_all(desktop_dir):
+            return Err(NotSupported.new("failed to create desktop applications directory"))
+        if not file_write(desktop_file, content):
+            return Err(NotSupported.new("failed to write desktop file"))
         val mime_result = process_run("xdg-mime", ["default", desktop_filename, "x-scheme-handler/" + scheme])
         if mime_result.2 != 0:
             val merr = mime_result.1
@@ -38,18 +113,26 @@ fn register_protocol(config: ProtocolConfig) -> Result<bool, NotSupported>:
         Err(NotSupported.new("protocol registration not supported on " + platform))
 
 fn unregister_protocol(scheme: text) -> Result<bool, NotSupported>:
+    if not is_valid_protocol_scheme(scheme):
+        return Err(NotSupported.new("invalid protocol scheme"))
     val platform = platform_name()
     if platform == "linux":
         val home = env_home()
+        if home == "" or home.contains("\n") or home.contains("\r"):
+            return Err(NotSupported.new("invalid home directory for protocol unregistration"))
         val app_dir = home + "/.local/share/applications"
         val desktop_file = app_dir + "/simple-" + scheme + ".desktop"
-        val cmd = "rm -f " + desktop_file + " && update-desktop-database " + app_dir + " 2>/dev/null"
-        val result = process_run("/bin/sh", ["-c", cmd])
-        Ok(result.2 == 0)
+        var deleted = true
+        if file_exists(desktop_file):
+            deleted = file_delete(desktop_file)
+        val _db = process_run("update-desktop-database", [app_dir])
+        Ok(deleted)
     else:
         Err(NotSupported.new("protocol unregistration not supported on " + platform))
 
 fn is_protocol_registered(scheme: text) -> Result<bool, NotSupported>:
+    if not is_valid_protocol_scheme(scheme):
+        return Err(NotSupported.new("invalid protocol scheme"))
     val platform = platform_name()
     if platform == "linux":
         val mime_type = "x-scheme-handler/" + scheme
@@ -57,7 +140,7 @@ fn is_protocol_registered(scheme: text) -> Result<bool, NotSupported>:
         if result.2 != 0:
             return Ok(false)
         val handler = result.0
-        val expected = "simple-" + scheme
+        val expected = "simple-" + scheme + ".desktop"
         Ok(handler.contains(expected))
     elif platform == "macos":
         Err(NotSupported.new("protocol query not supported on macOS"))

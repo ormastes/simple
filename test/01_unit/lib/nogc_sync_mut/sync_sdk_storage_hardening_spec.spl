@@ -1,0 +1,275 @@
+use std.spec.*
+use std.common.storage_roots.*
+use std.nogc_sync_mut.mcp_sdk.core.json.{jp, js, extract_json_string, extract_json_int, extract_nested_string, extract_top_level_field_raw, is_valid_json_id}
+use std.nogc_sync_mut.mcp_sdk.core.jsonrpc.{jsonrpc_result, jsonrpc_error, jsonrpc_parse_method, jsonrpc_parse_id, jsonrpc_is_error, jsonrpc_error_code, jsonrpc_error_message}
+use std.nogc_sync_mut.mcp_sdk.core.validation.{default_validation_limits, ValidationLimits, validate_content_length, validate_string_length, validate_uri, validate_tool_name}
+use std.nogc_sync_mut.mcp_sdk.core.shell.{find_binary, strip_ansi}
+use std.nogc_sync_mut.mcp_sdk.server.method_detect.{has_method}
+use std.nogc_sync_mut.mcp_sdk.server.pagination.{parse_cursor, paginate_items}
+use std.nogc_sync_mut.mcp_sdk.server.state.{state_reset, state_register_progress, state_has_progress, state_remove_progress, state_cancel_request, state_is_cancelled}
+use std.nogc_sync_mut.daemon_sdk.lock.{lock_path_parent, try_acquire_daemon_lock_owned}
+use std.nogc_sync_mut.daemon_sdk.protocol.{daemon_spool_id_valid, daemon_spool_fields_safe}
+use std.nogc_sync_mut.file_system.file_ops.{file_append_lines}
+use std.nogc_sync_mut.file_system.utilities.{temp_file_create_with_name, tree_create, files_filter_by_extension, files_group_by_extension}
+use std.nogc_sync_mut.fs_driver.mem_block_device.{MemBlockDevice}
+use std.nogc_sync_mut.fs_driver.block_device.{BlockDevice}
+use std.nogc_sync_mut.fs_driver.fat32_format.{Fat32FormatAuthorization, Fat32FormatPlan, fat32_format_plan, fat32_format}
+use std.nogc_sync_mut.fs_driver.gpt_partition.{GptPartition, GptSinglePartitionRequest, gpt_format_plan, gpt_create_single_partition, gpt_partition_sector_count}
+use std.nogc_sync_mut.fs_driver.nvfs_posix_driver.{NvfsPosixDriver}
+use std.nogc_sync_mut.fs_driver.types.{Path}
+use std.nogc_sync_mut.storage.shared.wal.{SharedWal, WalRecord, WAL_RECORD_DATA, WAL_RECORD_COMMIT, WAL_RECORD_ABORT}
+use std.nogc_sync_mut.storage.shared.btree.{BTree, BTreeKey}
+use std.nogc_sync_mut.storage.shared.checkpoint_ring.{SharedCheckpointRing, RingSlot, ring_register_persist_callback, ring_clear_persist_callback, ring_set_block_device}
+use std.nogc_sync_mut.storage.shared.intent_log.{SharedIntentLog, IntentLogRecord, intent_register_persist_callback, intent_clear_persist_callback, intent_set_block_device}
+use std.nogc_sync_mut.storage_roots.path_policy.{validate_storage_segment, is_strict_storage_descendant}
+use std.nogc_sync_mut.storage_roots.model.{StoragePlatform, StorageRootOverrides, StorageRootEnvironmentSnapshot, StorageRootResolverInput}
+use std.nogc_sync_mut.storage_roots.resolver.{inspect_storage_roots}
+use std.nogc_sync_mut.storage_roots.marker.{StorageRootMarkerV1, encode_storage_root_marker, decode_storage_root_marker}
+use std.nogc_sync_mut.storage_roots.migration.{LegacyStorageKind, LegacyStorageInput, plan_compatibility_migration, verify_compatibility_promotion}
+use std.nogc_sync_mut.storage_roots.cleanup.{CleanupObservedEntry, CleanupObservation, plan_safe_cleanup}
+use std.nogc_sync_mut.storage_roots.child_environment.{project_child_storage_environment}
+
+describe "S92b1 mcp_sdk hardening":
+    it "escapes dynamic keys in jp and validates json-rpc ids":
+        val pair = jp("a\"b\\c\nd", "1")
+        expect(pair).to_start_with("\"a\\\"b\\\\c\\nd\":")
+        expect(is_valid_json_id("42")).to_equal(true)
+        expect(is_valid_json_id("\"abc\"")).to_equal(true)
+        expect(is_valid_json_id("null")).to_equal(true)
+        val bad_id = r'{"x":1}'
+        expect(is_valid_json_id(bad_id)).to_equal(false)
+        expect(is_valid_json_id("1,2")).to_equal(false)
+        val resp = jsonrpc_result(r'{"bad":1}', "{}")
+        expect(resp).to_contain(r'"id":null')
+        val err_resp = jsonrpc_error("bad", -32601, "nope")
+        expect(err_resp).to_contain(r'"id":null')
+
+    it "extracts escaped strings, safe ints, and top-level fields only":
+        val doc = r'{"method": "tools/call", "id": "req-1", "params": {"name": "a\"b", "nested": "\"method\":\"ping\"", "n": 999999999999999999999999}}'
+        expect(extract_json_string(doc, "name")).to_equal("a\"b")
+        expect(extract_nested_string(doc, "params", "name")).to_equal("a\"b")
+        expect(extract_json_int(doc, "n")).to_equal(0)
+        expect(extract_top_level_field_raw(doc, "name")).to_equal("null")
+        expect(has_method(doc, "tools/call")).to_equal(true)
+        expect(has_method(doc, "ping")).to_equal(false)
+        expect(jsonrpc_parse_method(doc)).to_equal("tools/call")
+        expect(jsonrpc_parse_id(doc)).to_equal(r'"req-1"')
+        expect(jsonrpc_is_error(r'{"params":{"msg":"\"error\":1"}}')).to_equal(false)
+        val err_doc = r'{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad arg"}}'
+        expect(jsonrpc_is_error(err_doc)).to_equal(true)
+        expect(jsonrpc_error_code(err_doc)).to_equal(-32602)
+        expect(jsonrpc_error_message(err_doc)).to_equal("bad arg")
+
+    it "enforces byte limits, RFC3986 URIs, and safe tool names":
+        val lim = default_validation_limits()
+        val neg_lim = ValidationLimits(
+            max_content_length: -1,
+            max_string_length: 4,
+            max_uri_length: 256,
+            max_tool_name_length: 64,
+            max_array_length: 10
+        )
+        expect(validate_content_length(neg_lim, 0)).to_contain("Invalid")
+        # 2 UTF-8 emoji chars = 8 bytes > 4 bytes
+        expect(validate_string_length(neg_lim, "😀😀")).to_contain("exceeds")
+        expect(validate_uri(lim, "file:///tmp/ok.txt")).to_equal("")
+        expect(validate_uri(lim, "file:///tmp/../etc/passwd")).to_contain("traversal")
+        expect(validate_uri(lim, "file:///tmp/%2e%2e/etc/passwd")).to_contain("traversal")
+        expect(validate_uri(lim, "bad\nscheme://x")).to_contain("control")
+        expect(validate_uri(lim, "../../x?y=://z")).to_contain("Invalid URI scheme")
+        expect(validate_tool_name(lim, "foo/bar_1-2")).to_equal("")
+        expect(validate_tool_name(lim, "../escape")).to_contain("invalid path")
+        expect(validate_tool_name(lim, "/leading")).to_contain("invalid path")
+
+    it "returns empty for missing binary and strips CSI/OSC ANSI sequences":
+        expect(find_binary("NONEXISTENT_SIMPLE_TEST_ENV_VAR_XYZ", ["/no/such/bin/xyz"])).to_equal("")
+        val esc = "\u{001b}"
+        val bel = "\u{0007}"
+        val raw = "a" + esc + "[2Jb" + esc + "]0;title" + bel + "c" + esc + "[31md" + esc + "[0me"
+        expect(strip_ansi(raw)).to_equal("abcde")
+
+    it "guards pagination cursors and page sizes":
+        expect(parse_cursor("offset:12")).to_equal(12)
+        expect(parse_cursor("offset:-5")).to_equal(0)
+        expect(parse_cursor("offset:999999999999999999999999")).to_equal(0)
+        expect(parse_cursor("offset:abc")).to_equal(0)
+        val page = paginate_items(["1", "2", "3"], "offset:0", 0)
+        expect(page).to_contain("\"items\":[]")
+        expect(page.contains("nextCursor")).to_equal(false)
+
+    it "deduplicates state progress and cancellation entries":
+        state_reset()
+        state_register_progress("t1", "r1")
+        state_register_progress("t1", "r2")
+        expect(state_has_progress("t1")).to_equal(true)
+        state_remove_progress("t1")
+        expect(state_has_progress("t1")).to_equal(false)
+        state_cancel_request("r1", "a")
+        state_cancel_request("r1", "b")
+        expect(state_is_cancelled("r1")).to_equal(true)
+
+describe "S92b1 daemon_sdk hardening":
+    it "handles root lock parent and rejects empty lock path":
+        expect(lock_path_parent("/daemon.lock")).to_equal("/")
+        expect(lock_path_parent("daemon.lock")).to_equal(".")
+        val denied = try_acquire_daemon_lock_owned("")
+        expect(denied.acquired).to_equal(false)
+
+    it "rejects unsafe spool ids and fields":
+        expect(daemon_spool_id_valid("req_1.ok")).to_equal(true)
+        expect(daemon_spool_id_valid("..")).to_equal(false)
+        expect(daemon_spool_id_valid("a/b")).to_equal(false)
+        expect(daemon_spool_fields_safe({"  ": "v"})).to_equal(false)
+        expect(daemon_spool_fields_safe({"k": "v\r\n"})).to_equal(false)
+        expect(daemon_spool_fields_safe({"k": "v\0x"})).to_equal(false)
+        expect(daemon_spool_fields_safe({"k": "ok"})).to_equal(true)
+
+describe "S92b1 file_system and fs_driver hardening":
+    it "rejects traversal in temp file names and tree_create":
+        expect(temp_file_create_with_name("../escape").is_none()).to_equal(true)
+        expect(temp_file_create_with_name("a/b").is_none()).to_equal(true)
+        expect(temp_file_create_with_name("..").is_none()).to_equal(true)
+        expect(tree_create("", ["a.txt"])).to_equal(false)
+        expect(file_append_lines("", ["a"])).to_equal(false)
+        val grouped = files_group_by_extension(["a.spl", "b.md", "c.spl"])
+        expect(grouped.len()).to_equal(2)
+        expect(files_filter_by_extension(["a.spl", "b.md", "c.spl"], "spl").len()).to_equal(2)
+
+    it "rejects leading traversal and control bytes in nvfs_posix_driver":
+        val drv = NvfsPosixDriver.new("test-s92b1")
+        expect(drv.opendir_path(Path(raw: "../secret")).is_err()).to_equal(true)
+        expect(drv.opendir_path(Path(raw: "./local")).is_err()).to_equal(true)
+        expect(drv.stat_path(Path(raw: "bad\u{0001}name")).is_err()).to_equal(true)
+
+    it "rejects mismatched FAT32/GPT plans and wrong sector lengths":
+        val dev = MemBlockDevice.new(128u64, 512u32)
+        var d = dev
+        expect(d.write_sector(0u64, [1u8, 2u8]).is_err()).to_equal(true)
+        val auth = Fat32FormatAuthorization(approved: true, identity_hash: "h", challenge: "c")
+        val plan_r = fat32_format_plan(512u32, 131072u64, 1u32)
+        expect(plan_r.is_ok()).to_equal(true)
+        val p = plan_r.unwrap()
+        val forged = Fat32FormatPlan(
+            sector_size: p.sector_size,
+            sector_count: p.sector_count,
+            sectors_per_cluster: p.sectors_per_cluster,
+            reserved_sectors: 16u32,
+            fat_count: p.fat_count,
+            fat_sectors: p.fat_sectors,
+            data_start_lba: p.data_start_lba,
+            cluster_count: p.cluster_count,
+            root_cluster: p.root_cluster
+        )
+        expect(fat32_format(dev, forged, auth, 1u32, "VOL").is_err()).to_equal(true)
+        val gpt_p = gpt_format_plan(512u32, 4096u64, 128u32).unwrap()
+        val req = GptSinglePartitionRequest(
+            first_lba: gpt_p.first_usable_lba,
+            last_lba: gpt_p.last_usable_lba,
+            type_guid_lo: 1u64,
+            type_guid_hi: 1u64,
+            unique_guid_lo: 2u64,
+            unique_guid_hi: 2u64,
+            disk_guid_lo: 3u64,
+            disk_guid_hi: 3u64
+        )
+        expect(gpt_create_single_partition(dev, gpt_p, req).is_err()).to_equal(true)
+        val max_part = GptPartition(
+            index: 1u32,
+            first_lba: 0u64,
+            last_lba: 0xffffffffffffffffu64,
+            type_guid_lo: 1u64,
+            type_guid_hi: 1u64,
+            unique_guid_lo: 2u64,
+            unique_guid_hi: 2u64
+        )
+        expect(gpt_partition_sector_count(max_part).is_err()).to_equal(true)
+
+describe "S92b1 storage and storage_roots hardening":
+    it "filters uncommitted and aborted WAL transactions":
+        var wal = SharedWal.new()
+        val _ = wal.append(WalRecord(txn_id: 1, record_type: WAL_RECORD_DATA, payload: "ok"))
+        val _ = wal.append(WalRecord(txn_id: 1, record_type: WAL_RECORD_COMMIT, payload: ""))
+        val _ = wal.append(WalRecord(txn_id: 2, record_type: WAL_RECORD_DATA, payload: "uncommitted"))
+        val _ = wal.append(WalRecord(txn_id: 3, record_type: WAL_RECORD_DATA, payload: "aborted"))
+        val _ = wal.append(WalRecord(txn_id: 3, record_type: WAL_RECORD_ABORT, payload: ""))
+        val _ = wal.append(WalRecord(txn_id: 3, record_type: WAL_RECORD_COMMIT, payload: ""))
+        var cursor = wal.recovery_cursor()
+        val committed = cursor.collect_committed().unwrap()
+        expect(committed.len()).to_equal(2)
+        expect(committed[0].txn_id).to_equal(1)
+
+    it "clamps BTree fanout and rejects out-of-bounds ring slot":
+        var bt = BTree<i64>.new(0)
+        expect(bt.fanout).to_equal(2)
+        var ring = SharedCheckpointRing.new_with_size(4)
+        expect(ring.write_slot(-1, RingSlot(slot_gen: 1, clean: true, btree_root_page: 1)).is_err()).to_equal(true)
+        expect(ring.write_slot(4, RingSlot(slot_gen: 1, clean: true, btree_root_page: 1)).is_err()).to_equal(true)
+        expect(ring.write_slot(0, RingSlot(slot_gen: 1, clean: true, btree_root_page: 1)).is_ok()).to_equal(true)
+
+    it "rejects tiny sector devices in checkpoint_ring and intent_log":
+        val tiny = MemBlockDevice.new(4u64, 8u32)
+        ring_set_block_device(tiny, 0)
+        ring_register_persist_callback("s92b1")
+        var ring = SharedCheckpointRing.new_with_size(4)
+        val _ = ring.write_slot(0, RingSlot(slot_gen: 1, clean: true, btree_root_page: 2))
+        expect(ring.flush().is_err()).to_equal(true)
+        ring_clear_persist_callback()
+
+        intent_set_block_device(tiny, 0)
+        intent_register_persist_callback("s92b1")
+        var ilog = SharedIntentLog.new_persistent()
+        val _ = ilog.append(IntentLogRecord(txn_id: 1, lsn: 1, committed: true))
+        expect(ilog.flush().is_err()).to_equal(true)
+        intent_clear_persist_callback()
+
+    it "tightens storage_roots segment, resolver, marker, migration, cleanup, and child_env":
+        expect(validate_storage_segment("CON.txt").is_err()).to_equal(true)
+        expect(validate_storage_segment("bad\u{0001}x").is_err()).to_equal(true)
+        expect(is_strict_storage_descendant(
+            CanonicalPath(value: "//server/share"),
+            CanonicalPath(value: "//server/share/sub")
+        )).to_equal(true)
+
+        val bad_drive = StorageRootResolverInput(
+            platform: StoragePlatform.Windows,
+            cli: StorageRootOverrides(user_root: Some("C:/"), worktree_root: Some("D:/wt")),
+            environment: StorageRootEnvironmentSnapshot(user_root: None, worktree_root: None, home: None, xdg_cache_home: None, local_app_data: None),
+            canonical_worktree: "D:/repo",
+            worktree_metadata: "m"
+        )
+        expect(inspect_storage_roots(bad_drive).is_err()).to_equal(true)
+
+        val m = StorageRootMarkerV1(
+            root_kind: StorageRootKind.Worktree,
+            canonical_root_digest: "abc",
+            policy_version: STORAGE_ROOT_POLICY_VERSION_V1,
+            created_at: "2026-12-29T00:00:00Z",
+            creator_build_digest: "def",
+            cleanup_classes: "build"
+        )
+        val encoded = encode_storage_root_marker(m)
+        expect(decode_storage_root_marker(encoded).is_ok()).to_equal(true)
+        expect(decode_storage_root_marker(encoded + "magic=simple-storage-root-v1\n").is_err()).to_equal(true)
+        expect(decode_storage_root_marker(encoded.replace("policy_version=1", "policy_version=01")).is_err()).to_equal(true)
+
+        val roots = StorageRoots(
+            user_root: CanonicalPath(value: "/tmp/u"),
+            worktree_root: CanonicalPath(value: "/tmp/w"),
+            user_source: RootSource.Explicit,
+            worktree_source: RootSource.Explicit,
+            policy_version: STORAGE_ROOT_POLICY_VERSION_V1,
+            worktree_identity: Digest256(w0: 1u64, w1: 0u64, w2: 0u64, w3: 0u64)
+        )
+        val ev = ArtifactEvidence(digest: Digest256(w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64), byte_count: 1u64, item_count: 1u64)
+        val bad_mig = plan_compatibility_migration(
+            roots,
+            LegacyStorageInput(kind: LegacyStorageKind.RepositoryBuild, path: CanonicalPath(value: "/tmp/old"), present: true),
+            "bad;prod",
+            OperationId(value: "op1"),
+            ev
+        )
+        expect(bad_mig.is_err()).to_equal(true)
+        val bad_tool = project_child_storage_environment(roots, ToolStoragePolicy(tool_id: ":empty", temporary_class: StorageClass.Ephemeral, preserve_external_overrides: false))
+        expect(bad_tool.is_err()).to_equal(true)
+        val reserved_tool = project_child_storage_environment(roots, ToolStoragePolicy(tool_id: "con:1", temporary_class: StorageClass.Ephemeral, preserve_external_overrides: false))
+        expect(reserved_tool.is_err()).to_equal(true)

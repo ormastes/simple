@@ -17,7 +17,8 @@ use std.nogc_sync_mut.io_runtime.{
     file_write_bytes, file_read_bytes, file_rename, file_exists,
     remove_file_if_exists, process_run
 }
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_is_regular_no_follow}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 
 val _SKLEE_BUILTIN_THEORIES_V1: [text] = ["QF_BV", "Arrays", "Bool"]
 val _SKLEE_ERR_PLUGIN_MISSING_V1: text = "SKLEE-DYN-E-MISSING: plugin artifact does not exist"
@@ -213,7 +214,7 @@ pub fn spy_sklee_load_provider_on_demand_v1(
     ))
 
 pub fn sklee_verify_dynload_zero_leak_soak_v1(iterations: i64) -> bool:
-    if iterations <= 0:
+    if iterations <= 0 or iterations > 10000:
         return false
     var reg = spy_sklee_dyn_registry_new_v1()
     var i: i64 = 0
@@ -247,6 +248,10 @@ pub fn sklee_write_witness_atomic_v1(
     witness: SkleeWitnessV1,
     simulate_abort: bool
 ) -> Result<bool, text>:
+    if path.trim() == "" or path.contains("\0") or path.contains("\r") or path.contains("\n"):
+        return Err("SKLEE-WIT-E-PATH: invalid witness output path")
+    if file_exists(path) and not file_is_regular_no_follow(path):
+        return Err("SKLEE-WIT-E-PATH: refusing non-regular or symlinked witness target")
     val bytes = sklee_witness_encode_v1(witness)
     val tmp_path = "{path}.tmp"
     if not file_write_bytes(tmp_path, bytes):
@@ -280,7 +285,17 @@ pub fn sklee_probe_solver_z3_v1(smt2_query: text, force_solver_absent: bool) -> 
             exit_code: -1,
             reason: "forced_solver_absent"
         )
-    val (ver_out, ver_err, ver_code) = process_run("z3", ["--version"])
+    if smt2_query.byte_len() > 1048576:
+        return SkleeSolverProbeResultV1(
+            available: false,
+            status: SkleeExplorationStatusV1.InfrastructureError,
+            solver_name: "z3",
+            version_text: "",
+            stdout_text: "",
+            exit_code: -1,
+            reason: "smt2_query_exceeds_limit"
+        )
+    val (ver_out, ver_err, ver_code) = process_run_bounded("z3", ["--version"], 5000, 65536)
     if ver_code != 0:
         val why = if ver_err.trim() != "": ver_err.trim() else: "z3_not_found_or_unavailable"
         return SkleeSolverProbeResultV1(
@@ -327,7 +342,7 @@ pub fn sklee_probe_solver_z3_v1(smt2_query: text, force_solver_absent: bool) -> 
             exit_code: -1,
             reason: "query_write_failed"
         )
-    val (q_out, q_err, q_code) = process_run("z3", ["-smt2", query_path])
+    val (q_out, q_err, q_code) = process_run_bounded("z3", ["-smt2", query_path], 30000, 1048576)
     _cleanup_staging_dir(stage_dir)
     if q_code != 0:
         return SkleeSolverProbeResultV1(

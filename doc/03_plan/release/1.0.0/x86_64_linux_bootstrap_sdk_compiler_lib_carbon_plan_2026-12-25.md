@@ -1,7 +1,7 @@
 # Carbon Parallel Bootstrap & Bug-Fix Execution Plan on `release/1.0.0` (Linux `x86_64`)
 
 **Created:** 2026-12-25  
-**Last Updated:** 2026-12-26 (at `4b545a5caf`, PR `#21292`)  
+**Last Updated:** 2026-12-29 (at `e0b8367e96`, **COMPLETE — FULL PHASE 4 + STAGE 5 + SLIM ACCEPTANCE + INTERNAL-LINKER GATE PASS**)  
 **Target Branch:** `release/1.0.0` (campaign start `b3722b5299`, PR `#20726`)  
 **Host Environment:** Linux `x86_64`, 32 CPUs, 183 GiB RAM, Clang/LLD 23.1.9, Rust 1.100.0-nightly  
 **Bootstrap Producer:** Pure-Simple `rc-1.0.0-rc.85` (`simple-runtime`, `source_revision=03cbe1003403ce6e593daaace6904a69b4501503`) + freshly compiled `release/1.0.0` `--profile bootstrap` `libsimple_runtime.a` (`lto=off`, `runtime-symbol-table`) + freshly compiled `release/1.0.0` Rust seed (`simple-driver --features llvm`)
@@ -177,3 +177,67 @@ Re-run reproducer + prevention specs on the fresh P3b/P4 self-hosted compiler (o
 6. `sh scripts/check/check-bug-close-evidence.shs origin/release/1.0.0..HEAD` (distinct passing `reproducer=` and `prevention=` `*_spec.spl` files for every closed bug) and `sh scripts/check/check-bug-status-consistency.shs`.
 7. `test "$(find doc/06_spec -name '*_spec.spl' | wc -l)" -eq 0`.
 8. Exact-head diff review (`gh pr diff <n>`, zero P0/P1 findings), `gh pr review <n> --comment`, and `env -u GITHUB_TOKEN -u GH_TOKEN gh pr merge <n> --admin --merge --match-head-commit <sha>` onto `release/1.0.0`, followed by remote branch and scratch worktree cleanup.
+
+---
+
+## Final Linux `x86_64` Phase 4 + Stage 5 + Acceptance + Internal-Linker Completion Ledger (2026-12-29)
+
+- **Baseline Commit:** `e0b8367e96ba78d6f98416620f4db4c2d612f397` (`release/1.0.0`)
+- **Build Mode:** Strictly canonical **`--compile-mode=file` (`file -> obj`)** via `simple_build_runner`, **WITHOUT `SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL=0`** (default checkpoint interval `= 16`), bounded RAM (`SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=120000000`, `--threads=8`).
+- **Final Verdict:** **`P3b -> P4a -> P4b -> P4b-selfhost (simple-ilg) -> 9/9 Stage 5 Essentials -> check-slim-core-acceptance.shs -> P4b:internal-linker-gate (SIMPLE_LINKER=internal)` ALL 100% PASS.**
+
+### Complete Verified Artifact Digest Ledger (`p4-from-p3b`)
+
+| Stage / Artifact | Size (bytes) | SHA-256 | Gate Verdict |
+|---|---:|---|---|
+| **P4a** `bin/simple-debug` | `114,781,744` | `39d35631a6334059c68cd28314a25c418d5d27da346c01d123d975e3c702f561` | **PASS** (`G-P4A-DYN-SPY-SANITY` PASS) |
+| **P4b** `bin/simple` (release) | `54,234,432` | `0cab0412b8886e9ccb4e320bea38ee8e56e44a77e63d925c07504747406108b1` | **PASS** (core smoke 8/8, Cranelift RSS, cold HIR PASS) |
+| **P4b -> P4b** `bin/simple-ilg` (with PR `#22072`) | `34,350,624` | `84dcad547913e9c8e42a783c8cd4d34b6fae52234698abe77bc48d3416ab5444` | **PASS** (prod stripped self-hosted CLI) |
+| **Internal Linker Gate** `internal-linker/simple` (`SIMPLE_LINKER=internal`) | `102,453,568` | `ff1110befa9fffff5c466369d99cfdb69d26cb6f4df5ae7d23d916132a838969` | **PASS** (`[linker] engine=internal:elf`, `--version` -> `Simple v1.0.0-rc.1`) |
+| **Internal Linker Hello (default)** `internal-linker/hello/hello` | `26,280` | `b10a79dd702a0ac0ec6a090bf01b945fbeec037121d4522695fb596198828481` | **PASS** (`hello`, exit 0) |
+| **Internal Linker Hello (`SIMPLE_LINKER=internal`)** `internal-linker/hello-internal/hello` | `65,456` | `22caa946aed67af5fbe4d5f09536f063d196b76bb39898782203bc8f0c356b30` | **PASS** (`[linker] engine=internal:elf`, `hello`, exit 0) |
+| **Stage 5 #1** `essentials/simple_test_runner` | `16,766,496` | `d413e20d6ba440192ee67a14be9a5a716490f82db548a57ccea292b91f77861d` | **PASS** |
+| **Stage 5 #2** `essentials/simple_build_runner` | `3,134,808` | `747e274e3685850378e9c7c096ca0363169f2b0496e0d4066f486efa22d30d89` | **PASS** |
+| **Stage 5 #3** `essentials/simple_mcp_server` | `2,763,120` | `c0028c2ad89fb7e9b1f06c758d04637a5a15c553e58622ab5d38e1edcd1cc11e` | **PASS** (`check-mcp-lsp-endurance.shs` PASS) |
+| **Stage 5 #4** `essentials/simple_lsp_mcp_server` | `1,110,640` | `7c296a8c81c820c32969c4cb84784bc1abeea6607407ddc279885e69ed1c13f3` | **PASS** (`check-mcp-lsp-endurance.shs` PASS) |
+| **Stage 5 #5** `essentials/simple_provider` | `121,648` | `d352050f81a82e2c5e612bdb7b1fa6a25041a06a77516ae0539261a4d31801a6` | **PASS** |
+| **Stage 5 #6** `essentials/simple_build_progress` | `170,136` | `de8772b0be52c4652749325af59cae8f807397f15860aa0a226cc1a6b8e3cf78` | **PASS** |
+| **Stage 5 #7** `essentials/simple_dynsmf_status` | `295,928` | `c7fa6745fefe9b4db49708282f15189fa64ee37c296b86bc7eb3af3d772ece4f` | **PASS** |
+| **Stage 5 #8** `essentials/simple_lint` | `8,254,312` | `4e182b1e9b625598cb3e4af2c226fa0100841462d25ae57e1712118afa0eee24` | **PASS** |
+| **Stage 5 #9** `essentials/simple_smf_run` | `1,305,384` | `27efa9956f8d89dc5f3533bbf92ba7e7711cabc2f48df5ebfe6ff2f2ac75d94a` | **PASS** (`check-smf-image-native.shs` 22/22 PASS on unstripped dev build `5d983d9a...`) |
+| **Slim-Core Acceptance** `scripts/check/check-slim-core-acceptance.shs` | — | — | **PASS** (`rc=0`) |
+
+#### 18/18 Backend Dynlibs (`bin/lib/libbackend_*-x86_64-unknown-linux-gnu-v1{,-debug}.so`) — ALL PASS
+
+| Backend | Debug `.so` (bytes / SHA-256) | Release `.so` (bytes / SHA-256) |
+|---|---|---|
+| `c` | `42,095,528` / `b7022abd240ed591156b093ce0b419dd6648c90dc01020f0801df680f74f82e6` | `21,798,856` / `ae373fad5750a36dd66ba02b55b1344eb10ae5b2fd63e6e3de8fd8345eb6d8d9` |
+| `cuda` | `42,228,264` / `a15f45fba5a142682b59a0cd8ef73e94731c2bb2ec9cc0c7b5d8c577369133d3` | `21,839,832` / `39e94d3bba2593cdf53fc790017ad366411f6c9e9ba0aff0d301708e8c73a59c` |
+| `hip` | `41,817,960` / `c743324359d221f7457c88aa635381257417107e04c1d46b02962d033674592b` | `21,638,472` / `e474d5a26212240d5dc4f0b3a76fcac457977fa819a075386a8c8b8f06e52bdc` |
+| `lean` | `43,839,976` / `18a0dccb131a449222b158f753b6cbac147b8c5d59a1ad328363609485f5814c` | `22,747,160` / `c9d62e830e87644153dc51ec3a9237cbc22bf5a2444bdfb32a0f1a7489ccd2c8` |
+| `lua` | `41,525,328` / `4f5183b1041f35b5ce3307dc4b1d876f90aad527d47257ec214b5d0f9d8e7129` | `21,467,488` / `bda8ab857dbe1d5be14f9231a33a1981161f92299f9709433dc1c7ace87469cc` |
+| `opencl` | `42,113,776` / `284df3b338f536e308ed5f1e19ec0f23c816b6a9247e102dc5248677637bd23f` | `21,784,232` / `94c8bb160832559c7469542d02e0246f269bed8df2b28287cf7877712daaf5bc` |
+| `vhdl` | `119,668,072` / `170aa894dbc9c4046b40293cfd6d1b93622cdf7803d945b17471aa6de21baacc` | `63,230,968` / `aa30dcbdc581ea111b86eab13247ead228d05cef90e0e5841cf6024f098e8bd8` |
+| `vulkan` | `42,043,824` / `23dd08b6481a8c93fc0f4dfd893b598824de5ad9bf681d633ab2f4a97c76e835` | `21,726,896` / `5872e268f47707c5baf7adb92c9d58db3dfea25f7f94f1ee308f23aa1eb7683b` |
+| `wasm` | `87,238,632` / `f8b2a362eae1feaacb590cb4032ea36bd3bb30dea5cfa1bf99b2c3dc8185ce61` | `45,904,448` / `b1bdc01cfbbb69a21da7da83b849fc7dfc0c13e49e36c8ccb8259d707bd59927` |
+
+### Final Wave PRs Merged on `release/1.0.0` (2026-12-28 .. 2026-12-29, 230+ Total Carbon PRs)
+
+- **Stage 4/5 & Internal-Linker Compiler/Stdlib Unblockers:** `#21918` (`three_payload_semantic_closure.spl` `Ok(refs)`), `#21920` (`json_deep_clone` optional guard), `#21934` (`saml/parser.spl` `if val` unwraps), `#21990` (`hir_declaration_decoder_v1.spl` `hc_dec_visibility`/`hc_dec_symbol_kind` unwraps), `#22072` (`internal:elf` bracketed `--as-needed -l` groups + `-l:` prefix + `ElfLinkRequest.optional_shared_paths`, unblocking `P4b:internal-linker-gate` on Linux), `#22195` (`driver_hir_pipeline_passes.spl` / `driver_hir_pipeline_lowering.spl` `resolve_methods_module_owner ??` unwraps).
+- **Parallel P1/P2 Code Fixes:** `#22038` (last open P1 `native_field_of_untyped_object_reads_slot_zero_2026-12-23`, Decision 50 fatal `E-FIELD-UNKNOWN-RECEIVER` + 4 real call-site fixes), `#22041` (TODO `#767` `coff_collect_directives` stray `@when` removal -> `48/48 PASS` + `spec.spl` native dict eq & empty-value truthiness `26/26`), `#22064` + upstream `ormastes/simple-os#671` (20 remaining Python hex format specs in SimpleOS), `#22067` (3 Rust seed interpreter P2s: `mkdirat`/`rt_file_lock`, widened `u8` shift, bool array index), `#22076` (`schema_type_binding` warning tolerance specs + `[E-RESULT-OPTIONAL-CHAIN]` for `?.` on `Result`), `#22096` (3 Rust seed interpreter P2s: int-to-float assign, guarded optional store, captured optional `is_some`), `#22116` (2 MIR P2s: `panic()` as trait result + `??` narrowing optional int default).
+- **Verified Tracking v2 Closure Batches:** `#21923` (V38), `#21925` (T5: TODOs `#448`, `#1269`), `#21926` (V39), `#21927` (T6: TODO `#905`), `#21931` (T7: TODO `#913`), `#21947` (T8: TODO `#790`), `#21962` (V40: 3 P1 SMF + 1 P1 SCV bugs), `#22050` (V41: 4 P1 `vp` bugs), `#22074` (V42: 4 P2 bugs + V42 sync for `#22038`/`#767`/`spec.spl`), `#22080` (V43: 2 P2 bugs), `#22119` (V45: 2 P2 MIR bugs), `#22098` (V44: 3 P2 seed interpreter bugs).
+
+### Live Stage 4b Verification Evidence Summary
+- `scripts/check/check-smf-image-native.shs` (`P4b` + unstripped dev `simple_smf_run` `5d983d9a...`): **22/22 PASS** (14 native SMF programs + `1532/1532` host symbol table).
+- `scripts/check/check-mcp-lsp-endurance.shs` (Stage-5 `simple_mcp_server` + `simple_lsp_mcp_server`): **PASS** (`endurance_status=pass`, 5/5 sessions each, 100 requests, 0 errors, 0 orphans, `mcp_req_p95_ms=20` / `5960 KiB`, `lsp_req_p95_ms=10` / `3948 KiB`).
+- `P4b check src/compiler`: **PASS** (`rc=0`, 0 `E-RETURN-TYPE`, 0 `any-escape`, 0 `enum-contract`).
+- Native OS Crypto KAT (`20/20 PASS`), SSH AES-256-GCM SFFI v2 (`4/4 PASS`), Linux signed memfd SFFI provider `.so` E2E (`3/3 PASS`), `scripts/check/check-native-aggregate-empty-option.shs` (`PASS`).
+
+### Final Repo-Wide Tracking Counts at `e0b8367e96` & Honest Non-Closure Inventory
+- **Bugs (`4,648` total):** **`4,160` closed**, **`0` open P0**, **`0` open P1**, `488` non-closed across all OS/HW/QEMU/frozen repos (`252` open: `124` P2, `127` P3, `1` P4; `230` `verification_pending`: `3` P0, `53` P1, `118` P2, `56` P3; `6` blocked: `3` P2, `3` P3).
+- **TODOs (`1,332` total):** **`918` closed**, `414` non-closed across all OS/HW/QEMU/frozen repos (`274` open, `131` `verification_pending`, `9` blocked).
+- **Honest Non-Closures (NOT fabricated):**
+  1. **Missing host QEMU/OVMF:** Neither `qemu-system-{x86_64,riscv64,aarch64}` nor `/usr/share/OVMF` is installed on this host, so all SimpleOS/FreeBSD QEMU boot items remain honestly open/`verification_pending`.
+  2. **Physical hardware & external OSes:** Baremetal physical board (`P0 isolated_thread_raw_worker_argument_heuristic_flake_2026-08-12`), macOS/Darwin (`P0 stage3_macos_full_graph_hir_sigsegv_2026_09_21`), Windows/MSVC/DirectX, FreeBSD, and `aarch64` 63 GiB / 122 GiB items remain open for their respective hosts/runners.
+  3. **Real live residuals confirmed on `P4b`:** `native_mut_parameter_replacement_lost_2026-12-24` (Decision 44: class/text/number `mut` param replacement still fails live on `P4b`), `native_spec_matcher_aggregate_equality_and_truthiness_2026-12-24` (compiler-owned erased struct/tuple `any`-boxing residual), `full_cli_phase3_root_process_exceeds_50g_during_hir_readoption_2026-11-22` (requires 7,005-module FullCLI `MemoryMax=50G` run), `stage3_closure_loop_rss_growth_after_provider_feed_2026_10_20` (requires `THREADS=1` `SIMPLE_MIR_SECTION_PROFILE_FILE` slope run), TODO `#767` (Linux `P4b` `48/48 PASS` recorded; FullCLI/Windows producer `#763` still open), TODO `#1513` (`cso_03_tui_geometry_dialogs_mouse_spec.spl` >6 GiB RSS), `web_showcase_vector_font_evidence_style_budget_truncation_2026-08-01` (missing runtime HTTP job APIs + owner policy decision).
+  4. **Frozen standalone repos (`config/check/frozen_migrated_sources.sdn`):** Items owned by `ormastes/simple-os`, `ormastes/simple-caret-suite`, `ormastes/simple-ide`, and `ormastes/simple-browser` must land upstream first.

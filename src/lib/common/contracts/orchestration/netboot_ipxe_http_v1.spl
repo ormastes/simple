@@ -72,32 +72,68 @@ pub struct UefiHttpBootResponseV1:
 
 pub fn netboot_bytes_to_hex_v1(bytes: [u8]) -> text:
     val hex = "0123456789abcdef"
-    var out = ""
+    var parts: [text] = []
     var i: i64 = 0
     while i < (bytes.len() as i64):
         val v = bytes[i] as i64
         val hi = (v >> 4) & 0x0f
         val lo = v & 0x0f
-        out = out + hex.substring(hi, hi + 1) + hex.substring(lo, lo + 1)
+        parts.push(hex.substring(hi, hi + 1) + hex.substring(lo, lo + 1))
         i = i + 1
-    out
+    parts.join("")
 
 pub fn netboot_sha256_bytes_hex_v1(data: [u8]) -> text:
     netboot_bytes_to_hex_v1(sha256_bytes(data))
 
 fn _is_safe_url(u: text) -> bool:
-    if u.len() == 0 or u.len() > 512 or netboot_has_control_chars_v1(u):
+    if u.byte_len() == 0 or u.byte_len() > 512 or netboot_has_control_chars_v1(u):
         return false
-    if u.contains(" ") or u.contains(";") or u.contains("|") or u.contains("`") or u.contains("$("):
+    val rest = if u.starts_with("https://"): u.substring(8, u.byte_len())
+        elif u.starts_with("http://"): u.substring(7, u.byte_len())
+        else: return false
+    if rest == "" or rest.starts_with("/"):
         return false
-    u.starts_with("http://") or u.starts_with("https://")
+    var i = 0
+    while i < u.byte_len():
+        val b = u.byte_at(i) as i64
+        if b <= 32 or b >= 127:
+            return false
+        if b == 34 or b == 35 or b == 36 or b == 38 or b == 39 or b == 59 or b == 60 or b == 62 or b == 64 or b == 92 or b == 96 or b == 123 or b == 124 or b == 125:
+            return false
+        i = i + 1
+    true
 
 fn _is_safe_cmdline_token(s: text) -> bool:
     if netboot_has_control_chars_v1(s):
         return false
-    if s.contains(";") or s.contains("|") or s.contains("`") or s.contains("&&") or s.contains("$("):
-        return false
+    var i = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i) as i64
+        if b < 32 or b >= 127:
+            return false
+        if b == 34 or b == 35 or b == 36 or b == 38 or b == 39 or b == 59 or b == 92 or b == 96 or b == 123 or b == 124 or b == 125:
+            return false
+        i = i + 1
     true
+
+fn _is_safe_ipxe_label(s: text) -> bool:
+    if s.byte_len() == 0 or s.byte_len() > 64:
+        return false
+    var i = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i) as i64
+        val ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95 or b == 46
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _cmdline_has_secret(cmdline: text) -> bool:
+    val low = cmdline.to_lower()
+    for key in ["password=", "passwd=", "pass=", "secret=", "token=", "api_key=", "apikey=", "access_token=", "private_key=", "bearer=", "auth=", "credential="]:
+        if low.contains(key):
+            return true
+    false
 
 fn _yaml_quote(s: text) -> Result<text, text>:
     if netboot_has_control_chars_v1(s):
@@ -125,15 +161,19 @@ pub fn netboot_ipxe_script_generate_v1(
 ) -> Result<text, text>:
     netboot_validate_boot_profile_v1(profile)?
     netboot_validate_image_v1(image)?
+    if profile.os_image_ref != image.image_id:
+        return Err("profile os_image_ref mismatch")
+    if not _is_safe_ipxe_label(image.os_family) or not _is_safe_ipxe_label(image.release):
+        return Err("unsafe image os_family or release")
     if not _is_safe_url(server_base_url):
-        return Err("unsafe or invalid server_base_url: {server_base_url}")
+        return Err("unsafe or invalid server_base_url")
     if not netboot_safe_rel_path_v1(kernel_path):
-        return Err("unsafe kernel_path: {kernel_path}")
+        return Err("unsafe kernel_path")
     if initrd_path != "" and not netboot_safe_rel_path_v1(initrd_path):
-        return Err("unsafe initrd_path: {initrd_path}")
+        return Err("unsafe initrd_path")
     if not _is_safe_cmdline_token(cmdline_extra):
         return Err("unsafe cmdline_extra rejected")
-    if cmdline_extra.contains("password=") or cmdline_extra.contains("secret=") or cmdline_extra.contains("token="):
+    if _cmdline_has_secret(cmdline_extra):
         return Err("secrets forbidden in iPXE kernel cmdline")
     val base = if server_base_url.ends_with("/"): server_base_url else: server_base_url + "/"
     val is_simpleos = match image.arch:
@@ -198,7 +238,7 @@ pub fn netboot_chunk_manifest_build_v1(
     val total = data.len() as i64
     if total <= 0:
         return Err("cannot build chunk manifest for empty image")
-    if netboot_has_control_chars_v1(etag):
+    if etag.byte_len() == 0 or etag.byte_len() > 256 or netboot_has_control_chars_v1(etag):
         return Err("invalid etag")
     var chunks: [ChunkEntryV1] = []
     var offset: i64 = 0
@@ -271,10 +311,12 @@ pub fn netboot_chunk_verify_http_206_v1(
         return Err("HTTP 416 range not satisfiable: revalidate pinned manifest")
     if resp.status_code != 206:
         return Err("expected HTTP 206 Partial Content, got {resp.status_code}")
+    if manifest.chunk_size <= 0 or manifest.object_length <= 0 or req.start < 0 or req.end_inclusive < req.start or req.expected_length <= 0 or req.expected_length > manifest.chunk_size:
+        return Err("invalid chunk manifest or range request geometry")
     val expected_cr = "bytes {req.start}-{req.end_inclusive}/{manifest.object_length}"
     if resp.content_range != expected_cr:
         return Err("Content-Range mismatch: got '{resp.content_range}', expected '{expected_cr}'")
-    if req.if_range_etag != "" and resp.etag != req.if_range_etag:
+    if req.if_range_etag == "" or resp.etag != req.if_range_etag:
         return Err("ETag validator mismatch: cross-generation splice rejected")
     if (resp.body.len() as i64) != req.expected_length:
         return Err("chunk body length mismatch: got {resp.body.len()}, expected {req.expected_length}")
@@ -296,11 +338,18 @@ pub fn netboot_nocloud_render_v1(cfg: NoCloudConfigV1) -> Result<(text, text), t
         return Err("NoCloud requires stable disk identity: {cfg.target_disk_serial}")
     if not _is_safe_url(cfg.enrollment_url):
         return Err("unsafe NoCloud enrollment_url")
-    if cfg.authorized_ssh_pubkey != "" and (netboot_has_control_chars_v1(cfg.authorized_ssh_pubkey) or cfg.authorized_ssh_pubkey.contains("\n")):
-        return Err("invalid SSH public key")
+    if cfg.authorized_ssh_pubkey != "":
+        val pk = cfg.authorized_ssh_pubkey
+        val pk_prefix_ok = (pk.starts_with("ssh-ed25519 ") or pk.starts_with("ssh-rsa ") or
+            pk.starts_with("ecdsa-sha2-nistp256 ") or pk.starts_with("ecdsa-sha2-nistp384 ") or
+            pk.starts_with("ecdsa-sha2-nistp521 "))
+        if pk.byte_len() > 8192 or not pk_prefix_ok or netboot_has_control_chars_v1(pk) or pk.contains("\n"):
+            return Err("invalid SSH public key")
     val locale = if cfg.locale == "": "en_US.UTF-8" else: cfg.locale
     val kb = if cfg.keyboard_layout == "": "us" else: cfg.keyboard_layout
     val tz = if cfg.timezone == "": "UTC" else: cfg.timezone
+    if locale.byte_len() > 64 or kb.byte_len() > 64 or tz.byte_len() > 64:
+        return Err("invalid NoCloud locale/keyboard/timezone")
     val q_host = _yaml_quote(cfg.hostname)?
     val q_disk = _yaml_quote(cfg.target_disk_serial)?
     val q_locale = _yaml_quote(locale)?
@@ -345,15 +394,15 @@ pub fn netboot_freebsd_bsdinstall_render_v1(cfg: FreeBsdInstallConfigV1) -> Resu
     if not netboot_stable_disk_id_valid_v1(cfg.target_disk_serial):
         return Err("FreeBSD bsdinstall requires stable disk identity")
     if cfg.fs_type != "ufs" and cfg.fs_type != "zfs":
-        return Err("unsupported FreeBSD fs_type: {cfg.fs_type}")
-    if cfg.distribution_sets.len() == 0:
-        return Err("FreeBSD distribution_sets must be non-empty")
+        return Err("unsupported FreeBSD fs_type")
+    if cfg.distribution_sets.len() == 0 or cfg.distribution_sets.len() > 32:
+        return Err("FreeBSD distribution_sets count invalid")
     if not _is_safe_url(cfg.mirror_url) or not _is_safe_url(cfg.enrollment_url):
         return Err("unsafe FreeBSD mirror or enrollment URL")
     var safe_sets: [text] = []
     for ds in cfg.distribution_sets:
         if not netboot_safe_rel_path_v1(ds):
-            return Err("unsafe FreeBSD distribution set: {ds}")
+            return Err("unsafe FreeBSD distribution set")
         safe_sets.push(ds)
     val fs_var = if cfg.fs_type == "zfs": "ZFSBOOT_DISKS" else: "PARTITIONS"
     val lines: [text] = [
@@ -380,7 +429,7 @@ pub fn netboot_uefi_http_boot_response_v1(
         return Err("unsafe UEFI HTTP Boot location URL")
     if content_length < 0:
         return Err("negative content_length")
-    if netboot_has_control_chars_v1(etag):
+    if etag.byte_len() == 0 or etag.byte_len() > 256 or netboot_has_control_chars_v1(etag):
         return Err("invalid etag")
     Ok(UefiHttpBootResponseV1(
         status_code: 200,

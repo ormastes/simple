@@ -126,10 +126,12 @@ pub fn dhcp_validate_config_v1(cfg: DhcpServerConfigV1) -> Result<(), text>:
     netboot_ipv4_to_bytes_v1(cfg.subnet_mask)?
     netboot_ipv4_to_bytes_v1(cfg.router_ip)?
     netboot_ipv4_to_bytes_v1(cfg.next_server_ip)?
-    if cfg.lease_seconds <= 0:
-        return Err("DHCP lease_seconds must be positive")
-    if netboot_has_control_chars_v1(cfg.tftp_server_name) or netboot_has_control_chars_v1(cfg.ipxe_script_url):
+    if cfg.lease_seconds <= 0 or cfg.lease_seconds > 4294967295:
+        return Err("DHCP lease_seconds out of range")
+    if cfg.tftp_server_name.byte_len() > 63 or netboot_has_control_chars_v1(cfg.tftp_server_name) or netboot_has_control_chars_v1(cfg.ipxe_script_url):
         return Err("control chars in DHCP boot configuration")
+    if cfg.efi_x64_bootfile.byte_len() > 255 or cfg.efi_arm64_bootfile.byte_len() > 255 or cfg.bios_bootfile.byte_len() > 255 or cfg.uefi_http_boot_url.byte_len() > 255 or cfg.ipxe_script_url.byte_len() > 255:
+        return Err("DHCP bootfile/URL exceeds Option 67 limit")
     if netboot_has_control_chars_v1(cfg.efi_x64_bootfile) or netboot_has_control_chars_v1(cfg.efi_arm64_bootfile):
         return Err("control chars in DHCP bootfile name")
     if netboot_has_control_chars_v1(cfg.uefi_http_boot_url) or netboot_has_control_chars_v1(cfg.bios_bootfile):
@@ -146,6 +148,8 @@ pub fn dhcp_parse_packet_v1(raw: [u8]) -> Result<DhcpPacketV1, text>:
     if raw[236] != 99u8 or raw[237] != 130u8 or raw[238] != 83u8 or raw[239] != 99u8:
         return Err("DHCP magic cookie mismatch")
     val op = raw[0] as i64
+    if op != DHCP_OP_BOOTREQUEST_V1 and op != DHCP_OP_BOOTREPLY_V1:
+        return Err("DHCP op out of range")
     val htype = raw[1] as i64
     val hlen = raw[2] as i64
     if hlen < 0 or hlen > 16:
@@ -166,6 +170,7 @@ pub fn dhcp_parse_packet_v1(raw: [u8]) -> Result<DhcpPacketV1, text>:
     val sname = _read_cstr(raw, 44, 64)
     val file = _read_cstr(raw, 108, 128)
     var options: [DhcpOptionV1] = []
+    var seen_opts: Dict<i64, bool> = {}
     var off: i64 = 240
     var seen_end = false
     while off < total:
@@ -182,6 +187,11 @@ pub fn dhcp_parse_packet_v1(raw: [u8]) -> Result<DhcpPacketV1, text>:
         off = off + 1
         if olen < 0 or off + olen > total:
             return Err("truncated DHCP option payload for code {code}")
+        if seen_opts.contains_key(code):
+            return Err("duplicate DHCP option code: {code}")
+        if options.len() >= 128:
+            return Err("too many DHCP options")
+        seen_opts[code] = true
         var data: [u8] = []
         var j: i64 = 0
         while j < olen:
@@ -189,8 +199,6 @@ pub fn dhcp_parse_packet_v1(raw: [u8]) -> Result<DhcpPacketV1, text>:
             j = j + 1
         off = off + olen
         options.push(DhcpOptionV1(code: code, data: data))
-        if options.len() > 128:
-            return Err("too many DHCP options")
     if not seen_end:
         return Err("missing DHCP end option 255")
     Ok(DhcpPacketV1(
@@ -212,14 +220,22 @@ pub fn dhcp_parse_packet_v1(raw: [u8]) -> Result<DhcpPacketV1, text>:
     ))
 
 pub fn dhcp_encode_packet_v1(pkt: DhcpPacketV1) -> Result<[u8], text>:
+    if pkt.op != DHCP_OP_BOOTREQUEST_V1 and pkt.op != DHCP_OP_BOOTREPLY_V1:
+        return Err("invalid DHCP op")
     if pkt.hlen < 0 or pkt.hlen > 16 or (pkt.chaddr.len() as i64) < pkt.hlen:
         return Err("invalid DHCP chaddr/hlen")
-    if pkt.sname.len() > 63 or pkt.file.len() > 127:
+    if pkt.sname.byte_len() > 63 or pkt.file.byte_len() > 127:
         return Err("DHCP sname/file exceeds fixed BOOTP header slot")
+    if netboot_has_control_chars_v1(pkt.sname) or netboot_has_control_chars_v1(pkt.file):
+        return Err("control chars in DHCP sname/file")
     var opt_len: i64 = 1
+    var seen_enc_opts: Dict<i64, bool> = {}
     for opt in pkt.options:
         if opt.code <= 0 or opt.code >= 255:
             return Err("invalid DHCP TLV option code: {opt.code}")
+        if seen_enc_opts.contains_key(opt.code):
+            return Err("duplicate DHCP option code: {opt.code}")
+        seen_enc_opts[opt.code] = true
         val dl = opt.data.len() as i64
         if dl > 255:
             return Err("DHCP option payload exceeds 255 bytes")
@@ -314,12 +330,18 @@ pub fn dhcp_select_bootfile_v1(pkt: DhcpPacketV1, cfg: DhcpServerConfigV1) -> Re
     val arch_opt = dhcp_option_client_arch_v1(pkt)
     if val arch = arch_opt:
         if arch == 0x0007:
+            if cfg.efi_x64_bootfile == "":
+                return Err("EFI x64 bootfile not configured")
             return Ok(cfg.efi_x64_bootfile)
         if arch == 0x000b:
+            if cfg.efi_arm64_bootfile == "":
+                return Err("EFI ARM64 bootfile not configured")
             return Ok(cfg.efi_arm64_bootfile)
         if arch == 0x0000:
             if not cfg.allow_legacy_bios:
                 return Err("legacy BIOS PXE client rejected by policy")
+            if cfg.bios_bootfile == "":
+                return Err("legacy BIOS bootfile not configured")
             return Ok(cfg.bios_bootfile)
         return Err("unsupported PXE client architecture code: {arch}")
     if cfg.efi_x64_bootfile != "":
@@ -385,19 +407,21 @@ pub fn dhcp_build_reply_v1(
         DhcpOptionV1(code: DHCP_OPT_MSG_TYPE_V1, data: [reply_type.to_u8()]),
         DhcpOptionV1(code: DHCP_OPT_SERVER_ID_V1, data: server_id_bytes)
     ]
+    val is_http_boot = dhcp_is_http_boot_client_v1(req) and not dhcp_is_ipxe_client_v1(req)
     if proxy_dhcp:
-        opts.push(DhcpOptionV1(code: DHCP_OPT_VENDOR_CLASS_V1, data: text_to_utf8_bytes("PXEClient")))
+        val vendor = if is_http_boot: "HTTPClient" else: "PXEClient"
+        opts.push(DhcpOptionV1(code: DHCP_OPT_VENDOR_CLASS_V1, data: text_to_utf8_bytes(vendor)))
     else:
         opts.push(DhcpOptionV1(code: DHCP_OPT_SUBNET_MASK_V1, data: netboot_ipv4_to_bytes_v1(cfg.subnet_mask)?))
         opts.push(DhcpOptionV1(code: DHCP_OPT_ROUTER_V1, data: netboot_ipv4_to_bytes_v1(cfg.router_ip)?))
         opts.push(DhcpOptionV1(code: DHCP_OPT_LEASE_TIME_V1, data: _u32_bytes(cfg.lease_seconds)))
-    if dhcp_is_http_boot_client_v1(req) and not dhcp_is_ipxe_client_v1(req):
-        opts.push(DhcpOptionV1(code: DHCP_OPT_VENDOR_CLASS_V1, data: text_to_utf8_bytes("HTTPClient")))
+        if is_http_boot:
+            opts.push(DhcpOptionV1(code: DHCP_OPT_VENDOR_CLASS_V1, data: text_to_utf8_bytes("HTTPClient")))
     if cfg.tftp_server_name != "":
         opts.push(DhcpOptionV1(code: DHCP_OPT_TFTP_SERVER_NAME_V1, data: text_to_utf8_bytes(cfg.tftp_server_name)))
     opts.push(DhcpOptionV1(code: DHCP_OPT_BOOTFILE_NAME_V1, data: text_to_utf8_bytes(bootfile)))
     val yiaddr = if proxy_dhcp: "0.0.0.0" else: cfg.offered_ip
-    val file_field = if bootfile.len() <= 127: bootfile else: ""
+    val file_field = if bootfile.byte_len() <= 127: bootfile else: ""
     Ok(DhcpPacketV1(
         op: DHCP_OP_BOOTREPLY_V1,
         htype: req.htype,

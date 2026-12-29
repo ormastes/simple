@@ -1,0 +1,214 @@
+use std.spec.{describe, it, expect}
+use std.common.base_encoding.{base_encoding_facade_bytes_to_text_lossy}
+use std.common.binary_io.{BinaryReader, bytes_to_string}
+use std.common.http_curl.{curl_request_text, curl_request_text_with_program}
+use std.common.cache_path_policy_v1.{cache_path_policy_v1, cache_location_v1}
+use std.common.cli_fs_commands.{cli_fs_state, cli_fs_apply_mkdir, cli_fs_apply_chmod, cli_fs_find}
+use std.common.coverage_sdn.{LineRow, FuncRow, DecisionRow, ParsedCoverage, merge_coverage, render_coverage_sdn, parse_coverage_sdn}
+use std.common.coverage_module_report.{coverage_source_check, coverage_pct_text}
+use std.common.pe_coff_header.{parse_pe_header_summary, pe_export_lookup_by_name}
+use std.common.convert.{safe_parse_int, parse_u16, parse_u32, parse_u64}
+use std.common.format_utils.{align_left, align_right, format_columns, format_spinner, format_progress_bar, format_percentage}
+use std.common.format.{format_fixed}
+use std.common.algorithm_utils.{binary_search}
+use std.common.facet_registry.{catalog_new, catalog_last_error, catalog_register_aspect, catalog_bind_facet, catalog_load_aspect, catalog_unload_aspect, facet_witness_generation}
+use std.common.file_explorer_model.{explorer_normalize_path, explorer_parent_path, explorer_basename}
+use std.common.text_ascii.{to_upper_ascii, to_lower_ascii, text_from_bytes_pure}
+use std.common.text_advanced.{to_int_radix, hex_to_int}
+use std.common.token_budget.{smart_truncate_bytes}
+use std.common.math.{binomial}
+use std.common.validation.{is_valid_path_component, is_email_like}
+use std.common.random_pure.{seed, randint}
+
+describe "common top-level [a-v] hardening":
+    it "decodes valid and invalid UTF-8 lossily without quadratic concat":
+        val data: [u8] = [65u8, 0xFFu8, 66u8, 0xC3u8, 0xA9u8]
+        val decoded = base_encoding_facade_bytes_to_text_lossy(data)
+        expect(decoded).to_start_with("A")
+        expect(decoded).to_end_with("é")
+        expect(decoded).to_contain("B")
+
+    it "rejects negative offsets and lengths in BinaryReader and preserves bytes_to_string":
+        var reader = BinaryReader.new([65u8, 66u8, 67u8])
+        expect(reader.skip(-1)).to_equal(false)
+        expect(reader.seek(-5)).to_equal(false)
+        expect(reader.read_bytes(-1)).to_be_nil()
+        expect(reader.read_string(-1)).to_be_nil()
+        expect(reader.remaining()).to_equal(3)
+        expect(bytes_to_string([65u8, 66u8, 67u8])).to_equal("ABC")
+
+    it "tightens http_curl admission checks for controls, authority delimiters, and empty header names":
+        val bad_query_userinfo = curl_request_text("GET", "https://user@example.com?/ok", [], "")
+        expect(bad_query_userinfo.0).to_equal(0)
+        expect(bad_query_userinfo.2).to_contain("userinfo")
+        val bad_frag_userinfo = curl_request_text("GET", "https://user@example.com#/ok", [], "")
+        expect(bad_frag_userinfo.0).to_equal(0)
+        expect(bad_frag_userinfo.2).to_contain("userinfo")
+        val bad_ctrl_url = curl_request_text("GET", "https://example.com/\tbad", [], "")
+        expect(bad_ctrl_url.0).to_equal(0)
+        expect(bad_ctrl_url.2).to_contain("control delimiter")
+        val bad_empty_hdr = curl_request_text("GET", "https://example.com/", [": value"], "")
+        expect(bad_empty_hdr.0).to_equal(0)
+        expect(bad_empty_hdr.2).to_contain("name and colon")
+        val bad_prog = curl_request_text_with_program("curl\nbad", "GET", "https://example.com/", [], "")
+        expect(bad_prog.0).to_equal(0)
+        expect(bad_prog.2).to_contain("control delimiter")
+
+    it "rejects control bytes in cache path policy and root overrides":
+        val ctrl_rel = cache_path_policy_v1("db/bad\nname")
+        expect(ctrl_rel.accepted).to_equal(false)
+        expect(ctrl_rel.error_code).to_equal("CACHE_PATH_CONTROL_CHAR")
+        expect(cache_location_v1("simple/cache-manager", "linux", "/tmp/bad\rroot", "", "", "/home/u", "/repo")).to_equal("")
+
+    it "validates chmod bounds and multibyte parent paths in cli_fs_commands":
+        val st0 = cli_fs_state([])
+        val st1_res = cli_fs_apply_mkdir(st0, "/café/dir", true)
+        match st1_res:
+            case Ok(st1):
+                expect(cli_fs_find(st1, "/café").?).to_equal(true)
+                match cli_fs_apply_chmod(st1, "/café/dir", -1):
+                    case Err(msg): expect(msg).to_contain("unsupported mode")
+                    case Ok(_): expect(false).to_equal(true)
+                match cli_fs_apply_chmod(st1, "/café/dir", 0o10000):
+                    case Err(msg): expect(msg).to_contain("unsupported mode")
+                    case Ok(_): expect(false).to_equal(true)
+                match cli_fs_apply_chmod(st1, "/café/dir", 0o750):
+                    case Ok(st2):
+                        match cli_fs_find(st2, "/café/dir"):
+                            case Some(node): expect(node.mode).to_equal(0o750)
+                            case None: expect(false).to_equal(true)
+                    case Err(_): expect(false).to_equal(true)
+            case Err(_):
+                expect(false).to_equal(true)
+
+    it "merges coverage SDN linearly with saturating counts and newline sanitization":
+        val a = ParsedCoverage(
+            lines: [LineRow(file: "a.spl", line: 1, hit_count: 9223372036854775800)],
+            functions: [FuncRow(name: "f\ninj", call_count: 2)],
+            sffi_calls: [],
+            decisions: [DecisionRow(id: "d1", file: "a.spl", line: 1, column: 1, true_count: 1, false_count: 0)]
+        )
+        val b = ParsedCoverage(
+            lines: [LineRow(file: "a.spl", line: 1, hit_count: 100)],
+            functions: [FuncRow(name: "f\ninj", call_count: 3)],
+            sffi_calls: [],
+            decisions: [DecisionRow(id: "d1", file: "a.spl", line: 1, column: 1, true_count: 0, false_count: 2)]
+        )
+        val merged = merge_coverage(a, b)
+        expect(merged.lines[0].hit_count).to_equal(9223372036854775807)
+        expect(merged.functions[0].call_count).to_equal(5)
+        expect(merged.decisions[0].true_count).to_equal(1)
+        expect(merged.decisions[0].false_count).to_equal(2)
+        val rendered = render_coverage_sdn(merged)
+        expect(rendered).to_contain("    f inj, 5\n")
+        expect(rendered).to_contain("total_files: 1")
+        val reparsed = parse_coverage_sdn(rendered)
+        expect(reparsed.lines.len()).to_equal(1)
+        expect(reparsed.functions.len()).to_equal(1)
+
+    it "guards missing artifact names and negative hits in coverage_module_report":
+        val check = coverage_source_check(["# empty\n"], [], "foo.spl", "val x = 1\n")
+        expect(check.ok).to_equal(true)
+        expect(coverage_pct_text(-5, 10)).to_equal("0.0")
+        expect(coverage_pct_text(5, 10)).to_equal("50.0")
+
+    it "bounds PE export table name count against file size":
+        var pe: [u8] = [0u8; 256]
+        pe[0] = 0x4Du8
+        pe[1] = 0x5Au8
+        pe[0x3C] = 0x40u8
+        pe[0x40] = 0x50u8
+        pe[0x41] = 0x45u8
+        # machine = x86_64 (0x8664)
+        pe[0x44] = 0x64u8
+        pe[0x45] = 0x86u8
+        # section_count = 1
+        pe[0x46] = 1u8
+        # optional_size = 0x78
+        pe[0x54] = 0x78u8
+        # optional magic = PE32+ (0x020B)
+        pe[0x58] = 0x0Bu8
+        pe[0x59] = 0x02u8
+        # subsystem = console (3) at optional + 0x5C = 0xB4
+        pe[0xB4] = 3u8
+        val summary = parse_pe_header_summary(pe)
+        expect(summary.ok).to_equal(true)
+        # export lookup on crafted/absent export dir returns -1 cleanly
+        expect(pe_export_lookup_by_name(pe, "main")).to_equal(-1)
+
+    it "fails closed to 0 on overflow in safe_parse_int and unsigned parsers":
+        expect(safe_parse_int("99999999999999999999999999")).to_equal(0)
+        expect(parse_u16("65536")).to_equal(0)
+        expect(parse_u32("4294967296")).to_equal(0)
+        expect(parse_u64("99999999999999999999999999")).to_equal(0)
+        expect(safe_parse_int("-42")).to_equal(-42)
+
+    it "prevents hangs, div-by-zero, negative modulo, and overflow in format_utils and format":
+        expect(align_left("hi", 10, "")).to_equal("hi")
+        expect(align_right("hi", 10, "")).to_equal("hi")
+        expect(format_columns(["A", "B"], 0, 5)).to_equal("")
+        expect(format_spinner(-1)).to_equal("\\")
+        expect(format_spinner(-4)).to_equal("|")
+        expect(format_progress_bar(-5, 10, 4, "#", "-")).to_equal("[----]")
+        expect(format_progress_bar(50, 10, 4, "#", "-")).to_equal("[####]")
+        expect(format_progress_bar(5, 10, 0, "#", "-")).to_equal("[]")
+        expect(format_percentage(-1, 3, 1)).to_equal("-33.3%")
+        expect(format_fixed(1.25, -3)).to_equal("1")
+        expect(format_fixed(1.25, 2)).to_equal("1.25")
+
+    it "searches sorted arrays safely in binary_search":
+        expect(binary_search([1, 3, 5, 7, 9], 7)).to_equal(3)
+        expect(binary_search([1, 3, 5, 7, 9], 2)).to_be_nil()
+
+    it "fails closed on invalid handles in facet_registry":
+        expect(catalog_register_aspect(-1, "a", "a.smf")).to_equal(false)
+        expect(catalog_register_aspect(99999, "a", "a.smf")).to_equal(false)
+        expect(catalog_bind_facet(-1, "a", "F", "T", "type(T)", "Impl", false)).to_equal(false)
+        expect(catalog_load_aspect(-1, "a")).to_equal(false)
+        expect(catalog_unload_aspect(-1, "a")).to_equal(false)
+        expect(facet_witness_generation(-1)).to_equal(-1)
+        expect(catalog_last_error(-1)).to_contain("invalid")
+        val cat = catalog_new()
+        expect(facet_witness_generation(cat)).to_equal(0)
+
+    it "handles multibyte paths cleanly in file_explorer_model":
+        expect(explorer_normalize_path("/a/./b/../café/file.txt")).to_equal("/a/café/file.txt")
+        expect(explorer_parent_path("/a/café/file.txt")).to_equal("/a/café")
+        expect(explorer_basename("/a/café/file.txt")).to_equal("file.txt")
+
+    it "transforms ASCII case and UTF-8 bytes linearly in text_ascii":
+        expect(to_upper_ascii("Hello, café!")).to_equal("HELLO, CAFé!")
+        expect(to_lower_ascii("Hello, CAFÉ!")).to_equal("hello, cafÉ!")
+        expect(text_from_bytes_pure([65u8, 0xC3u8, 0xA9u8, 66u8])).to_equal("AéB")
+
+    it "rejects overflowing radix strings in text_advanced":
+        expect(hex_to_int("0xffffffffffffffffffff")).to_be_nil()
+        expect(to_int_radix("99999999999999999999999", 10)).to_be_nil()
+        expect(hex_to_int("0xFF")).to_equal(255)
+
+    it "handles large budgets without overflow in token_budget":
+        val s = "line1\nline2"
+        expect(smart_truncate_bytes(s, 9223372036854775800)).to_equal(s)
+
+    it "computes binomial safely without premature factorial overflow":
+        expect(binomial(-1, 2)).to_equal(0)
+        expect(binomial(5, -1)).to_equal(0)
+        expect(binomial(5, 6)).to_equal(0)
+        expect(binomial(30, 3)).to_equal(4060)
+        expect(binomial(25, 2)).to_equal(300)
+
+    it "rejects control bytes and whitespace in validation helpers":
+        expect(is_valid_path_component("ok_name.txt")).to_equal(true)
+        expect(is_valid_path_component("bad\nname")).to_equal(false)
+        expect(is_valid_path_component("bad\u{0000}name")).to_equal(false)
+        expect(is_email_like("user@example.com")).to_equal(true)
+        expect(is_email_like("user @example.com")).to_equal(false)
+        expect(is_email_like("user\r\n@example.com")).to_equal(false)
+
+    it "handles wide ranges safely in random_pure randint":
+        seed(12345)
+        val r = randint(0, 9223372036854775807)
+        expect(r >= 0).to_equal(true)
+        val r2 = randint(-9223372036854775800, 9223372036854775800)
+        expect(r2 >= -9223372036854775800).to_equal(true)
+        expect(r2 <= 9223372036854775800).to_equal(true)

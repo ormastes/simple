@@ -9,6 +9,7 @@
 # Design: doc/05_design/infra/spipe/spipe_knowledge_compiler_search_providers.md §7
 
 use std.common.search.fingerprint.{MinHashSignatureV1, minhash_jaccard_estimate, stable_hash64}
+use std.common.search.segment.{unsigned_utf8_lt}
 
 pub struct DuplicateCandidatePairV1:
     left_id: text
@@ -17,19 +18,26 @@ pub struct DuplicateCandidatePairV1:
     method: text
 
 fn ordered_pair(id_a: text, id_b: text) -> (text, text):
-    if id_a < id_b:
+    if unsigned_utf8_lt(id_a, id_b):
         return (id_a, id_b)
     (id_b, id_a)
 
 fn band_key(sig: MinHashSignatureV1, band: i64, rows: i64) -> text:
+    if band < 0 or rows < 1:
+        return ""
+    if band > 0 and rows > 9223372036854775807 / band:
+        return ""
     val start = band * rows
-    var joined = "b" + "{band}" + ":"
+    if start >= sig.values.len():
+        return ""
+    val max_i64: i64 = 9223372036854775807
+    val end_idx = if rows > max_i64 - start: sig.values.len() else: start + rows
+    var parts: [text] = ["b{band}:"]
     var i = start
-    val end_idx = start + rows
     while i < end_idx and i < sig.values.len():
-        joined = joined + "{sig.values[i]}" + ","
+        parts.push("{sig.values[i]},")
         i = i + 1
-    "{stable_hash64(joined)}"
+    "{stable_hash64(parts.join(""))}"
 
 pub fn bucketed_candidates(
     doc_ids: [text],
@@ -51,10 +59,12 @@ pub fn bucketed_candidates(
     while b < band_count:
         var d = 0
         while d < doc_ids.len():
-            val key = "{b}:" + band_key(signatures[d], b, row_count)
-            var current = buckets[key] ?? []
-            current.push(d)
-            buckets[key] = current
+            val bk = band_key(signatures[d], b, row_count)
+            if bk != "":
+                val key = "{b}:" + bk
+                var current = buckets[key] ?? []
+                current.push(d)
+                buckets[key] = current
             d = d + 1
         b = b + 1
 
@@ -73,7 +83,7 @@ pub fn bucketed_candidates(
                 val idx_a = members[x]
                 val idx_b = members[y]
                 val ordered = ordered_pair(doc_ids[idx_a], doc_ids[idx_b])
-                val pair_key = ordered.0 + "|" + ordered.1
+                val pair_key = "{ordered.0.byte_len()}:{ordered.0}|{ordered.1}"
                 if not (seen[pair_key] ?? false):
                     seen[pair_key] = true
                     val score = minhash_jaccard_estimate(signatures[idx_a], signatures[idx_b])
@@ -104,8 +114,8 @@ fn pair_less(a: DuplicateCandidatePairV1, b: DuplicateCandidatePairV1) -> bool:
     if a.score != b.score:
         return a.score > b.score
     if a.left_id != b.left_id:
-        return a.left_id < b.left_id
-    a.right_id < b.right_id
+        return unsigned_utf8_lt(a.left_id, b.left_id)
+    unsigned_utf8_lt(a.right_id, b.right_id)
 
 fn cap_per_document(pairs: [DuplicateCandidatePairV1], max_per_doc: i64) -> [DuplicateCandidatePairV1]:
     if max_per_doc < 1:

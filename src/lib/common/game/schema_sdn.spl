@@ -6,7 +6,7 @@
 #   Pass 2: valid Spawn, required Goal `requires_checkpoint` existence and kind check.
 # Computes canonical `scene_content_hash` ignoring display-only `label` renames.
 
-use std.common.sdn.parser.{parse_with_spans}
+use std.common.sdn.parser.{parse_untrusted}
 use std.common.sdn.value.{SdnValue}
 use std.common.numeric_round.{is_nan_f64, is_inf_f64}
 use std.crypto.sha256.{sha256_text}
@@ -62,7 +62,10 @@ fn _as_text(v: SdnValue, fallback: text) -> text:
 fn _as_i64(v: SdnValue, fallback: i64) -> i64:
     match v:
         case SdnValue.Int(i): i
-        case SdnValue.Float(f): f as i64
+        case SdnValue.Float(f):
+            if is_finite_number(f) and f >= -9000000000000000.0 and f <= 9000000000000000.0:
+                return f as i64
+            fallback
         case _: fallback
 
 fn _as_f64(v: SdnValue) -> f64?:
@@ -95,12 +98,11 @@ fn _prefab_requires_size(prefab: text) -> bool:
     prefab == "Platform2D" or prefab == "Platform3D" or prefab == "Part3D"
 
 fn parse_game_manifest_sdn(file_path: text, source: text) -> Result<GameManifestV1, GameError>:
-    val parsed_res = parse_with_spans(source)
+    val parsed_res = parse_untrusted(source)
     match parsed_res:
         case Err(msg):
             return Err(GameError.create("GAME-SDN-001", file_path, "", "game", msg))
-        case Ok(pair):
-            val root = pair.0
+        case Ok(root):
             match root:
                 case SdnValue.Dict(top):
                     if not top.contains("game"):
@@ -118,8 +120,8 @@ fn parse_game_manifest_sdn(file_path: text, source: text) -> Result<GameManifest
                             if startup_scene.trim() == "":
                                 return Err(GameError.create("GAME-SDN-005", file_path, "", "game.startup_scene", "startup_scene is required"))
                             var hz: i64 = if g.contains("fixed_step_hz"): _as_i64(g["fixed_step_hz"], 60) else: 60
-                            if hz <= 0:
-                                return Err(GameError.create("GAME-SDN-006", file_path, "", "game.fixed_step_hz", "fixed_step_hz must be > 0"))
+                            if hz <= 0 or hz > 1000:
+                                return Err(GameError.create("GAME-SDN-006", file_path, "", "game.fixed_step_hz", "fixed_step_hz must be in 1..1000"))
                             val input_preset = if g.contains("input_preset"): _as_text(g["input_preset"], "platformer") else: "platformer"
                             val player_preset = if g.contains("player_preset"): _as_text(g["player_preset"], "platformer") else: "platformer"
                             val camera_preset = if g.contains("camera_preset"): _as_text(g["camera_preset"], "side_follow") else: "side_follow"
@@ -137,6 +139,8 @@ fn parse_game_manifest_sdn(file_path: text, source: text) -> Result<GameManifest
                                         if wd.contains("width"): win_w = _as_i64(wd["width"], 800)
                                         if wd.contains("height"): win_h = _as_i64(wd["height"], 600)
                                     case _: pass_do_nothing
+                            if win_w <= 0 or win_w > 16384 or win_h <= 0 or win_h > 16384:
+                                return Err(GameError.create("GAME-SDN-008", file_path, "", "game.window", "window dimensions must be in 1..16384"))
                             return Ok(GameManifestV1(
                                 schema_version: ver,
                                 title: title,
@@ -172,43 +176,39 @@ fn _parse_vec_numbers(file_path: text, obj_id: text, field_path: text, v: SdnVal
         case _:
             Err(SceneError.create("GAME-SCENE-004", file_path, obj_id, field_path, "expected array of {expected_len} numbers"))
 
-fn _has_parent_cycle(objs: [SceneObjectDescV1]) -> text?:
+fn _has_parent_cycle(objs: [SceneObjectDescV1], index_by_id: Dict<text, i64>) -> text?:
+    var color: [i64] = [0; objs.len()]
     var i: i64 = 0
     while i < objs.len():
-        var cur = objs[i].parent
-        var steps: i64 = 0
-        while cur != "":
-            if cur == objs[i].id:
-                return Some(objs[i].id)
-            if steps > objs.len():
-                return Some(objs[i].id)
-            var found_parent = ""
-            var j: i64 = 0
-            while j < objs.len():
-                if objs[j].id == cur:
-                    found_parent = objs[j].parent
-                    break
-                j = j + 1
-            cur = found_parent
-            steps = steps + 1
-        i = i + 1
-    None
-
-fn _find_object(objs: [SceneObjectDescV1], id: text) -> SceneObjectDescV1?:
-    var i: i64 = 0
-    while i < objs.len():
-        if objs[i].id == id:
-            return Some(objs[i])
+        if color[i] != 0:
+            i = i + 1
+            continue
+        var path: [i64] = []
+        var cur_idx = i
+        while cur_idx >= 0:
+            if color[cur_idx] == 1:
+                return Some(objs[cur_idx].id)
+            if color[cur_idx] == 2:
+                break
+            color[cur_idx] = 1
+            path.push(cur_idx)
+            val parent_id = objs[cur_idx].parent
+            if parent_id == "" or not index_by_id.contains(parent_id):
+                break
+            cur_idx = index_by_id[parent_id]
+        var p: i64 = 0
+        while p < path.len():
+            color[path[p]] = 2
+            p = p + 1
         i = i + 1
     None
 
 fn parse_scene_sdn(file_path: text, source: text, expected_dim: i64) -> Result<SceneDescV1, SceneError>:
-    val parsed_res = parse_with_spans(source)
+    val parsed_res = parse_untrusted(source)
     match parsed_res:
         case Err(msg):
             return Err(SceneError.create("GAME-SCENE-001", file_path, "", "scene", msg))
-        case Ok(pair):
-            val root = pair.0
+        case Ok(root):
             match root:
                 case SdnValue.Dict(top):
                     if not top.contains("scene"):
@@ -223,14 +223,11 @@ fn parse_scene_sdn(file_path: text, source: text, expected_dim: i64) -> Result<S
                             match sc["objects"]:
                                 case SdnValue.Dict(obj_map):
                                     var objs: [SceneObjectDescV1] = []
-                                    var seen_ids: [text] = []
+                                    var index_by_id: Dict<text, i64> = {}
                                     for obj_id in obj_map.keys():
-                                        var k: i64 = 0
-                                        while k < seen_ids.len():
-                                            if seen_ids[k] == obj_id:
-                                                return Err(SceneError.create("GAME-SCENE-006", file_path, obj_id, "id", "duplicate object id '{obj_id}'"))
-                                            k = k + 1
-                                        seen_ids.push(obj_id)
+                                        if index_by_id.contains(obj_id):
+                                            return Err(SceneError.create("GAME-SCENE-006", file_path, obj_id, "id", "duplicate object id '{obj_id}'"))
+                                        index_by_id[obj_id] = objs.len()
                                         match obj_map[obj_id]:
                                             case SdnValue.Dict(od):
                                                 val prefab = if od.contains("prefab"): _as_text(od["prefab"], "") else: ""
@@ -291,21 +288,17 @@ fn parse_scene_sdn(file_path: text, source: text, expected_dim: i64) -> Result<S
                                         val obj = objs[idx]
                                         if obj.prefab == "Spawn2D" or obj.prefab == "Spawn3D":
                                             has_spawn = true
-                                        if obj.parent != "":
-                                            match _find_object(objs, obj.parent):
-                                                case None:
-                                                    return Err(SceneError.create("GAME-SCENE-003", file_path, obj.id, "parent", "missing parent '{obj.parent}'"))
-                                                case Some(_): pass_do_nothing
+                                        if obj.parent != "" and not index_by_id.contains(obj.parent):
+                                            return Err(SceneError.create("GAME-SCENE-003", file_path, obj.id, "parent", "missing parent '{obj.parent}'"))
                                         if obj.requires_checkpoint != "":
-                                            match _find_object(objs, obj.requires_checkpoint):
-                                                case None:
-                                                    return Err(SceneError.create("GAME-SCENE-003", file_path, obj.id, "requires_checkpoint", "missing checkpoint '{obj.requires_checkpoint}'"))
-                                                case Some(cp_obj):
-                                                    if cp_obj.prefab != "Checkpoint2D" and cp_obj.prefab != "Checkpoint3D":
-                                                        return Err(SceneError.create("GAME-SCENE-003", file_path, obj.id, "requires_checkpoint", "target '{obj.requires_checkpoint}' is '{cp_obj.prefab}', expected Checkpoint"))
+                                            if not index_by_id.contains(obj.requires_checkpoint):
+                                                return Err(SceneError.create("GAME-SCENE-003", file_path, obj.id, "requires_checkpoint", "missing checkpoint '{obj.requires_checkpoint}'"))
+                                            val cp_obj = objs[index_by_id[obj.requires_checkpoint]]
+                                            if cp_obj.prefab != "Checkpoint2D" and cp_obj.prefab != "Checkpoint3D":
+                                                return Err(SceneError.create("GAME-SCENE-003", file_path, obj.id, "requires_checkpoint", "target '{obj.requires_checkpoint}' is '{cp_obj.prefab}', expected Checkpoint"))
                                         idx = idx + 1
 
-                                    match _has_parent_cycle(objs):
+                                    match _has_parent_cycle(objs, index_by_id):
                                         case Some(cyc_id):
                                             return Err(SceneError.create("GAME-SCENE-009", file_path, cyc_id, "parent", "cyclic parent chain involving '{cyc_id}'"))
                                         case None: pass_do_nothing
@@ -337,7 +330,7 @@ fn scene_content_hash(scene: SceneDescV1) -> text:
     sha256_text(parts.join(";"))
 
 fn _scene_sdn_quote(s: text) -> text:
-    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\""
+    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + "\""
 
 fn _scene_sdn_id_ok(id: text) -> bool:
     if id == "":

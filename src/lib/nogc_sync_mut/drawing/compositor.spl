@@ -107,16 +107,20 @@ pub fn pack_rgba(r: i32, g: i32, b: i32, a: i32) -> i64:
 
 pub fn blend_normal(src_r: i32, src_g: i32, src_b: i32, src_a: i32, dst_r: i32, dst_g: i32, dst_b: i32, dst_a: i32) -> i64:
     """Normal alpha-composite blend: src over dst. Returns packed RGBA."""
-    if src_a == 0:
-        return pack_rgba(dst_r, dst_g, dst_b, dst_a)
-    if src_a == 255:
+    val sa = clamp_channel(src_a)
+    val da = clamp_channel(dst_a)
+    if sa == 0:
+        return pack_rgba(dst_r, dst_g, dst_b, da)
+    if sa == 255:
         return pack_rgba(src_r, src_g, src_b, 255)
-    source_over_f(src_r.to_f64(), src_g.to_f64(), src_b.to_f64(), src_a, dst_r, dst_g, dst_b, dst_a)
+    source_over_f(src_r.to_f64(), src_g.to_f64(), src_b.to_f64(), sa, dst_r, dst_g, dst_b, da)
 
 pub fn round_channel(v: f64) -> i32:
     """Round a non-negative channel value to the nearest integer (half up)."""
-    if v <= 0.0:
+    if not (v > 0.0):
         return 0
+    if v >= 255.0:
+        return 255
     (v + 0.5).to_i32()
 
 pub fn source_over_f(src_r: f64, src_g: f64, src_b: f64, src_a: i32, dst_r: i32, dst_g: i32, dst_b: i32, dst_a: i32) -> i64:
@@ -124,8 +128,8 @@ pub fn source_over_f(src_r: f64, src_g: f64, src_b: f64, src_a: i32, dst_r: i32,
 
     Premultiplied form (W3C Compositing 1, 5.2): co = cs*as + cb*ab*(1-as),
     ao = as + ab*(1-as); the straight result is co/ao."""
-    val sa = src_a.to_f64() / 255.0
-    val da = dst_a.to_f64() / 255.0
+    val sa = clamp_channel(src_a).to_f64() / 255.0
+    val da = clamp_channel(dst_a).to_f64() / 255.0
     val out_a = sa + da * (1.0 - sa)
 
     if out_a <= 0.0:
@@ -137,25 +141,30 @@ pub fn source_over_f(src_r: f64, src_g: f64, src_b: f64, src_a: i32, dst_r: i32,
 
     pack_rgba(round_channel(out_r), round_channel(out_g), round_channel(out_b), round_channel(out_a * 255.0))
 
+fn _clamp_unit_f(v: f64) -> f64:
+    if not (v > 0.0): 0.0 elif v >= 1.0: 1.0 else: v
+
 pub fn separable_channel(mode: BlendMode, b: f64, s: f64) -> f64:
     """B(Cb, Cs) of W3C Compositing 1, 10.1, for one channel in 0..1: `b` is
     the backdrop, `s` the source. Normal and Erase mix nothing: Cs."""
+    val cb = _clamp_unit_f(b)
+    val cs = _clamp_unit_f(s)
     match mode:
-        case Multiply: b * s
-        case Screen: b + s - b * s
-        case Overlay: _hard_light(s, b)
-        case Darken: if b < s: b else: s
-        case Lighten: if b > s: b else: s
+        case Multiply: cb * cs
+        case Screen: cb + cs - cb * cs
+        case Overlay: _hard_light(cs, cb)
+        case Darken: if cb < cs: cb else: cs
+        case Lighten: if cb > cs: cb else: cs
         case ColorDodge:
-            if b <= 0.0: 0.0 elif b >= 1.0 - s: 1.0 else: b / (1.0 - s)
+            if cb <= 0.0: 0.0 elif cb >= 1.0 - cs: 1.0 else: cb / (1.0 - cs)
         case ColorBurn:
-            if b >= 1.0: 1.0 elif 1.0 - b >= s: 0.0 else: 1.0 - (1.0 - b) / s
-        case HardLight: _hard_light(b, s)
-        case SoftLight: _soft_light(b, s)
-        case Difference: if b > s: b - s else: s - b
-        case Exclusion: b + s - 2.0 * b * s
-        case Normal: s
-        case Erase: s
+            if cb >= 1.0: 1.0 elif 1.0 - cb >= cs: 0.0 else: 1.0 - (1.0 - cb) / cs
+        case HardLight: _hard_light(cb, cs)
+        case SoftLight: _soft_light(cb, cs)
+        case Difference: if cb > cs: cb - cs else: cs - cb
+        case Exclusion: cb + cs - 2.0 * cb * cs
+        case Normal: cs
+        case Erase: cs
 
 fn _hard_light(b: f64, s: f64) -> f64:
     """Multiply with 2*Cs in the dark half, Screen with 2*Cs - 1 in the light half."""

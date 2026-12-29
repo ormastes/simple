@@ -12,9 +12,16 @@ pub struct ControllerDesiredInputV1:
     source_digest: text
     resource_identity: text
 
+fn desired_identity_valid_v1(value: text) -> bool:
+    if value.byte_len() == 0 or value.byte_len() > 1024: return false
+    for idx in 0..value.byte_len():
+        val byte = value.byte_at(idx) as i64
+        if byte < 32 or byte == 127: return false
+    true
+
 pub fn controller_desired_input_encode_v1(input: ControllerDesiredInputV1) -> Result<text, text>:
     if not builder_identifier_valid_v1(input.controller_id) or not builder_identifier_valid_v1(input.workload_uid) or
-            not builder_digest_valid_v1(input.source_digest) or input.resource_identity.len() == 0 or input.resource_identity.len() > 1024:
+            not builder_digest_valid_v1(input.source_digest) or not desired_identity_valid_v1(input.resource_identity):
         return Err("desired-input-invalid")
     val fields: Dict<text, SdnValue> = {"version": SdnValue.Int(1),
         "controllerId": SdnValue.String(input.controller_id), "workloadUid": SdnValue.String(input.workload_uid),
@@ -48,8 +55,10 @@ pub fn controller_desired_input_decode_v1(bytes: text) -> Result<ControllerDesir
 
 pub fn controller_desired_input_select_v1(controller_id: text, uid: text, source: text,
         ns: text, name: text) -> Result<ControllerDesiredInputV1, text>:
+    if source.byte_len() > 1048576: return Err("desired-input-source-too-large")
     val decoded = decode_resource_set(source)
     if decoded.is_err(): return Err("desired-input-schema:" + decoded.unwrap_err().path)
+    var found: [ControllerDesiredInputV1] = []
     for item in decoded.unwrap().items:
         match item:
             case ResourceSetItemV1.AgentSession(session):
@@ -57,13 +66,15 @@ pub fn controller_desired_input_select_v1(controller_id: text, uid: text, source
                     val input = ControllerDesiredInputV1(controller_id: controller_id, workload_uid: uid,
                         source_digest: sha256_text(source), resource_identity: resource_set_item_identity(item))
                     val checked = controller_desired_input_encode_v1(input)?
-                    return Ok(input)
+                    found.push(input)
             case _: ()
+    if found.len() > 1: return Err("desired-agent-session-duplicate")
+    if found.len() == 1: return Ok(found[0])
     Err("desired-agent-session-not-found")
 
 pub fn controller_desired_input_matches_v1(input: ControllerDesiredInputV1, source: text) -> Result<bool, text>:
     val checked = controller_desired_input_encode_v1(input)?
-    if source.len() > 1048576 or sha256_text(source) != input.source_digest: return Err("desired-input-source-mismatch")
+    if source.byte_len() > 1048576 or sha256_text(source) != input.source_digest: return Err("desired-input-source-mismatch")
     val decoded = decode_resource_set(source)
     if decoded.is_err(): return Err("desired-input-schema-invalid")
     for item in decoded.unwrap().items:

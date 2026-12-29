@@ -213,9 +213,10 @@ fn parse_cli_args(spec: CliSpec, args: [text]) -> ParsedArgs:
             var has_inline = false
             if name.contains("="):
                 val eq_pos = name.index_of("=")
-                inline_value = name[eq_pos + 1:]
-                name = name[0:eq_pos]
-                has_inline = true
+                if eq_pos >= 0:
+                    inline_value = name.substring(eq_pos + 1, name.byte_len())
+                    name = name.substring(0, eq_pos)
+                    has_inline = true
 
             val fi = cli_find_flag(spec, long: name, short: "")
             if fi >= 0:
@@ -246,7 +247,8 @@ fn parse_cli_args(spec: CliSpec, args: [text]) -> ParsedArgs:
                 flag_values["help"] = true
                 continue
 
-            errors.push("unknown option: --{name}")
+            val safe_name = _sanitize_cli_text(name)
+            errors.push("unknown option: --{safe_name}")
             remaining.push(arg)
             continue
 
@@ -281,7 +283,7 @@ fn parse_cli_args(spec: CliSpec, args: [text]) -> ParsedArgs:
             flag_values["help"] = true
             continue
 
-        errors.push("unknown option: {arg}")
+        errors.push("unknown option: {_sanitize_cli_text(arg)}")
         remaining.push(arg)
 
     ParsedArgs(
@@ -324,10 +326,28 @@ fn cli_find_option(spec: CliSpec, long: text, short: text) -> i64:
         idx = idx + 1
     -1
 
+fn _sanitize_cli_text(s: text) -> text:
+    val n = s.byte_len()
+    var parts: [text] = []
+    var span_start = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 32 or b == 127:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            i = i + 1
+            span_start = i
+            continue
+        i = i + 1
+    if span_start < n:
+        parts.push(s.slice(span_start, n))
+    parts.join("")
+
 fn cli_choice_error(option: CliOption, shown: text, value: text) -> text:
     """Usage error for a value outside `option.choices`."""
     val choices_str = option.choices.join("|")
-    "invalid value '{value}' for {shown} (choices: {choices_str})"
+    "invalid value '{_sanitize_cli_text(value)}' for {_sanitize_cli_text(shown)} (choices: {choices_str})"
 
 fn is_valid_choice(choices: [text], value: text) -> bool:
     """Check if value is in allowed choices.
@@ -420,59 +440,59 @@ fn generate_help(spec: CliSpec) -> text:
 
     Returns: Help text
     """
-    var help = ""
+    var parts: [text] = []
 
     # Program description
     if spec.description != "":
-        help = "{help}{spec.description}\n\n"
+        parts.push("{spec.description}\n\n")
 
     # Usage
-    help = "{help}Usage:\n"
-    var usage = "  {spec.program_name}"
+    parts.push("Usage:\n")
+    var usage_parts: [text] = ["  {spec.program_name}"]
     if spec.flags.len() > 0 or spec.options.len() > 0:
-        usage = "{usage} [options]"
+        usage_parts.push(" [options]")
     for pos in spec.positionals:
         if pos.required:
-            usage = "{usage} <{pos.name}>"
+            usage_parts.push(" <{pos.name}>")
         else:
-            usage = "{usage} [{pos.name}]"
-    help = "{help}{usage}\n\n"
+            usage_parts.push(" [{pos.name}]")
+    parts.push("{usage_parts.join(\"\")}\n\n")
 
     # Positional arguments
     if spec.positionals.len() > 0:
-        help = "{help}Arguments:\n"
+        parts.push("Arguments:\n")
         for pos in spec.positionals:
             val required_marker = if pos.required: "(required)" else: "(optional)"
-            help = "{help}  {format_left(pos.name, 20)} {pos.description} {required_marker}\n"
-        help = "{help}\n"
+            parts.push("  {format_left(pos.name, 20)} {pos.description} {required_marker}\n")
+        parts.push("\n")
 
     # Flags
     if spec.flags.len() > 0:
-        help = "{help}Flags:\n"
+        parts.push("Flags:\n")
         for flag in spec.flags:
             var flag_text = "  --{flag.long}"
             if flag.short != "":
                 flag_text = "{flag_text}, -{flag.short}"
-            help = "{help}{format_left(flag_text, 24)} {flag.description}\n"
-        help = "{help}\n"
+            parts.push("{format_left(flag_text, 24)} {flag.description}\n")
+        parts.push("\n")
 
     # Options
     if spec.options.len() > 0:
-        help = "{help}Options:\n"
+        parts.push("Options:\n")
         for option in spec.options:
             var opt_text = "  --{option.long}=VALUE"
             if option.short != "":
                 opt_text = "{opt_text}, -{option.short} VALUE"
-            help = "{help}{format_left(opt_text, 24)} {option.description}"
+            parts.push("{format_left(opt_text, 24)} {option.description}")
             if option.default != "":
-                help = "{help} (default: {option.default})"
+                parts.push(" (default: {option.default})")
             if option.choices.len() > 0:
                 val choices_str = option.choices.join("|")
-                help = "{help} (choices: {choices_str})"
-            help = "{help}\n"
-        help = "{help}\n"
+                parts.push(" (choices: {choices_str})")
+            parts.push("\n")
+        parts.push("\n")
 
-    help
+    parts.join("")
 
 fn print_help(spec: CliSpec):
     """Print help text to stdout.
@@ -500,11 +520,12 @@ fn validate_args(spec: CliSpec, parsed: ParsedArgs) -> (bool, text):
         return (false, parsed.errors[0])
 
     # Check required positionals
+    var pos_index = 0
     for pos in spec.positionals:
         if pos.required:
-            val pos_index = spec.positionals.index_of(pos)
             if pos_index >= parsed.positional_values.len():
                 return (false, "Missing required argument: {pos.name}")
+        pos_index = pos_index + 1
 
     (true, "")
 

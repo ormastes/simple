@@ -159,10 +159,13 @@ fn _sv_normalize_root(root: text) -> text:
     out
 
 fn _sv_root_valid(root: text) -> bool:
-    if root.byte_len() < 1 or root.byte_len() > 200:
+    if root.byte_len() < 1 or root.byte_len() > 200 or root == "/":
         return false
     for b in root.bytes():
         if b < 33 or b > 126:
+            return false
+    for seg in root.split("/"):
+        if seg == "..":
             return false
     true
 
@@ -433,7 +436,7 @@ fn _sv_journal_load(view_root: text, view_id: text) -> Result<ContainerLifecycle
 # subdirectory that is not a real (non-reparse) directory.
 fn _sv_collect(dir: text, rel_prefix: text, paths: [text]) -> Result<[text], text>:
     val listed = dir_list_optional(dir)
-    if listed == nil:
+    if listed.is_none():
         return Err("upper-unreadable")
     var out: [text] = paths
     for raw in listed ?? []:
@@ -870,7 +873,9 @@ fn _sv_save_inner(view: StorageViewV1, root_name: text, expected: StoreGeneratio
     val cap_reason = _sv_merged_count_error(merged_count, max_files)
     if cap_reason != "":
         return _sv_save_rejected(cap_reason)
-    var merged_paths: [text] = paths
+    var merged_paths: [text] = []
+    for p in paths:
+        merged_paths.push(p)
     for rel in scan.paths:
         if not keymap.contains_key(rel):
             merged_paths.push(rel)
@@ -905,14 +910,15 @@ fn _sv_save_inner(view: StorageViewV1, root_name: text, expected: StoreGeneratio
         return _sv_save_rejected("ingest-failed: " + manifest_ingest.reason)
     # Root lists the manifest key first, then every distinct file key, so GC
     # keeps the manifest and all objects it names reachable.
-    var root_text = manifest_ingest.object_key + "\n"
+    var root_parts: [text] = [manifest_ingest.object_key]
     var seen: Dict<text, bool> = {}
     seen[manifest_ingest.object_key] = true
     for p in paths:
         val k = keymap[p]
         if not seen.contains_key(k):
             seen[k] = true
-            root_text = root_text + k + "\n"
+            root_parts.push(k)
+    val root_text = root_parts.join("\n") + "\n"
     val published = immutable_store_v1_publish_root(view.store, root_name, root_text, expected)
     if published != "":
         return _sv_save_rejected(published)
@@ -998,7 +1004,7 @@ pub fn storage_view_v1_clone(src: StorageViewV1, new_view_id: text) -> ViewHandl
 fn _sv_destroy_half_created(view_root: text, view_id: text, reason: text) -> ViewDestroyV1:
     val view_dir = _sv_view_dir(view_root, view_id)
     val listed = dir_list_optional(view_dir)
-    if listed == nil:
+    if listed.is_none():
         return _sv_destroy_result("rejected", reason)
     for raw in listed ?? []:
         val name = raw.trim()
@@ -1012,7 +1018,7 @@ fn _sv_destroy_half_created(view_root: text, view_id: text, reason: text) -> Vie
             if not dir_is_real_no_follow(full):
                 return _sv_destroy_result("rejected", reason)
             val inner = dir_list_optional(full)
-            if inner == nil or (inner ?? []).len() > 0:
+            if inner.is_none() or (inner ?? []).len() > 0:
                 return _sv_destroy_result("rejected", reason)
         elif name.starts_with(".simple-atomic-bytes-"):
             # Crash residue of atomic_write_bytes: a real dir holding at most
@@ -1020,7 +1026,7 @@ fn _sv_destroy_half_created(view_root: text, view_id: text, reason: text) -> Vie
             if not dir_is_real_no_follow(full):
                 return _sv_destroy_result("rejected", reason)
             val staged = dir_list_optional(full)
-            if staged == nil:
+            if staged.is_none():
                 return _sv_destroy_result("rejected", reason)
             for entry in staged ?? []:
                 val en = entry.trim()

@@ -62,10 +62,28 @@ pub struct KpiSpec:
 pub fn simulation_run_is_valid(run: SimulationRun) -> bool:
     run.seed != ""
 
+val SIM_I64_MIN: i64 = -9223372036854775807 - 1
+
 fn abs_i64(v: i64) -> i64:
     if v < 0:
         return 0 - v
     v
+
+# Overflow-safe |actual - expected| <= tolerance.
+fn sim_within_tolerance_i64(actual: i64, expected: i64, tolerance: i64) -> bool:
+    if tolerance < 0:
+        return false
+    if actual == SIM_I64_MIN or expected == SIM_I64_MIN:
+        return actual == expected
+    if (actual < 0) == (expected < 0):
+        if actual >= expected:
+            return (actual - expected) <= tolerance
+        return (expected - actual) <= tolerance
+    val aa = abs_i64(actual)
+    val ae = abs_i64(expected)
+    if aa > tolerance:
+        return false
+    ae <= (tolerance - aa)
 
 # Last-writer-wins per signal would let a transient breach in the middle of
 # the run hide behind a fine final value, so every recorded point is checked.
@@ -96,7 +114,7 @@ pub fn evaluate_kpis(events: [TimelineEvent], kpis: [KpiSpec]) -> [text]:
                 found = true
         if not found:
             findings.push(kpi.name + ": signal " + kpi.signal + " was never recorded")
-        elif abs_i64(last_value - kpi.expected) > kpi.tolerance:
+        elif not sim_within_tolerance_i64(last_value, kpi.expected, kpi.tolerance):
             findings.push(
                 kpi.name + ": signal " + kpi.signal + " was " + "{last_value}"
                 + ", expected " + "{kpi.expected}" + " +/- " + "{kpi.tolerance}"
@@ -154,6 +172,8 @@ pub fn sample_set_is_valid(set: SampleSet) -> bool:
     set.samples.len() > 0
 
 pub fn sample_min(set: SampleSet) -> i64:
+    if set.samples.len() == 0:
+        return 0
     var m = set.samples[0]
     for s in set.samples:
         if s < m:
@@ -161,6 +181,8 @@ pub fn sample_min(set: SampleSet) -> i64:
     m
 
 pub fn sample_max(set: SampleSet) -> i64:
+    if set.samples.len() == 0:
+        return 0
     var m = set.samples[0]
     for s in set.samples:
         if s > m:
@@ -168,12 +190,28 @@ pub fn sample_max(set: SampleSet) -> i64:
     m
 
 # Integer mean, truncated toward zero — callers already scaled `samples`, so
-# the result stays in the same fixed-point unit.
+# the result stays in the same fixed-point unit. Uses quotient/remainder
+# accumulation so large sample sets cannot wrap signed i64.
 pub fn sample_mean_scaled(set: SampleSet) -> i64:
-    var total: i64 = 0
+    val n = set.samples.len()
+    if n == 0:
+        return 0
+    var q: i64 = 0
+    var r: i64 = 0
     for s in set.samples:
-        total = total + s
-    total / set.samples.len()
+        q = q + (s / n)
+        r = r + (s % n)
+        if r >= n:
+            q = q + 1
+            r = r - n
+        elif r <= 0 - n:
+            q = q - 1
+            r = r + n
+    if q < 0 and r > 0:
+        q = q + 1
+    elif q > 0 and r < 0:
+        q = q - 1
+    q
 
 fn sorted_copy(values: [i64]) -> [i64]:
     var out = values
@@ -201,7 +239,8 @@ pub fn sample_percentile(samples: [i64], p: i64, min_samples: i64) -> i64:
         return -1
     val sorted = sorted_copy(samples)
     val n = sorted.len()
-    var rank = (p * n + 99) / 100
+    val p_clamped = if p < 0: 0 elif p > 100: 100 else: p
+    var rank = (p_clamped * n + 99) / 100
     if rank < 1:
         rank = 1
     if rank > n:
@@ -237,7 +276,7 @@ pub fn samples_to_evidence(set: SampleSet, profile_id: text) -> CanonicalEvidenc
 pub fn distribution_within(set: SampleSet, expected: i64, tolerance: i64) -> bool:
     if not sample_set_is_valid(set):
         return false
-    abs_i64(sample_mean_scaled(set) - expected) <= tolerance
+    sim_within_tolerance_i64(sample_mean_scaled(set), expected, tolerance)
 
 # One timing/RSS pair per run. Identity fields make an unmatched comparison an
 # explicit invalid result; the binary digests identify each immutable artifact

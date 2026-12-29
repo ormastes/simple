@@ -45,13 +45,14 @@ fn group_process_stream_absolute_v2(path: text) -> bool:
     str_len(path) <= 1048576 and group_process_stream_path_absolute_v3(path)
 
 fn group_process_child_argv_digest_v2(program: text, args: [text]) -> text:
-    if not group_process_stream_absolute_v2(program) or args.len() > GROUP_PROCESS_STREAM_MAX_ARGS_V2: return ""
+    if not group_process_stream_absolute_v2(program) or str_len(program) > 65536 or args.len() > GROUP_PROCESS_STREAM_MAX_ARGS_V2: return ""
     var fields: [text] = [builder_wire_line_v1("SIMPLE-GROUP-STREAM-ARGV-2"),
         builder_wire_line_v1(program), builder_wire_line_v1("{args.len()}")]
     var argument_bytes: i64 = str_len(program)
     for arg in args:
-        if arg.contains("\0"): return ""
-        argument_bytes = argument_bytes + str_len(arg)
+        val arg_len = str_len(arg)
+        if arg_len > 65536 or arg.contains("\0"): return ""
+        argument_bytes = argument_bytes + arg_len
         if argument_bytes > 1048576: return ""
         fields.push(builder_wire_line_v1(arg))
     sha256_text(fields.join(""))
@@ -195,15 +196,23 @@ fn group_process_stream_launch_decode_core_v3(payload: text, profiled: bool,
     val argv_digest = reader.scalar()
     val argc = group_process_stream_number_v2(reader.scalar(), GROUP_PROCESS_STREAM_MAX_ARGS_V2)?
     var args: [text] = []
-    for i in 0..argc: args.push(reader.scalar())
+    var arg_i: i64 = 0
+    while arg_i < argc and reader.reason == "":
+        args.push(reader.scalar())
+        arg_i = arg_i + 1
     val envc = group_process_stream_number_v2(reader.scalar(), 4096)?
     var environment: [text] = []
-    for i in 0..envc: environment.push(reader.scalar())
+    var env_i: i64 = 0
+    while env_i < envc and reader.reason == "":
+        environment.push(reader.scalar())
+        env_i = env_i + 1
     val input_count = group_process_stream_number_v2(reader.scalar(), 100000)?
     var inputs: [GroupProcessInputV1] = []
-    for i in 0..input_count:
+    var inp_i: i64 = 0
+    while inp_i < input_count and reader.reason == "":
         val path = reader.scalar()
         inputs.push(GroupProcessInputV1(path: path, digest: reader.scalar()))
+        inp_i = inp_i + 1
     var profile: GroupProcessStreamProfileV3? = None
     if profiled:
         profile = Some(group_process_stream_profile_decode_v3(reader.scalar())?)

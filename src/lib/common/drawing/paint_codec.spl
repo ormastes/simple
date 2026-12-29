@@ -19,6 +19,9 @@ use std.common.encoding.external_text.{bytes_to_text_checked}
 
 val PAINT_FILE_VERSION: i64 = 1
 val PAINT_FILE_MAX_SIDE: i64 = 65535
+val PAINT_FILE_MAX_LAYERS: i64 = 1024
+val PAINT_FILE_MAX_TOTAL_PIXELS: i64 = 67108864
+val PAINT_FILE_MAX_NAME_BYTES: i64 = 4096
 val PAINT_FLAG_VISIBLE: i64 = 1
 val PAINT_FLAG_LOCKED: i64 = 2
 val PAINT_FLAG_MASK: i64 = 4
@@ -93,6 +96,11 @@ pub fn decode_paint_document(data: [u8]) -> Result<DrawingDocument, PaintError>:
     val active = _get_i64(input)?
     val next = _get_i64(input)?
     val layer_count = _paint_get_u32(input)?
+    if layer_count > PAINT_FILE_MAX_LAYERS:
+        return Err(PaintError.Malformed("layer count"))
+    val per_layer_pixels = if width <= PAINT_FILE_MAX_TOTAL_PIXELS / height: width * height else: PAINT_FILE_MAX_TOTAL_PIXELS + 1
+    if layer_count > 0 and per_layer_pixels > PAINT_FILE_MAX_TOTAL_PIXELS / layer_count:
+        return Err(PaintError.Malformed("total pixel count"))
     var layers: [DrawingLayer] = []
     while layers.len() < layer_count:
         layers.push(_get_layer(input, width, height)?)
@@ -107,13 +115,20 @@ pub fn decode_paint_document(data: [u8]) -> Result<DrawingDocument, PaintError>:
 
 fn _get_layer(mut input: BinaryReader, width: i64, height: i64) -> Result<DrawingLayer, PaintError>:
     val layer_id = _get_i64(input)?
-    val name_bytes = _get_bytes(input, _paint_get_u32(input)?)?
+    val name_len = _paint_get_u32(input)?
+    if name_len > _body_left(input):
+        return Err(PaintError.Malformed("truncated"))
+    if name_len > PAINT_FILE_MAX_NAME_BYTES:
+        return Err(PaintError.Malformed("layer name"))
+    val name_bytes = _get_bytes(input, name_len)?
     val name = match bytes_to_text_checked(name_bytes):
         case Ok(value): value
         case Err(_): return Err(PaintError.Malformed("layer name"))
     val opacity = match input.read_f64(ByteOrder.LittleEndian):
         case Some(value): value
         case None: return Err(PaintError.Malformed("truncated"))
+    if not (opacity >= 0.0 and opacity <= 1.0):
+        return Err(PaintError.Malformed("layer {layer_id} opacity"))
     val tags = _get_bytes(input, 2)?
     val mode = match _blend_from_tag(tags[0].to_i64()):
         case Some(value): value
@@ -156,7 +171,7 @@ fn _get_i64(mut input: BinaryReader) -> Result<i64, PaintError>:
         case None: Err(PaintError.Malformed("truncated"))
 
 fn _get_bytes(mut input: BinaryReader, count: i64) -> Result<[u8], PaintError>:
-    if count > _body_left(input):
+    if count < 0 or count > _body_left(input):
         return Err(PaintError.Malformed("truncated"))
     match input.read_bytes(count as usize):
         case Some(bytes): Ok(bytes)

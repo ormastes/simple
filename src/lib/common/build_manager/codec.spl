@@ -13,24 +13,27 @@ fn builder_wire_unescape_v1(value: text) -> Result<text, text>:
     if value.len() > 196608 or value.contains("\0") or value.contains("\t") or
             value.contains("\n") or value.contains("\r"):
         return Err("invalid wire scalar")
-    var out = ""
+    var parts: [text] = []
+    var out_len: i64 = 0
     var i = 0
     while i < value.len():
         val c = value[i:i + 1]
         if c != "%":
-            out = out + c
+            parts.push(c)
+            out_len = out_len + 1
             i = i + 1
         else:
             if i + 3 > value.len(): return Err("truncated escape")
             val code = value[i:i + 3]
-            if code == "%25": out = out + "%"
-            elif code == "%09": out = out + "\t"
-            elif code == "%0D": out = out + "\r"
-            elif code == "%0A": out = out + "\n"
+            if code == "%25": parts.push("%")
+            elif code == "%09": parts.push("\t")
+            elif code == "%0D": parts.push("\r")
+            elif code == "%0A": parts.push("\n")
             else: return Err("unknown or noncanonical escape")
+            out_len = out_len + 1
             i = i + 3
-        if out.len() > 65536: return Err("wire scalar exceeds bound")
-    Ok(out)
+        if out_len > 65536: return Err("wire scalar exceeds bound")
+    Ok(parts.join(""))
 
 pub fn builder_wire_line_v1(value: text) -> text:
     builder_wire_escape_v1(value) + "\n"
@@ -155,19 +158,19 @@ fn builder_wire_read_task_v1(reader: BuilderWireReaderV1, with_memory_policy: bo
     val dep_count = reader.number(4096, false)
     var dependencies: [text] = []
     var i = 0
-    while i < dep_count:
+    while i < dep_count and reader.reason == "":
         dependencies = dependencies.push(reader.scalar())
         i = i + 1
     val arg_count = reader.number(1024, false)
     var args: [text] = []
     i = 0
-    while i < arg_count:
+    while i < arg_count and reader.reason == "":
         args = args.push(reader.scalar())
         i = i + 1
     val input_count = reader.number(BUILDER_MAX_INPUTS_V1, false)
     var inputs: [BuildInputV1] = []
     i = 0
-    while i < input_count:
+    while i < input_count and reader.reason == "":
         val path = reader.scalar()
         val digest = reader.scalar()
         inputs = inputs.push(BuildInputV1(path: path, digest: digest))
@@ -175,7 +178,7 @@ fn builder_wire_read_task_v1(reader: BuilderWireReaderV1, with_memory_policy: bo
     val link_count = reader.number(4096, false)
     var links: [BuildLinkV1] = []
     i = 0
-    while i < link_count:
+    while i < link_count and reader.reason == "":
         links = links.push(BuildLinkV1(kind: reader.scalar(), path: reader.scalar(),
             target: reader.scalar(), resolved_path: reader.scalar(),
             target_digest: reader.scalar()))
@@ -183,7 +186,7 @@ fn builder_wire_read_task_v1(reader: BuilderWireReaderV1, with_memory_policy: bo
     val output_count = reader.number(4096, false)
     var outputs: [text] = []
     i = 0
-    while i < output_count:
+    while i < output_count and reader.reason == "":
         outputs = outputs.push(reader.scalar())
         i = i + 1
     val memory_policy = if with_memory_policy: reader.scalar() else: "enforce"
@@ -248,7 +251,7 @@ fn builder_decode_run_v1(payload: text) -> Result<BuildRunV1, text>:
     val host_count = reader.number(64, false)
     var hosts: [BuildHostV1] = []
     var i = 0
-    while i < host_count:
+    while i < host_count and reader.reason == "":
         val id = reader.scalar()
         val transport = reader.scalar()
         val endpoint = reader.scalar()
@@ -276,15 +279,23 @@ fn builder_decode_run_v1(payload: text) -> Result<BuildRunV1, text>:
 
 fn builder_encode_result_v1(result: BuildResultV1) -> text:
     if builder_validate_result_shape_v1(result) != "": return ""
-    var out = "SIMPLE-BUILD-RESULT-1\n"
+    var parts: [text] = ["SIMPLE-BUILD-RESULT-1\n"]
+    var size: i64 = parts[0].byte_len()
     for field in [result.task_id, "{result.attempt}", result.identity_digest,
             result.host_id, result.status, "{result.exit_code}", "{result.cache_hits}",
             "{result.cache_misses}", "{result.cache_stores}", "{result.outputs.len()}"]:
-        out = out + builder_wire_line_v1(field)
+        val line = builder_wire_line_v1(field)
+        size = size + line.byte_len()
+        if size > 16777216: return ""
+        parts.push(line)
     for item in result.outputs:
-        out = out + builder_wire_line_v1(item.path) + builder_wire_line_v1(item.digest)
-    if out.len() > 16777216: return ""
-    out
+        val p = builder_wire_line_v1(item.path)
+        val d = builder_wire_line_v1(item.digest)
+        size = size + p.byte_len() + d.byte_len()
+        if size > 16777216: return ""
+        parts.push(p)
+        parts.push(d)
+    parts.join("")
 
 fn builder_decode_result_v1(payload: text) -> Result<BuildResultV1, text>:
     val reader = BuilderWireReaderV1.create(payload)
@@ -301,7 +312,7 @@ fn builder_decode_result_v1(payload: text) -> Result<BuildResultV1, text>:
     val output_count = reader.number(4096, false)
     var outputs: [BuildInputV1] = []
     var i = 0
-    while i < output_count:
+    while i < output_count and reader.reason == "":
         val path = reader.scalar()
         val digest = reader.scalar()
         outputs = outputs.push(BuildInputV1(path: path, digest: digest))

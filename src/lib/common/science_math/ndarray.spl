@@ -132,23 +132,24 @@ pub fn resolve_offset(shape: Shape, strides: Stride, offset: Index, indices: [In
     Index.new(pos)
 
 pub fn try_resolve_offset(shape: Shape, strides: Stride, offset: Index, indices: [Index]) -> Result<Index, NdarrayError>:
+    var norm: [Index] = []
     var i = 0
     while i < indices.len():
-        if i >= shape.dims.len():
+        if i >= shape.dims.len() or i >= strides.dims.len():
             return Err(NdarrayError.IndexOutOfBounds)
         var idx = indices[i].value
         if idx < 0:
             idx = shape.dims[i].value + idx
         if idx < 0 or idx >= shape.dims[i].value:
             return Err(NdarrayError.IndexOutOfBounds)
-        indices[i] = Index.new(idx)
+        norm.push(Index.new(idx))
         i = i + 1
-    Ok(resolve_offset(shape, strides, offset, indices))
+    Ok(resolve_offset(shape, strides, offset, norm))
 
 pub fn unravel_index(linear: i64, shape: Shape) -> [Index]:
     val ndim = shape.dims.len()
     var out: [Index] = []
-    var rem = linear
+    var rem = if linear < 0: 0 else: linear
     var i = 0
     while i < ndim:
         out.push(Index.new(0))
@@ -156,6 +157,8 @@ pub fn unravel_index(linear: i64, shape: Shape) -> [Index]:
     var j = ndim - 1
     while j >= 0:
         val dim = shape.dims[j].value
+        if dim <= 0:
+            return out
         out[j] = Index.new(rem - (rem / dim) * dim)
         rem = rem / dim
         j = j - 1
@@ -190,7 +193,10 @@ pub fn transpose_strides(strides: Stride, left: Axis, right: Axis) -> Result<Str
     Ok(Stride.new(dims))
 
 pub fn slice_len(spec: Slice, size: i64) -> Result<Index, NdarrayError>:
-    if spec.step.value == 0:
+    if size < 0:
+        return Err(NdarrayError.InvalidShape)
+    val step = spec.step.value
+    if step == 0 or step == -9223372036854775807 - 1:
         return Err(NdarrayError.InvalidStep)
     var start = spec.start.value
     var stop = spec.stop.value
@@ -202,17 +208,18 @@ pub fn slice_len(spec: Slice, size: i64) -> Result<Index, NdarrayError>:
         return Err(NdarrayError.IndexOutOfBounds)
     if start < 0 or start > size:
         return Err(NdarrayError.IndexOutOfBounds)
-    val step = spec.step.value
     if step > 0:
         if stop <= start:
             return Ok(Index.new(0))
-        val count = (stop - start + step - 1) / step
+        val span = stop - start
+        val count = (span - 1) / step + 1
         Ok(Index.new(count))
     else:
         if start <= stop:
             return Ok(Index.new(0))
         val neg_step = -step
-        val count = (start - stop + neg_step - 1) / neg_step
+        val span = start - stop
+        val count = (span - 1) / neg_step + 1
         Ok(Index.new(count))
 
 pub fn normalize_axis(axis: Axis, ndim: i64) -> Result<Axis, NdarrayError>:
@@ -239,6 +246,8 @@ pub fn broadcast_shapes(left: Shape, right: Shape) -> Result<Shape, NdarrayError
         val ri = j - (out_n - right_n)
         val ld = if li >= 0: left.dims[li].value else: 1
         val rd = if ri >= 0: right.dims[ri].value else: 1
+        if ld < 0 or rd < 0:
+            return Err(NdarrayError.InvalidShape)
         if ld != rd and ld != 1 and rd != 1:
             return Err(NdarrayError.ShapeMismatch)
         out[j] = Index.new(if ld > rd: ld else: rd)
@@ -246,6 +255,8 @@ pub fn broadcast_shapes(left: Shape, right: Shape) -> Result<Shape, NdarrayError
     Ok(Shape.new(out))
 
 pub fn make_broadcast_plan(left_shape: Shape, left_strides: Stride, right_shape: Shape, right_strides: Stride) -> Result<BroadcastPlan, NdarrayError>:
+    if left_strides.dims.len() != left_shape.dims.len() or right_strides.dims.len() != right_shape.dims.len():
+        return Err(NdarrayError.ShapeMismatch)
     val out_shape = broadcast_shapes(left_shape, right_shape)?
     val ndim = out_shape.dims.len()
     val left_offset = ndim - left_shape.dims.len()

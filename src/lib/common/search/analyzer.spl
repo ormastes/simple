@@ -210,7 +210,7 @@ fn _analyzer_tokenize_checked(lowered: text, limits: AnalyzerLimitsV1) -> Result
         if word:
             val ch = char_from_codepoint(cps[i])
             current.push(ch)
-            current_bytes = current_bytes + ch.len()
+            current_bytes = current_bytes + ch.byte_len()
         else:
             if current.len() > 0:
                 val token = current.join("")
@@ -237,12 +237,12 @@ fn analyze_field_v1(input: text, field: SearchFieldIdentityV1, identity: Analyze
         return Err(AnalyzerErrorV1.InvalidLimits)
     if _field_hard_ceiling_exceeded(limits):
         return Err(AnalyzerErrorV1.InvalidLimits)
-    if input.len() > analyzer_field_hard_max_input_bytes_v1:
+    if input.byte_len() > analyzer_field_hard_max_input_bytes_v1:
         return Err(AnalyzerErrorV1.InputLimitExceeded)
-    if input.len() > limits.max_input_bytes:
+    if input.byte_len() > limits.max_input_bytes:
         return Err(AnalyzerErrorV1.InputLimitExceeded)
-    val lowered = unicode_normalize_nfc(unicode_default_lowercase(unicode_normalize_nfc(input)))
-    if lowered.len() > limits.max_normalized_bytes:
+    val lowered = unicode_default_lowercase(input)
+    if lowered.byte_len() > limits.max_normalized_bytes:
         return Err(AnalyzerErrorV1.NormalizedLimitExceeded)
     val tokens_result = _analyzer_tokenize_checked(lowered, limits)
     var tokens: [AnalyzedTokenV1] = []
@@ -261,22 +261,23 @@ fn analyze_field_v1(input: text, field: SearchFieldIdentityV1, identity: Analyze
                     already_present = true
                 i = i + 1
             if not already_present:
+                if exact.byte_len() > limits.max_token_bytes:
+                    return Err(AnalyzerErrorV1.TokenBytesLimitExceeded)
+                if tokens.len() + 1 > limits.max_tokens:
+                    return Err(AnalyzerErrorV1.TokenCountLimitExceeded)
                 tokens.push(AnalyzedTokenV1(value: exact, position: 0, exact_identifier: true))
     if tokens.len() > limits.max_distinct_terms:
-        var seen: [text] = []
+        var seen: {text: bool} = {}
+        var seen_count: i64 = 0
         var i = 0
         while i < tokens.len():
-            var found = false
-            var j = 0
-            while j < seen.len():
-                if seen[j] == tokens[i].value:
-                    found = true
-                j = j + 1
-            if not found:
-                seen.push(tokens[i].value)
+            val tok = tokens[i].value
+            if not (seen[tok] ?? false):
+                seen[tok] = true
+                seen_count = seen_count + 1
+                if seen_count > limits.max_distinct_terms:
+                    return Err(AnalyzerErrorV1.DistinctTermLimitExceeded)
             i = i + 1
-        if seen.len() > limits.max_distinct_terms:
-            return Err(AnalyzerErrorV1.DistinctTermLimitExceeded)
     Ok(AnalyzedTextV1(normalized: lowered, tokens: tokens))
 
 fn _unsigned_utf8_insert_sorted(values: [text], value: text) -> [text]:
@@ -304,10 +305,10 @@ fn analyze_query_v1(input: text, identity: AnalyzerIdentityV1, limits: AnalyzerL
         limits.max_token_bytes != 4096 or limits.max_tokens != 128 or
         limits.max_distinct_terms != 128):
         return Err(AnalyzerErrorV1.InvalidLimits)
-    if input.len() > limits.max_input_bytes:
+    if input.byte_len() > limits.max_input_bytes:
         return Err(AnalyzerErrorV1.InputLimitExceeded)
-    val lowered = unicode_normalize_nfc(unicode_default_lowercase(unicode_normalize_nfc(input)))
-    if lowered.len() > limits.max_normalized_bytes:
+    val lowered = unicode_default_lowercase(input)
+    if lowered.byte_len() > limits.max_normalized_bytes:
         return Err(AnalyzerErrorV1.NormalizedLimitExceeded)
     val tokens_result = _analyzer_tokenize_checked(lowered, limits)
     var tokens: [AnalyzedTokenV1] = []

@@ -5,7 +5,31 @@
 use std.nogc_sync_mut.debug.remote.protocol.stlink_tools.StLinkToolsClient
 use std.nogc_sync_mut.debug.remote.protocol.process_command.{debug_process_output}
 
-extern fn rt_system(cmd: text) -> i64
+val STLINK_MAX_SERIAL_BYTES: i64 = 128
+
+fn is_valid_stlink_serial(serial: text) -> bool:
+    val n = serial.byte_len()
+    if n == 0:
+        return true
+    if n > STLINK_MAX_SERIAL_BYTES or serial.starts_with("-"):
+        return false
+    var i = 0
+    while i < n:
+        val b = serial.byte_at(i)
+        val is_alpha = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        val is_digit = b >= 48 and b <= 57
+        val is_punct = b == 95 or b == 45 or b == 46 or b == 58
+        if not is_alpha and not is_digit and not is_punct:
+            return false
+        i = i + 1
+    true
+
+fn _st_trace_args(serial: text, swo_freq: i64) -> [text]:
+    var args: [text] = []
+    if serial != "":
+        args.push("--serial={serial}")
+    args.push("--clock={swo_freq}")
+    args
 
 # STLink SWO transport
 class StlinkTransport:
@@ -32,13 +56,16 @@ impl StlinkTransport:
         self.connected
 
     me connect() -> Result<text, text>:
+        if not is_valid_stlink_serial(self.serial):
+            return Err("invalid STLink serial")
+        if self.swo_freq <= 0:
+            return Err("invalid STLink SWO frequency: {self.swo_freq}")
         val result = StLinkToolsClient.connect(self.serial)
         match result:
             Ok(client):
                 self.client = Some(client)
-                # Configure SWO output
-                val swo_cmd = "st-trace --serial={self.serial} --clock={self.swo_freq}"
-                rt_system(swo_cmd)
+                # Configure SWO output without invoking a shell
+                val _trace = debug_process_output("st-trace", _st_trace_args(self.serial, self.swo_freq))
                 self.connected = true
                 Ok("STLink connected (serial: {self.serial}, SWO freq: {self.swo_freq})")
             Err(e):
@@ -47,8 +74,8 @@ impl StlinkTransport:
     me disconnect() -> Result<text, text>:
         match self.client:
             Some(client): client.disconnect()
-            nil: pass
-        self.client = nil
+            None: pass
+        self.client = None
         self.connected = false
         Ok("STLink disconnected")
 
@@ -64,16 +91,20 @@ impl StlinkTransport:
                 match result:
                     Ok(_): Ok(data.len())
                     Err(e): Err("STLink send failed: {e}")
-            nil:
+            None:
                 Err("STLink client not initialized")
 
     me receive() -> Result<text, text>:
         if not self.connected:
             return Err("not connected")
+        if not is_valid_stlink_serial(self.serial):
+            return Err("invalid STLink serial")
+        if self.swo_freq <= 0:
+            return Err("invalid STLink SWO frequency: {self.swo_freq}")
         # Read SWO trace output
         val output = debug_process_output(
             "st-trace",
-            ["--serial={self.serial}", "--clock={self.swo_freq}"]
+            _st_trace_args(self.serial, self.swo_freq)
         )?
         self.recv_buffer = output.trim()
         Ok(self.recv_buffer)

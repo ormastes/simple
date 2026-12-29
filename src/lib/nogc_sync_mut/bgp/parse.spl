@@ -24,6 +24,8 @@ fn bgp_header_parse(data: [u8]) -> Result<BgpHeader, text>:
     val marker_bytes = r.read_bytes(16)?
     val length = r.read_u16()?
     val msg_type = r.read_u8()?
+    if length < 19 or length > 4096:
+        return Err("bgp_header_parse: invalid length {length}")
     # validate marker: all bytes must be 0xFF
     var i: u64 = 0
     while i < 16:
@@ -43,7 +45,8 @@ fn bgp_header_parse(data: [u8]) -> Result<BgpHeader, text>:
 
 fn bgp_open_parse(data: [u8], offset: u64) -> Result<BgpOpenMsg, text>:
     """Parse BGP OPEN body starting at `offset` (after the 19-byte header)."""
-    if data.len() < offset + 10:
+    val dlen = data.len().to_u64()
+    if offset > dlen or (dlen - offset) < 10:
         return Err("bgp_open_parse: truncated at offset {offset}")
     var r = ByteReader.new(data)
     var i: u64 = 0
@@ -90,6 +93,9 @@ fn bgp_open_parse(data: [u8], offset: u64) -> Result<BgpOpenMsg, text>:
 
 fn bgp_parse_prefixes(data: [u8], start: u64, end_off: u64) -> Result<[RoutePrefix], text>:
     """Parse a sequence of length-value prefixes from data[start..end_off]."""
+    val dlen = data.len().to_u64()
+    if start > end_off or end_off > dlen:
+        return Err("bgp_parse_prefixes: invalid range {start}..{end_off}")
     var prefixes: [RoutePrefix] = []
     var r = ByteReader.new(data)
     var i: u64 = 0
@@ -100,8 +106,10 @@ fn bgp_parse_prefixes(data: [u8], start: u64, end_off: u64) -> Result<[RoutePref
     while off < end_off:
         val prefix_len = r.read_u8()?
         off = off + 1
+        if prefix_len > 32:
+            return Err("bgp_parse_prefixes: invalid IPv4 prefix length {prefix_len}")
         val nbytes: u64 = (prefix_len.to_u64() + 7) / 8
-        if off + nbytes > end_off:
+        if nbytes > (end_off - off):
             return Err("bgp_parse_prefixes: truncated prefix at offset {off}")
         var addr_b: [u8] = []
         addr_b.push(0)
@@ -125,7 +133,8 @@ fn bgp_parse_prefixes(data: [u8], start: u64, end_off: u64) -> Result<[RoutePref
 
 fn bgp_attr_parse_one(data: [u8], offset: u64) -> Result<(BgpPathAttribute, u64), text>:
     """Parse one BGP path attribute at `offset`. Returns (attr, next_offset)."""
-    if data.len() < offset + 3:
+    val dlen = data.len().to_u64()
+    if offset > dlen or (dlen - offset) < 3:
         return Err("bgp_attr_parse_one: truncated at {offset}")
     var r = ByteReader.new(data)
     var i: u64 = 0
@@ -146,7 +155,8 @@ fn bgp_attr_parse_one(data: [u8], offset: u64) -> Result<(BgpPathAttribute, u64)
         # BUG(question_op_method_chain_wraps_value): `?.method()` applies to wrapped value
         val attr_len_b = r.read_u8()?
         attr_len = attr_len_b.to_u64()
-    if data.len() < offset + hdr_size + attr_len:
+    val rem = dlen - offset
+    if hdr_size > rem or attr_len > (rem - hdr_size):
         return Err("bgp_attr_parse_one: attr value truncated")
     var value: [u8] = []
     var k: u64 = 0
@@ -163,7 +173,8 @@ fn bgp_attr_parse_one(data: [u8], offset: u64) -> Result<(BgpPathAttribute, u64)
 
 fn bgp_update_parse(data: [u8], offset: u64) -> Result<BgpUpdateMsg, text>:
     """Parse BGP UPDATE body starting at `offset` (after the 19-byte header)."""
-    if data.len() < offset + 4:
+    val dlen = data.len().to_u64()
+    if offset > dlen or (dlen - offset) < 4:
         return Err("bgp_update_parse: truncated at {offset}")
     var r = ByteReader.new(data)
     var i: u64 = 0
@@ -174,6 +185,8 @@ fn bgp_update_parse(data: [u8], offset: u64) -> Result<BgpUpdateMsg, text>:
     val wd_len_b = r.read_u16()?
     val wd_len = wd_len_b.to_u64()
     val wd_start = offset + 2
+    if wd_len > (dlen - wd_start - 2):
+        return Err("bgp_update_parse: withdrawn routes length exceeds message")
     val wd_end = wd_start + wd_len
     val withdrawn = bgp_parse_prefixes(data, wd_start, wd_end)?
     # advance r past withdrawn routes
@@ -185,15 +198,19 @@ fn bgp_update_parse(data: [u8], offset: u64) -> Result<BgpUpdateMsg, text>:
     val pa_len_b = r.read_u16()?
     val pa_len = pa_len_b.to_u64()
     val pa_start = wd_end + 2
+    if pa_len > (dlen - pa_start):
+        return Err("bgp_update_parse: path attributes length exceeds message")
     val pa_end = pa_start + pa_len
     var path_attributes: [BgpPathAttribute] = []
     var pa_off = pa_start
     while pa_off < pa_end:
         val res = bgp_attr_parse_one(data, pa_off)?
+        if res.1 > pa_end:
+            return Err("bgp_update_parse: path attribute exceeds section length")
         path_attributes.push(res.0)
         pa_off = res.1
     val nlri_start = pa_end
-    val nlri_end = data.len()
+    val nlri_end = dlen
     val nlri = bgp_parse_prefixes(data, nlri_start, nlri_end)?
     Ok(BgpUpdateMsg(
         withdrawn: withdrawn,
@@ -207,7 +224,8 @@ fn bgp_update_parse(data: [u8], offset: u64) -> Result<BgpUpdateMsg, text>:
 
 fn bgp_notification_parse(data: [u8], offset: u64) -> Result<BgpNotificationMsg, text>:
     """Parse BGP NOTIFICATION body starting at `offset`."""
-    if data.len() < offset + 2:
+    val dlen = data.len().to_u64()
+    if offset > dlen or (dlen - offset) < 2:
         return Err("bgp_notification_parse: truncated")
     var r = ByteReader.new(data)
     var i: u64 = 0

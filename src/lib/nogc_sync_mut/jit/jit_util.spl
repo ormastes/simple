@@ -7,21 +7,34 @@ fn hex_i64(v: i64) -> text:
     """Convert i64 to hex string (no 0x prefix)."""
     if v == 0:
         return "0"
-    var result = ""
+    if v < 0:
+        var parts: [text] = []
+        var shift = 60
+        while shift >= 0:
+            val nibble = (v >> shift) & 0xF
+            parts.push(hex_char(nibble))
+            shift = shift - 4
+        return parts.join("")
+    var rev: [text] = []
     var remaining = v
     while remaining > 0:
         val nibble = remaining & 0xF
-        result = hex_char(nibble) + result
+        rev.push(hex_char(nibble))
         remaining = remaining >> 4
-    result
+    var parts: [text] = []
+    var i = rev.len() - 1
+    while i >= 0:
+        parts.push(rev[i])
+        i = i - 1
+    parts.join("")
 
 fn hex_0x_i64(v: i64) -> text:
     """Convert i64 to hex string with 0x prefix."""
     "0x{hex_i64(v)}"
 
 fn hex_i32(v: i32) -> text:
-    """Convert i32 to hex string with 0x prefix."""
-    hex_0x_i64(v as i64)
+    """Convert i32 to hex string with 0x prefix (unsigned 32-bit view)."""
+    hex_0x_i64((v as i64) & 0xFFFFFFFF)
 
 fn hex_byte(v: i32) -> text:
     """Convert byte to 2-char hex string."""
@@ -52,67 +65,86 @@ fn hex_char(v: i64) -> text:
 fn parse_i64(s: text) -> i64:
     s.trim().parse_int() ?? -1
 
-fn parse_hex(s: text) -> i64:
-    var hex = s.trim().lower()
-    if hex.starts_with("0x"):
-        hex = hex[2:hex.len()]
-    var result: i64 = 0
+fn _hex_byte_value(b: i64) -> i64:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 97 and b <= 102:
+        return b - 97 + 10
+    if b >= 65 and b <= 70:
+        return b - 65 + 10
+    -1
+
+fn _parse_hex_checked(s: text) -> i64:
+    val trimmed = s.trim()
+    val n = trimmed.byte_len()
     var i = 0
-    while i < hex.len():
-        val c = hex[i:i + 1]
-        var digit: i64 = 0
-        if c >= "0" and c <= "9":
-            digit = (c.parse_int() ?? 0) as i64
-        elif c == "a":
-            digit = 10
-        elif c == "b":
-            digit = 11
-        elif c == "c":
-            digit = 12
-        elif c == "d":
-            digit = 13
-        elif c == "e":
-            digit = 14
-        elif c == "f":
-            digit = 15
-        else:
-            i = i + 1
-            continue
-        result = result * 16 + digit
+    if n >= 2 and trimmed.byte_at(0) == 48 and (trimmed.byte_at(1) == 120 or trimmed.byte_at(1) == 88):
+        i = 2
+    if i >= n:
+        return -1
+    var digits = 0
+    var result: i64 = 0
+    while i < n:
+        val digit = _hex_byte_value(trimmed.byte_at(i))
+        if digit < 0:
+            return -1
+        digits = digits + 1
+        if digits > 16:
+            return -1
+        result = (result << 4) | digit
         i = i + 1
     result
 
+fn parse_hex(s: text) -> i64:
+    val parsed = _parse_hex_checked(s)
+    if parsed < 0:
+        return 0
+    parsed
+
 fn extract_reg_value(output: text) -> i64:
-    if not output.contains("0x"):
+    val marker = output.index_of("0x")
+    if marker < 0:
         return -1
-    val parts = output.split("0x")
-    if parts.len() < 2:
-        return -1
-    val hex_tail = parts[1]
-    var end = 0
-    while end < hex_tail.len():
-        val c = hex_tail[end:end + 1]
-        val is_hex = (c >= "0" and c <= "9") or (c >= "a" and c <= "f") or (c >= "A" and c <= "F")
-        if not is_hex:
+    val n = output.byte_len()
+    var i = marker + 2
+    var digits = 0
+    while i < n and digits < 16:
+        if _hex_byte_value(output.byte_at(i)) < 0:
             break
-        end = end + 1
-    if end <= 0:
+        digits = digits + 1
+        i = i + 1
+    if digits <= 0:
         return -1
-    parse_hex("0x" + hex_tail[0:end])
+    _parse_hex_checked(output.slice(marker, i))
 
 fn parse_mdw_bytes(output: text, size: i64) -> [i32]:
+    if size <= 0:
+        return []
     var bytes: [i32] = []
     val lines = output.split("\n")
     for line in lines:
+        if bytes.len() >= size:
+            break
         val parts = line.split(": ")
         if parts.len() < 2:
             continue
-        val word_text = parts[1].trim()
-        val word = parse_hex(word_text)
-        bytes.push((word & 0xFF) as i32)
-        bytes.push(((word >> 8) & 0xFF) as i32)
-        bytes.push(((word >> 16) & 0xFF) as i32)
-        bytes.push(((word >> 24) & 0xFF) as i32)
+        val addr_text = parts[0].trim()
+        if _parse_hex_checked(addr_text) < 0:
+            continue
+        val word_tokens = parts[1].trim().split(" ")
+        for tok in word_tokens:
+            if bytes.len() >= size:
+                break
+            val wt = tok.trim()
+            if wt == "":
+                continue
+            val word = _parse_hex_checked(wt)
+            if word < 0:
+                continue
+            bytes.push((word & 0xFF) as i32)
+            bytes.push(((word >> 8) & 0xFF) as i32)
+            bytes.push(((word >> 16) & 0xFF) as i32)
+            bytes.push(((word >> 24) & 0xFF) as i32)
     if bytes.len() > size:
         bytes[0:size]
     else:

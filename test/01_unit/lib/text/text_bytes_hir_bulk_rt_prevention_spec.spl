@@ -1,0 +1,54 @@
+"""
+## Purpose and audience
+Prevention for the self-hosted HIR interpreter OOM/slow-path regression in
+src/lib/common/text_bytes.spl. Previously _text_bytes_is_pure_hir_interpreter()
+mapped the INTERP_ATOMIC_HANDLE_BASE range (2097152..3145728) to the same mode
+as a bare interpreter (probe == nil), bypassing the natively bound
+rt_utf8_validate and rt_array_concat externs in interpreter_run_abi.spl.
+## Operator workflow
+`bin/simple test test/01_unit/lib/text/text_bytes_hir_bulk_rt_prevention_spec.spl --mode=interpreter`.
+## Compatibility and limitations
+Static source assertions plus runtime checks of utf8_bytes_valid and
+text_bytes_concat_checked.
+## Verification guidance and troubleshooting
+Restore mode 3 (_text_bytes_has_bulk_rt) in text_bytes.spl if a refactor
+forces self-hosted HIR interpreters back onto the pure per-byte loops.
+"""
+use std.io_runtime.{read_file_text, file_exists}
+use std.spec.{step}
+use std.common.text_bytes.{utf8_bytes_valid, text_bytes_concat_checked}
+
+val TEXT_BYTES_PATH = "src/lib/common/text_bytes.spl"
+
+fn _source(path: text) -> text:
+    if file_exists(path):
+        read_file_text(path)
+    else:
+        ""
+
+describe "text_bytes self-hosted HIR bulk runtime fast path":
+    it "distinguishes bare interpreter (mode 2) from self-hosted HIR (mode 3)":
+        step("Read text_bytes.spl runtime mode probe")
+        val src = _source(TEXT_BYTES_PATH)
+        expect(src.len()).to_be_greater_than(0)
+        expect(src.contains("fn _text_bytes_probe_runtime_mode() -> i64:")).to_equal(true)
+        expect(src.contains("fn _text_bytes_has_bulk_rt() -> bool:")).to_equal(true)
+        expect(src.contains("_text_bytes_runtime_mode = if is_hir: 3 else: 1")).to_equal(true)
+        expect(src.contains("_text_bytes_probe_runtime_mode() != 2")).to_equal(true)
+
+    it "gates utf8_bytes_valid and text_bytes_concat_checked on _text_bytes_has_bulk_rt":
+        step("Verify both bulk entrypoints check _text_bytes_has_bulk_rt")
+        val src = _source(TEXT_BYTES_PATH)
+        expect(src.contains("if not _text_bytes_has_bulk_rt():\n        return _utf8_bytes_valid_pure(bytes)")).to_equal(true)
+        expect(src.contains("if not _text_bytes_has_bulk_rt():\n        var out: [u8] = []")).to_equal(true)
+
+    it "validates UTF-8 and concatenates byte arrays accurately":
+        step("Check runtime behavior on valid/invalid UTF-8 and concat")
+        val ok_bytes: [u8] = [65u8, 66u8, 67u8]
+        val bad_bytes: [u8] = [0xC0u8, 0xAFu8]
+        val tail: [u8] = [68u8, 69u8]
+        expect(utf8_bytes_valid(ok_bytes)).to_equal(true)
+        expect(utf8_bytes_valid(bad_bytes)).to_equal(false)
+        val joined = text_bytes_concat_checked(ok_bytes, tail)
+        expect(joined.is_ok()).to_equal(true)
+        expect(joined.unwrap().len()).to_equal(5)

@@ -283,11 +283,10 @@ pub class SgttiTestDriver:
             return Ok(matches[0])
         if matches.len() == 0:
             return Err(_sgtti_unknown_id_message(id, self.snapshot.access.nodes))
-        var ids: text = ""
+        var id_parts: [text] = []
         for m in matches:
-            if ids != "":
-                ids = ids + ", "
-            ids = ids + m.canonical_id
+            id_parts.push(m.canonical_id)
+        val ids = id_parts.join(", ")
         Err("ambiguous ui id: {id} ({matches.len()} matches: {ids})")
 
     # Layout rect + center-point pointer anchor for a resolved node, read from
@@ -334,7 +333,13 @@ fn sgtti_node_geometry(node: UiAccessNode) -> SgttiGeometry:
     val y = ys.to_i32()
     val w = ws.to_i32()
     val h = hs.to_i32()
-    SgttiGeometry(has_geometry: true, x: x, y: y, width: w, height: h, center_x: x + w / 2, center_y: y + h / 2)
+    if w < 0 or h < 0:
+        return SgttiGeometry(has_geometry: false, x: 0, y: 0, width: 0, height: 0, center_x: 0, center_y: 0)
+    val cx64 = x.to_i64() + w.to_i64() / 2
+    val cy64 = y.to_i64() + h.to_i64() / 2
+    val cx = if cx64 > 2147483647: 2147483647 elif cx64 < -2147483648: -2147483648 else: cx64 as i32
+    val cy = if cy64 > 2147483647: 2147483647 elif cy64 < -2147483648: -2147483648 else: cy64 as i32
+    SgttiGeometry(has_geometry: true, x: x, y: y, width: w, height: h, center_x: cx, center_y: cy)
 
 fn expect_draw(driver: SgttiTestDriver, id: text, assertion: text) -> Result<bool, text>:
     driver.expect_draw(id, assertion)
@@ -387,19 +392,22 @@ fn _sgtti_expect_hit_rect(node: UiAccessNode, parts: [text]) -> Result<bool, tex
     val rect = _sgtti_rect_parts(_sgtti_prop_value(node, "hit_rect"))
     if rect.len() < 4:
         return Ok(false)
-    val x = parts[2].to_i32()
-    val y = parts[3].to_i32()
-    val rx = rect[0].to_i32()
-    val ry = rect[1].to_i32()
-    val rw = rect[2].to_i32()
-    val rh = rect[3].to_i32()
+    val x = parts[2].to_i32().to_i64()
+    val y = parts[3].to_i32().to_i64()
+    val rx = rect[0].to_i32().to_i64()
+    val ry = rect[1].to_i32().to_i64()
+    val rw = rect[2].to_i32().to_i64()
+    val rh = rect[3].to_i32().to_i64()
+    if rw < 0 or rh < 0:
+        return Ok(false)
     Ok(x >= rx and y >= ry and x <= rx + rw and y <= ry + rh)
 
 fn _sgtti_i32_close(actual: i32, expected: i32, tolerance: i32) -> bool:
-    val delta = actual - expected
-    if delta < 0:
-        return -delta <= tolerance
-    delta <= tolerance
+    if tolerance < 0:
+        return false
+    val delta: i64 = actual.to_i64() - expected.to_i64()
+    val abs_delta: i64 = if delta < 0: 0 - delta else: delta
+    abs_delta <= tolerance.to_i64()
 
 fn _sgtti_prop_value(node: UiAccessNode, key: text) -> text:
     for prop in node.props:

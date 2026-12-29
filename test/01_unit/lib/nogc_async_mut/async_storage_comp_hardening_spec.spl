@@ -1,0 +1,224 @@
+use std.spec.*
+use std.io_runtime.{dir_exists, dir_remove_all, file_exists, file_write, getpid}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_async_mut.fs.path.{Path as AsyncPath, Directory as AsyncDirectory, File as AsyncFile}
+use std.nogc_async_mut.fs.flat.{File as FlatFile, Dir as FlatDir}
+use std.nogc_async_mut.compress.upx.{
+    upx_path_bytes_to_text,
+    compress as upx_compress,
+    decompress as upx_decompress,
+    is_compressed as upx_is_compressed,
+    get_ratio as upx_get_ratio,
+    create_self_extracting,
+    is_self_extracting,
+    get_self_extract_ratio
+}
+use std.nogc_async_mut.file_system.file_ops.{file_create, file_write_lines, file_append_lines}
+use std.nogc_async_mut.file_system.dir_ops.{dir_delete_all, dir_copy, dir_move, dir_list_detailed, dir_size}
+use std.nogc_async_mut.file_system.metadata.{
+    file_mode_bits,
+    file_created_time,
+    file_accessed_time,
+    file_info,
+    file_is_file,
+    file_is_directory,
+    file_is_symlink
+}
+use std.nogc_async_mut.file_system.permissions.{file_set_mode}
+use std.nogc_async_mut.file_system.watch.{watch_create}
+use std.nogc_async_mut.file_system.utilities.{
+    temp_file_create_with_name,
+    tree_create,
+    tree_print,
+    symlink_read,
+    disk_usage_human,
+    files_filter_by_extension,
+    files_group_by_extension,
+    file_word_count,
+    file_line_count
+}
+use std.nogc_async_mut.file_system.event_watch.{
+    FsWatchEvent,
+    fswatch_snapshot_lookup,
+    fswatch_pair_renames,
+    fswatch_open,
+    fswatch_poll
+}
+use std.nogc_async_mut.posix.fd_table.{fd_table_new, fd_open, fd_read, fd_write, fd_close, fd_dup}
+use std.nogc_async_mut.esync.esync.{esync_create, esync_signal, esync_wait, esync_close}
+use std.nogc_async_mut.host_io.stdio.{stdin_read_bytes}
+
+val TMP_BASE: text = get_temp_dir().replace("\\", "/")
+
+describe "S94a2 fs/path and fs/flat hardening":
+    it "rejects control bytes and handles relative_to safely in fs.path":
+        val base = AsyncPath.new("/tmp/root")
+        expect(base.relative_to(AsyncPath.new("")).is_none()).to_equal(true)
+        expect(base.relative_to(AsyncPath.new("/other")).is_none()).to_equal(true)
+        val rel = AsyncPath.new("/tmp/root/sub/a.txt").relative_to(base)
+        expect(rel.?).to_equal(true)
+        expect((rel ?? AsyncPath.new("")).to_string()).to_equal("sub/a.txt")
+        expect(AsyncDirectory.new(AsyncPath.new("bad\npath")).create()).to_equal(false)
+        expect(AsyncDirectory.new(AsyncPath.new("bad\0path")).create_all()).to_equal(false)
+        expect(AsyncFile.new(AsyncPath.new("bad\npath")).delete()).to_equal(false)
+        expect(AsyncFile.new(AsyncPath.new("")).write("x")).to_equal(false)
+
+    it "creates and deletes directories and files without shell expansion":
+        val root = "{TMP_BASE}/s94a2_fspath_{getpid()}"
+        val weird = "{root}/a$(touch {root}/injected)"
+        expect(AsyncDirectory.new(AsyncPath.new(weird)).create_all()).to_equal(true)
+        expect(dir_exists(weird)).to_equal(true)
+        expect(file_exists("{root}/injected")).to_equal(false)
+        val fpath = "{root}/f$(touch {root}/finj).txt"
+        val af = AsyncFile.new(AsyncPath.new(fpath))
+        expect(af.write("ok")).to_equal(true)
+        expect(af.delete()).to_equal(true)
+        expect(file_exists(fpath)).to_equal(false)
+        expect(file_exists("{root}/finj")).to_equal(false)
+        dir_remove_all(root)
+
+    it "guards empty and control-byte paths in fs.flat":
+        expect(FlatFile.write("", "x")).to_equal(false)
+        expect(FlatFile.write("bad\0x", "x")).to_equal(false)
+        expect(FlatFile.write_bytes("", [1u8])).to_equal(false)
+        expect(FlatFile.append("bad\nx", "x")).to_equal(false)
+        expect(FlatFile.delete("")).to_equal(false)
+        expect(FlatFile.rename("", "b")).to_equal(false)
+        expect(FlatFile.copy("a", "bad\u{007f}b")).to_equal(false)
+        expect(FlatFile.read_bytes("bad\0x").is_none()).to_equal(true)
+        expect(FlatFile.metadata("bad\0x").is_none()).to_equal(true)
+        expect(FlatDir.create("")).to_equal(false)
+        expect(FlatDir.create_all("bad\nx")).to_equal(false)
+        expect(FlatDir.delete("")).to_equal(false)
+        expect(FlatDir.delete_all("")).to_equal(false)
+
+describe "S94a2 compress/upx hardening":
+    it "decodes bytes linearly and rejects invalid paths or levels":
+        val decoded = upx_path_bytes_to_text([47u8, 97u8, 9u8, 10u8, 13u8, 200u8])
+        expect(decoded).to_equal("/a\t\n\r?")
+        expect(upx_compress("", None, "best").is_err()).to_equal(true)
+        expect(upx_compress("a\0b", None, "best").is_err()).to_equal(true)
+        expect(upx_compress("ok", Some("bad\nout"), "best").is_err()).to_equal(true)
+        expect(upx_decompress("", "out").is_err()).to_equal(true)
+        expect(upx_decompress("in", "out\0bad").is_err()).to_equal(true)
+        expect(upx_is_compressed("")).to_equal(false)
+        expect(upx_is_compressed("bad\nfile")).to_equal(false)
+        expect(upx_get_ratio("")).to_equal(1.0)
+        expect(create_self_extracting("", "out", 6).is_err()).to_equal(true)
+        expect(create_self_extracting("in", "out", 0).is_err()).to_equal(true)
+        expect(create_self_extracting("in", "out", 10).is_err()).to_equal(true)
+        expect(is_self_extracting("bad\0file")).to_equal(false)
+        expect(get_self_extract_ratio("")).to_equal(1.0)
+
+describe "S94a2 file_system hardening":
+    it "guards file_ops, metadata, permissions, and watch against invalid paths":
+        expect(file_create("")).to_equal(false)
+        expect(file_create("bad\0name")).to_equal(false)
+        expect(file_write_lines("", ["a"])).to_equal(false)
+        expect(file_append_lines("", ["a"])).to_equal(false)
+        expect(file_append_lines("bad\nname", ["a"])).to_equal(false)
+        expect(file_mode_bits("bad\0name")).to_equal(-1)
+        expect(file_created_time("/tmp").is_none()).to_equal(true)
+        expect(file_accessed_time("/tmp").is_none()).to_equal(true)
+        expect(file_info("bad\0name").is_none()).to_equal(true)
+        expect(file_is_file("bad\0name")).to_equal(false)
+        expect(file_is_directory("bad\0name")).to_equal(false)
+        expect(file_is_symlink("bad\0name")).to_equal(false)
+        expect(file_set_mode("bad\0name", 0o600)).to_equal(false)
+        expect(file_set_mode("/tmp", 0o10000)).to_equal(false)
+        expect(watch_create("bad\0name").is_none()).to_equal(true)
+
+    it "rejects unsafe temp names, traversal in tree_create, and self-copy in dir_ops":
+        expect(temp_file_create_with_name("../escape").is_none()).to_equal(true)
+        expect(temp_file_create_with_name("a/b").is_none()).to_equal(true)
+        expect(temp_file_create_with_name("a\\b").is_none()).to_equal(true)
+        expect(temp_file_create_with_name("..").is_none()).to_equal(true)
+        expect(temp_file_create_with_name("a\nb").is_none()).to_equal(true)
+        expect(tree_create("", ["a.txt"])).to_equal(false)
+        expect(tree_create("bad\0root", ["a.txt"])).to_equal(false)
+        expect(symlink_read("/tmp").is_none()).to_equal(true)
+        expect(disk_usage_human(-5)).to_equal("0 B")
+        expect(disk_usage_human(0)).to_equal("0 B")
+        expect(disk_usage_human(2048)).to_equal("2 KB")
+        val root = "{TMP_BASE}/s94a2_fs_{getpid()}"
+        expect(tree_create(root, ["../escape.txt"])).to_equal(false)
+        expect(tree_create(root, ["/abs.txt"])).to_equal(false)
+        expect(tree_create(root, ["C:/drive.txt"])).to_equal(false)
+        expect(tree_create(root, ["sub/", "sub/hello.txt"])).to_equal(true)
+        expect(dir_copy(root, "{root}/nested")).to_equal(false)
+        expect(dir_delete_all("bad\0dir")).to_equal(false)
+        expect(dir_move(root, "bad\ndest")).to_equal(false)
+        val rendered = tree_print(root)
+        expect(rendered).to_contain("sub")
+        expect(rendered).to_contain("hello.txt")
+        val detailed = dir_list_detailed(root) ?? []
+        expect(detailed.len()).to_equal(1)
+        expect(dir_size(root)).to_equal(0)
+        file_write("{root}/sub/hello.txt", "alpha\tbeta\ngamma  delta")
+        expect(file_word_count("{root}/sub/hello.txt") ?? -1).to_equal(4)
+        expect(file_line_count("{root}/sub/hello.txt") ?? -1).to_equal(2)
+        expect(dir_size(root)).to_equal(23)
+        dir_remove_all(root)
+
+    it "groups extensions linearly and preserves tabs in event_watch":
+        val paths = ["a.spl", "b.md", "c.spl", "d.md", "e.txt"]
+        expect(files_filter_by_extension(paths, "spl").len()).to_equal(2)
+        val grouped = files_group_by_extension(paths)
+        expect(grouped.len()).to_equal(3)
+        expect(grouped[0].0).to_equal("spl")
+        expect(grouped[0].1.len()).to_equal(2)
+        val snap = ["abc123\tdir/with\ttab.txt"]
+        expect(fswatch_snapshot_lookup(snap, "dir/with\ttab.txt")).to_equal("abc123")
+        val events = [
+            FsWatchEvent(seq: 1, kind: "rename_from", path: "a.txt", related: "ck1"),
+            FsWatchEvent(seq: 2, kind: "rename_to", path: "b.txt", related: "ck1"),
+            FsWatchEvent(seq: 3, kind: "rename_from", path: "c.txt", related: "ck1"),
+            FsWatchEvent(seq: 4, kind: "rename_to", path: "d.txt", related: "ck1"),
+            FsWatchEvent(seq: 5, kind: "created", path: "e.txt", related: "")
+        ]
+        val paired = fswatch_pair_renames(events)
+        expect(paired.len()).to_equal(3)
+        expect(paired[0].kind).to_equal("renamed")
+        expect(paired[0].path).to_equal("b.txt")
+        expect(paired[0].related).to_equal("a.txt")
+        expect(paired[1].kind).to_equal("renamed")
+        expect(paired[1].path).to_equal("d.txt")
+        expect(paired[1].related).to_equal("c.txt")
+        val root = "{TMP_BASE}/s94a2_watch_{getpid()}"
+        expect(tree_create(root, ["one.txt"])).to_equal(true)
+        val st0 = fswatch_open(root, [])
+        file_write("{root}/two.txt", "hi")
+        val (_st1, polled) = fswatch_poll(st0)
+        expect(polled.len()).to_equal(1)
+        expect(polled[0].kind).to_equal("created")
+        dir_remove_all(root)
+
+describe "S94a2 posix, esync, and host_io hardening":
+    it "validates fd paths, rejects negative counts, and reuses closed slots":
+        val fdt = fd_table_new()
+        expect(fd_open(fdt, "", 0)).to_equal(-1)
+        expect(fd_open(fdt, "bad\0path", 0)).to_equal(-1)
+        val fd1 = fd_open(fdt, "/dev/null", 0)
+        expect(fd1).to_be_greater_than(2)
+        expect(fd_read(fdt, fd1, "", -1)).to_equal(-1)
+        expect(fd_write(fdt, fd1, "hi", -5)).to_equal(-1)
+        expect(fd_write(fdt, fd1, "hi", 2)).to_equal(2)
+        expect(fd_dup(fdt, -1)).to_equal(-1)
+        expect(fd_close(fdt, fd1)).to_equal(true)
+        val fd2 = fd_open(fdt, "/dev/null", 0)
+        expect(fd2).to_be_greater_than(fd1)
+        expect(fd_close(fdt, fd2)).to_equal(true)
+
+    it "rejects invalid esync handles/timeouts and reuses closed slots":
+        expect(esync_wait(0, 0)).to_equal("invalid")
+        val h1 = esync_create()
+        expect(h1).to_be_greater_than(0)
+        expect(esync_wait(h1, -2)).to_equal("invalid")
+        esync_signal(h1)
+        expect(esync_wait(h1, 0)).to_equal("signaled")
+        esync_close(h1)
+        expect(esync_wait(h1, 0)).to_equal("invalid")
+
+    it "returns empty for non-positive stdin_read_bytes counts":
+        expect(stdin_read_bytes(0)).to_equal("")
+        expect(stdin_read_bytes(-10)).to_equal("")

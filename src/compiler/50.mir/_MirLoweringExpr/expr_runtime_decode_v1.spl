@@ -463,7 +463,10 @@ impl MirLowering:
             if val bit_hir = self.find_local_hir_type(bit_word.id):
                 self.remember_local_hir_type(bit_boxed.id, bit_hir, 0, 0)
             return Some(bit_boxed)
-        if helper == "":
+        val is_pow = match op:
+            case Pow: true
+            case _: false
+        if helper == "" and not is_pow:
             return None
         var tagged_left = left
         var tagged_right = right
@@ -492,6 +495,93 @@ impl MirLowering:
                     tagged_right = self.box_runtime_value(right)
                 else:
                     tagged_left = self.box_runtime_value(left)
+        if is_pow:
+            # Dynamic `**` on `list` (`any`) numeric elements: promote to float
+            # power when either operand is a runtime float, otherwise check and
+            # compute integer power and box the result back as a RuntimeValue.
+            val is_left_float = self.emit_rt_value_tag_pred_cond("rt_value_is_float", tagged_left)
+            val is_right_float = self.emit_rt_value_tag_pred_cond("rt_value_is_float", tagged_right)
+            var bp = self.builder
+            val either_float = bp.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_left_float), mir_operand_copy(is_right_float), MirType.bool())
+            val pow_float_blk = bp.new_block(Some("any_pow_float"))
+            val pow_int_blk = bp.new_block(Some("any_pow_int"))
+            val pow_merge_blk = bp.new_block(Some("any_pow_merge"))
+            val pow_out = bp.new_temp(MirType.i64())
+            bp.terminate_if(mir_operand_copy(either_float), pow_float_blk, pow_int_blk)
+            bp.switch_to_block(pow_float_blk)
+            self.builder = bp
+
+            var bfl = self.builder
+            val l_f_blk = bfl.new_block(Some("any_pow_lf"))
+            val l_i_blk = bfl.new_block(Some("any_pow_li"))
+            val l_m_blk = bfl.new_block(Some("any_pow_lm"))
+            val fleft = bfl.new_temp(MirType.f64())
+            bfl.terminate_if(mir_operand_copy(is_left_float), l_f_blk, l_i_blk)
+            bfl.switch_to_block(l_f_blk)
+            self.builder = bfl
+            val lf_val = self.decode_runtime_value(tagged_left, MirType.f64())
+            var bfl2 = self.builder
+            bfl2.emit_copy(fleft, lf_val)
+            bfl2.terminate_goto(l_m_blk)
+            bfl2.switch_to_block(l_i_blk)
+            self.builder = bfl2
+            self.emit_integer_element_check_v1(tagged_left, false)
+            val li_val = self.decode_runtime_value(tagged_left, MirType.i64())
+            var bfl3 = self.builder
+            val li_as_f = bfl3.emit_cast(mir_operand_copy(li_val), MirType.f64())
+            bfl3.emit_copy(fleft, li_as_f)
+            bfl3.terminate_goto(l_m_blk)
+            bfl3.switch_to_block(l_m_blk)
+            self.builder = bfl3
+
+            var bfr = self.builder
+            val r_f_blk = bfr.new_block(Some("any_pow_rf"))
+            val r_i_blk = bfr.new_block(Some("any_pow_ri"))
+            val r_m_blk = bfr.new_block(Some("any_pow_rm"))
+            val fright = bfr.new_temp(MirType.f64())
+            bfr.terminate_if(mir_operand_copy(is_right_float), r_f_blk, r_i_blk)
+            bfr.switch_to_block(r_f_blk)
+            self.builder = bfr
+            val rf_val = self.decode_runtime_value(tagged_right, MirType.f64())
+            var bfr2 = self.builder
+            bfr2.emit_copy(fright, rf_val)
+            bfr2.terminate_goto(r_m_blk)
+            bfr2.switch_to_block(r_i_blk)
+            self.builder = bfr2
+            self.emit_integer_element_check_v1(tagged_right, false)
+            val ri_val = self.decode_runtime_value(tagged_right, MirType.i64())
+            var bfr3 = self.builder
+            val ri_as_f = bfr3.emit_cast(mir_operand_copy(ri_val), MirType.f64())
+            bfr3.emit_copy(fright, ri_as_f)
+            bfr3.terminate_goto(r_m_blk)
+            bfr3.switch_to_block(r_m_blk)
+            val fpow = bfr3.emit_binop(MirBinOp.Pow, mir_operand_copy(fleft), mir_operand_copy(fright), MirType.f64())
+            self.builder = bfr3
+            val fpow_boxed = self.box_runtime_value(fpow)
+            var bfe = self.builder
+            bfe.emit_copy(pow_out, fpow_boxed)
+            bfe.terminate_goto(pow_merge_blk)
+            bfe.switch_to_block(pow_int_blk)
+            self.builder = bfe
+
+            self.emit_integer_element_check_v1(tagged_left, false)
+            self.emit_integer_element_check_v1(tagged_right, false)
+            val ileft = self.decode_runtime_value(tagged_left, MirType.i64())
+            val iright = self.decode_runtime_value(tagged_right, MirType.i64())
+            var bi_pow = self.builder
+            val ipow = bi_pow.emit_binop(MirBinOp.Pow, mir_operand_copy(ileft), mir_operand_copy(iright), MirType.i64())
+            self.builder = bi_pow
+            val ipow_boxed = self.box_runtime_value(ipow)
+            var bie = self.builder
+            bie.emit_copy(pow_out, ipow_boxed)
+            bie.terminate_goto(pow_merge_blk)
+            bie.switch_to_block(pow_merge_blk)
+            self.builder = bie
+            self.mark_runtime_value_local(pow_out.id)
+            val pow_word = if left_word: left else: right
+            if val pow_word_hir = self.find_local_hir_type(pow_word.id):
+                self.remember_local_hir_type(pow_out.id, pow_word_hir, 0, 0)
+            return Some(pow_out)
         # The helper answers 0 for a division by the integer 0, whose word is 0.
         match op:
             case Div: self.emit_int_div_zero_trap_v1(tagged_right, false)
@@ -941,11 +1031,13 @@ impl MirLowering:
                 val unboxed_u64 = bi.emit_call(unbox_u64_fn, [mir_operand_copy(raw)], MirType.i64())
                 if val unboxed_u64_local = unboxed_u64:
                     decoded_int = Some(bi.emit_cast(mir_operand_copy(unboxed_u64_local), result_type))
-            if decoded_int.is_none() and disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64):
+            if decoded_int.is_none():
                 # Mirror of box_runtime_value's I64/U64 arm: a wide value that
                 # did not fit the 61-bit tagged immediate is heap-boxed, so a
-                # bare `>> 3` would read back a shredded pointer. Narrower
-                # integer kinds cannot be heap-boxed and keep the inline shift.
+                # bare `>> 3` would read back a shredded pointer — including
+                # when decoding an untyped `list`/`any` element into a narrow
+                # integer slot (i8/i16/i32/u8/u16/u32). Decode as i64 first,
+                # then narrow with `emit_cast`.
                 val unbox_int_fn = MirOperand(kind: MirOperandKind.Const(
                     MirConstValue.Str("rt_value_as_int_wide"),
                     MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))

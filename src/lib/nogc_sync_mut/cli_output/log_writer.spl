@@ -6,10 +6,30 @@
 use app.io.file_ops.{file_write, file_append, file_exists, file_read}
 use app.io.dir_ops.{dir_create_all}
 use app.io.time_ops.{time_now_unix_micros, timestamp_year, timestamp_month, timestamp_day, timestamp_hour, timestamp_minute, timestamp_second}
-use app.io.process_ops.{shell}
+use app.io.process_ops.{process_run}
 use std.nogc_sync_mut.io.pipe.{Stdout, Stderr}
 
+fn _is_safe_command_name(command: text) -> bool:
+    val n = command.byte_len()
+    if n == 0 or command == "." or command == ".." or command.byte_at(0) == 45:
+        return false
+    var i = 0
+    while i < n:
+        val b = command.byte_at(i)
+        val is_alpha = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        val is_digit = b >= 48 and b <= 57
+        val is_safe = is_alpha or is_digit or b == 46 or b == 95 or b == 45
+        if not is_safe:
+            return false
+        i = i + 1
+    true
+
+fn _sanitize_log_display(s: text) -> text:
+    _strip_ansi(s)
+
 fn log_open(command: text) -> text:
+    if not _is_safe_command_name(command):
+        return ""
     val log_dir = "build/log/{command}"
     dir_create_all(log_dir)
     val micros = time_now_unix_micros()
@@ -30,13 +50,30 @@ fn log_open(command: text) -> text:
     log_path
 
 fn log_line(log_path: text, line: text):
+    if log_path == "" or log_path.contains("\0") or log_path.contains("\r") or log_path.contains("\n"):
+        return
     val clean = _strip_ansi(line)
     file_append(log_path, "{clean}\n")
 
 fn log_close(log_path: text, command: text):
-    shell("ln -sf {log_path} build/log/{command}/latest.log")
+    if not _is_safe_command_name(command):
+        return
+    if log_path == "" or log_path.contains("\0") or log_path.contains("\r") or log_path.contains("\n"):
+        return
+    val dir_prefix = "build/log/{command}/"
+    if not log_path.starts_with(dir_prefix):
+        return
+    val target = log_path.slice(dir_prefix.byte_len(), log_path.byte_len())
+    if target == "" or target.contains("/") or target.contains("\\") or target == "." or target == ".." or target.starts_with("-"):
+        return
+    val link_path = "{dir_prefix}latest.log"
+    process_run("ln", ["-sf", "--", target, link_path])
 
 fn log_show(command: text):
+    if not _is_safe_command_name(command):
+        var stderr = Stderr()
+        stderr.write_text("error: invalid log command name\n")
+        return
     val latest_path = "build/log/{command}/latest.log"
     if file_exists(latest_path):
         val content = file_read(latest_path)
@@ -44,48 +81,84 @@ fn log_show(command: text):
         stdout.write_text(content)
     else:
         var stderr = Stderr()
-        stderr.write_text("error: no log found at {latest_path}\n")
+        val safe_path = _sanitize_log_display(latest_path)
+        stderr.write_text("error: no log found at {safe_path}\n")
 
 # ============================================================================
 # Internal Helpers
 # ============================================================================
 
 fn _pad2(n: i64) -> text:
+    if n < 0:
+        return "00"
     if n < 10:
         "0{n}"
     else:
         "{n}"
 
 fn _strip_ansi(s: text) -> text:
-    # Strip ANSI escape sequences by scanning for ESC[ ... m patterns.
+    # Strip ANSI escape sequences (CSI, OSC, and 2-byte ESC sequences) and
+    # C0/DEL/C1 control bytes (preserving tab).
+    val n = s.byte_len()
     var parts: [text] = []
+    var span_start = 0
     var i = 0
-    var in_escape = false
-    while i < s.len():
-        val ch = s[i:i + 1]
-        if in_escape:
-            if (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z"):
-                in_escape = false
-            i = i + 1
-            continue
-        if i + 1 < s.len():
-            val next = s[i + 1:i + 2]
-            if next == "[":
-                var j = i + 2
-                var looks_like_ansi = false
-                while j < s.len():
-                    val c = s[j:j + 1]
-                    if (c >= "0" and c <= "9") or c == ";" or c == "?":
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 27:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            if i + 1 < n:
+                val next = s.byte_at(i + 1)
+                if next == 91:
+                    # CSI: ESC [ ... final byte 0x40..0x7E
+                    var j = i + 2
+                    while j < n:
+                        val c = s.byte_at(j)
                         j = j + 1
-                    elif (c >= "a" and c <= "z") or (c >= "A" and c <= "Z"):
-                        looks_like_ansi = true
-                        j = j + 1
-                        break
-                    else:
-                        break
-                if looks_like_ansi:
+                        if c >= 64 and c <= 126:
+                            break
                     i = j
+                    span_start = i
                     continue
-        parts.push(ch)
+                elif next == 93:
+                    # OSC: ESC ] ... BEL (0x07) or ST (ESC \)
+                    var j = i + 2
+                    while j < n:
+                        val c = s.byte_at(j)
+                        if c == 7:
+                            j = j + 1
+                            break
+                        if c == 27 and j + 1 < n and s.byte_at(j + 1) == 92:
+                            j = j + 2
+                            break
+                        j = j + 1
+                    i = j
+                    span_start = i
+                    continue
+                else:
+                    i = i + 2
+                    span_start = i
+                    continue
+            else:
+                i = i + 1
+                span_start = i
+                continue
+        val is_c0 = (b < 32 and b != 9) or b == 127
+        val is_c1 = b == 194 and i + 1 < n and s.byte_at(i + 1) >= 128 and s.byte_at(i + 1) <= 159
+        if is_c0:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            i = i + 1
+            span_start = i
+            continue
+        if is_c1:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            i = i + 2
+            span_start = i
+            continue
         i = i + 1
+    if span_start < n:
+        parts.push(s.slice(span_start, n))
     parts.join("")

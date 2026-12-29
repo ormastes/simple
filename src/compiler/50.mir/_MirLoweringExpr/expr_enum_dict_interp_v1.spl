@@ -250,15 +250,36 @@ impl MirLowering:
             MirConstValue.Str("rt_array_len"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
+        val elem_unit_layout = self.unit_interp_layout_for_type_v1(element)
+        val elem_eff = if elem_unit_layout != "": self.unwrap_unit_hir_type_v1(element) else: element
         var is_u64 = false
+        var is_unit_u8 = false
+        var is_unit_f64 = false
         var is_opt_elem = false
-        match element.kind:
+        match elem_eff.kind:
             case HirTypeKind.Int(64, false): is_u64 = true
-            case HirTypeKind.Optional(_): is_opt_elem = true
+            case HirTypeKind.Int(8, false):
+                if elem_unit_layout != "":
+                    is_unit_u8 = true
+            case HirTypeKind.Float(64):
+                if elem_unit_layout != "" and self.packed_f64_lane_target_v1():
+                    is_unit_f64 = true
+            case HirTypeKind.Optional(_):
+                if elem_unit_layout == "":
+                    is_opt_elem = true
             case _: ()
+        val get_name = if is_u64:
+            "rt_typed_words_u64_at"
+        elif is_unit_u8:
+            "rt_bytes_u8_at"
+        elif is_unit_f64:
+            "rt_typed_f64_at"
+        else:
+            "rt_array_get"
+        val get_ret_ty = if is_unit_f64: MirType.f64() else: MirType.i64()
         val get_fn = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str(if is_u64: "rt_typed_words_u64_at" else: "rt_array_get"),
-            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            MirConstValue.Str(get_name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: get_ret_ty, is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         var b = self.builder
         val length = b.emit_call(len_fn, [mir_operand_copy(array_value)], MirType.i64()) ?? array_value
@@ -297,14 +318,26 @@ impl MirLowering:
         b_sep.emit_copy(acc, with_sep)
         b_sep.terminate_goto(elem_block)
         b_sep.switch_to_block(elem_block)
-        val item = b_sep.emit_call(get_fn, [mir_operand_copy(array_value), mir_operand_copy(index)], MirType.i64()) ?? index
+        val item = b_sep.emit_call(get_fn, [mir_operand_copy(array_value), mir_operand_copy(index)], get_ret_ty) ?? index
         self.builder = b_sep
         var item_text = LocalId(id: -1)
         if is_u64:
-            if val u64_text = self.emit_interp_raw_render(item, "rt_raw_u64_to_string", MirType.i64()):
+            if elem_unit_layout != "":
+                var b_u64 = self.builder
+                val item_u64 = b_u64.emit_cast(mir_operand_copy(item), MirType(kind: MirTypeKind.U64))
+                self.builder = b_u64
+                item_text = self.render_unit_interp_text_v1(item_u64, elem_unit_layout, debug, Some(element))
+            elif val u64_text = self.emit_interp_raw_render(item, "rt_raw_u64_to_string", MirType.i64()):
                 item_text = u64_text
             else:
                 item_text = self.emit_interpolation_segment("<?>")
+        elif is_unit_u8:
+            var b_u8 = self.builder
+            val item_u8 = b_u8.emit_cast(mir_operand_copy(item), MirType(kind: MirTypeKind.U8))
+            self.builder = b_u8
+            item_text = self.render_unit_interp_text_v1(item_u8, elem_unit_layout, debug, Some(element))
+        elif is_unit_f64:
+            item_text = self.render_unit_interp_text_v1(item, elem_unit_layout, debug, Some(element))
         elif is_opt_elem:
             var b_nil = self.builder
             val nil_slot = b_nil.new_temp(MirType.i64())

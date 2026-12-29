@@ -85,7 +85,12 @@ pub struct WordLayout:
 # is identical: two half-open bit ranges [offset, offset+width) intersect
 # unless one entirely precedes the other.
 fn layout_fields_overlap(a: LayoutFieldSpec, b: LayoutFieldSpec) -> bool:
-    not (a.bit_offset + a.bit_width <= b.bit_offset or b.bit_offset + b.bit_width <= a.bit_offset)
+    if a.bit_width <= 0 or b.bit_width <= 0:
+        return false
+    if a.bit_offset <= b.bit_offset:
+        b.bit_offset - a.bit_offset < a.bit_width
+    else:
+        a.bit_offset - b.bit_offset < b.bit_width
 
 # A field crossing a word boundary can't be packed into either word's local
 # `BinaryLayout`, so it is reported rather than silently truncated or split.
@@ -95,16 +100,32 @@ fn layout_fields_overlap(a: LayoutFieldSpec, b: LayoutFieldSpec) -> bool:
 # actually failed — both are reported here the same way.
 pub fn layout_schema_errors(layout: WordLayout) -> [text]:
     var errs: [text] = []
+    if layout.word_bits <= 0 or layout.word_bits > 64:
+        errs.push("word_bits must be between 1 and 64")
+        return errs
+    if layout.word_count < 0:
+        errs.push("word_count must be non-negative")
+        return errs
+    val i64_max: i64 = 9223372036854775807
+    val max_words = i64_max / layout.word_bits
+    if layout.word_count > max_words:
+        errs.push("layout bit count exceeds i64 range")
+        return errs
+    val total_bits = layout.word_bits * layout.word_count
     for field in layout.fields:
         if field.bit_width <= 0:
             errs.push("field " + field.name + " has non-positive width")
+            continue
+        if field.bit_offset < 0:
+            errs.push("field " + field.name + " exceeds the layout")
+            continue
+        if field.bit_offset > total_bits or field.bit_width > total_bits - field.bit_offset:
+            errs.push("field " + field.name + " exceeds the layout")
             continue
         val lo_word = field.bit_offset / layout.word_bits
         val hi_word = (field.bit_offset + field.bit_width - 1) / layout.word_bits
         if lo_word != hi_word:
             errs.push("field " + field.name + " crosses a word boundary")
-        if field.bit_offset < 0 or field.bit_offset + field.bit_width > layout.word_bits * layout.word_count:
-            errs.push("field " + field.name + " exceeds the layout")
     var i = 0
     while i < layout.fields.len():
         var j = i + 1
@@ -128,8 +149,10 @@ pub fn layout_schema_is_valid(layout: WordLayout) -> bool:
 
 fn fields_in_word(layout: WordLayout, word_idx: i64) -> [LayoutFieldSpec]:
     var out: [LayoutFieldSpec] = []
+    if layout.word_bits <= 0:
+        return out
     for field in layout.fields:
-        if field.bit_offset / layout.word_bits == word_idx:
+        if field.bit_offset >= 0 and field.bit_offset / layout.word_bits == word_idx:
             out.push(field)
     out
 

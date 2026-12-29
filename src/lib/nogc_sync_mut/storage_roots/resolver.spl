@@ -31,18 +31,33 @@ fn _strip_extended_length_prefix(slashed: text) -> text:
         return slashed.substring(4)
     slashed
 
+fn _is_ascii_letter_r(b: i64) -> bool:
+    (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
 fn _is_windows_absolute(path: text) -> bool:
-    path.byte_len() >= 3 and path.substring(1, 2) == ":" and path.substring(2, 3) == "/"
+    path.byte_len() >= 3 and _is_ascii_letter_r(path.byte_at(0)) and path.substring(1, 2) == ":" and path.substring(2, 3) == "/"
+
+fn _is_windows_drive_root(path: text) -> bool:
+    path.byte_len() == 3 and _is_windows_absolute(path)
 
 fn _is_absolute(path: text) -> bool:
     path.starts_with("/") or _is_windows_absolute(path)
 
 fn _lexical_canonical(path: text) -> text?:
     val slashed = _strip_extended_length_prefix(_slash(path.trim()))
-    if slashed == "" or not _is_absolute(slashed):
+    val slen = slashed.byte_len()
+    if slen == 0 or not _is_absolute(slashed):
         return None
-    val prefix = if _is_windows_absolute(slashed): slashed.substring(0, 3) else: "/"
-    val start = if _is_windows_absolute(slashed): 3 else: 1
+    var ci: i64 = 0
+    while ci < slen:
+        val b = slashed.byte_at(ci)
+        if b < 32 or b == 127:
+            return None
+        ci = ci + 1
+    val windows = _is_windows_absolute(slashed)
+    val unc = not windows and slashed.starts_with("//")
+    val prefix = if windows: slashed.substring(0, 3) elif unc: "//" else: "/"
+    val start = if windows: 3 elif unc: 2 else: 1
     val parts = slashed.substring(start).split("/")
     var normalized: [text] = []
     for part in parts:
@@ -57,7 +72,7 @@ fn _lexical_canonical(path: text) -> text?:
     if normalized.len() == 0:
         return prefix
     val body = normalized.join("/")
-    if prefix == "/": "/" + body else: prefix + body
+    if prefix == "/" or prefix == "//": prefix + body else: prefix + body
 
 fn _join(base: text, suffix: text) -> text:
     if base.ends_with("/"): base + suffix else: base + "/" + suffix
@@ -144,11 +159,11 @@ pub fn inspect_storage_roots(input: StorageRootResolverInput) -> Result<StorageR
     val worktree_path = _lexical_canonical(worktree_raw!)
     if user_path == nil or worktree_path == nil:
         return Err(StorageRootError.UnsafeRoot)
-    if user_path! == "/" or worktree_path! == "/":
+    if user_path! == "/" or worktree_path! == "/" or _is_windows_drive_root(user_path!) or _is_windows_drive_root(worktree_path!):
         return Err(StorageRootError.UnsafeRoot)
     if _same_path(user_path!, worktree_path!, input.platform):
         return Err(StorageRootError.RootsNotDistinct)
-    if _same_path(user_path!, canonical_worktree!, input.platform):
+    if _same_path(user_path!, canonical_worktree!, input.platform) or _same_path(worktree_path!, canonical_worktree!, input.platform):
         return Err(StorageRootError.UnsafeRoot)
     val home = input.environment.home
     if home != nil:

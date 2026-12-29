@@ -69,7 +69,10 @@ impl SimpleAudioRemoteRing:
         if operation != "partitioned-convolution" and operation != "hrtf-bank":
             return "unsupported-operation"
         val generation = self.generations[slot]
-        val deadline = period_started_ns + (period_duration_ns * 3u64) / 5u64
+        val budget_offset = (period_duration_ns / 5u64) * 3u64 + ((period_duration_ns % 5u64) * 3u64) / 5u64
+        if budget_offset > 0xFFFFFFFFFFFFFFFFu64 - period_started_ns:
+            return "invalid-work"
+        val deadline = period_started_ns + budget_offset
         self.works[slot] = SimpleAudioRemoteWork(generation: generation, sequence: self.next_sequence, correlation_id: correlation_id, period_index: period_index, deadline_ns: deadline, frames: frames, channels: channels, kernel_frames: kernel_frames, operation: operation, cpu_checksum: cpu_checksum)
         self.states[slot] = "published"
         self.next_sequence = self.next_sequence + 1u64
@@ -89,11 +92,11 @@ impl SimpleAudioRemoteRing:
     me complete(slot: i64, receipt: SimpleAudioRemoteReceipt) -> text:
         if not self.valid_slot(slot):
             return "invalid-slot"
+        if self.states[slot] != "processing":
+            return "invalid-state"
         val work = self.works[slot]
         if receipt.generation != work.generation or receipt.correlation_id != work.correlation_id:
             return "correlation-mismatch"
-        if self.states[slot] != "processing":
-            return "invalid-state"
         self.receipts[slot] = receipt
         self.states[slot] = "completed"
         "completed"

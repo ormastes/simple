@@ -48,13 +48,15 @@ fn _text_to_utf8_bytes(data: text) -> [i64]:
             bytes.push(hi)
             bytes.push(lo)
         else if cp >= 0x800 and cp < 0x10000:
+            if cp >= 0xD800 and cp <= 0xDFFF:
+                continue
             val b0 = 0xE0 | (cp >> 12)
             val b1 = 0x80 | ((cp >> 6) & 0x3F)
             val b2 = 0x80 | (cp & 0x3F)
             bytes.push(b0)
             bytes.push(b1)
             bytes.push(b2)
-        else if cp >= 0x10000:
+        else if cp >= 0x10000 and cp <= 0x10FFFF:
             val b0 = 0xF0 | (cp >> 18)
             val b1 = 0x80 | ((cp >> 12) & 0x3F)
             val b2 = 0x80 | ((cp >> 6) & 0x3F)
@@ -131,8 +133,8 @@ fn _interp_base64_decode(encoded: text) -> text:
         if raw == 32 or raw == 9 or raw == 10 or raw == 13 or raw == 0:
             pass_dn
         else if raw == 61:
-            # padding terminates
-            bits = 0
+            # padding terminates decoding
+            break
         else:
             val v = _b64_char_value(raw)
             if v >= 0:
@@ -154,12 +156,12 @@ fn _interp_base64_decode(encoded: text) -> text:
         else if b < 0x80:
             result_parts.push(b.chr())
             bi = bi + 1
-        else if b < 0xC0:
-            # Continuation byte without lead — skip
+        else if b < 0xC2:
+            # Continuation byte without lead or overlong 2-byte lead
             result_parts.push("?")
             bi = bi + 1
         else if b < 0xE0:
-            if bi + 1 < bn:
+            if bi + 1 < bn and (out_bytes[bi + 1] & 0xC0) == 0x80:
                 val b2 = out_bytes[bi + 1]
                 val cp = ((b & 0x1F) << 6) | (b2 & 0x3F)
                 result_parts.push(cp.chr())
@@ -168,26 +170,35 @@ fn _interp_base64_decode(encoded: text) -> text:
                 result_parts.push("?")
                 bi = bi + 1
         else if b < 0xF0:
-            if bi + 2 < bn:
+            if bi + 2 < bn and (out_bytes[bi + 1] & 0xC0) == 0x80 and (out_bytes[bi + 2] & 0xC0) == 0x80:
                 val b2 = out_bytes[bi + 1]
                 val b3 = out_bytes[bi + 2]
                 val cp = ((b & 0x0F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
-                result_parts.push(cp.chr())
+                if cp >= 0x800 and not (cp >= 0xD800 and cp <= 0xDFFF):
+                    result_parts.push(cp.chr())
+                else:
+                    result_parts.push("?")
                 bi = bi + 3
             else:
                 result_parts.push("?")
                 bi = bi + 1
-        else:
-            if bi + 3 < bn:
+        else if b <= 0xF4:
+            if bi + 3 < bn and (out_bytes[bi + 1] & 0xC0) == 0x80 and (out_bytes[bi + 2] & 0xC0) == 0x80 and (out_bytes[bi + 3] & 0xC0) == 0x80:
                 val b2 = out_bytes[bi + 1]
                 val b3 = out_bytes[bi + 2]
                 val b4 = out_bytes[bi + 3]
                 val cp = ((b & 0x07) << 18) | ((b2 & 0x3F) << 12) | ((b3 & 0x3F) << 6) | (b4 & 0x3F)
-                result_parts.push(cp.chr())
+                if cp >= 0x10000 and cp <= 0x10FFFF:
+                    result_parts.push(cp.chr())
+                else:
+                    result_parts.push("?")
                 bi = bi + 4
             else:
                 result_parts.push("?")
                 bi = bi + 1
+        else:
+            result_parts.push("?")
+            bi = bi + 1
     result_parts.join("")
 
 # ---------------------------------------------------------------------------
@@ -203,13 +214,33 @@ fn payload_decode(encoded: text) -> text:
 # Split a base64 string into chunks of at most chunk_len characters.
 fn payload_split(b64_text: text, chunk_len: i64) -> [text]:
     var chunks: [text] = []
+    if chunk_len <= 0:
+        return chunks
     val n = b64_text.len()
     var pos = 0
     while pos < n:
-        val end = if pos + chunk_len > n: n else: pos + chunk_len
+        val end = if chunk_len > n - pos: n else: pos + chunk_len
         chunks.push(b64_text.slice(pos, end))
         pos = end
     chunks
+
+fn _escape_simple_string(s: text) -> text:
+    var out = s.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("\n", "\\n")
+    out = out.replace("\r", "\\r")
+    out = out.replace("\t", "\\t")
+    out = out.replace("\0", "")
+    val lb = "{"
+    val esc_lb = "\\{"
+    out = out.replace(lb, esc_lb)
+    out
+
+fn _sanitize_comment_line(s: text) -> text:
+    var out = s.replace("\r", "")
+    out = out.replace("\n", "")
+    out = out.replace("\0", "")
+    out
 
 # ---------------------------------------------------------------------------
 # Code generation
@@ -228,9 +259,12 @@ fn payload_split(b64_text: text, chunk_len: i64) -> [text]:
 fn gen_std_module_source(name: text, html_b64: text, css_b64s: [text]) -> text:
     val nl = "\n"
     val q = "\""
+    val c_name = _sanitize_comment_line(name)
+    val e_name = _escape_simple_string(name)
+    val e_html = _escape_simple_string(html_b64)
     var src_parts: [text] = []
     src_parts.push("# Generated std UI module: ")
-    src_parts.push(name)
+    src_parts.push(c_name)
     src_parts.push(nl)
     src_parts.push("# Do not edit — produced by html_ui payload codegen.")
     src_parts.push(nl)
@@ -239,7 +273,7 @@ fn gen_std_module_source(name: text, html_b64: text, css_b64s: [text]) -> text:
     src_parts.push(nl)
     src_parts.push("    ")
     src_parts.push(q)
-    src_parts.push(name)
+    src_parts.push(e_name)
     src_parts.push(q)
     src_parts.push(nl)
     src_parts.push(nl)
@@ -252,7 +286,7 @@ fn gen_std_module_source(name: text, html_b64: text, css_b64s: [text]) -> text:
     src_parts.push(nl)
     src_parts.push("    ")
     src_parts.push(q)
-    src_parts.push(html_b64)
+    src_parts.push(e_html)
     src_parts.push(q)
     src_parts.push(nl)
     src_parts.push(nl)
@@ -278,7 +312,7 @@ fn gen_std_module_source(name: text, html_b64: text, css_b64s: [text]) -> text:
                 src_parts.push(nl)
             src_parts.push("        ")
             src_parts.push(q)
-            src_parts.push(css_b64s[i])
+            src_parts.push(_escape_simple_string(css_b64s[i]))
             src_parts.push(q)
             src_parts.push(nl)
             i = i + 1
@@ -309,9 +343,12 @@ fn gen_std_module_source(name: text, html_b64: text, css_b64s: [text]) -> text:
 fn gen_dyn_main_source(name: text, map: UiPartMap, embedded_html_b64: text, embedded_css_b64s: [text]) -> text:
     val nl = "\n"
     val q = "\""
+    val c_name = _sanitize_comment_line(name)
+    val e_name = _escape_simple_string(name)
+    val e_html = _escape_simple_string(embedded_html_b64)
     var src_parts: [text] = []
     src_parts.push("# Generated dyn main UI module: ")
-    src_parts.push(name)
+    src_parts.push(c_name)
     src_parts.push(nl)
     src_parts.push("# Do not edit — produced by html_ui payload codegen.")
     src_parts.push(nl)
@@ -320,14 +357,14 @@ fn gen_dyn_main_source(name: text, map: UiPartMap, embedded_html_b64: text, embe
     src_parts.push(nl)
     src_parts.push("    ")
     src_parts.push(q)
-    src_parts.push(name)
+    src_parts.push(e_name)
     src_parts.push(q)
     src_parts.push(nl)
     src_parts.push(nl)
     # ui_elements — list all tags in the map
     src_parts.push("fn ui_elements() -> [text]:")
     src_parts.push(nl)
-    val tag_count = map.tags.len()
+    val tag_count = if map.tags.len() < map.parts.len(): map.tags.len() else: map.parts.len()
     if tag_count == 0:
         src_parts.push("    []")
         src_parts.push(nl)
@@ -339,7 +376,7 @@ fn gen_dyn_main_source(name: text, map: UiPartMap, embedded_html_b64: text, embe
             val comma = if i + 1 < tag_count: "," else: ""
             src_parts.push("        ")
             src_parts.push(q)
-            src_parts.push(map.tags[i])
+            src_parts.push(_escape_simple_string(map.tags[i]))
             src_parts.push(q)
             src_parts.push(comma)
             src_parts.push(nl)
@@ -352,7 +389,7 @@ fn gen_dyn_main_source(name: text, map: UiPartMap, embedded_html_b64: text, embe
     src_parts.push(nl)
     src_parts.push("    ")
     src_parts.push(q)
-    src_parts.push(embedded_html_b64)
+    src_parts.push(e_html)
     src_parts.push(q)
     src_parts.push(nl)
     src_parts.push(nl)
@@ -378,7 +415,7 @@ fn gen_dyn_main_source(name: text, map: UiPartMap, embedded_html_b64: text, embe
                 src_parts.push(nl)
             src_parts.push("        ")
             src_parts.push(q)
-            src_parts.push(embedded_css_b64s[ci])
+            src_parts.push(_escape_simple_string(embedded_css_b64s[ci]))
             src_parts.push(q)
             src_parts.push(nl)
             ci = ci + 1
@@ -405,13 +442,13 @@ fn gen_dyn_main_source(name: text, map: UiPartMap, embedded_html_b64: text, embe
             else:
                 src_parts.push("    else if tag == ")
             src_parts.push(q)
-            src_parts.push(map.tags[pi])
+            src_parts.push(_escape_simple_string(map.tags[pi]))
             src_parts.push(q)
             src_parts.push(":")
             src_parts.push(nl)
             src_parts.push("        ")
             src_parts.push(q)
-            src_parts.push(map.parts[pi])
+            src_parts.push(_escape_simple_string(map.parts[pi]))
             src_parts.push(q)
             src_parts.push(nl)
             pi = pi + 1
@@ -441,9 +478,11 @@ fn gen_dyn_main_source(name: text, map: UiPartMap, embedded_html_b64: text, embe
 fn gen_dyn_part_source(name: text, idx: i64, payload_b64: text) -> text:
     val nl = "\n"
     val q = "\""
+    val c_name = _sanitize_comment_line(name)
+    val e_payload = _escape_simple_string(payload_b64)
     var src_parts: [text] = []
     src_parts.push("# Generated dyn part module: ")
-    src_parts.push(name)
+    src_parts.push(c_name)
     src_parts.push("_part_")
     src_parts.push(idx.to_text())
     src_parts.push(nl)
@@ -454,7 +493,7 @@ fn gen_dyn_part_source(name: text, idx: i64, payload_b64: text) -> text:
     src_parts.push(nl)
     src_parts.push("    ")
     src_parts.push(q)
-    src_parts.push(payload_b64)
+    src_parts.push(e_payload)
     src_parts.push(q)
     src_parts.push(nl)
     src_parts.push(nl)

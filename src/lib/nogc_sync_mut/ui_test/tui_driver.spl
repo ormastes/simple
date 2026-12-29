@@ -39,7 +39,9 @@ pub struct TuiDriver:
         TuiDriver(state: UIState.new(tree), frame: terminal_frame_new(80, 24), steps: 0)
 
     static fn with_viewport(tree: UITree, width: i64, height: i64) -> TuiDriver:
-        TuiDriver(state: UIState.new(tree), frame: terminal_frame_new(width, height), steps: 0)
+        val safe_w = if width > 0: width else: 1
+        val safe_h = if height > 0: height else: 1
+        TuiDriver(state: UIState.new(tree), frame: terminal_frame_new(safe_w, safe_h), steps: 0)
 
     # -- observation --------------------------------------------------------
 
@@ -100,15 +102,43 @@ pub struct TuiDriver:
     fn capture_snapshot_text() -> TuiDriver:
         var d = self
         val snap = d.snapshot()
-        var out = "\u{001b}[2J\u{001b}[H"
+        var parts: [text] = ["\u{001b}[2J\u{001b}[H"]
         for node in snap.nodes:
             if node.visible:
-                var marker = " "
-                if node.focused:
-                    marker = "*"
-                out = out + marker + node.kind + " " + node.widget_id
+                val marker = if node.focused: "*" else: " "
+                parts.push(marker)
+                parts.push(_strip_ctrl(node.kind))
+                parts.push(" ")
+                parts.push(_strip_ctrl(node.widget_id))
                 if node.text_value != "":
-                    out = out + ": " + node.text_value
-                out = out + "\r\n"
-        d.frame = terminal_frame_feed(d.frame, out)
+                    parts.push(": ")
+                    parts.push(_strip_ctrl(node.text_value))
+                parts.push("\r\n")
+        d.frame = terminal_frame_feed(d.frame, parts.join(""))
         d
+
+fn _strip_ctrl(s: text) -> text:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 32 or b == 127:
+            break
+        i = i + 1
+    if i == n:
+        return s
+    var out: [text] = []
+    if i > 0:
+        out.push(s.slice(0, i))
+    var span_start = i
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 32 or b == 127:
+            if i > span_start:
+                out.push(s.slice(span_start, i))
+            out.push(" ")
+            span_start = i + 1
+        i = i + 1
+    if span_start < n:
+        out.push(s.slice(span_start, n))
+    out.join("")

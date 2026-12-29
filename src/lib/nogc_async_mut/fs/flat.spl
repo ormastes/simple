@@ -230,8 +230,10 @@ class File:
             path: File path
 
         Returns:
-            Some(bytes) or nil on error
+            Some(bytes) or None on error
         """
+        if not _fs_flat_path_valid(path):
+            return None
         unsafe(capabilities: [ffi]):
             rt_file_read_bytes(path)
 
@@ -245,6 +247,8 @@ class File:
         Returns:
             true on success, false on error
         """
+        if not _fs_flat_path_valid(path):
+            return false
         file_write(path, content)
 
     static fn write_bytes(path: text, data: [u8]) -> bool:
@@ -257,6 +261,8 @@ class File:
         Returns:
             true on success, false on error
         """
+        if not _fs_flat_path_valid(path):
+            return false
         file_write_bytes(path, data)
 
     static fn append(path: text, content: text) -> bool:
@@ -269,6 +275,8 @@ class File:
         Returns:
             true on success, false on error
         """
+        if not _fs_flat_path_valid(path):
+            return false
         file_append_text(path, content)
 
     static fn exists(path: text) -> bool:
@@ -291,6 +299,8 @@ class File:
         Returns:
             true on success, false on error
         """
+        if not _fs_flat_path_valid(path):
+            return false
         file_delete(path)
 
     static fn rename(old_path: text, new_path: text) -> bool:
@@ -303,6 +313,8 @@ class File:
         Returns:
             true on success, false on error
         """
+        if not _fs_flat_path_valid(old_path) or not _fs_flat_path_valid(new_path):
+            return false
         file_rename(old_path, new_path)
 
     static fn copy(src: text, dest: text) -> bool:
@@ -315,6 +327,8 @@ class File:
         Returns:
             true on success, false on error
         """
+        if not _fs_flat_path_valid(src) or not _fs_flat_path_valid(dest):
+            return false
         file_copy(src, dest)
 
     static fn metadata(path: text) -> FileMetadata?:
@@ -366,6 +380,8 @@ class Dir:
         Returns:
             true on success, false on error
         """
+        if not _fs_flat_path_valid(path):
+            return false
         dir_create(path)
 
     static fn create_all(path: text) -> bool:
@@ -377,6 +393,8 @@ class Dir:
         Returns:
             true on success, false on error
         """
+        if not _fs_flat_path_valid(path):
+            return false
         dir_create_all(path)
 
     static fn delete(path: text) -> bool:
@@ -388,6 +406,8 @@ class Dir:
         Returns:
             true on success, false on error
         """
+        if not _fs_flat_path_valid(path):
+            return false
         rt_dir_delete(path)
 
     static fn delete_all(path: text) -> bool:
@@ -683,15 +703,32 @@ extern fn rt_file_size(path: text) -> i64
 # doc/08_tracking/bug/full_cli_native_link_missing_symbols_2026-11-15.md.
 use std.io_runtime.{file_size as _fs_meta_file_size}
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow as _fs_meta_is_regular, file_modified_time as _fs_meta_mtime}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow as _fs_dir_is_real_no_follow}
+
+fn _fs_flat_path_valid(path: text) -> bool:
+    if path == "":
+        return false
+    val plen = path.byte_len()
+    var i = 0
+    while i < plen:
+        val b = path.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
 
 fn file_metadata(path: text) -> FileMetadata?:
+    if not _fs_flat_path_valid(path):
+        return None
     val is_dir = dir_exists(path)
     if not is_dir and not file_exists(path):
         return None
     val mtime = _fs_meta_mtime(path)
     var size: i64 = 0
     if not is_dir:
-        size = _fs_meta_file_size(path)
+        val probed = _fs_meta_file_size(path)
+        if probed > 0:
+            size = probed
     var modified: i64 = 0
     if mtime > 0:
         modified = mtime
@@ -727,7 +764,10 @@ fn dir_create(path: text) -> bool:
 
 # dir_delete_all has no rt_dir_delete_all symbol; the real (recursive)
 # removal symbol is rt_dir_remove_all — thin wrapper preserves the name.
+# Reject symlinks / non-directories so recursive removal never follows a link.
 fn dir_delete_all(path: text) -> bool:
+    if not _fs_flat_path_valid(path) or not _fs_dir_is_real_no_follow(path):
+        return false
     rt_dir_remove_all(path)
 
 # dir_read had no [text]?-returning rt_ symbol; the real listing symbol is

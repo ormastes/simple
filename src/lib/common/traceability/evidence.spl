@@ -13,11 +13,11 @@ pub fn trace_text_find_v1(values: [text], value: text) -> text?:
     None
 
 fn trace_unique_nonempty(values: [text]) -> bool:
-    var seen: [text] = []
+    var seen: Dict<text, bool> = {}
     for item in values:
-        if item == "" or trace_text_find_v1(seen, item).is_some():
+        if item == "" or seen.contains_key(item):
             return false
-        seen.push(item)
+        seen[item] = true
     true
 
 fn trace_same_texts(left: [text], right: [text]) -> bool:
@@ -79,31 +79,39 @@ pub fn trace_run_problems(run: TraceRun) -> [text]:
         problems.push("TRC_SHARD_PLAN: invalid shard identity set")
     if run.expected_shard_ids.len() != run.completed_shard_ids.len():
         problems.push("TRC_MISSING_SHARD: shard cardinality mismatch")
+    var completed_set: Dict<text, bool> = {}
+    for shard in run.completed_shard_ids:
+        completed_set[shard] = true
     for shard in run.expected_shard_ids:
-        if trace_text_find_v1(run.completed_shard_ids, shard).is_none():
+        if not completed_set.contains_key(shard):
             problems.push("TRC_MISSING_SHARD: " + shard)
-    var ids: [text] = []
+    var planned_set: Dict<text, bool> = {}
+    for planned in run.planned_case_ids:
+        planned_set[planned] = true
+    var attempt_counts: Dict<text, i64> = {}
     for observation in run.observations:
-        if observation.id == "" or trace_text_find_v1(ids, observation.id).is_some():
+        val attempt_key = "{observation.case_id.len()}:{observation.case_id}|{observation.attempt.value}"
+        if attempt_counts.contains_key(attempt_key):
+            attempt_counts[attempt_key] = attempt_counts[attempt_key] + 1
+        else:
+            attempt_counts[attempt_key] = 1
+    var obs_ids: Dict<text, bool> = {}
+    var observed_cases: Dict<text, bool> = {}
+    for observation in run.observations:
+        if observation.id == "" or obs_ids.contains_key(observation.id):
             problems.push("TRC_OBSERVATION_ID: empty or duplicate observation")
-        ids.push(observation.id)
+        obs_ids[observation.id] = true
+        observed_cases[observation.case_id] = true
         if (observation.run_id != run.id or observation.attempt.value < 1 or
-            trace_text_find_v1(run.planned_case_ids, observation.case_id).is_none()):
+            not planned_set.contains_key(observation.case_id)):
             problems.push("TRC_OBSERVATION_BINDING: observation outside frozen plan")
         if not trace_unique_nonempty(observation.artifact_ids):
             problems.push("TRC_ARTIFACT_ID: empty or duplicate artifact identity")
-        var attempt_count = 0
-        for other in run.observations:
-            if other.case_id == observation.case_id and other.attempt.value == observation.attempt.value:
-                attempt_count = attempt_count + 1
-        if attempt_count != 1:
+        val attempt_key = "{observation.case_id.len()}:{observation.case_id}|{observation.attempt.value}"
+        if attempt_counts[attempt_key] != 1:
             problems.push("TRC_ATTEMPT_CONFLICT: duplicate attempt number")
     for planned in run.planned_case_ids:
-        var observed = false
-        for observation in run.observations:
-            if observation.case_id == planned:
-                observed = true
-        if not observed:
+        if not observed_cases.contains_key(planned):
             problems.push("TRC_MISSING_CASE: " + planned)
     problems
 

@@ -21,7 +21,7 @@ fn parse_esp_packet(bytes: [u8], icv_len: u64) -> Result<EspPacket, text>:
         case Ok(v): v
         case Err(_): return Err("esp: seq")
     val total = bytes.len().to_u64()
-    if total < (8 + icv_len):
+    if total < 8 or icv_len > total - 8:
         return Err("esp: too short for icv")
     val enc_len = (total - 8) - icv_len
     val enc = match r.read_bytes(enc_len):
@@ -95,12 +95,15 @@ fn parse_ike_message(bytes: [u8]) -> Result<IkeMessage, text>:
     val hdr = match parse_ike_header(bytes):
         case Ok(v): v
         case Err(_): return Err("ike msg: header")
+    val msg_end = hdr.length.to_u64()
+    if msg_end < 28 or msg_end > bytes.len().to_u64():
+        return Err("ike msg: invalid header length")
     var payloads: [IkePayloadHeader] = []
     var next = hdr.next_payload
     var off: u64 = 28
     var guard: u64 = 0
-    while next != 0 and off < bytes.len() and guard < 64:
-        if (off + 4) > bytes.len():
+    while next != 0 and off < msg_end and guard < 64:
+        if (msg_end - off) < 4:
             return Err("ike msg: payload header truncated")
         val np = bytes[off]
         val crit_byte = bytes[off + 1]
@@ -109,7 +112,7 @@ fn parse_ike_message(bytes: [u8]) -> Result<IkeMessage, text>:
         val plen = ((len_hi << 8) | len_lo).to_u64()
         if plen < 4:
             return Err("ike msg: payload length < 4")
-        if (off + plen) > bytes.len():
+        if plen > (msg_end - off):
             return Err("ike msg: payload body truncated")
         var body: [u8] = []
         var j: u64 = off + 4
@@ -122,5 +125,7 @@ fn parse_ike_message(bytes: [u8]) -> Result<IkeMessage, text>:
         next = np
         off = off + plen
         guard = guard + 1
+    if next != 0 and off < msg_end:
+        return Err("ike msg: too many payloads")
     var msg = IkeMessage.new(hdr, payloads)
     Ok(msg)

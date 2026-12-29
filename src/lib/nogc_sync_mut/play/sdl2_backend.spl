@@ -21,16 +21,47 @@
 use std.play.types.*
 use std.json.builder.{JsonBuilder, escape_json}
 
-use std.io_runtime.{process_run}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use std.io_runtime.{time_now_unix_micros}
 use std.io_runtime.{file_write}
+use std.nogc_sync_mut.sffi.system.{sleep_ms}
+
+val _SDL2_MAX_WAIT_MS: i64 = 600000
+val _SDL2_MAX_OUTPUT_BYTES: i64 = 4194304
+
+fn _sdl2_valid_base_url(base_url: text) -> bool:
+    if not (base_url.starts_with("http://") or base_url.starts_with("https://")):
+        return false
+    if base_url.contains("\0") or base_url.contains("\r") or base_url.contains("\n") or base_url.contains(" ") or base_url.contains("\t"):
+        return false
+    true
+
+fn _sdl2_hex_digit(n: i64) -> text:
+    val digits = "0123456789ABCDEF"
+    digits.substring(n, n + 1)
+
+fn _sdl2_percent_encode(value: text) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i) & 0xFF
+        val unreserved = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46 or b == 126
+        if unreserved:
+            parts.push(value.substring(i, i + 1))
+        else:
+            parts.push("%" + _sdl2_hex_digit((b >> 4) & 0x0F) + _sdl2_hex_digit(b & 0x0F))
+        i = i + 1
+    parts.join("")
 
 class Sdl2Client:
     base_url: text
     session: PlaySession
 
     static fn connect(base_url: text) -> Result<Sdl2Client, PlayError>:
-        val probe = process_run("curl", ["-s", "--max-time", "3", base_url + "/api/test/ready"])
+        if not _sdl2_valid_base_url(base_url):
+            return Err(play_error_with_detail(ERR_INVALID_ARGUMENT, "sdl2 base_url must be http:// or https:// without whitespace/control bytes", base_url))
+        val probe = process_run_bounded("curl", ["-s", "--max-time", "3", "--", base_url + "/api/test/ready"], 5000, 65536)
         if probe.2 != 0:
             return Err(play_error_with_detail(ERR_BACKEND_UNAVAILABLE, "sdl2 test api not reachable", base_url))
         if not probe.0.contains("\"ready\":true"):
@@ -59,13 +90,14 @@ class Sdl2Client:
         Ok(Sdl2Client(base_url: base_url, session: sess))
 
     me _post(path: text, json_body: text) -> Result<text, PlayError>:
-        val r = process_run("curl", [
+        val r = process_run_bounded("curl", [
             "-s", "--max-time", "5",
             "-X", "POST",
             "-H", "Content-Type: application/json",
             "-d", json_body,
+            "--",
             self.base_url + path
-        ])
+        ], 8000, _SDL2_MAX_OUTPUT_BYTES)
         if r.2 != 0:
             return Err(play_error_with_detail(ERR_BACKEND_UNAVAILABLE, "http post failed", path))
         if r.0.contains("\"error\""):
@@ -73,7 +105,7 @@ class Sdl2Client:
         Ok(r.0)
 
     me _get(path: text) -> Result<text, PlayError>:
-        val r = process_run("curl", ["-s", "--max-time", "5", self.base_url + path])
+        val r = process_run_bounded("curl", ["-s", "--max-time", "5", "--", self.base_url + path], 8000, _SDL2_MAX_OUTPUT_BYTES)
         if r.2 != 0:
             return Err(play_error_with_detail(ERR_BACKEND_UNAVAILABLE, "http get failed", path))
         Ok(r.0)
@@ -127,7 +159,7 @@ class Sdl2Client:
         self._get("/api/test/elements")
 
     me element(widget_id: text) -> Result<text, PlayError>:
-        self._get("/api/test/element?id=" + widget_id)
+        self._get("/api/test/element?id=" + _sdl2_percent_encode(widget_id))
 
     me state() -> Result<text, PlayError>:
         self._get("/api/test/state")
@@ -135,7 +167,10 @@ class Sdl2Client:
     me screenshot(path: text) -> Result<text, PlayError>:
         val body = self._get("/api/test/screenshot")?
         val final_path = if path == "": self.session.artifacts_dir + "/screenshot.txt" else: path
-        file_write(final_path, body)
+        if final_path.contains("\0") or final_path.contains("\r") or final_path.contains("\n"):
+            return Err(play_error(ERR_INVALID_ARGUMENT, "invalid screenshot path"))
+        if not file_write(final_path, body):
+            return Err(play_error(ERR_BACKEND_UNAVAILABLE, "failed to write screenshot: " + final_path))
         Ok(final_path)
 
     # ------------------------------------------------------------------
@@ -143,7 +178,8 @@ class Sdl2Client:
     # ------------------------------------------------------------------
 
     me wait_for_element(widget_id: text, timeout_ms: i64) -> Result<(), PlayError>:
-        val deadline = time_now_unix_micros() + (timeout_ms * 1000)
+        val bounded = if timeout_ms <= 0: 0 elif timeout_ms > _SDL2_MAX_WAIT_MS: _SDL2_MAX_WAIT_MS else: timeout_ms
+        val deadline = time_now_unix_micros() + (bounded * 1000)
         while time_now_unix_micros() < deadline:
             val r = self.element(widget_id)
             match r:
@@ -151,6 +187,7 @@ class Sdl2Client:
                     if not body.contains("\"error\""):
                         return Ok(())
                 case Err(_): pass_do_nothing
+            sleep_ms(50)
         Err(play_error(ERR_TIMEOUT, "wait_for_element: " + widget_id))
 
     # ------------------------------------------------------------------
@@ -196,4 +233,4 @@ fn _append_query(path: text, key: text, value: text) -> text:
     if value == "":
         return path
     val sep = if path.contains("?"): "&" else: "?"
-    return "{path}{sep}{key}={value}"
+    return "{path}{sep}" + _sdl2_percent_encode(key) + "=" + _sdl2_percent_encode(value)

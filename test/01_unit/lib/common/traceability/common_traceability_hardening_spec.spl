@@ -1,0 +1,349 @@
+# @req REQ-TRC-001 REQ-TRC-017 REQ-TRC-020 REQ-TRC-021
+"""Focused unit tests for common traceability hardening invariants and linear-time paths."""
+
+use std.spec.*
+use std.common.traceability.schema.{trace_sdn_preflight}
+use std.common.traceability.annotations_v1.{SpecHeaderDigestV1, annotation_sidecar_source_v1}
+use std.common.traceability.reverse_index_cache_v1.{
+    TraceSnapshotPathV1, TraceSnapshotLengthV1, TraceSnapshotDigestV1,
+    TraceCacheDecisionV1, trace_generation_key_present_v1, trace_cache_decide_v1
+}
+use std.common.traceability.coverage_v1.{
+    TraceCoverageRecordV1, TraceCoverageStatusV1,
+    trace_coverage_status_v1, trace_coverage_format_v1,
+    trace_fsm_coverage_v1, trace_public_surface_coverage_v1
+}
+use std.common.traceability.model_v2.{
+    TraceTestLevelV2, TraceCaptureCompletenessV2, TraceArtifactKindV2,
+    TraceLifecycleStageV2, TraceArtifactRecordV2, TraceEdgeConfidenceV2,
+    TraceRelationshipV2
+}
+use std.common.traceability.git_changeset_freshness_v1.{
+    GitOidV1, GitFileChangeKindV1, GitChangedFileV1, GitChangesetV1,
+    CaretWorktreeEntryV1, TraceFreshnessStateV1,
+    TraceChangesetFreshnessReportV1, trace_resolve_worktree_overlay_v1,
+    trace_evaluate_changeset_freshness_v1, trace_changeset_freshness_to_sdn_v1
+}
+use std.common.traceability.code_relation_fact_v1.{
+    CodeRelationKind, CodeRelationFactV1, code_relation_facts_to_sdn
+}
+use std.common.traceability.layer_matrix_v1.{layer_matrix_build_v1, layer_matrix_entry_for, layer_matrix_to_sdn}
+use std.common.traceability.html.{project_trace_html}
+use std.common.traceability.markdown.{render_trace_run_markdown}
+use std.common.traceability.model.*
+use std.common.traceability.envelope_types_v1.*
+use std.common.traceability.trace_ids_v1.*
+use std.common.traceability.evidence_model.*
+use std.common.traceability.evidence.{trace_run_problems}
+use std.common.traceability.case_events.{
+    TraceCaseEvent, trace_case_events_completed, deduplicate_module_hits_v1
+}
+use std.common.traceability.incremental.{
+    TraceDependencyKind, TraceDependency, TraceInvalidationInput, plan_trace_invalidation
+}
+use std.common.traceability.query_missing_v1.{trace_missing_requirements_v1}
+use std.common.traceability.query_status_v1.{trace_requirement_statuses_v1}
+use std.common.traceability.query_links_v1.{trace_links_check_v1}
+use std.common.traceability.query_diff_v1.{trace_diff_v1}
+use std.common.traceability.query_matrix_v1.{TraceMatrixAxisV1, trace_matrix_v1}
+use std.common.traceability.profile_v1.{TraceProfile}
+use std.common.traceability.enforce.cache_key_v1.{trace_enforce_cache_key_v1}
+use std.common.traceability.enforce.registry_index_v1.{
+    trace_registry_index_build_v1, trace_registry_dependents_of_v1
+}
+use std.common.traceability.codec_text_budget_v1.{TraceCodecTextBudgetV1}
+use std.common.traceability.legacy_bugs_v1.{legacy_row_fields_v1}
+
+const _VALID_OID40 = "0123456789abcdef0123456789abcdef01234567"
+const _VALID_SHA64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn _mk_graph(nodes: [TraceNode], edges: [TraceEdge]) -> TraceGraph:
+    TraceGraph(
+        subject: SnapshotSubject(
+            repository_id: "repo", snapshot_id: "snap:1", kind: "git",
+            revision_id: "rev:1", tree_id: "tree:1", object_format: "sha256"
+        ),
+        input_manifest_id: "manifest:1",
+        nodes: nodes,
+        test_definitions: [],
+        claims: [],
+        edges: edges,
+        edge_origins: [],
+        origins: [],
+        locators: [],
+        diagnostics: [],
+        generation_id: "gen:1",
+        complete: TraceCompletenessV1.Complete
+    )
+
+describe "trace_sdn_preflight bounded token tracking":
+    it "accepts signed 64-bit bounds and long non-numeric identifiers":
+        var long_word = "a"
+        var i = 0
+        while i < 10:
+            long_word = long_word + long_word
+            i = i + 1
+        expect(trace_sdn_preflight(r"{min: -9223372036854775808, max: 9223372036854775807, name: " + long_word + r"}").is_ok()).to_be(true)
+        expect(trace_sdn_preflight(r"{zero: 00000000000000000000000042}").is_ok()).to_be(true)
+
+    it "rejects signed 64-bit integer overflows":
+        expect(trace_sdn_preflight(r"{x: 9223372036854775808}").is_err()).to_be(true)
+        expect(trace_sdn_preflight(r"{x: -9223372036854775809}").is_err()).to_be(true)
+        expect(trace_sdn_preflight(r"{x: 10000000000000000000}").is_err()).to_be(true)
+
+describe "annotation_sidecar_source_v1 deduplication":
+    it "deduplicates repeated paths and reports matching row count":
+        val d1 = SpecHeaderDigestV1(path: "test/b_spec.spl", content_sha256: "1111")
+        val d2 = SpecHeaderDigestV1(path: "test/a_spec.spl", content_sha256: "2222")
+        val d3 = SpecHeaderDigestV1(path: "test/a_spec.spl", content_sha256: "3333")
+        val s1 = annotation_sidecar_source_v1("test", [d1, d2, d3])
+        val s2 = annotation_sidecar_source_v1("test", [d3, d1])
+        expect(s1.row_count.value).to_equal(2)
+        expect(s1.content_sha256).to_equal(s2.content_sha256)
+
+describe "reverse_index_cache_v1 digest format check":
+    it "rejects non-hex and uppercase 64-byte digests":
+        val path = TraceSnapshotPathV1(value: "graph.sdn")
+        val valid = trace_generation_key_present_v1(path, TraceSnapshotLengthV1(value: 10), TraceSnapshotDigestV1(sha256: _VALID_SHA64))
+        val bad_chars = trace_generation_key_present_v1(path, TraceSnapshotLengthV1(value: 10), TraceSnapshotDigestV1(sha256: "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"))
+        val upper_hex = trace_generation_key_present_v1(path, TraceSnapshotLengthV1(value: 10), TraceSnapshotDigestV1(sha256: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+        expect(trace_cache_decide_v1(Some(valid), valid)).to_equal(TraceCacheDecisionV1.Hit)
+        expect(trace_cache_decide_v1(Some(valid), bad_chars)).to_equal(TraceCacheDecisionV1.DigestUnavailable)
+        expect(trace_cache_decide_v1(Some(valid), upper_hex)).to_equal(TraceCacheDecisionV1.DigestUnavailable)
+
+describe "coverage_v1 overflow guards":
+    it "computes accurate status and percentage for huge i64 values without overflow":
+        val high_gap = TraceCoverageRecordV1(
+            level: TraceTestLevelV2.UnitBranch,
+            metric_name: "m",
+            target_ratio_permille: 500,
+            eligible_denominator: 100000000000000000,
+            observed_numerator: 10000000000000000,
+            excluded_count: 0,
+            exclusions: [],
+            source_revision: "rev:1",
+            completeness: TraceCaptureCompletenessV2.Complete,
+            reduced_domain_note: ""
+        )
+        expect(trace_coverage_status_v1(high_gap)).to_equal(TraceCoverageStatusV1.Gap)
+        expect(trace_coverage_format_v1(high_gap)).to_contain("status=gap")
+
+        val high_met = TraceCoverageRecordV1(
+            level: TraceTestLevelV2.UnitBranch,
+            metric_name: "m",
+            target_ratio_permille: 500,
+            eligible_denominator: 100000000000000000,
+            observed_numerator: 60000000000000000,
+            excluded_count: 0,
+            exclusions: [],
+            source_revision: "rev:1",
+            completeness: TraceCaptureCompletenessV2.Complete,
+            reduced_domain_note: ""
+        )
+        expect(trace_coverage_status_v1(high_met)).to_equal(TraceCoverageStatusV1.Met)
+        expect(trace_coverage_format_v1(high_met)).to_contain("status=met")
+
+        val neg = TraceCoverageRecordV1(
+            level: TraceTestLevelV2.UnitBranch,
+            metric_name: "m",
+            target_ratio_permille: 1,
+            eligible_denominator: 10,
+            observed_numerator: -1,
+            excluded_count: 0,
+            exclusions: [],
+            source_revision: "rev:1",
+            completeness: TraceCaptureCompletenessV2.Complete,
+            reduced_domain_note: ""
+        )
+        expect(trace_coverage_status_v1(neg)).to_equal(TraceCoverageStatusV1.Gap)
+
+    it "marks fsm state_cmd_pairs unknown when multiplication would overflow i64":
+        val fsm = trace_fsm_coverage_v1(20, 1, 90000000000000, 1, 1, "rev:1", TraceCaptureCompletenessV2.Complete, "")
+        expect(fsm.pairs_record.eligible_denominator).to_equal(-1)
+        expect(trace_coverage_status_v1(fsm.pairs_record)).to_equal(TraceCoverageStatusV1.Unknown)
+
+    it "counts public surface coverage using set lookup":
+        val rec = trace_public_surface_coverage_v1("linux", ["a", "b", "c"], ["b", "b", "c", "x"], "rev:1", TraceCaptureCompletenessV2.Complete)
+        expect(rec.observed_numerator).to_equal(2)
+        expect(rec.eligible_denominator).to_equal(3)
+
+describe "git_changeset_freshness_v1 path validation and escaping":
+    it "rejects absolute, colon, and control-byte relative paths while allowing absolute root_path":
+        val ok_wt = CaretWorktreeEntryV1(
+            worktree_id: "wt1", root_path: "/tmp/wt1", branch_name: "main",
+            head_oid: GitOidV1(value: _VALID_OID40), dirty_paths: ["src/a.spl"]
+        )
+        expect(trace_resolve_worktree_overlay_v1(["src/b.spl"], [ok_wt], "wt1").is_ok()).to_be(true)
+        expect(trace_resolve_worktree_overlay_v1(["/etc/passwd"], [ok_wt], "wt1").is_err()).to_be(true)
+        expect(trace_resolve_worktree_overlay_v1(["C:foo/bar.spl"], [ok_wt], "wt1").is_err()).to_be(true)
+        expect(trace_resolve_worktree_overlay_v1(["src/a\r.spl"], [ok_wt], "wt1").is_err()).to_be(true)
+
+        val bad_root = CaretWorktreeEntryV1(
+            worktree_id: "wt2", root_path: "/tmp/wt\n2", branch_name: "main",
+            head_oid: GitOidV1(value: _VALID_OID40), dirty_paths: []
+        )
+        expect(trace_resolve_worktree_overlay_v1(["src/b.spl"], [bad_root], "wt2").is_err()).to_be(true)
+
+    it "escapes carriage returns and newlines in SDN output":
+        val rep = TraceChangesetFreshnessReportV1(
+            snapshot_oid: GitOidV1(value: _VALID_OID40),
+            head_oid: GitOidV1(value: _VALID_OID40),
+            state: TraceFreshnessStateV1.StaleChangedInputs,
+            affected_paths: ["src/a\r\nb.spl"]
+        )
+        val sdn = trace_changeset_freshness_to_sdn_v1(rep)
+        expect(sdn.contains("\r")).to_equal(false)
+        expect(sdn).to_contain("\"src/a  b.spl\"")
+
+describe "code_relation_fact_v1 and layer_matrix_v1 hardening":
+    it "resolves deepest module prefix and escapes CR in SDN":
+        val map: Dict<text, text> = {"app": "app", "app.core": "core"}
+        val facts = [
+            CodeRelationFactV1(source_module: "app.ui", target_module: "app.core.id", relation_kind: CodeRelationKind.Use, symbol: "Id\rX", line: 1)
+        ]
+        val fact_sdn = code_relation_facts_to_sdn(facts)
+        expect(fact_sdn.contains("\r")).to_equal(false)
+        expect(fact_sdn).to_contain("\"Id X\"")
+
+        val matrix = layer_matrix_build_v1(facts, ["core", "app"], map)
+        expect(layer_matrix_entry_for(matrix, "app", "core").is_some()).to_be(true)
+        val mat_sdn = layer_matrix_to_sdn(matrix)
+        expect(mat_sdn).to_contain("schema: \"simple.layer-matrix/v1\"")
+
+describe "html, markdown, and legacy_bugs linear builders":
+    it "renders deterministic HTML anchor and markdown run report":
+        val g = _mk_graph([TraceNode(id: "req:1", kind: TraceNodeKind.Requirement, title: "<b>Title</b>")], [])
+        match project_trace_html(g, ["req:1"]):
+            case Ok(out):
+                expect(out.content).to_contain("node-7265713a31")
+                expect(out.content).to_contain("&lt;b&gt;Title&lt;/b&gt;")
+            case Err(e): fail(e)
+
+        val qual = TraceQualification(
+            subject_id: "snap:1", run_id: "run:1", results: [],
+            structural_covered: TraceCoverageCountV1(value: 0), structural_total: TraceCoverageCountV1(value: 0),
+            execution_covered: TraceCoverageCountV1(value: 0), execution_total: TraceCoverageCountV1(value: 0),
+            complete: TraceCompletenessV1.Complete
+        )
+        val run = TraceRun(
+            id: "run:1", subject_id: "snap:1", input_manifest_id: "manifest:1",
+            definition_manifest_id: "defs:1", configuration_id: "cfg:1", lane_id: "lane:1",
+            binary_id: "bin:1", expectation_id: "exp:1",
+            planned_case_ids: ["case:1"], expected_shard_ids: ["s1"], completed_shard_ids: ["s1"],
+            observations: [TraceObservation(id: "obs:1", run_id: "run:1", case_id: "case:1", attempt: TraceAttemptNumberV1(value: 1), outcome: TraceOutcome.Passed, executed: TraceExecutionStateV1.Executed, artifact_ids: ["art:1"])],
+            completion: TraceCompletion.Complete
+        )
+        val md = render_trace_run_markdown(g, qual, run)
+        expect(md).to_contain("| case:1 | 1 | passed | yes | obs:1 | art:1 |")
+        expect(trace_run_problems(run).len()).to_equal(0)
+
+    it "parses quoted legacy bug rows with escaped quotes":
+        val fields = legacy_row_fields_v1("b1, high, open, \"hello, \\\"world\\\"\", src/a.spl, 12, test/a_spec.spl, t1, t2, true")
+        expect(fields.len()).to_equal(10)
+        expect(fields[3]).to_equal("hello, \"world\"")
+
+describe "case_events and evidence linear checks":
+    it "validates start/finish pairing and deduplicates module hits":
+        val events = [
+            TraceCaseEvent(case_name: "c1", phase: "started", outcome: "not_finished"),
+            TraceCaseEvent(case_name: "c2", phase: "started", outcome: "not_finished"),
+            TraceCaseEvent(case_name: "c1", phase: "finished", outcome: "passed"),
+            TraceCaseEvent(case_name: "c2", phase: "finished", outcome: "failed")
+        ]
+        match trace_case_events_completed(events):
+            case Ok(done): expect(done.len()).to_equal(2)
+            case Err(e): fail(e)
+
+        val dup_start = [
+            TraceCaseEvent(case_name: "c1", phase: "started", outcome: "not_finished"),
+            TraceCaseEvent(case_name: "c1", phase: "started", outcome: "not_finished")
+        ]
+        expect(trace_case_events_completed(dup_start).is_err()).to_be(true)
+        expect(deduplicate_module_hits_v1(["m1", "", "m2", "m1", "m3"])).to_equal(["m1", "m2", "m3"])
+
+    it "reports duplicate attempt numbers and missing shards":
+        val run = TraceRun(
+            id: "run:1", subject_id: "snap:1", input_manifest_id: "m:1",
+            definition_manifest_id: "d:1", configuration_id: "c:1", lane_id: "l:1",
+            binary_id: "b:1", expectation_id: "e:1",
+            planned_case_ids: ["case:1"], expected_shard_ids: ["s1", "s2"], completed_shard_ids: ["s1", "s3"],
+            observations: [
+                TraceObservation(id: "o1", run_id: "run:1", case_id: "case:1", attempt: TraceAttemptNumberV1(value: 1), outcome: TraceOutcome.Passed, executed: TraceExecutionStateV1.Executed, artifact_ids: ["a1"]),
+                TraceObservation(id: "o2", run_id: "run:1", case_id: "case:1", attempt: TraceAttemptNumberV1(value: 1), outcome: TraceOutcome.Failed, executed: TraceExecutionStateV1.Executed, artifact_ids: ["a2"])
+            ],
+            completion: TraceCompletion.Complete
+        )
+        val probs = trace_run_problems(run).join("\n")
+        expect(probs).to_contain("TRC_MISSING_SHARD: s2")
+        expect(probs).to_contain("TRC_ATTEMPT_CONFLICT")
+
+describe "incremental invalidation BFS and cycle safety":
+    it "propagates transitive artifact dependencies without looping on cycles":
+        val inp = TraceInvalidationInput(
+            known_paths: ["a", "b", "c", "d"],
+            changed_paths: ["a"],
+            changed_identities: [],
+            changed_memberships: [],
+            changed_configurations: [],
+            dependencies: [
+                TraceDependency(owner_path: "b", kind: TraceDependencyKind.Artifact, key: "a"),
+                TraceDependency(owner_path: "c", kind: TraceDependencyKind.Artifact, key: "b"),
+                TraceDependency(owner_path: "a", kind: TraceDependencyKind.Artifact, key: "c")
+            ],
+            dependency_inventory_complete: TraceCompletenessV1.Complete,
+            policy_changed: TraceChangeStateV1.Unchanged,
+            extractor_changed: TraceChangeStateV1.Unchanged,
+            schema_changed: TraceChangeStateV1.Unchanged,
+            max_affected: TraceCountLimitV1(value: 10)
+        )
+        val plan = plan_trace_invalidation(inp)
+        expect(plan.complete).to_equal(TraceCompletenessV1.Complete)
+        expect(plan.affected_paths.len()).to_equal(3)
+
+describe "query duplicate guards and enforce indexing":
+    it "deduplicates duplicate node and edge IDs across query helpers":
+        val nodes = [
+            TraceNode(id: "req:1", kind: TraceNodeKind.Requirement, title: "R1"),
+            TraceNode(id: "req:1", kind: TraceNodeKind.Requirement, title: "R1-dup"),
+            TraceNode(id: "feat:1", kind: TraceNodeKind.Feature, title: "F1")
+        ]
+        val edges = [
+            TraceEdge(id: "e:bad", from_id: "req:1", relation: TraceRelation.VerifiedBy, to_id: "missing:1"),
+            TraceEdge(id: "e:bad", from_id: "req:1", relation: TraceRelation.VerifiedBy, to_id: "missing:1"),
+            TraceEdge(id: "e:f1", from_id: "feat:1", relation: TraceRelation.Specifies, to_id: "req:1"),
+            TraceEdge(id: "e:f2", from_id: "feat:1", relation: TraceRelation.Specifies, to_id: "req:1")
+        ]
+        val g = _mk_graph(nodes, edges)
+        expect(trace_missing_requirements_v1(g, []).entries.len()).to_equal(1)
+        expect(trace_requirement_statuses_v1(g, [], []).len()).to_equal(1)
+        expect(trace_links_check_v1(g, [], [], TraceProfile.Worktree).issues.len()).to_equal(1)
+        expect(trace_diff_v1(g, [], [], _mk_graph([], []), [], [], TraceProfile.Worktree).entries.len()).to_equal(1)
+        val mat = trace_matrix_v1(g, [], [], TraceMatrixAxisV1.Feature, TraceMatrixAxisV1.Feature, TraceProfile.Worktree)
+        expect(mat.cells.len()).to_equal(1)
+        expect(mat.cells[0].missing.value).to_equal(1)
+
+    it "builds deterministic cache keys and deduplicates registry dependents":
+        val k1 = trace_enforce_cache_key_v1("s", "t", "p", "r", "sc", "c", ["z", "a", "m"], ["d2", "d1"], "pg")
+        val k2 = trace_enforce_cache_key_v1("s", "t", "p", "r", "sc", "c", ["m", "z", "a"], ["d1", "d2"], "pg")
+        expect(k1.artifact_digests_sha256).to_equal(k2.artifact_digests_sha256)
+        expect(k1.dep_membership_sha256).to_equal(k2.dep_membership_sha256)
+
+        val art = TraceArtifactRecordV2(
+            stable_id: "S1", human_id: "REQ-1", kind: TraceArtifactKindV2.Requirement,
+            owner: "o", stage: TraceLifecycleStageV2.Draft, feature_keys: [],
+            snapshot_id: "s1", content_digest: "d1", path: "doc/a.md", anchor: "", aliases: [], tombstone: false
+        )
+        val rel = TraceRelationshipV2(
+            from_id: "SRC-1", to_id: "REQ-1", relation: TraceRelation.ImplementedBy,
+            confidence: TraceEdgeConfidenceV2.Declared, extraction_rule_id: "r1",
+            source_path: "src/a.spl", source_span: "", authority_id: "auth",
+            revision_id: "rev", unresolved: false, conflict_reason: ""
+        )
+        val idx = trace_registry_index_build_v1([art], [rel, rel])
+        expect(trace_registry_dependents_of_v1(idx, "REQ-1")).to_equal(["SRC-1", "src/a.spl"])
+
+describe "codec_text_budget_v1 charge rollback on invalid text":
+    it "does not increment used bytes when rejecting a NUL byte":
+        var budget = TraceCodecTextBudgetV1(max_field_bytes: TraceByteLimitV1(value: 64), max_text_bytes: TraceByteLimitV1(value: 128))
+        expect(budget.charge(["ab\0cd"], "p").is_err()).to_be(true)
+        expect(budget.used.value).to_equal(0)

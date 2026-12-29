@@ -38,7 +38,12 @@ pub fn trace_sdn_preflight(source: text) -> Result<(), text>:
     var escaped = false
     var comment = false
     var after_quote = false
-    var token = ""
+    # Bounded token tracking avoids quadratic string growth on long non-numeric words.
+    # token_state: 0=empty, 1=leading '-', 2=digits, 3=non-integer
+    var token_state = 0
+    var token_negative = false
+    var token_digits = ""
+    var token_overflow = false
     for ch in source.chars():
         if comment:
             if ch == "\n":
@@ -64,11 +69,42 @@ pub fn trace_sdn_preflight(source: text) -> Result<(), text>:
                 return Err("unexpected data after SDN quoted scalar")
             after_quote = false
         if ch == "\"" or ch == "#" or "{{}}[],: \r\n\t".contains(ch):
-            if not trace_integer_token_valid(token):
+            if token_state == 2 and (token_overflow or not trace_integer_token_valid(if token_negative: "-" + token_digits else: token_digits)):
                 return Err("integer exceeds signed 64-bit range")
-            token = ""
+            token_state = 0
+            token_negative = false
+            token_digits = ""
+            token_overflow = false
         else:
-            token = token + ch
+            if token_state == 0:
+                if ch == "-":
+                    token_state = 1
+                    token_negative = true
+                elif "0123456789".contains(ch):
+                    token_state = 2
+                    if ch != "0":
+                        token_digits = ch
+                else:
+                    token_state = 3
+            elif token_state == 1:
+                if "0123456789".contains(ch):
+                    token_state = 2
+                    if ch != "0":
+                        token_digits = ch
+                else:
+                    token_state = 3
+            elif token_state == 2:
+                if "0123456789".contains(ch):
+                    if token_digits == "":
+                        if ch != "0":
+                            token_digits = ch
+                    elif token_digits.len() < 19:
+                        token_digits = token_digits + ch
+                    else:
+                        token_overflow = true
+                else:
+                    token_state = 3
+                    token_overflow = false
         if ch == "\"":
             quoted = true
         elif ch == "#":
@@ -86,7 +122,7 @@ pub fn trace_sdn_preflight(source: text) -> Result<(), text>:
             stack = stack.slice(0, stack.len() - 1)
     if quoted or escaped or stack.len() > 0:
         return Err("unterminated SDN string or collection")
-    if not trace_integer_token_valid(token):
+    if token_state == 2 and (token_overflow or not trace_integer_token_valid(if token_negative: "-" + token_digits else: token_digits)):
         return Err("integer exceeds signed 64-bit range")
     Ok(())
 

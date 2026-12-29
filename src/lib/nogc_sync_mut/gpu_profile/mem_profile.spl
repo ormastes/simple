@@ -17,6 +17,7 @@
 # a GPU machine. Do not treat this output as memory_viz-compatible until
 # that viewer test is done — see the design doc's GPU section status line.
 
+use std.common.json.serializer.{json_escape_string}
 use std.nogc_sync_mut.io_runtime.{time_now_unix_micros}
 
 use std.io_runtime.{process_run}
@@ -109,6 +110,10 @@ pub fn run_under_compute_sanitizer(tool: text, cmd: [text]) -> (text, text, i64)
         (stdout, stderr, exit_code) of the sanitizer subprocess, or the
         127-path tuple above when compute-sanitizer is absent.
     """
+    if tool != "memcheck" and tool != "racecheck" and tool != "initcheck" and tool != "synccheck":
+        return ("", "unsupported sanitizer tool: " + tool, 2)
+    if cmd.len() == 0:
+        return ("", "empty command", 2)
     val sanitizer_path = _which("compute-sanitizer")
     if sanitizer_path == "":
         return ("", "compute-sanitizer not found", 127)
@@ -160,24 +165,7 @@ struct DeviceAllocEvent:
     kind: text  # "alloc" | "free"
 
 fn _json_escape(s: text) -> text:
-    var out = ""
-    var i = 0
-    while i < s.len():
-        val ch = s.slice(i, i + 1)
-        if ch == "\\":
-            out = out + "\\\\"
-        elif ch == "\"":
-            out = out + "\\\""
-        elif ch == "\n":
-            out = out + "\\n"
-        elif ch == "\r":
-            out = out + "\\r"
-        elif ch == "\t":
-            out = out + "\\t"
-        else:
-            out = out + ch
-        i = i + 1
-    out
+    json_escape_string(s)
 
 fn _event_to_json(ev: DeviceAllocEvent) -> text:
     "{\"ts\":" + ev.ts.to_text() +
@@ -193,15 +181,18 @@ pub fn device_trace_to_memory_viz(events: [DeviceAllocEvent]) -> text:
     NOT verified against PyTorch's `memory_viz` tool — see the
     COMPATIBILITY NOTE at the top of this file.
     """
-    var body = "{\"schema\":\"simple-gpu-trace\",\"version\":1,\"event_count\":" +
-        events.len().to_text() + ",\"events\":["
+    var parts: [text] = [
+        "{\"schema\":\"simple-gpu-trace\",\"version\":1,\"event_count\":" +
+            events.len().to_text() + ",\"events\":["
+    ]
     var i = 0
     while i < events.len():
         if i > 0:
-            body = body + ","
-        body = body + _event_to_json(events[i])
+            parts.push(",")
+        parts.push(_event_to_json(events[i]))
         i = i + 1
-    body + "]}"
+    parts.push("]}")
+    parts.join("")
 
 # ============================================================================
 # Device memory snapshot -> TSV, host/device-diffable
@@ -236,8 +227,9 @@ pub fn device_mem_report_tsv(backend: text) -> text:
     it (`OWNER`) are byte-for-byte the same vocabulary.
     """
     val ts = time_now_unix_micros() / 1000000
+    val safe_backend = backend.replace("\t", " ").replace("\r", " ").replace("\n", " ")
     var out = "simple-gpu-mem-snapshot\tv1\t{ts}\n"
     val live = device_live_bytes()
     val peak = device_peak_bytes()
-    out = out + "OWNER\tgpu:{backend}\t{live}\t{peak}\t-1\n"
+    out = out + "OWNER\tgpu:{safe_backend}\t{live}\t{peak}\t-1\n"
     out

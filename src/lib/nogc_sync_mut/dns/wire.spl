@@ -46,22 +46,22 @@ fn wire_push_u32(buf: [i64], v: i64) -> [i64]:
 fn wire_read_u8(bytes: [i64], offset: i64) -> i64:
     if offset < 0 or offset >= bytes.length():
         return 0
-    bytes[offset]
+    bytes[offset] & 255
 
 fn wire_read_u16(bytes: [i64], offset: i64) -> i64:
     if offset < 0 or offset + 1 >= bytes.length():
         return 0
-    val hi: i64 = bytes[offset]
-    val lo: i64 = bytes[offset + 1]
+    val hi: i64 = bytes[offset] & 255
+    val lo: i64 = bytes[offset + 1] & 255
     (hi << 8) | lo
 
 fn wire_read_u32(bytes: [i64], offset: i64) -> i64:
     if offset < 0 or offset + 3 >= bytes.length():
         return 0
-    val b0: i64 = bytes[offset]
-    val b1: i64 = bytes[offset + 1]
-    val b2: i64 = bytes[offset + 2]
-    val b3: i64 = bytes[offset + 3]
+    val b0: i64 = bytes[offset] & 255
+    val b1: i64 = bytes[offset + 1] & 255
+    val b2: i64 = bytes[offset + 2] & 255
+    val b3: i64 = bytes[offset + 3] & 255
     (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
 
 # ---------------------------------------------------------------------------
@@ -72,10 +72,13 @@ fn wire_encode_name(buf: [i64], name: text) -> [i64]:
     # Split on '.', encode each label as length+octets, terminate with 0x00.
     # Empty trailing label (FQDN dot) is handled by appending 0x00 once.
     val labels = name.split(".")
+    var total_wire = 0
     var i = 0
     while i < labels.length():
         val label = labels[i]
         val llen = label.length()
+        if llen > 63 or total_wire + llen + 1 > 254:
+            return wire_push_u8(buf, 0)
         if llen > 0:
             buf = wire_push_u8(buf, llen)
             var j = 0
@@ -83,6 +86,7 @@ fn wire_encode_name(buf: [i64], name: text) -> [i64]:
                 val code: i64 = label.char_code_at(j)
                 buf = wire_push_u8(buf, code)
                 j = j + 1
+            total_wire = total_wire + llen + 1
         i = i + 1
     buf = wire_push_u8(buf, 0)
     buf
@@ -105,14 +109,15 @@ fn wire_decode_name(bytes: [i64], offset: i64) -> (text, i64):
     var pos = offset
     var consumed = 0          # bytes consumed at the original offset
     var followed_pointer = 0  # 1 after first pointer jump
+    var total_name_len = 0    # RFC 1035 max 253 decoded octets
     var safety = 0            # guard against malformed pointer loops
 
     while safety < 128:
         safety = safety + 1
-        if pos >= bytes.length():
+        if pos < 0 or pos >= bytes.length():
             safety = 128  # force exit
         else:
-            val b: i64 = bytes[pos]
+            val b: i64 = bytes[pos] & 255
             if b == 0:
                 # End of name
                 if followed_pointer == 0:
@@ -124,7 +129,7 @@ fn wire_decode_name(bytes: [i64], offset: i64) -> (text, i64):
                     # Compression pointer
                     if pos + 1 >= bytes.length():
                         return (labels.join("."), consumed)
-                    val lo: i64 = bytes[pos + 1]
+                    val lo: i64 = bytes[pos + 1] & 255
                     val ptr: i64 = ((b & 63) << 8) | lo
                     if ptr < 0 or ptr >= bytes.length():
                         return (labels.join("."), consumed)
@@ -132,19 +137,25 @@ fn wire_decode_name(bytes: [i64], offset: i64) -> (text, i64):
                         consumed = pos - offset + 2
                     followed_pointer = 1
                     pos = ptr
+                elif top2 != 0:
+                    # Reserved label type bits (0x40 / 0x80)
+                    return (labels.join("."), consumed)
                 else:
-                    # Normal label
+                    # Normal label (1..63 octets)
                     val llen: i64 = b
                     pos = pos + 1
-                    if pos + llen > bytes.length():
+                    if llen > bytes.length() - pos:
+                        return (labels.join("."), consumed)
+                    if total_name_len + llen > 253:
                         return (labels.join("."), consumed)
                     var label_chars: [text] = []
                     var k = 0
                     while k < llen:
-                        val ch_code: i64 = bytes[pos + k]
+                        val ch_code: i64 = bytes[pos + k] & 255
                         label_chars.push(char_from_codepoint(ch_code))
                         k = k + 1
                     labels.push(label_chars.join(""))
+                    total_name_len = total_name_len + llen + 1
                     pos = pos + llen
 
     val name = labels.join(".")
@@ -180,34 +191,38 @@ fn wire_encode_question(buf: [i64], name: text, qtype: i64, qclass: i64) -> [i64
 # ---------------------------------------------------------------------------
 
 fn wire_encode_rr_a(buf: [i64], name: text, ttl: i64, ip: text) -> [i64]:
+    val octets = ip.split(".")
+    if octets.length() != 4:
+        return buf
+    var parsed_octets: [i64] = []
+    var k = 0
+    while k < 4:
+        val octet_str = octets[k]
+        if octet_str.length() == 0 or octet_str.length() > 3:
+            return buf
+        if octet_str.length() > 1 and octet_str.starts_with("0"):
+            return buf
+        var octet_val = 0
+        var c = 0
+        while c < octet_str.length():
+            val code = octet_str.char_code_at(c)
+            if code < 48 or code > 57:
+                return buf
+            octet_val = octet_val * 10 + (code - 48)
+            c = c + 1
+        if octet_val > 255:
+            return buf
+        parsed_octets.push(octet_val)
+        k = k + 1
     buf = wire_encode_name(buf, name)
     buf = wire_push_u16(buf, DNS_TYPE_A)
     buf = wire_push_u16(buf, DNS_CLASS_IN)
     buf = wire_push_u32(buf, ttl)
     buf = wire_push_u16(buf, 4)  # RDLENGTH = 4 for IPv4
-    val octets = ip.split(".")
-    var k = 0
-    while k < 4:
-        val octet_str = octets[k]
-        var octet_val = 0
-        var c = 0
-        while c < octet_str.length():
-            val ch = octet_str.char_at(c)
-            var d = 0
-            if ch == "0": d = 0
-            if ch == "1": d = 1
-            if ch == "2": d = 2
-            if ch == "3": d = 3
-            if ch == "4": d = 4
-            if ch == "5": d = 5
-            if ch == "6": d = 6
-            if ch == "7": d = 7
-            if ch == "8": d = 8
-            if ch == "9": d = 9
-            octet_val = octet_val * 10 + d
-            c = c + 1
-        buf = wire_push_u8(buf, octet_val)
-        k = k + 1
+    var m = 0
+    while m < 4:
+        buf = wire_push_u8(buf, parsed_octets[m])
+        m = m + 1
     buf
 
 # ---------------------------------------------------------------------------
@@ -250,13 +265,20 @@ fn wire_decode_header(bytes: [i64]) -> (i64, i64, i64, i64, i64, i64):
 
 fn wire_decode_questions(bytes: [i64], offset: i64, count: i64) -> ([text], i64):
     var questions: [text] = []
+    if count <= 0 or offset < 0 or offset >= bytes.length():
+        return (questions, offset)
     var pos = offset
     var qi = 0
-    while qi < count:
+    val total = bytes.length()
+    while qi < count and pos < total:
         val pair = wire_decode_name(bytes, pos)
         val name = pair.0
         val consumed = pair.1
+        if consumed <= 0 or consumed > total - pos:
+            return (questions, total)
         pos = pos + consumed
+        if total - pos < 4:
+            return (questions, total)
         val qtype  = wire_read_u16(bytes, pos)
         val qclass = wire_read_u16(bytes, pos + 2)
         pos = pos + 4
@@ -269,42 +291,52 @@ fn wire_decode_questions(bytes: [i64], offset: i64, count: i64) -> ([text], i64)
 # ---------------------------------------------------------------------------
 
 fn wire_decode_rr(bytes: [i64], offset: i64) -> (text, i64):
+    val total = bytes.length()
+    if offset < 0 or offset >= total:
+        return ("", total)
     val pair = wire_decode_name(bytes, offset)
     val name = pair.0
     val consumed = pair.1
+    if consumed <= 0 or consumed > total - offset:
+        return ("", total)
     var pos = offset + consumed
+    if total - pos < 10:
+        return ("", total)
     val rtype  = wire_read_u16(bytes, pos)
     val rclass = wire_read_u16(bytes, pos + 2)
     val ttl    = wire_read_u32(bytes, pos + 4)
     val rdlen  = wire_read_u16(bytes, pos + 8)
     pos = pos + 10
+    if rdlen < 0 or rdlen > total - pos:
+        return ("", total)
 
-    # Decode rdata based on type
+    # Decode rdata based on type (strictly bounded by rdlen and total)
     var rdata = ""
-    if rtype == DNS_TYPE_A:
-        val a0: i64 = bytes[pos]
-        val a1: i64 = bytes[pos + 1]
-        val a2: i64 = bytes[pos + 2]
-        val a3: i64 = bytes[pos + 3]
+    if rtype == DNS_TYPE_A and rdlen == 4:
+        val a0: i64 = bytes[pos] & 255
+        val a1: i64 = bytes[pos + 1] & 255
+        val a2: i64 = bytes[pos + 2] & 255
+        val a3: i64 = bytes[pos + 3] & 255
         rdata = "{a0}.{a1}.{a2}.{a3}"
-    if rtype == DNS_TYPE_CNAME:
+    if rtype == DNS_TYPE_CNAME and rdlen >= 1:
         val npair = wire_decode_name(bytes, pos)
         rdata = npair.0
-    if rtype == DNS_TYPE_MX:
+    if rtype == DNS_TYPE_MX and rdlen >= 3:
         val pref = wire_read_u16(bytes, pos)
         val npair = wire_decode_name(bytes, pos + 2)
         val mx_name = npair.0
         rdata = "{pref} {mx_name}"
-    if rtype == DNS_TYPE_TXT:
-        val txt_len: i64 = bytes[pos]
-        var txt_chars: [text] = []
-        var tk = 0
-        while tk < txt_len:
-            val code: i64 = bytes[pos + 1 + tk]
-            txt_chars.push(char_from_codepoint(code))
-            tk = tk + 1
-        rdata = txt_chars.join("")
-    if rtype == DNS_TYPE_NS:
+    if rtype == DNS_TYPE_TXT and rdlen >= 1:
+        val txt_len: i64 = bytes[pos] & 255
+        if txt_len <= rdlen - 1:
+            var txt_chars: [text] = []
+            var tk = 0
+            while tk < txt_len:
+                val code: i64 = bytes[pos + 1 + tk] & 255
+                txt_chars.push(char_from_codepoint(code))
+                tk = tk + 1
+            rdata = txt_chars.join("")
+    if rtype == DNS_TYPE_NS and rdlen >= 1:
         val npair = wire_decode_name(bytes, pos)
         rdata = npair.0
 
@@ -314,10 +346,15 @@ fn wire_decode_rr(bytes: [i64], offset: i64) -> (text, i64):
 
 fn wire_decode_rr_section(bytes: [i64], offset: i64, count: i64) -> ([text], i64):
     var records: [text] = []
+    if count <= 0 or offset < 0 or offset >= bytes.length():
+        return (records, offset)
     var pos = offset
     var ri = 0
-    while ri < count:
+    val total = bytes.length()
+    while ri < count and pos < total:
         val pair = wire_decode_rr(bytes, pos)
+        if pair.1 <= pos or pair.0 == "":
+            return (records, total)
         records.push(pair.0)
         pos = pair.1
         ri = ri + 1

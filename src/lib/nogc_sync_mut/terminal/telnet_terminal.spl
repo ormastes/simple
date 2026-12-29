@@ -31,6 +31,36 @@ var telnet_conn_handles: [TelnetConnection] = []
 var telnet_conn_id_counter: i64 = 0
 
 pub val TELNET_DEFAULT_TIMEOUT_MS: i64 = 5000
+val TELNET_MAX_TIMEOUT_MS: i64 = 600000
+
+fn _valid_telnet_target(host: text, port: i64) -> bool:
+    if host.trim() == "" or host.contains("\0") or host.contains("\r") or host.contains("\n"):
+        return false
+    port >= 1 and port <= 65535
+
+fn _clamp_telnet_timeout(timeout_ms: i64) -> i64:
+    if timeout_ms <= 0:
+        return TELNET_DEFAULT_TIMEOUT_MS
+    if timeout_ms > TELNET_MAX_TIMEOUT_MS:
+        return TELNET_MAX_TIMEOUT_MS
+    timeout_ms
+
+fn _telnet_remove_handle(id: i64):
+    var i = 0
+    while i < telnet_conn_ids.length():
+        if telnet_conn_ids[i] == id:
+            var new_ids: [i64] = []
+            var new_handles: [TelnetConnection] = []
+            var j = 0
+            while j < telnet_conn_ids.length():
+                if j != i:
+                    new_ids.push(telnet_conn_ids[j])
+                    new_handles.push(telnet_conn_handles[j])
+                j = j + 1
+            telnet_conn_ids = new_ids
+            telnet_conn_handles = new_handles
+            return
+        i = i + 1
 
 # ============================================================================
 # Internal Helpers
@@ -77,6 +107,16 @@ fn telnet_terminal_connect(config: TerminalConfig) -> TerminalConnection:
     telnet_conn_id_counter = telnet_conn_id_counter + 1
     val id = telnet_conn_id_counter
 
+    if not _valid_telnet_target(config.host, config.port):
+        return TerminalConnection(
+            id: id,
+            kind: TERM_KIND_TELNET,
+            config: config,
+            connected: false,
+            session_handle: 0,
+            channel_handle: 0
+        )
+
     val result = telnet_connect(config.host, config.port, TELNET_DEFAULT_TIMEOUT_MS)
     match result:
         Err(e):
@@ -116,7 +156,8 @@ fn telnet_terminal_connect(config: TerminalConfig) -> TerminalConnection:
                 channel_handle: 0
             )
 
-fn telnet_terminal_execute(conn: TerminalConnection, command: text) -> TerminalExecResult:
+fn telnet_terminal_execute(conn: TerminalConnection, command: text,
+        timeout_ms: i64 = 5000) -> TerminalExecResult:
     """Execute a command on the telnet server.
 
     Sends the command and waits for a shell prompt to indicate completion.
@@ -137,7 +178,7 @@ fn telnet_terminal_execute(conn: TerminalConnection, command: text) -> TerminalE
         return make_exec_result(-1, "", "telnet handle not found", 0)
 
     val start_us = time_now_unix_micros()
-    val output = telnet_command(tc, command, TELNET_DEFAULT_TIMEOUT_MS)
+    val output = telnet_command(tc, command, _clamp_telnet_timeout(timeout_ms))
     val end_us = time_now_unix_micros()
     val duration_ms = (end_us - start_us) / 1000
 
@@ -179,7 +220,7 @@ fn telnet_terminal_receive(conn: TerminalConnection, timeout_ms: i64) -> text:
     if not tc.connected:
         return ""
 
-    telnet_receive(tc, timeout_ms)
+    telnet_receive(tc, _clamp_telnet_timeout(timeout_ms))
 
 fn telnet_terminal_close(conn: TerminalConnection) -> bool:
     """Close a telnet terminal connection.
@@ -197,4 +238,6 @@ fn telnet_terminal_close(conn: TerminalConnection) -> bool:
     if not tc.connected:
         return false
 
-    telnet_close(tc)
+    val closed = telnet_close(tc)
+    _telnet_remove_handle(conn.id)
+    closed

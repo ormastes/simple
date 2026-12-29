@@ -46,20 +46,54 @@ fn _ssh_sffi_unbacked_warn(op: text):
 
 var ssh_conn_id_counter: i64 = 0
 
+val SSH_MIN_TIMEOUT_MS: i64 = 100
+val SSH_MAX_TIMEOUT_MS: i64 = 600000
+
+fn _clamp_ssh_timeout(timeout_ms: i64) -> i64:
+    if timeout_ms <= 0:
+        return 300000
+    if timeout_ms < SSH_MIN_TIMEOUT_MS:
+        return SSH_MIN_TIMEOUT_MS
+    if timeout_ms > SSH_MAX_TIMEOUT_MS:
+        return SSH_MAX_TIMEOUT_MS
+    timeout_ms
+
+fn _is_ascii_letter(ch: text) -> bool:
+    if ch.byte_len() != 1:
+        return false
+    val b = ch.byte_at(0)
+    (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+fn _valid_local_scp_path(path: text) -> bool:
+    if path.trim() == "":
+        return false
+    if path.contains("\0") or path.contains("\r") or path.contains("\n"):
+        return false
+    val colon = path.find(":")
+    if colon >= 0:
+        # Allow Windows drive-letter prefix like "C:\..."
+        if colon != 1 or not _is_ascii_letter(path.substring(0, 1)):
+            return false
+        if path.substring(2, path.byte_len()).contains(":"):
+            return false
+    true
+
 fn _openssh_destination(config: TerminalConfig) -> text:
-    if config.username.trim() == "": return config.host
-    config.username + "@" + config.host
+    val user = config.username.trim()
+    if user == "": return config.host
+    user + "@" + config.host
 
 fn _openssh_auth_args(config: TerminalConfig) -> Result<[text], text>:
-    if config.host.trim() == "" or config.host.contains("\r") or config.host.contains("\n"):
-        return Err("OpenSSH host is empty or contains a line break")
-    if config.username.contains("\r") or config.username.contains("\n"):
-        return Err("OpenSSH username contains a line break")
+    if config.host.trim() == "" or config.host.starts_with("-") or config.host.contains("\0") or config.host.contains("\r") or config.host.contains("\n"):
+        return Err("OpenSSH host is empty, starts with '-', or contains a control byte")
+    if config.username.starts_with("-") or config.username.contains("\0") or config.username.contains("\r") or config.username.contains("\n"):
+        return Err("OpenSSH username starts with '-' or contains a control byte")
     if config.port <= 0 or config.port > 65535:
         return Err("OpenSSH port must be in 1..65535")
     var args: [text] = ["-o", "BatchMode=yes"]
     if config.auth_method == "pubkey":
-        if config.key_path.trim() == "": return Err("SSH public-key authentication requires key_path")
+        if config.key_path.trim() == "" or config.key_path.starts_with("-") or config.key_path.contains("\0") or config.key_path.contains("\r") or config.key_path.contains("\n"):
+            return Err("SSH public-key authentication requires a valid key_path")
         args.push("-i")
         args.push(config.key_path)
     elif config.auth_method != "agent" and config.auth_method != "none":
@@ -67,6 +101,8 @@ fn _openssh_auth_args(config: TerminalConfig) -> Result<[text], text>:
     Ok(args)
 
 fn openssh_execute_args(config: TerminalConfig, command: text) -> Result<[text], text>:
+    if command.contains("\0"):
+        return Err("OpenSSH command contains a NUL byte")
     val auth = _openssh_auth_args(config)?
     var args = auth
     args.push("-p")
@@ -77,12 +113,14 @@ fn openssh_execute_args(config: TerminalConfig, command: text) -> Result<[text],
     Ok(args)
 
 fn _openssh_remote_path(config: TerminalConfig, path: text) -> Result<text, text>:
-    if path.trim() == "" or path.contains("\r") or path.contains("\n"):
-        return Err("OpenSSH remote path is empty or contains a line break")
+    if path.trim() == "" or path.contains("\0") or path.contains("\r") or path.contains("\n"):
+        return Err("OpenSSH remote path is empty or contains a control byte")
     Ok(_openssh_destination(config) + ":" + path)
 
 fn openssh_upload_args(config: TerminalConfig, local_path: text,
         remote_path: text) -> Result<[text], text>:
+    if not _valid_local_scp_path(local_path):
+        return Err("OpenSSH local upload path is invalid")
     val auth = _openssh_auth_args(config)?
     var args = auth
     args.push("-P")
@@ -94,6 +132,8 @@ fn openssh_upload_args(config: TerminalConfig, local_path: text,
 
 fn openssh_download_args(config: TerminalConfig, remote_path: text,
         local_path: text) -> Result<[text], text>:
+    if not _valid_local_scp_path(local_path):
+        return Err("OpenSSH local download path is invalid")
     val auth = _openssh_auth_args(config)?
     var args = auth
     args.push("-P")
@@ -212,7 +252,7 @@ fn ssh_terminal_execute(conn: TerminalConnection, command: text,
         val args = openssh_execute_args(conn.config, command)
         if args.is_err(): return make_exec_result(-1, "", args.unwrap_err(), 0)
         val start_us = time_now_unix_micros()
-        val (stdout, stderr, exit_code) = process_run_bounded("ssh", args.unwrap(), timeout_ms, 1048576)
+        val (stdout, stderr, exit_code) = process_run_bounded("ssh", args.unwrap(), _clamp_ssh_timeout(timeout_ms), 1048576)
         val duration_ms = (time_now_unix_micros() - start_us) / 1000
         return make_exec_result(exit_code, stdout, stderr, duration_ms)
 
@@ -271,7 +311,7 @@ fn ssh_terminal_receive(conn: TerminalConnection, timeout_ms: i64) -> text:
 
     # Set session timeout for read operation
     val session = SshSession(handle: conn.session_handle, host: conn.config.host, port: conn.config.port, is_valid: true)
-    ssh_set_timeout(session, timeout_ms)
+    ssh_set_timeout(session, _clamp_ssh_timeout(timeout_ms))
 
     val channel = SshChannel(handle: conn.channel_handle, is_valid: true)
     ssh_channel_read(channel)

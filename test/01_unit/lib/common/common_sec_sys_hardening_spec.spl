@@ -1,0 +1,294 @@
+# @cover src/lib/common/privilege/authority_token.spl 80%
+# @cover src/lib/common/privilege/store.spl 80%
+# @cover src/lib/common/privilege/group.spl 80%
+# @cover src/lib/common/privilege/id_path.spl 80%
+# @cover src/lib/common/win_fs/acl.spl 80%
+# @cover src/lib/common/win_fs/fs_encoder.spl 80%
+# @cover src/lib/common/redaction/secret_mask_v1.spl 80%
+# @cover src/lib/common/security/policy_compiler_v1.spl 80%
+# @cover src/lib/common/security/verification_cache_v1.spl 80%
+# @cover src/lib/common/app_interface/authority.spl 80%
+# @cover src/lib/common/pe/pe_image_v1.spl 80%
+# @cover src/lib/common/spk/format.spl 80%
+# @cover src/lib/common/script_host/execution_budget.spl 80%
+# @cover src/lib/common/svmg/ref_vm.spl 80%
+# @cover src/lib/common/oci/bundle_check_v1.spl 80%
+# @cover src/lib/common/config_core/schema.spl 80%
+# @cover src/lib/common/storage/object_record_v1.spl 80%
+# @cover src/lib/common/verification/runtime_invariants.spl 80%
+"""
+## Purpose and audience
+Purpose: Verify security, bounds, overflow, redaction, and cycle-safety fixes
+across src/lib/common security and systems modules.
+Audience: library and security engineers.
+"""
+
+use std.spec.*
+use lib.common.privilege.id_path.{id_path_intern, id_path_subdivide}
+use lib.common.privilege.principal.{Principal, PrincipalKind}
+use lib.common.privilege.authority_token.{AuthorityToken, AuthorityLevel, TrustSource, Scope, is_revoked}
+use lib.common.privilege.group.{GroupDecl, group_expand_nested}
+use lib.common.privilege.store.{PrivilegeStore, privilege_store_decode, privilege_store_decode_untrusted}
+use lib.common.win_fs.window_record.{WindowRecord, WindowState, Rect, BufferRef}
+use lib.common.win_fs.fs_encoder.{FsTree, FsOp, decode_tree}
+use lib.common.win_fs.acl.{acl_check}
+use lib.common.redaction.secret_mask_v1.{secret_mask_text_v1}
+use lib.common.security.policy_compiler_v1.{SecurityPolicyConfigV1, parse_sdn_security_policy}
+use lib.common.security.verification_cache_v1.{VerificationCacheV1, VerificationCacheKeyV1, ScopedConnectionPoolV1}
+use lib.common.app_interface.contracts.{AppOpKind, ReleaseAudience}
+use lib.common.app_interface.authority.{
+    RegionPolicy, AuthorityPolicy, AuthorityGate,
+    authority_validate_region_hierarchy, authority_parse_policy_sdn
+}
+use lib.common.pe.pe_image_v1.{pe_u16_le_v1, pe_u32_le_v1, pe_u64_le_v1, pe_fixed_name_v1, PeImageV1, PeSectionHeaderV1, pe_image_rva_to_offset_v1}
+use lib.common.spk.format.{spk_read_u16_le, spk_read_u32_le, spk_read_u64_le, decode_spk_trailer_at}
+use lib.common.script_host.execution_budget.{ScriptExecutionBudget}
+use lib.common.svmg.opcodes.{OP_PUSHI}
+use lib.common.svmg.sgp.{sgp_header_new, decode_sgp_header}
+use lib.common.svmg.ref_vm.{build_arena, run}
+use lib.common.svmg.mailbox_const.{DEFAULT_LOG_CAP}
+use lib.common.oci.bundle_check_v1.{oci_bundle_is_host_path_v1, oci_bundle_path_escapes_v1, oci_bundle_root_path_invalid_v1}
+use lib.common.config_core.schema.{config_parse_int, config_int_field, config_validate_value, config_int_to_text}
+use lib.common.config_core.layers.{ConfigEntry, config_entries_to_sdn}
+use lib.common.storage.object_record_v1.{
+    OBJECT_RECORD_V1_VERSION, ObjectFormatVersionV1, ObjectLogicalLengthV1,
+    ObjectGenerationV1, DigestAliasV1, ObjectRecordV1,
+    object_record_v1_encode, object_record_v1_decode
+}
+use lib.common.verification.runtime_invariants.{
+    InvariantRuntimeProfile, MonitorBaselineReceiptV1, MutationKind, MutationEventV1,
+    restore_monitor_with_baseline, apply_tracked_mutation_delta
+}
+
+describe "common security and systems hardening":
+    describe "privilege and win_fs":
+        it "treats TrustSource.Revoked tokens as revoked even with a signature":
+            val p = Principal(kind: PrincipalKind.Local, id: "alice")
+            val tok = AuthorityToken.mock_with_trust(
+                id_path_intern("id.user.docs"), AuthorityLevel.Write, p, TrustSource.Revoked)
+            expect(is_revoked(tok)).to_equal(true)
+            val rec = WindowRecord(
+                wid: 1, generation: 1, app: "docs", title: "Note",
+                state: WindowState.Normal,
+                geometry: Rect(x: 0, y: 0, w: 1, h: 1),
+                buffer_ref: BufferRef(kind: "shm", handle: 0, bytes: 0),
+                acl_id_path: id_path_intern("id.user.docs"))
+            expect(acl_check(rec, tok, FsOp.Read)).to_equal(false)
+
+        it "denies unsigned elevated tokens in acl_check":
+            val p = Principal(kind: PrincipalKind.Local, id: "alice")
+            val unsigned = AuthorityToken(
+                id_path: id_path_intern("id.user.docs"),
+                level: AuthorityLevel.Admin,
+                principal: p,
+                trust_source: TrustSource.SystemTrusted,
+                scope: Scope.persistent(),
+                issuer_sig: [])
+            val rec = WindowRecord.new(1, "docs", "Note")
+            expect(is_revoked(unsigned)).to_equal(true)
+            expect(acl_check(rec, unsigned, FsOp.Read)).to_equal(false)
+
+        it "rejects control bytes in id_path_subdivide":
+            val root = id_path_intern("id.user")
+            expect(id_path_subdivide(root, "bad\nseg").ok).to_equal(false)
+            expect(id_path_subdivide(root, "bad\0seg").ok).to_equal(false)
+            expect(id_path_subdivide(root, "good").ok).to_equal(true)
+
+        it "skips revoked tokens in PrivilegeStore.lookup and rejects corrupt hex on decode":
+            val p = Principal(kind: PrincipalKind.Local, id: "alice")
+            val path = id_path_intern("id.user.files")
+            val revoked_tok = AuthorityToken.mock_with_trust(path, AuthorityLevel.Read, p, TrustSource.Revoked)
+            val store = PrivilegeStore(tokens: [revoked_tok], groups: [])
+            expect(store.lookup(p, path).present).to_equal(false)
+            expect(privilege_store_decode("token\tid.a\tread\tlocal\talice\tzzz").ok).to_equal(false)
+            expect(privilege_store_decode("token\tid.a\tread\tlocal\talice\t0a1").ok).to_equal(false)
+            val ok_untrusted = privilege_store_decode_untrusted("token\tid.a\tread\tlocal\talice\t0A1B")
+            expect(ok_untrusted.ok).to_equal(true)
+            expect(ok_untrusted.value.tokens.len()).to_equal(1)
+
+        it "expands cyclic groups safely using exact path tracking":
+            val ga = id_path_intern("id.group.a")
+            val gb = id_path_intern("id.group.b")
+            val leaf = id_path_intern("id.user.alice")
+            val decl_a = GroupDecl(id_path: ga, members: [gb, leaf])
+            val decl_b = GroupDecl(id_path: gb, members: [ga])
+            val expanded = group_expand_nested(decl_a, [decl_a, decl_b])
+            expect(expanded.len()).to_equal(1)
+            expect(expanded[0].path).to_equal("id.user.alice")
+
+        it "rejects non-numeric window id in decode_tree":
+            val tree = FsTree.empty()
+            tree.add("/_decode/notanid/app/title", [])
+            expect(decode_tree(tree).ok).to_equal(false)
+
+    describe "redaction and security":
+        it "masks headers even after an earlier prose match and handles tabs":
+            val line = "authorization is required; Authorization:\tBearer secretvalue123"
+            val masked = secret_mask_text_v1(line)
+            expect(masked.contains("secretvalue123")).to_equal(false)
+            expect(masked.contains("[REDACTED]")).to_equal(true)
+
+        it "masks tab-separated kv secrets, private-key keys, and empty-user URL passwords":
+            val s1 = secret_mask_text_v1("password:\tmy_super_secret")
+            expect(s1.contains("my_super_secret")).to_equal(false)
+            val s2 = secret_mask_text_v1("private-key=abcdef123456789")
+            expect(s2.contains("abcdef123456789")).to_equal(false)
+            val s3 = secret_mask_text_v1("https://:pass123@example.com/path#frag@other")
+            expect(s3.contains("pass123")).to_equal(false)
+            expect(s3.contains("#frag@other")).to_equal(true)
+
+        it "masks multiple kv secrets on one line accurately":
+            val line = "password=alpha password=beta token=abcdefghijk"
+            val masked = secret_mask_text_v1(line)
+            expect(masked.contains("alpha")).to_equal(false)
+            expect(masked.contains("beta")).to_equal(false)
+            expect(masked.contains("abcdefghijk")).to_equal(false)
+
+        it "rejects invalid boolean literals in SDN security policy":
+            val base = SecurityPolicyConfigV1.default_host("acme")
+            val bad = parse_sdn_security_policy("realm: acme\nrequire_durable_audit: yes\n", base)
+            expect(bad.is_err()).to_equal(true)
+            val bad_fb = parse_sdn_security_policy("realm: acme\nallow_hardware_fallback: TRUE\n", base)
+            expect(bad_fb.is_err()).to_equal(true)
+            val good = parse_sdn_security_policy("realm: acme\nrequire_durable_audit: true\n", base)
+            expect(good.is_ok()).to_equal(true)
+
+        it "does not reuse pooled connections across clock rollback and clamps negative TTL":
+            var pool = ScopedConnectionPoolV1.new(4)
+            val first = pool.acquire("host", "alice", 1, "tls1", 1000, 5000)
+            expect(first.is_ok()).to_equal(true)
+            val c1 = first.unwrap().0
+            pool.release(c1.conn_id, 1000)
+            val rollback = pool.acquire("host", "alice", 1, "tls1", 500, 5000)
+            expect(rollback.is_ok()).to_equal(true)
+            expect(rollback.unwrap().1).to_equal(false)
+            var cache = VerificationCacheV1.new(4, 2)
+            val key = VerificationCacheKeyV1(
+                artifact_digest: "d", issuer_realm: "r", key_revision: 1,
+                alg: "ed25519", signed_purpose: "p", rule_version: 1, claim_context: "c")
+            cache.put_negative(key, 100, 1, 1, 9223372036854775800)
+            expect(cache.entries.len()).to_equal(1)
+
+    describe "app_interface authority":
+        it "rejects cyclic and duplicate regions in hierarchy validation":
+            val cyc = AuthorityPolicy(
+                id: "p1", schema_version: 1, revision: 1, default_deny: true, publisher: "acme",
+                regions: [
+                    RegionPolicy(id: "a", parent: "b", ceiling: [AppOpKind.Read]),
+                    RegionPolicy(id: "b", parent: "a", ceiling: [AppOpKind.Read])
+                ],
+                resource_rules: [], operation_rules: [],
+                model_snapshot_release_allowed: false,
+                new_executable_code_allowed: false,
+                policy_changes_allowed: false)
+            expect(authority_validate_region_hierarchy(cyc).is_err()).to_equal(true)
+            val dup = AuthorityPolicy(
+                id: "p2", schema_version: 1, revision: 1, default_deny: true, publisher: "acme",
+                regions: [
+                    RegionPolicy(id: "a", parent: "", ceiling: [AppOpKind.Read]),
+                    RegionPolicy(id: "a", parent: "", ceiling: [AppOpKind.Read])
+                ],
+                resource_rules: [], operation_rules: [],
+                model_snapshot_release_allowed: false,
+                new_executable_code_allowed: false,
+                policy_changes_allowed: false)
+            expect(authority_validate_region_hierarchy(dup).is_err()).to_equal(true)
+
+        it "refuses delegating a time-limited grant into a non-expiring grant":
+            val pol = AuthorityPolicy(
+                id: "p1", schema_version: 1, revision: 1, default_deny: true, publisher: "acme",
+                regions: [RegionPolicy(id: "root", parent: "", ceiling: [AppOpKind.Read, AppOpKind.Delegate])],
+                resource_rules: [], operation_rules: [],
+                model_snapshot_release_allowed: false,
+                new_executable_code_allowed: false,
+                policy_changes_allowed: false)
+            var gate = AuthorityGate.new(pol, "0123456789abcdef").unwrap()
+            val parent = gate.mint_grant(
+                "alice", "surf", "res", [AppOpKind.Read, AppOpKind.Delegate],
+                ["root"], false, "n1", 1000).unwrap()
+            val widened = gate.delegate_grant(parent, "bob", [AppOpKind.Read], ["root"], "n2", 0, 100)
+            expect(widened.is_err()).to_equal(true)
+            val ok = gate.delegate_grant(parent, "bob", [AppOpKind.Read], ["root"], "n3", 900, 100)
+            expect(ok.is_ok()).to_equal(true)
+
+        it "returns Err instead of panicking on resource_rules missing required fields":
+            val bad_sdn = "policy:\n  default: \"deny\"\nregions:\n  root:\n    parent: null\n    ceiling: [\"read\"]\nresource_rules:\n  - operations: [\"read\"]\n"
+            expect(authority_parse_policy_sdn(bad_sdn).is_err()).to_equal(true)
+
+    describe "binary bounds, overflow, and VM guards":
+        it "guards PE and SPK little-endian readers against huge offset overflow":
+            val buf: [u8] = [1u8, 2u8, 3u8, 4u8]
+            val huge = 9223372036854775806
+            expect(pe_u16_le_v1(buf, huge)).to_equal(-1)
+            expect(pe_u32_le_v1(buf, huge)).to_equal(-1)
+            expect(pe_u64_le_v1(buf, huge)).to_equal(-1)
+            expect(pe_fixed_name_v1(buf, 0, -5)).to_equal("")
+            expect(pe_fixed_name_v1(buf, 0, huge)).to_equal("\u0001\u0002\u0003\u0004")
+            expect(spk_read_u16_le(buf, huge).is_err()).to_equal(true)
+            expect(spk_read_u32_le(buf, huge).is_err()).to_equal(true)
+            expect(spk_read_u64_le(buf, huge).is_err()).to_equal(true)
+            expect(decode_spk_trailer_at(buf, huge).is_err()).to_equal(true)
+
+        it "rejects negative RVA and negative section offsets in pe_image_rva_to_offset_v1":
+            val sec = PeSectionHeaderV1(
+                raw_name: ".text", virtual_size: 16, virtual_address: 4096,
+                raw_size: 16, raw_pointer: 512, relocation_pointer: 0,
+                relocation_count: 0, characteristics: 0)
+            val img = PeImageV1(
+                machine: 0x8664, image_base: 0x1000, size_of_image: 8192,
+                section_alignment: 4096, exception_rva: 0, exception_size: 0,
+                sections: [sec])
+            expect(pe_image_rva_to_offset_v1(img, -1).is_none()).to_equal(true)
+            expect(pe_image_rva_to_offset_v1(img, 4096)).to_equal(Some(512))
+
+        it "prevents ScriptExecutionBudget memory and deadline overflow":
+            var budget = ScriptExecutionBudget.with_limits(10, 100, 50)
+            budget.begin_task(9223372036854775800)
+            expect(budget.deadline_micros).to_equal(9223372036854775807)
+            expect(budget.charge_memory(9223372036854775807)).to_equal(false)
+            expect(budget.is_stopped()).to_equal(true)
+
+        it "traps truncated SVM-G operand instead of indexing past end":
+            val code: [u8] = [OP_PUSHI as u8, 0x01u8]
+            val arena = build_arena(code, [], 10, 0, DEFAULT_LOG_CAP)
+            val header = decode_sgp_header(arena)
+            val res = run(header, code, arena)
+            expect(res.trapped).to_equal(true)
+
+        it "rejects NUL bytes and Windows host paths in OCI bundle checks":
+            expect(oci_bundle_is_host_path_v1("C:/Windows/System32")).to_equal(true)
+            expect(oci_bundle_is_host_path_v1("\\\\server\\share")).to_equal(true)
+            expect(oci_bundle_path_escapes_v1("etc/pass\0wd")).to_equal(true)
+            expect(oci_bundle_root_path_invalid_v1("rootfs\0bad")).to_equal(true)
+
+        it "rejects overflowing integers and formats negative ints in config_core":
+            val desc = config_int_field("limit", "1", 0)
+            expect(config_validate_value(desc, "99999999999999999999999999").ok).to_equal(false)
+            expect(config_parse_int("99999999999999999999999999")).to_equal(9223372036854775807)
+            expect(config_int_to_text(-42)).to_equal("-42")
+            expect(config_entries_to_sdn([ConfigEntry(key: "a", value: "1", layer: "user")])).to_equal("a: 1\n")
+
+        it "round-trips ObjectRecordV1 with escapes":
+            val rec = ObjectRecordV1(
+                format_version: ObjectFormatVersionV1(OBJECT_RECORD_V1_VERSION),
+                object_key: "sha256_0123456789abcdef",
+                logical_length: ObjectLogicalLengthV1(12),
+                generation: ObjectGenerationV1(1),
+                aliases: [DigestAliasV1(algorithm: "sha256", algorithm_profile: "std\"v1", digest_hex: "0123456789abcdef")])
+            val encoded = object_record_v1_encode(rec)
+            val decoded = object_record_v1_decode(encoded)
+            expect(decoded.format_version.value).to_equal(OBJECT_RECORD_V1_VERSION)
+            expect(decoded.aliases[0].algorithm_profile).to_equal("std\"v1")
+
+        it "rejects overflowing deltas in runtime_invariants":
+            val receipt = MonitorBaselineReceiptV1(
+                monitor_id: "m1", schema_version: "1", epoch: 1,
+                state_digest: "s", summary_digest: "u", qualified_baseline: true)
+            val init_res = restore_monitor_with_baseline(
+                InvariantRuntimeProfile.Robust, true, "m1", "1", 1, {"a": 10}, 10, 100, receipt)
+            expect(init_res.1.ok).to_equal(true)
+            val ev = MutationEventV1(
+                kind: MutationKind.Insert, key: "b", old_val: 0,
+                new_val: 9223372036854775807, old_valid: false, new_valid: true, tracked_trigger: true)
+            val mut_res = apply_tracked_mutation_delta(init_res.0, ev)
+            expect(mut_res.1.ok).to_equal(false)

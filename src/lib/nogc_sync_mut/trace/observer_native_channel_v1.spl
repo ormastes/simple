@@ -103,7 +103,7 @@ pub fn trace_native_channel_record_words_v1(base: i64, header: u64, generation: 
         val write = rt_par_atomic_load_i64(base + 40)
         val read = rt_par_atomic_load_i64(base + 48)
         val capacity = rt_ptr_read_i64(base, 24)
-        if capacity <= 0:
+        if capacity <= 0 or capacity > TRACE_NATIVE_CHANNEL_MAX_RECORDS_V1 or write < 0 or read < 0 or write < read:
             # Uninitialized/corrupt arena: never divide by it.
             rt_par_atomic_add_i64(base, -1)
             return TRACE_NATIVE_CHANNEL_INVALID_V1
@@ -155,10 +155,12 @@ pub fn trace_native_channel_record_v1(base: i64, event: TraceEventV1) -> i64:
 # including header: consuming into the ring would race or corrupt ownership.
 @unsafe(reason: "live resident channel and disjoint writable output loan; output retained by caller", capabilities: [ffi])
 pub fn trace_native_channel_poll_into_v1(base: i64, output: i64, output_bytes: i64) -> i64:
-    if output_bytes < 96 or not _trace_channel_range_v1(output, output_bytes):
+    if output_bytes < 96 or not _trace_channel_range_v1(output, output_bytes) or not _trace_channel_range_v1(base, TRACE_NATIVE_CHANNEL_HEADER_V1):
         return TRACE_NATIVE_CHANNEL_INVALID_V1
     unsafe(capabilities: [ffi]):
         val bytes = rt_ptr_read_i64(base, 72)
+        if bytes < TRACE_NATIVE_CHANNEL_HEADER_V1 or not _trace_channel_range_v1(base, bytes):
+            return TRACE_NATIVE_CHANNEL_INVALID_V1
         if output < base + bytes and base < output + output_bytes:
             return TRACE_NATIVE_CHANNEL_INVALID_V1
         if rt_par_atomic_cmpxchg_i64(base + 32, 0, 1) != 0:
@@ -169,7 +171,7 @@ pub fn trace_native_channel_poll_into_v1(base: i64, output: i64, output_bytes: i
             rt_par_atomic_xchg_i64(base + 32, 0)
             return TRACE_NATIVE_CHANNEL_EMPTY_V1
         val capacity = rt_ptr_read_i64(base, 24)
-        if capacity <= 0:
+        if capacity <= 0 or capacity > TRACE_NATIVE_CHANNEL_MAX_RECORDS_V1 or read < 0 or write < read:
             rt_par_atomic_xchg_i64(base + 32, 0)
             return TRACE_NATIVE_CHANNEL_INVALID_V1
         val slot = base + TRACE_NATIVE_CHANNEL_HEADER_V1 + (read % capacity) * 96

@@ -205,13 +205,16 @@ fn _drain_delayed_free():
 
 fn mi_malloc(size: usize) -> [u8]?:
     """Allocate size bytes from the global heap. Returns mock [u8] slice in interpreter mode."""
-    if size == 0:
+    if size <= 0:
         return None
 
     _drain_delayed_free()
 
     val class_idx = _size_class_slot(size)
     val actual_size = _class_size(class_idx)
+    if actual_size == 0:
+        # Large class has no page-backed size class in the modeled heap.
+        return None
 
     # Ensure the pages_by_class slot exists
     _ensure_class_slot(class_idx)
@@ -286,7 +289,7 @@ fn mi_zalloc(size: usize) -> [u8]?:
 
 fn mi_mallocn(count: usize, size: usize) -> [u8]?:
     """Allocate count * size bytes with overflow detection."""
-    if count == 0 or size == 0:
+    if count <= 0 or size <= 0:
         return None
 
     val total = count * size
@@ -405,7 +408,7 @@ fn mi_rezalloc(ptr: [u8], old_size: usize, new_size: usize) -> [u8]?:
 
 fn mi_reallocn(ptr: [u8], count: usize, size: usize) -> [u8]?:
     """Reallocate to count * size bytes with overflow detection."""
-    if count == 0 or size == 0:
+    if count <= 0 or size <= 0:
         mi_free(ptr, ptr.len())
         return None
 
@@ -417,7 +420,7 @@ fn mi_reallocn(ptr: [u8], count: usize, size: usize) -> [u8]?:
 
 fn mi_recalloc(ptr: [u8], count: usize, size: usize) -> [u8]?:
     """Reallocate to count * size bytes and zero any newly exposed bytes."""
-    if count == 0 or size == 0:
+    if count <= 0 or size <= 0:
         mi_free(ptr, ptr.len())
         return None
 
@@ -514,31 +517,33 @@ fn _raw_free_to_page(addr: usize, class_idx: usize):
     var page_idx: usize = 0
     var freed: bool = false
     for page in pages:
-        if not freed:
-            val page_end = page.base + page.capacity * page.block_size
-            if addr >= page.base and addr < page_end:
-                val offset = addr - page.base
-                val block_index = offset / page.block_size
-                val block = MiBlock(next: block_index)
-                var new_used: usize = 0
-                if page.used > 0:
-                    new_used = page.used - 1
-                val new_free_list = page.free.push(block)
-                val updated_page = MiPage(
-                    base: page.base,
-                    block_size: page.block_size,
-                    capacity: page.capacity,
-                    used: new_used,
-                    free: new_free_list,
-                    local_free: page.local_free,
-                    xthread_free: page.xthread_free,
-                )
-                var new_pages = _g_heap.pages_by_class
-                var class_pages = new_pages[class_idx]
-                class_pages[page_idx] = updated_page
-                new_pages[class_idx] = class_pages
-                _g_heap = MiHeap(size_classes: _g_heap.size_classes, pages_by_class: new_pages)
-                freed = true
+        if not freed and page.block_size > 0:
+            val max_i64: usize = 9223372036854775807
+            if page.base <= max_i64 and page.capacity <= (max_i64 - page.base) / page.block_size:
+                val page_end = page.base + page.capacity * page.block_size
+                if addr >= page.base and addr < page_end:
+                    val offset = addr - page.base
+                    val block_index = offset / page.block_size
+                    val block = MiBlock(next: block_index)
+                    var new_used: usize = 0
+                    if page.used > 0:
+                        new_used = page.used - 1
+                    val new_free_list = page.free.push(block)
+                    val updated_page = MiPage(
+                        base: page.base,
+                        block_size: page.block_size,
+                        capacity: page.capacity,
+                        used: new_used,
+                        free: new_free_list,
+                        local_free: page.local_free,
+                        xthread_free: page.xthread_free,
+                    )
+                    var new_pages = _g_heap.pages_by_class
+                    var class_pages = new_pages[class_idx]
+                    class_pages[page_idx] = updated_page
+                    new_pages[class_idx] = class_pages
+                    _g_heap = MiHeap(size_classes: _g_heap.size_classes, pages_by_class: new_pages)
+                    freed = true
         page_idx = page_idx + 1
 
 fn mi_free_raw(addr: usize, size: usize):

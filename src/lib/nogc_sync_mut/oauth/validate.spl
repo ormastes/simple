@@ -3,7 +3,7 @@
 # Whether a token or a code is genuine only the authorization server knows:
 # ask it with `build_introspection_request`.
 
-use std.common.json.value.{json_value_parse_opt, json_value_field, json_value_serialize}
+use std.common.json.value.{JsonValue, json_value_parse_opt, json_value_has, json_value_field, json_value_as_text, json_value_serialize}
 use std.nogc_sync_mut.http.url.{url_encode}
 use std.nogc_sync_mut.oauth.types.{get_token_scope, get_token_issued_at, get_expires_in}
 use std.nogc_sync_mut.oauth.utilities.{get_current_timestamp, is_alphanumeric, array_contains, text_to_i64, extract_json_value}
@@ -51,9 +51,25 @@ fn validate_scopes(scopes: [text]) -> bool:
 # Expiry
 # ============================================================================
 
+fn _oauth_sat_add(a: i64, b: i64) -> i64:
+    if b > 0 and a > 9223372036854775807 - b:
+        return 9223372036854775807
+    if b < 0 and a < -9223372036854775808 - b:
+        return -9223372036854775808
+    a + b
+
+fn _oauth_has_ctrl(value: text) -> bool:
+    value.contains("\r") or value.contains("\n") or value.contains("\0")
+
+fn _oauth_json_field_text(object: JsonValue, key: text) -> text:
+    if not json_value_has(object, key):
+        return ""
+    val member = json_value_field(object, key)
+    json_value_as_text(member) ?? json_value_serialize(member)
+
 # Second at which the token expires
 fn get_token_expiry(token: (text, text, i64, text, text, i64)) -> i64:
-    get_token_issued_at(token) + get_expires_in(token)
+    _oauth_sat_add(get_token_issued_at(token), get_expires_in(token))
 
 # Seconds until the token expires, negative afterwards
 fn get_time_until_expiry(token: (text, text, i64, text, text, i64)) -> i64:
@@ -72,12 +88,12 @@ fn get_token_age(token: (text, text, i64, text, text, i64)) -> i64:
 # Configuration checks
 # ============================================================================
 
-# Whether `uri` is exactly one of the allowed ones
+# Whether `uri` is non-empty, control-free, and exactly one of the allowed ones
 fn validate_redirect_uri(uri: text, allowed_uris: [text]) -> bool:
-    array_contains(allowed_uris, uri)
+    uri != "" and not _oauth_has_ctrl(uri) and array_contains(allowed_uris, uri)
 
 fn is_secure_url(url: text) -> bool:
-    url.starts_with("https://")
+    url.starts_with("https://") and url.byte_len() > 8 and not url.starts_with("https:///") and not _oauth_has_ctrl(url) and not url.contains(" ")
 
 # 5 to 256 letters, digits and "-"
 fn validate_client_id(client_id: text) -> bool:
@@ -96,11 +112,14 @@ fn build_introspection_request(token: text, client_id: text, client_secret: text
 # (active, scope, client_id, username, token_type, exp, iat). Only the JSON
 # value `true` makes a token active.
 fn parse_introspection_response(json: text) -> (bool, text, text, text, text, i64, i64):
-    val active = match json_value_parse_opt(json):
-        Some(object): json_value_serialize(json_value_field(object, "active")) == "true"
-        None: false
-    (active, extract_json_value(json, "scope"), extract_json_value(json, "client_id"), extract_json_value(json, "username"),
-        extract_json_value(json, "token_type"), text_to_i64(extract_json_value(json, "exp")), text_to_i64(extract_json_value(json, "iat")))
+    match json_value_parse_opt(json):
+        Some(object):
+            val active = json_value_serialize(json_value_field(object, "active")) == "true"
+            (active, _oauth_json_field_text(object, "scope"), _oauth_json_field_text(object, "client_id"),
+                _oauth_json_field_text(object, "username"), _oauth_json_field_text(object, "token_type"),
+                text_to_i64(_oauth_json_field_text(object, "exp")), text_to_i64(_oauth_json_field_text(object, "iat")))
+        None:
+            (false, "", "", "", "", 0, 0)
 
 fn is_token_active(introspection_response: (bool, text, text, text, text, i64, i64)) -> bool:
     introspection_response.0

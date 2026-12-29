@@ -64,6 +64,81 @@ fn renderdoc_call_kind(call: text) -> text:
         return "resource"
     ""
 
+val _MAX_RENDERDOC_XML_CHUNKS: i64 = 16384
+val _MAX_RENDERDOC_LCS_CELLS: i64 = 4194304
+
+fn _sanitize_log_field(value: text) -> text:
+    val n = value.byte_len()
+    var has_ctrl = false
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i)
+        if b < 32u8 or b == 127u8:
+            has_ctrl = true
+            break
+        i = i + 1
+    if not has_ctrl:
+        return value
+    var parts: [text] = []
+    var run_start: i64 = 0
+    i = 0
+    while i < n:
+        val b = value.byte_at(i)
+        if b < 32u8 or b == 127u8:
+            if i > run_start:
+                parts.push(value.slice(run_start, i))
+            parts.push(" ")
+            run_start = i + 1
+        i = i + 1
+    if n > run_start:
+        parts.push(value.slice(run_start, n))
+    parts.join("")
+
+fn _parse_command_index(path: text) -> i64:
+    val prefix = "commands."
+    if not path.starts_with(prefix):
+        return -1
+    val n = path.byte_len()
+    var i: i64 = prefix.byte_len()
+    var digits: i64 = 0
+    var acc: i64 = 0
+    while i < n:
+        val b = path.byte_at(i)
+        if b == 46u8:
+            if digits == 0:
+                return -1
+            return acc
+        if b < 48u8 or b > 57u8 or digits >= 9:
+            return -1
+        acc = acc * 10 + (b - 48u8).to_i64()
+        digits = digits + 1
+        i = i + 1
+    -1
+
+fn _find_bytes_from(hay: text, needle: text, start: i64) -> i64:
+    val hlen = hay.byte_len()
+    val nlen = needle.byte_len()
+    if nlen == 0:
+        return start
+    if start < 0 or start > hlen - nlen:
+        return -1
+    val first = needle.byte_at(0)
+    var i = start
+    val limit = hlen - nlen
+    while i <= limit:
+        if hay.byte_at(i) == first:
+            var matched = true
+            var j: i64 = 1
+            while j < nlen:
+                if hay.byte_at(i + j) != needle.byte_at(j):
+                    matched = false
+                    break
+                j = j + 1
+            if matched:
+                return i
+        i = i + 1
+    -1
+
 fn renderdoc_xml_chunk_names(xml: text) -> [text]:
     """Extract every <chunk name="..."> attribute value in document order."""
     # Real RenderDoc replays put id=/chunkIndex= attributes before name=,
@@ -71,24 +146,31 @@ fn renderdoc_xml_chunk_names(xml: text) -> [text]:
     var names: [text] = []
     val tag_marker = "<chunk "
     val name_marker = "name=\""
-    var offset = 0
-    while offset < xml.len():
-        val relative = xml[offset:xml.len()].index_of(tag_marker)
-        if relative < 0:
+    val xml_len = xml.byte_len()
+    var offset: i64 = 0
+    while offset < xml_len and names.len() < _MAX_RENDERDOC_XML_CHUNKS:
+        val tag_pos = _find_bytes_from(xml, tag_marker, offset)
+        if tag_pos < 0:
             return names
-        val tag_start = offset + relative + tag_marker.len()
-        val tag_tail = xml[tag_start:xml.len()]
-        val tag_end = tag_tail.index_of(">")
+        val tag_start = tag_pos + tag_marker.byte_len()
+        val tag_end = _find_bytes_from(xml, ">", tag_start)
         if tag_end < 0:
             return names
-        val tag_body = tag_tail[0:tag_end]
-        val name_at = tag_body.index_of(name_marker)
-        if name_at >= 0:
-            val value_tail = tag_body.substring(name_at + name_marker.byte_len(), tag_body.byte_len())
-            val value_end = value_tail.index_of("\"")
-            if value_end >= 0:
-                names = names.push(value_tail[0:value_end])
-        offset = tag_start + tag_end + 1
+        var search_from = tag_start
+        while search_from < tag_end:
+            val name_at = _find_bytes_from(xml, name_marker, search_from)
+            if name_at < 0 or name_at >= tag_end:
+                break
+            val prev_b = xml.byte_at(name_at - 1)
+            val is_ws = prev_b == 32u8 or prev_b == 9u8 or prev_b == 10u8 or prev_b == 13u8
+            if is_ws:
+                val value_start = name_at + name_marker.byte_len()
+                val value_end = _find_bytes_from(xml, "\"", value_start)
+                if value_end >= 0 and value_end < tag_end:
+                    names = names.push(xml.slice(value_start, value_end))
+                break
+            search_from = name_at + name_marker.byte_len()
+        offset = tag_end + 1
     names
 
 fn renderdoc_xml_command_fields(xml: text) -> [BackendRenderField]:
@@ -114,32 +196,45 @@ fn renderdoc_xml_to_record(xml: text, producer_id: text) -> BackendRenderRecord:
 # ---------------------------------------------------------------------------
 
 fn extract_render_calls(record: BackendRenderRecord) -> [RenderCallEntry]:
-    """Collect ordered command entries from commands.NNN.* fields."""
-    var max_index = -1
+    """Collect ordered command entries from commands.NNN.* fields in one pass."""
+    var indices: [i64] = []
+    var seen: Dict<i64, bool> = {}
+    var kinds: Dict<i64, text> = {}
+    var calls: Dict<i64, text> = {}
+    var params_map: Dict<i64, [text]> = {}
     for field in record.fields:
-        val path = field.path
-        if path.len() >= 12 and path[0:9] == "commands." and _is_digit(path[9:10]):
-            val idx = path[9:12].to_i64()
-            if idx > max_index:
-                max_index = idx
-    var entries: [RenderCallEntry] = []
-    var i = 0
-    while i <= max_index:
-        val prefix = "commands." + _pad3(i) + "."
-        var kind = ""
-        var call = ""
-        var params = ""
-        for field in record.fields:
-            if field.path.len() > prefix.len() and field.path[0:prefix.len()] == prefix:
-                val suffix = field.path[prefix.len():field.path.len()]
+        val idx = _parse_command_index(field.path)
+        if idx >= 0:
+            val dot_after = _find_bytes_from(field.path, ".", 9)
+            if dot_after >= 0 and dot_after + 1 < field.path.byte_len():
+                val suffix = field.path.slice(dot_after + 1, field.path.byte_len())
+                if not seen.has(idx):
+                    seen[idx] = true
+                    indices.push(idx)
                 if suffix == "kind":
-                    kind = field.value
-                else if suffix == "call":
-                    call = field.value
-                else if suffix.len() > 6 and suffix[0:6] == "param.":
-                    params = params + suffix[6:suffix.len()] + "=" + field.value + ";"
-        entries = entries.push(RenderCallEntry(index: i, kind: kind, call: call, params: params))
+                    kinds[idx] = field.value
+                elif suffix == "call":
+                    calls[idx] = field.value
+                elif suffix.starts_with("param.") and suffix.byte_len() > 6:
+                    var plist: [text] = if params_map.has(idx): params_map[idx] else: []
+                    plist.push(suffix.slice(6, suffix.byte_len()) + "=" + field.value + ";")
+                    params_map[idx] = plist
+    # Insertion sort indices ascending (preserves numeric order even >= 1000)
+    var i: i64 = 1
+    while i < indices.len():
+        val key = indices[i]
+        var j = i - 1
+        while j >= 0 and indices[j] > key:
+            indices[j + 1] = indices[j]
+            j = j - 1
+        indices[j + 1] = key
         i = i + 1
+    var entries: [RenderCallEntry] = []
+    for idx in indices:
+        val kind = if kinds.has(idx): kinds[idx] else: ""
+        val call = if calls.has(idx): calls[idx] else: ""
+        val params = if params_map.has(idx): params_map[idx].join("") else: ""
+        entries.push(RenderCallEntry(index: idx, kind: kind, call: call, params: params))
     entries
 
 fn _contains_i64(values: [i64], value: i64) -> bool:
@@ -159,68 +254,62 @@ fn _lcs_matched_flags(a: [text], b: [text]) -> ([bool], [bool]):
     """LCS over keys; return matched flags for each side."""
     val n = a.len()
     val m = b.len()
+    var matched_a: [bool] = []
+    var matched_b: [bool] = []
+    if n > 0 and m > 0 and n > _MAX_RENDERDOC_LCS_CELLS / m:
+        var k: i64 = 0
+        while k < n:
+            matched_a.push(false)
+            k = k + 1
+        k = 0
+        while k < m:
+            matched_b.push(false)
+            k = k + 1
+        return (matched_a, matched_b)
     var rows: [[i64]] = []
     var zero_row: [i64] = []
     var j = 0
     while j <= m:
-        zero_row = zero_row.push(0)
+        zero_row.push(0)
         j = j + 1
-    rows = rows.push(zero_row)
+    rows.push(zero_row)
     var i = 1
     while i <= n:
         var row: [i64] = [0]
         j = 1
         while j <= m:
             if a[i - 1] == b[j - 1]:
-                row = row.push(rows[i - 1][j - 1] + 1)
+                row.push(rows[i - 1][j - 1] + 1)
             else:
                 val up = rows[i - 1][j]
                 val left = row[j - 1]
-                row = row.push(if up >= left: up else: left)
+                row.push(if up >= left: up else: left)
             j = j + 1
-        rows = rows.push(row)
+        rows.push(row)
         i = i + 1
-    var matched_a: [bool] = []
-    var matched_b: [bool] = []
-    i = 0
-    while i < n:
-        matched_a = matched_a.push(false)
-        i = i + 1
-    j = 0
-    while j < m:
-        matched_b = matched_b.push(false)
-        j = j + 1
     i = n
     j = m
-    var pairs: [(i64, i64)] = []
+    var hit_a: Dict<i64, bool> = {}
+    var hit_b: Dict<i64, bool> = {}
     while i > 0 and j > 0:
         if a[i - 1] == b[j - 1]:
-            pairs = pairs.push((i - 1, j - 1))
+            hit_a[i - 1] = true
+            hit_b[j - 1] = true
             i = i - 1
             j = j - 1
-        else if rows[i - 1][j] >= rows[i][j - 1]:
+        elif rows[i - 1][j] >= rows[i][j - 1]:
             i = i - 1
         else:
             j = j - 1
-    var rebuilt_a: [bool] = []
-    var rebuilt_b: [bool] = []
     i = 0
     while i < n:
-        var hit = false
-        for pair in pairs:
-            val (pa, _pb) = pair
-            if pa == i: hit = true
-        rebuilt_a = rebuilt_a.push(hit)
+        matched_a.push(hit_a.has(i))
         i = i + 1
     j = 0
     while j < m:
-        var hit = false
-        for pair in pairs:
-            val (_pa, pb) = pair
-            if pb == j: hit = true
-        rebuilt_b = rebuilt_b.push(hit)
+        matched_b.push(hit_b.has(j))
         j = j + 1
-    (rebuilt_a, rebuilt_b)
+    (matched_a, matched_b)
 
 fn _split_params(params: text) -> [text]:
     var out: [text] = []
@@ -252,23 +341,36 @@ fn _render_param_value(pair: text, pairs: [text]) -> text:
 
 fn _drift_detail(expected: RenderCallEntry, actual: RenderCallEntry) -> text:
     """Name every parameter whose value differs between two same-kind calls."""
-    var detail = ""
+    var parts: [text] = []
     val expected_pairs = _split_params(expected.params)
     val actual_pairs = _split_params(actual.params)
+    var exp_map: Dict<text, text> = {}
+    var act_map: Dict<text, text> = {}
     for pair in expected_pairs:
-        val other = _render_param_value(pair, actual_pairs)
-        val own = _render_param_value(pair, expected_pairs)
-        if own != other:
-            if detail != "": detail = detail + ","
-            detail = detail + _param_name(pair)
+        val eq = pair.index_of("=")
+        val name = if eq < 0: pair else: pair[0:eq]
+        val value = if eq < 0: "<missing>" else: pair[eq + 1:pair.len()]
+        if not exp_map.has(name):
+            exp_map[name] = value
     for pair in actual_pairs:
-        if _render_param_value(pair, expected_pairs) == "<missing>":
-            if detail != "": detail = detail + ","
-            detail = detail + _param_name(pair)
+        val eq = pair.index_of("=")
+        val name = if eq < 0: pair else: pair[0:eq]
+        val value = if eq < 0: "<missing>" else: pair[eq + 1:pair.len()]
+        if not act_map.has(name):
+            act_map[name] = value
+    for pair in expected_pairs:
+        val name = _param_name(pair)
+        val own = if exp_map.has(name): exp_map[name] else: "<missing>"
+        val other = if act_map.has(name): act_map[name] else: "<missing>"
+        if own != other:
+            parts.push(name)
+    for pair in actual_pairs:
+        val name = _param_name(pair)
+        if not exp_map.has(name):
+            parts.push(name)
     if expected.call != actual.call:
-        if detail != "": detail = detail + ","
-        detail = detail + "call"
-    detail
+        parts.push("call")
+    parts.join(",")
 
 fn compare_render_logs(expected: BackendRenderRecord, actual: BackendRenderRecord) -> RenderLogCompareResult:
     """Align two records' command sequences and classify every difference."""
@@ -298,59 +400,58 @@ fn compare_render_logs(expected: BackendRenderRecord, actual: BackendRenderRecor
         i = i + 1
 
     var findings: [RenderCallFinding] = []
-    # Consumed indexes (record positions), tracked as membership lists because
-    # arrays here support push but not in-place set.
-    var used_b: [i64] = []
-    var claimed_a: [i64] = []
+    # Consumed indexes tracked in Dicts for O(1) lookup across engines.
+    var used_b: Dict<i64, bool> = {}
+    var claimed_a: Dict<i64, bool> = {}
 
     # Pass 1: identical key present on both leftover sides -> order_swap.
     for ia in left_a:
         var bi = 0
         while bi < left_b.len():
             val ib = left_b[bi]
-            if not _contains_i64(used_b, ib) and expected_keys[ia] == actual_keys[ib]:
+            if not used_b.has(ib) and expected_keys[ia] == actual_keys[ib]:
                 val entry = expected_calls[ia]
-                findings = findings.push(RenderCallFinding(
+                findings.push(RenderCallFinding(
                     finding_class: "order_swap", kind: entry.kind, call: entry.call,
                     expected_index: ia, actual_index: ib,
                     detail: "same call at different position"))
-                used_b = used_b.push(ib)
-                claimed_a = claimed_a.push(ia)
+                used_b[ib] = true
+                claimed_a[ia] = true
                 bi = left_b.len()
             else:
                 bi = bi + 1
 
     # Pass 2: same kind, different params -> param_drift with field names.
     for ia in left_a:
-        if not _contains_i64(claimed_a, ia):
+        if not claimed_a.has(ia):
             var bi = 0
             while bi < left_b.len():
                 val ib = left_b[bi]
-                if not _contains_i64(used_b, ib) and actual_calls[ib].kind == expected_calls[ia].kind:
+                if not used_b.has(ib) and actual_calls[ib].kind == expected_calls[ia].kind:
                     val exp_entry = expected_calls[ia]
                     val act_entry = actual_calls[ib]
-                    findings = findings.push(RenderCallFinding(
+                    findings.push(RenderCallFinding(
                         finding_class: "param_drift", kind: exp_entry.kind, call: exp_entry.call,
                         expected_index: ia, actual_index: ib,
                         detail: _drift_detail(exp_entry, act_entry)))
-                    used_b = used_b.push(ib)
-                    claimed_a = claimed_a.push(ia)
+                    used_b[ib] = true
+                    claimed_a[ia] = true
                     bi = left_b.len()
                 else:
                     bi = bi + 1
 
     # Pass 3: unmatched leftovers -> missing_call / extra_call.
     for ia in left_a:
-        if not _contains_i64(claimed_a, ia):
+        if not claimed_a.has(ia):
             val entry = expected_calls[ia]
-            findings = findings.push(RenderCallFinding(
+            findings.push(RenderCallFinding(
                 finding_class: "missing_call", kind: entry.kind, call: entry.call,
                 expected_index: ia, actual_index: -1,
                 detail: "expected call absent from actual log"))
     for ib in left_b:
-        if not _contains_i64(used_b, ib):
+        if not used_b.has(ib):
             val entry = actual_calls[ib]
-            findings = findings.push(RenderCallFinding(
+            findings.push(RenderCallFinding(
                 finding_class: "extra_call", kind: entry.kind, call: entry.call,
                 expected_index: -1, actual_index: ib,
                 detail: "actual log has a call the expected log lacks"))
@@ -377,18 +478,21 @@ fn compare_render_logs(expected: BackendRenderRecord, actual: BackendRenderRecor
 
 fn render_log_compare_report(result: RenderLogCompareResult, max_details: i64) -> text:
     """Render a text report: counts by class, then first N detailed findings."""
-    var out = "render-log-compare: " + (if result.equal: "MATCH" else: "MISMATCH") + "\n"
-    out = out + "aligned={result.aligned_count} missing_call={result.missing_count} extra_call={result.extra_count} param_drift={result.drift_count} order_swap={result.swap_count}\n"
-    var shown = 0
+    val cap = if max_details < 0: 0 else: max_details
+    var lines: [text] = [
+        "render-log-compare: " + (if result.equal: "MATCH" else: "MISMATCH"),
+        "aligned={result.aligned_count} missing_call={result.missing_count} extra_call={result.extra_count} param_drift={result.drift_count} order_swap={result.swap_count}"
+    ]
+    var shown: i64 = 0
     for finding in result.findings:
-        if shown < max_details:
+        if shown < cap:
             val exp_idx = if finding.expected_index >= 0: finding.expected_index.to_text() else: "-"
             val act_idx = if finding.actual_index >= 0: finding.actual_index.to_text() else: "-"
-            out = out + "  [{finding.finding_class}] kind={finding.kind} call={finding.call} expected_index={exp_idx} actual_index={act_idx} detail={finding.detail}\n"
+            lines.push("  [{_sanitize_log_field(finding.finding_class)}] kind={_sanitize_log_field(finding.kind)} call={_sanitize_log_field(finding.call)} expected_index={exp_idx} actual_index={act_idx} detail={_sanitize_log_field(finding.detail)}")
             shown = shown + 1
-    if result.findings.len() > max_details:
-        out = out + "  ... {result.findings.len() - max_details} more finding(s)\n"
-    out
+    if result.findings.len() > cap:
+        lines.push("  ... {result.findings.len() - cap} more finding(s)")
+    lines.join("\n") + "\n"
 
 # ---------------------------------------------------------------------------
 # (c) chrome-web vs gui entry
@@ -400,5 +504,5 @@ fn compare_chrome_web_vs_gui(web: BackendRenderRecord, gui: BackendRenderRecord)
 
 fn chrome_web_vs_gui_report(web: BackendRenderRecord, gui: BackendRenderRecord, max_details: i64) -> text:
     val result = compare_chrome_web_vs_gui(web, gui)
-    "chrome-web-vs-gui (web={web.producer_id} gui={gui.producer_id})\n" +
+    "chrome-web-vs-gui (web={_sanitize_log_field(web.producer_id)} gui={_sanitize_log_field(gui.producer_id)})\n" +
         render_log_compare_report(result, max_details)

@@ -34,6 +34,10 @@ fn operation_replay_snapshot_stored_v3(root: text, authority_digest: text,
     # with an argument is lowered before it in this module (E-HIR-VISIT-UNHANDLED at walk_hir_type).
     val wal_parts: [text] = [root, "database-wal"]
     val wal_root: text = wal_parts.join("/")
+    if maximum_events <= 0 or maximum_events > 100000:
+        return Err("OPERATION_WAL_REPLAY_BOUND_INVALID")
+    if val profile = retention_profile:
+        val _policy_ok = distributed_operation_retention_profile_validate_v2(profile, maximum_events)?
     val latest = operation_stored_result_v2(database_wal_current_stored_v3(wal_root,
         authority_digest, backend), turn, expected_digest)?
     if latest == "" and expected_digest != "":
@@ -50,8 +54,10 @@ fn operation_replay_snapshot_stored_v3(root: text, authority_digest: text,
     while cursor != "":
         val revision: DatabaseWalRevisionV1 = operation_stored_result_v2(database_wal_revision_open_stored_v3(
             wal_root, cursor, backend), turn, cursor)?
-        if revision.database_identity != authority_digest: return Err("OPERATION_WAL_AUTHORITY_CHANGED")
-        if expected_last >= 0 and revision.last_sequence != expected_last: return Err("OPERATION_WAL_SEQUENCE_GAP")
+        if revision.database_identity != authority_digest:
+            return operation_stored_result_v2(Err("OPERATION_WAL_AUTHORITY_CHANGED"), turn, cursor)
+        if expected_last >= 0 and revision.last_sequence != expected_last:
+            return operation_stored_result_v2(Err("OPERATION_WAL_SEQUENCE_GAP"), turn, cursor)
         if expected_last < 0:
             sequence = revision.last_sequence
             if sequence > maximum_events: return Err("OPERATION_WAL_REPLAY_BOUND_EXCEEDED")
@@ -65,17 +71,19 @@ fn operation_replay_snapshot_stored_v3(root: text, authority_digest: text,
                     digest, backend), turn, digest)), turn, revision.checkpoint_digest)?
             if (checkpoint.authority_digest != authority_digest or checkpoint.base_commit != revision.parent or
                     checkpoint.base_sequence != revision.last_sequence):
-                return Err("OPERATION_CHECKPOINT_BINDING_INVALID")
+                return operation_stored_result_v2(Err("OPERATION_CHECKPOINT_BINDING_INVALID"), turn, revision.checkpoint_digest)
             if not distributed_operation_retention_profile_equal_v2(profile, checkpoint.retention_profile):
-                return Err("OPERATION_CHECKPOINT_PROFILE_MISMATCH")
+                return operation_stored_result_v2(Err("OPERATION_CHECKPOINT_PROFILE_MISMATCH"), turn, revision.checkpoint_digest)
             val policy_checked = distributed_operation_retention_profile_validate_v2(profile, maximum_events)?
             if history.len() > profile.maximum_tail_events: return Err("OPERATION_WAL_REPLAY_BOUND_EXCEEDED")
             rows = checkpoint.rows
             origins = checkpoint.history.operations
             for digest in checkpoint.history.revision_endpoints.keys():
-                if endpoints.contains_key(digest): return Err("OPERATION_CHECKPOINT_HISTORY_OVERLAP")
+                if endpoints.contains_key(digest):
+                    return operation_stored_result_v2(Err("OPERATION_CHECKPOINT_HISTORY_OVERLAP"), turn, revision.checkpoint_digest)
                 endpoints[digest] = checkpoint.history.revision_endpoints[digest]
-            if endpoints.contains_key(revision.digest): return Err("OPERATION_CHECKPOINT_HISTORY_OVERLAP")
+            if endpoints.contains_key(revision.digest):
+                return operation_stored_result_v2(Err("OPERATION_CHECKPOINT_HISTORY_OVERLAP"), turn, revision.checkpoint_digest)
             endpoints[revision.digest] = revision.last_sequence
             checkpoint_sequence = revision.last_sequence
             expected_last = 0
@@ -91,18 +99,20 @@ fn operation_replay_snapshot_stored_v3(root: text, authority_digest: text,
             if history.len() > maximum_events: return Err("OPERATION_WAL_REPLAY_BOUND_EXCEEDED")
         expected_last = revision.first_sequence - 1
         cursor = revision.parent
-    if latest != "" and expected_last != 0: return Err("OPERATION_WAL_HISTORY_INCOMPLETE")
+    if latest != "" and expected_last != 0:
+        return operation_stored_result_v2(Err("OPERATION_WAL_HISTORY_INCOMPLETE"), turn, latest)
     var index = history.len()
     while index > 0:
         index = index - 1
         val entry = history[index]
         if entry.entry_type != WalEntryType.Insert or entry.table_name != "distributed_operations_v2":
-            return Err("OPERATION_WAL_EVENT_INVALID")
-        val row = operation_event_decode_v2(entry.data)?
-        if entry.row_key != row.operation_id: return Err("OPERATION_WAL_IDENTITY_CHANGED")
+            return operation_stored_result_v2(Err("OPERATION_WAL_EVENT_INVALID"), turn, commits[index])
+        val row = operation_stored_result_v2(operation_event_decode_v2(entry.data), turn, commits[index])?
+        if entry.row_key != row.operation_id:
+            return operation_stored_result_v2(Err("OPERATION_WAL_IDENTITY_CHANGED"), turn, commits[index])
         val from_state = if rows.contains_key(row.operation_id): rows[row.operation_id].state else: ""
         val admitted_sequence = if origins.contains_key(row.operation_id): origins[row.operation_id].admitted_sequence else: entry.sequence
-        rows = operation_event_apply_v2(rows, row)?
+        rows = operation_stored_result_v2(operation_event_apply_v2(rows, row), turn, commits[index])?
         origins[row.operation_id] = DistributedOperationHistoryV2(row.envelope_digest, admitted_sequence,
             from_state, row.state, row.outcome_digest, entry.sequence, commits[index])
     Ok(OperationReplaySnapshotV2(rows: rows, history: DistributedOperationJournalHistoryBatchV2(

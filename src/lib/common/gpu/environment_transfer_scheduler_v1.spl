@@ -132,6 +132,9 @@ fn _fits(budgeted: u64, cost: u64, budget: u64) -> bool:
         return false
     budgeted <= budget - cost
 
+fn _can_add_u64(a: u64, b: u64) -> bool:
+    a <= 0xFFFFFFFFFFFFFFFFu64 - b
+
 fn _join_u64(values: [u64]) -> text:
     var parts: [text] = []
     for value in values:
@@ -175,6 +178,8 @@ pub fn transfer_aware_plan_v1(
             if task.cost.host_to_device_bytes > entry.upload_bytes:
                 entry.upload_bytes = task.cost.host_to_device_bytes
             # Readback is per task: every task hands its own output back.
+            if not _can_add_u64(entry.readback_bytes, task.cost.device_to_host_bytes):
+                return Err(TransferScheduleErrorV1.InvalidTask)
             entry.readback_bytes = entry.readback_bytes + task.cost.device_to_host_bytes
             if starved:
                 entry.starved = true
@@ -184,6 +189,8 @@ pub fn transfer_aware_plan_v1(
     while i < classes.len():
         var entry = classes[i]
         entry.invocation_ids = _sorted_u64(entry.invocation_ids)
+        if not _can_add_u64(entry.upload_bytes, entry.readback_bytes):
+            return Err(TransferScheduleErrorV1.InvalidTask)
         entry.total_bytes = entry.upload_bytes + entry.readback_bytes
         classes[i] = entry
         i = i + 1
@@ -205,6 +212,8 @@ pub fn transfer_aware_plan_v1(
             invocation_ids: entry.invocation_ids, upload_bytes: entry.upload_bytes,
             readback_bytes: entry.readback_bytes))
         admitted_classes.push(entry.residency_class)
+        if not _can_add_u64(planned, entry.total_bytes):
+            return Err(TransferScheduleErrorV1.InvalidTask)
         planned = planned + entry.total_bytes
         if fits:
             budgeted = budgeted + entry.total_bytes

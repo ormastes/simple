@@ -64,6 +64,14 @@ struct LeaseResult:
 
 # --- Internal: check if lease is expired ---
 
+fn _safe_expiry_us(now_us: i64, ttl_ms: i64) -> i64:
+    val max_i64: i64 = 9223372036854775807i64
+    val max_ttl_ms: i64 = max_i64 / 1000i64
+    val ttl_us = if ttl_ms > max_ttl_ms: max_i64 else: ttl_ms * 1000i64
+    if now_us >= 0i64 and ttl_us > max_i64 - now_us:
+        return max_i64
+    now_us + ttl_us
+
 fn _is_expired(entry: LeaseEntry, now_us: i64) -> bool:
     now_us >= entry.expires_at_us
 
@@ -126,6 +134,10 @@ class LeaseManager:
         self.leases[0i64]
 
     me acquire_exclusive(pid: i64, ttl_ms: i64) -> LeaseResult:
+        if pid <= 0i64:
+            return LeaseResult(ok: false, lease_id: "", busy_message: "INVALID: holder pid must be positive")
+        if ttl_ms <= 0i64:
+            return LeaseResult(ok: false, lease_id: "", busy_message: "INVALID: ttl_ms must be positive")
         val _reclaimed = self.reclaim_ghosts()
         if self.leases.len() > 0i64:
             val blocker = self.leases[0i64]
@@ -145,11 +157,15 @@ class LeaseManager:
             kind: LEASE_EXCLUSIVE,
             ttl_ms: ttl_ms,
             granted_at_us: now_us,
-            expires_at_us: now_us + (ttl_ms * 1000i64)
+            expires_at_us: _safe_expiry_us(now_us, ttl_ms)
         ))
         LeaseResult(ok: true, lease_id: lease_id, busy_message: "")
 
     me acquire_shared(pid: i64, ttl_ms: i64) -> LeaseResult:
+        if pid <= 0i64:
+            return LeaseResult(ok: false, lease_id: "", busy_message: "INVALID: holder pid must be positive")
+        if ttl_ms <= 0i64:
+            return LeaseResult(ok: false, lease_id: "", busy_message: "INVALID: ttl_ms must be positive")
         val _reclaimed = self.reclaim_ghosts()
         if self.has_exclusive():
             val blocker = self.first_exclusive()
@@ -168,7 +184,7 @@ class LeaseManager:
             kind: LEASE_SHARED,
             ttl_ms: ttl_ms,
             granted_at_us: now_us,
-            expires_at_us: now_us + (ttl_ms * 1000i64)
+            expires_at_us: _safe_expiry_us(now_us, ttl_ms)
         ))
         LeaseResult(ok: true, lease_id: lease_id, busy_message: "")
 

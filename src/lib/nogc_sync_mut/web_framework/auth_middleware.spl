@@ -191,6 +191,8 @@ fn verify_and_decode_jwt(raw_token: text,
     """
     if config.secret == "":
         return Err("JWT secret is not configured")
+    if raw_token.byte_len() > 16384:
+        return Err("Invalid JWT: token exceeds maximum size")
     val parts = raw_token.split(".")
     if parts.len() != 3:
         return Err("Invalid JWT format: expected 3 dot-separated parts")
@@ -280,6 +282,15 @@ fn check_time_claims(claims: [(text, text)]) -> Result<(), text>:
 # Token Extraction
 # ============================================================================
 
+fn _bearer_token_safe(token: text) -> bool:
+    if token.byte_len() == 0:
+        return false
+    for raw in token.bytes():
+        val b = raw as i64
+        if b <= 32 or b >= 127:
+            return false
+    true
+
 fn extract_bearer_token(request: HttpRequestData) -> text?:
     """Extract Bearer token from Authorization header.
 
@@ -287,20 +298,16 @@ fn extract_bearer_token(request: HttpRequestData) -> text?:
         request: HTTP request
 
     Returns:
-        Token string or nil if not found
+        Token string or None if not found
     """
     for header in request.headers:
         if header.0.lower() == "authorization":
             val value = header.1.trim()
-            if value.starts_with("Bearer "):
+            if value.starts_with("Bearer ") or value.starts_with("bearer "):
                 val token = value[7:]
-                if token.len() > 0:
+                if _bearer_token_safe(token):
                     return Some(token)
-            elif value.starts_with("bearer "):
-                val token = value[7:]
-                if token.len() > 0:
-                    return Some(token)
-    nil
+    None
 
 fn extract_bearer_token_from_header(auth_header: text) -> Result<text, text>:
     """Extract Bearer token from a raw Authorization header value.
@@ -317,8 +324,8 @@ fn extract_bearer_token_from_header(auth_header: text) -> Result<text, text>:
 
     if trimmed.starts_with("Bearer ") or trimmed.starts_with("bearer "):
         val token = trimmed[7:]
-        if token.len() == 0:
-            return Err("Empty Bearer token")
+        if not _bearer_token_safe(token):
+            return Err("Invalid or empty Bearer token")
         return Ok(token)
 
     Err("Authorization header is not Bearer type")
@@ -351,12 +358,13 @@ fn parse_cookies(cookie_header: text) -> Dict<text, text>:
         Dict of cookie name to value
     """
     var result: Dict<text, text> = {}
-    val pairs = cookie_header.split("; ")
+    val pairs = cookie_header.split(";")
     for pair in pairs:
-        val eq_pos = pair.index_of("=")
+        val trimmed = pair.trim()
+        val eq_pos = trimmed.index_of("=")
         if eq_pos > 0:
-            val name = pair[0:eq_pos].trim()
-            val value = pair[eq_pos + 1:].trim()
+            val name = trimmed[0:eq_pos].trim()
+            val value = trimmed[eq_pos + 1:].trim()
             result[name] = value
     result
 

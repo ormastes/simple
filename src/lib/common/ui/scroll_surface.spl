@@ -32,39 +32,47 @@ val SCROLLBAR_W: i32 = 24    # scrollbar track width on the right edge
 # ============================================================================
 # FrameBuffer — persistent packed [i64] surface, mutated in place via me-methods.
 # ============================================================================
+val _SCROLL_SURFACE_MAX_PIXELS: i64 = 33554432
+
 class FrameBuffer:
     buf: [i64]
     w: i32
     h: i32
 
     static fn create(w: i32, h: i32) -> FrameBuffer:
-        return FrameBuffer(buf: [0; w * h], w: w, h: h)
+        if w <= 0 or h <= 0 or w.to_i64() > _SCROLL_SURFACE_MAX_PIXELS / h.to_i64():
+            return FrameBuffer(buf: [], w: 0, h: 0)
+        return FrameBuffer(buf: [0; w.to_i64() * h.to_i64()], w: w, h: h)
 
     # Fill a clamped rectangle with a solid packed color. Returns pixels written.
     me fill_rect(x: i32, y: i32, rw: i32, rh: i32, color: i64) -> i64:
-        var x0 = x
-        var y0 = y
-        var x1 = x + rw
-        var y1 = y + rh
+        if self.w <= 0 or self.h <= 0 or rw <= 0 or rh <= 0:
+            return 0
+        var x0: i64 = x.to_i64()
+        var y0: i64 = y.to_i64()
+        var x1: i64 = x0 + rw.to_i64()
+        var y1: i64 = y0 + rh.to_i64()
+        val w64: i64 = self.w.to_i64()
+        val h64: i64 = self.h.to_i64()
         if x0 < 0:
             x0 = 0
         if y0 < 0:
             y0 = 0
-        if x1 > self.w:
-            x1 = self.w
-        if y1 > self.h:
-            y1 = self.h
+        if x1 > w64:
+            x1 = w64
+        if y1 > h64:
+            y1 = h64
         if x1 <= x0 or y1 <= y0:
             return 0
         var written: i64 = 0
-        var py = y0
+        var py: i64 = y0
         while py < y1:
-            val row_base = py * self.w
-            var px = x0
+            val row_base = py * w64
+            var px: i64 = x0
             while px < x1:
                 self.buf[row_base + px] = color
                 px = px + 1
-            written = written + (x1 - x0).to_i64()
+            written = written + (x1 - x0)
             py = py + 1
         return written
 
@@ -73,8 +81,11 @@ class FrameBuffer:
     # up). Returns pixels copied. This is the cost the ON path must pay to keep the
     # retained region correct.
     me blit_vertical(cols: i32, delta: i32) -> i64:
-        if delta == 0 or cols <= 0:
+        if delta == 0 or cols <= 0 or self.w <= 0 or self.h <= 0:
             return 0
+        if delta >= self.h or delta <= -self.h:
+            return 0
+        val eff_cols = if cols > self.w: self.w else: cols
         var copied: i64 = 0
         if delta > 0:
             # content moves up: dst row y <- src row y+delta, top-to-bottom
@@ -84,10 +95,10 @@ class FrameBuffer:
                 val dst_base = y * self.w
                 val src_base = (y + delta) * self.w
                 var x = 0
-                while x < cols:
+                while x < eff_cols:
                     self.buf[dst_base + x] = self.buf[src_base + x]
                     x = x + 1
-                copied = copied + cols.to_i64()
+                copied = copied + eff_cols.to_i64()
                 y = y + 1
         else:
             # content moves down: dst row y <- src row y+delta, bottom-to-top
@@ -97,10 +108,10 @@ class FrameBuffer:
                 val dst_base = y * self.w
                 val src_base = (y - d) * self.w
                 var x = 0
-                while x < cols:
+                while x < eff_cols:
                     self.buf[dst_base + x] = self.buf[src_base + x]
                     x = x + 1
-                copied = copied + cols.to_i64()
+                copied = copied + eff_cols.to_i64()
                 y = y - 1
         return copied
 
@@ -113,7 +124,12 @@ struct ScrollModel:
     view_h: i32
 
 fn content_height(m: ScrollModel) -> i32:
-    return m.total_rows * ROW_H
+    if m.total_rows <= 0:
+        return 0
+    val ch = m.total_rows.to_i64() * ROW_H.to_i64()
+    if ch > 2147483647:
+        return 2147483647
+    ch.to_i32()
 
 fn max_scroll(m: ScrollModel) -> i32:
     val ch = content_height(m)
@@ -168,17 +184,23 @@ struct ThumbGeom:
     h: i32
 
 fn thumb_geom(m: ScrollModel, scroll: i32) -> ThumbGeom:
-    val ch = content_height(m)
-    if ch <= m.view_h:
+    val ch: i64 = content_height(m).to_i64()
+    val vh: i64 = m.view_h.to_i64()
+    if vh <= 0:
+        return ThumbGeom(y: 0, h: 0)
+    if ch <= vh:
         return ThumbGeom(y: 0, h: m.view_h)
-    var th = (m.view_h * m.view_h) / ch
+    var th: i64 = (vh * vh) / ch
     if th < 24:
         th = 24
-    val ms = max_scroll(m)
-    var ty = 0
+    if th > vh:
+        th = vh
+    val ms: i64 = max_scroll(m).to_i64()
+    var ty: i64 = 0
     if ms > 0:
-        ty = (scroll * (m.view_h - th)) / ms
-    return ThumbGeom(y: ty, h: th)
+        val clamped_scroll: i64 = if scroll < 0: 0 elif scroll.to_i64() > ms: ms else: scroll.to_i64()
+        ty = (clamped_scroll * (vh - th)) / ms
+    return ThumbGeom(y: ty.to_i32(), h: th.to_i32())
 
 # ============================================================================
 # Painting

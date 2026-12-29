@@ -89,13 +89,14 @@ fn _split_spans_for_insert(spans: [TextSpan], offset: i32, new_span: TextSpan) -
     inside (or at the boundary of) a span, split it into a before-part, the
     new inserted span, and an after-part (either part omitted if empty).
     An offset at/after the end of all spans appends the new span last."""
+    val target: i64 = if (offset as i64) < 0: 0 else: offset as i64
     var result: [TextSpan] = []
-    var pos: i32 = 0
+    var pos: i64 = 0
     var placed = false
     for s in spans:
-        val slen = s.text.len()
-        if not placed and offset >= pos and offset <= pos + slen:
-            val local = offset - pos
+        val slen: i64 = s.text.len()
+        if not placed and target >= pos and target <= pos + slen:
+            val local = target - pos
             if local > 0:
                 result.push(_clone_span_with_revision(s, s.text[0:local], s.revision_id))
             result.push(new_span)
@@ -116,14 +117,18 @@ fn _split_spans_for_delete(spans: [TextSpan], from: i32, to: i32, rev_id: text) 
     if empty). A delete spanning 3 spans marks the middle of the first, all
     of the second, and the start of the third — three separate splits, same
     loop."""
+    val from64: i64 = if (from as i64) < 0: 0 else: from as i64
+    val to64: i64 = to as i64
+    if to64 <= from64:
+        return spans
     var result: [TextSpan] = []
-    var pos: i32 = 0
+    var pos: i64 = 0
     for s in spans:
-        val slen = s.text.len()
+        val slen: i64 = s.text.len()
         val s_start = pos
         val s_end = pos + slen
-        val ov_start = if s_start > from: s_start else: from
-        val ov_end = if s_end < to: s_end else: to
+        val ov_start = if s_start > from64: s_start else: from64
+        val ov_end = if s_end < to64: s_end else: to64
         if slen == 0 or ov_start >= ov_end:
             result.push(s)
         else:
@@ -142,17 +147,18 @@ fn _head_spans_at(spans: [TextSpan], offset: i32) -> [TextSpan]:
     a span straddling the boundary keeps only its pre-offset slice. Paired
     with `_tail_spans_at` — concatenating both results' text reproduces the
     original spans' text exactly (used by `tracked_split_block`)."""
+    val target: i64 = offset as i64
     var head: [TextSpan] = []
-    var pos: i32 = 0
+    var pos: i64 = 0
     var placed = false
     for s in spans:
-        val slen = s.text.len()
+        val slen: i64 = s.text.len()
         if not placed:
-            if offset >= pos + slen:
+            if target >= pos + slen:
                 head.push(s)
             else:
-                if offset > pos:
-                    val local = offset - pos
+                if target > pos:
+                    val local = target - pos
                     head.push(_clone_span_with_revision(s, s.text[0:local], s.revision_id))
                 placed = true
         pos = pos + slen
@@ -161,20 +167,21 @@ fn _head_spans_at(spans: [TextSpan], offset: i32) -> [TextSpan]:
 fn _tail_spans_at(spans: [TextSpan], offset: i32) -> [TextSpan]:
     """Spans at/after `offset` — the complement of `_head_spans_at`; a span
     straddling the boundary keeps only its post-offset slice."""
+    val target: i64 = offset as i64
     var tail: [TextSpan] = []
-    var pos: i32 = 0
+    var pos: i64 = 0
     var placed = false
     for s in spans:
-        val slen = s.text.len()
+        val slen: i64 = s.text.len()
         if placed:
             tail.push(s)
         else:
-            if offset <= pos:
+            if target <= pos:
                 tail.push(s)
                 placed = true
             else:
-                if offset < pos + slen:
-                    val local = offset - pos
+                if target < pos + slen:
+                    val local = target - pos
                     tail.push(_clone_span_with_revision(s, s.text[local:slen], s.revision_id))
                     placed = true
         pos = pos + slen
@@ -228,7 +235,7 @@ fn tracked_delete(doc: RichDocument, block_idx: i32, from: i32, to: i32, author:
     spans splits each overlapping one). The text STAYS in the document,
     revision_id-tagged with a fresh delete-kind RevisionDef, until accepted.
     Out-of-range block_idx is a no-op (returns doc unchanged)."""
-    if block_idx < 0 or block_idx >= doc.blocks.len():
+    if block_idx < 0 or block_idx >= doc.blocks.len() or from >= to or to <= 0:
         return doc
     val rev_id = _next_revision_id(doc)
     val block = doc.blocks[block_idx]
@@ -292,6 +299,8 @@ fn tracked_delete_range(doc: RichDocument, from_block: i32, from_off: i32, to_bl
     that case, so no separate code path is needed). Out-of-range indices or
     `from_block > to_block` is a no-op."""
     if from_block < 0 or to_block >= doc.blocks.len() or from_block > to_block:
+        return doc
+    if from_block == to_block and (from_off >= to_off or to_off <= 0):
         return doc
     val rev_id = _next_revision_id(doc)
     var new_blocks: [DocBlock] = []
@@ -603,11 +612,12 @@ fn revisions_summary(doc: RichDocument) -> [text]:
     with that revision's id, concatenated across all blocks."""
     var lines: [text] = []
     for r in doc.revisions:
-        var affected = ""
+        var affected_parts: [text] = []
         for block in doc.blocks:
             for s in block.spans:
                 if s.revision_id == r.id:
-                    affected = affected + s.text
+                    affected_parts.push(s.text)
+        val affected = affected_parts.join("")
         lines.push("{r.id}|{r.author}|{r.kind}|{affected}")
     lines
 
@@ -646,12 +656,12 @@ fn final_text(doc: RichDocument) -> text:
                     if k < hi:
                         block_skip[k] = true
                     k = k + 1
-    var out = ""
+    var out_parts: [text] = []
     var first = true
     var i = 0
     for block in doc.blocks:
         if not block_skip[i]:
-            var block_text = ""
+            var block_parts: [text] = []
             for s in block.spans:
                 var excluded = false
                 if s.revision_id != "":
@@ -659,14 +669,14 @@ fn final_text(doc: RichDocument) -> text:
                     if rd.kind == "delete" or rd.kind == "delete_range":
                         excluded = true
                 if not excluded:
-                    block_text = block_text + s.text
+                    block_parts.push(s.text)
+            val block_text = block_parts.join("")
             if first:
-                out = out + block_text
+                out_parts.push(block_text)
                 first = false
             else:
-                if no_sep[i]:
-                    out = out + block_text
-                else:
-                    out = out + "\n" + block_text
+                if not no_sep[i]:
+                    out_parts.push("\n")
+                out_parts.push(block_text)
         i = i + 1
-    out
+    out_parts.join("")

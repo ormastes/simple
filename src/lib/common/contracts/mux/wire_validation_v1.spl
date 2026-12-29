@@ -11,12 +11,22 @@ use std.common.text_bytes.{text_to_bytes}
 
 fn bad() -> MuxWireErrorV1: mux_wire_error_v1("invalid_typed_payload")
 
+fn wire_kind_tag_v1(kind: MuxObjectKindV1) -> text:
+    match kind:
+        case MuxObjectKindV1.Session: "s"
+        case MuxObjectKindV1.Window: "w"
+        case MuxObjectKindV1.Pane: "p"
+        case MuxObjectKindV1.Client: "c"
+
 pub fn mux_wire_bounded_text_v1(value: text, limit: i64, empty: bool) -> Result<(), MuxWireErrorV1>:
     mux_wire_size_text_v1(value)?
     val bytes = text_to_bytes(value)
     if bytes.len() > limit or (not empty and bytes.len() == 0): return Err(bad())
-    for byte in bytes:
+    for index in 0..bytes.len():
+        val byte = bytes[index]
         if byte < 32 or byte == 127: return Err(bad())
+        if byte == 194 and index + 1 < bytes.len():
+            if bytes[index + 1] >= 128 and bytes[index + 1] <= 159: return Err(bad())
     Ok(())
 
 pub fn mux_wire_same_handle_v1(left: MuxHandleV1, right: MuxHandleV1) -> bool:
@@ -43,6 +53,8 @@ pub fn mux_wire_context_v1(handle: MuxHandleV1, context: MuxContextV1) -> Result
     Ok(())
 
 pub fn mux_wire_validate_call_v1(call: MuxWireCallV1, frame_limit: i64) -> Result<(), MuxWireErrorV1>:
+    if frame_limit < MUX_WIRE_MIN_FRAME_V1 or frame_limit > MUX_WIRE_MAX_FRAME_V1:
+        return Err(mux_wire_error_v1("invalid_frame_limit"))
     match call:
         case MuxWireCallV1.Connect(options, deadline):
             if mux_make_connect_v1(options.backend, options.namespace, options.endpoint_policy, options.client_identity, options.limits).is_err() or mux_validate_deadline_v1(deadline).is_err(): return Err(bad())
@@ -206,15 +218,25 @@ pub fn mux_wire_validate_snapshot_v1(snapshot: MuxSnapshotV1) -> Result<(), MuxW
 pub fn mux_wire_validate_error_v1(failure: MuxErrorV1) -> Result<(), MuxWireErrorV1>:
     mux_wire_bounded_text_v1(failure.detail, 1024, true)?
     if failure.affected.len() > 16384: return Err(bad())
+    var seen_affected: Dict<text, bool> = {}
     for target in failure.affected:
         if mux_make_object_ref_v1(target.owner_id, target.owner_generation, target.kind, target.object_id).is_err(): return Err(bad())
-    if failure.kind == MuxErrorKindV1.Unsupported and (failure.commit_state != MuxCommitStateV1.NotApplied or failure.affected.len() != 0 or failure.cleanup_pending): return Err(bad())
+        val key = target.owner_id + ":" + str(target.owner_generation) + ":" + wire_kind_tag_v1(target.kind) + ":" + target.object_id
+        if seen_affected.contains_key(key): return Err(bad())
+        seen_affected[key] = true
+    if failure.commit_state == MuxCommitStateV1.NotApplied and (failure.affected.len() != 0 or failure.cleanup_pending): return Err(bad())
+    if failure.kind == MuxErrorKindV1.Unsupported and failure.commit_state != MuxCommitStateV1.NotApplied: return Err(bad())
     Ok(())
 
 fn check_cleanup(handle: MuxHandleV1, cleanup: MuxCleanupV1) -> Result<(), MuxWireErrorV1>:
     mux_wire_bounded_text_v1(cleanup.detail, 1024, true)?
     if cleanup.remaining.len() > 16384 or (not cleanup.pending and cleanup.remaining.len() != 0): return Err(bad())
-    for target in cleanup.remaining: mux_wire_ref_v1(handle.owner_id, handle.owner_generation, target, target.kind)?
+    var seen_remaining: Dict<text, bool> = {}
+    for target in cleanup.remaining:
+        mux_wire_ref_v1(handle.owner_id, handle.owner_generation, target, target.kind)?
+        val key = wire_kind_tag_v1(target.kind) + ":" + target.object_id
+        if seen_remaining.contains_key(key): return Err(bad())
+        seen_remaining[key] = true
     Ok(())
 
 fn check_notification(owner: text, generation: u64, notification: MuxNotificationReceiptV1) -> Result<(), MuxWireErrorV1>:
@@ -222,7 +244,11 @@ fn check_notification(owner: text, generation: u64, notification: MuxNotificatio
     match notification.state:
         case MuxNotificationStateV1.Rendered(clients):
             if clients.len() > 4096: return Err(bad())
-            for target in clients: mux_wire_ref_v1(owner, generation, target, MuxObjectKindV1.Client)?
+            var seen_clients: Dict<text, bool> = {}
+            for target in clients:
+                mux_wire_ref_v1(owner, generation, target, MuxObjectKindV1.Client)?
+                if seen_clients.contains_key(target.object_id): return Err(bad())
+                seen_clients[target.object_id] = true
         case _: ()
     Ok(())
 
@@ -261,7 +287,7 @@ pub fn mux_wire_validate_result_v1(result: MuxWireResultV1) -> Result<(), MuxWir
                 case MuxQueryResultV1.ResolvedTarget(target):
                     if mux_make_object_ref_v1(target.owner_id, target.owner_generation, target.kind, target.object_id).is_err(): return Err(bad())
                 case MuxQueryResultV1.Captured(capture):
-                    if capture.byte_extent != capture.bytes.len() or capture.bytes.len() > 1048576 or capture.truncated != (capture.continuation != nil): return Err(bad())
+                    if capture.byte_extent != capture.bytes.len() or capture.bytes.len() > 1048576 or capture.truncated != capture.continuation.is_some(): return Err(bad())
                     if mux_make_object_ref_v1(capture.pane.owner_id, capture.pane.owner_generation, capture.pane.kind, capture.pane.object_id).is_err() or capture.pane.kind != MuxObjectKindV1.Pane: return Err(bad())
                     match capture.continuation:
                         case Some(token): mux_wire_bounded_text_v1(token, 1024, false)?
@@ -275,8 +301,18 @@ pub fn mux_wire_validate_result_v1(result: MuxWireResultV1) -> Result<(), MuxWir
             if mux_validate_receipt_v1(mutation.receipt).is_err(): return Err(bad())
             mux_wire_validate_snapshot_v1(mutation.snapshot)?
             if not mux_wire_same_handle_v1(mutation.receipt.handle, mutation.snapshot.handle) or mutation.revision != mutation.snapshot.revision or mutation.receipt.observed_revision != Some(mutation.revision) or mutation.cleanup.pending != mutation.receipt.cleanup_pending: return Err(bad())
-            for target in mutation.created: mux_wire_ref_v1(mutation.snapshot.handle.owner_id, mutation.snapshot.handle.owner_generation, target, target.kind)?
-            for target in mutation.changed: mux_wire_ref_v1(mutation.snapshot.handle.owner_id, mutation.snapshot.handle.owner_generation, target, target.kind)?
+            var seen_created: Dict<text, bool> = {}
+            for target in mutation.created:
+                mux_wire_ref_v1(mutation.snapshot.handle.owner_id, mutation.snapshot.handle.owner_generation, target, target.kind)?
+                val key = wire_kind_tag_v1(target.kind) + ":" + target.object_id
+                if seen_created.contains_key(key): return Err(bad())
+                seen_created[key] = true
+            var seen_changed: Dict<text, bool> = {}
+            for target in mutation.changed:
+                mux_wire_ref_v1(mutation.snapshot.handle.owner_id, mutation.snapshot.handle.owner_generation, target, target.kind)?
+                val key = wire_kind_tag_v1(target.kind) + ":" + target.object_id
+                if seen_changed.contains_key(key): return Err(bad())
+                seen_changed[key] = true
             check_cleanup(mutation.snapshot.handle, mutation.cleanup)?
             match mutation.notification:
                 case Some(notification): check_notification(mutation.snapshot.handle.owner_id, mutation.snapshot.handle.owner_generation, notification)?
@@ -285,5 +321,9 @@ pub fn mux_wire_validate_result_v1(result: MuxWireResultV1) -> Result<(), MuxWir
         case MuxWireResultV1.Disconnect(disconnect):
             if mux_validate_receipt_v1(disconnect.receipt).is_err() or disconnect.receipt.operation != Some(MuxOperationV1.Disconnect) or disconnect.receipt.observed_revision != Some(disconnect.revision) or disconnect.cleanup.pending != disconnect.receipt.cleanup_pending: return Err(bad())
             check_cleanup(disconnect.receipt.handle, disconnect.cleanup)?
-            for target in disconnect.released_clients: mux_wire_ref_v1(disconnect.receipt.handle.owner_id, disconnect.receipt.handle.owner_generation, target, MuxObjectKindV1.Client)?
+            var seen_released: Dict<text, bool> = {}
+            for target in disconnect.released_clients:
+                mux_wire_ref_v1(disconnect.receipt.handle.owner_id, disconnect.receipt.handle.owner_generation, target, MuxObjectKindV1.Client)?
+                if seen_released.contains_key(target.object_id): return Err(bad())
+                seen_released[target.object_id] = true
     Ok(())

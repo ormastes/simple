@@ -1,0 +1,300 @@
+# Unit specs verifying hardening fixes across src/lib/common/contracts (part 2):
+# top-level, provider_cli, sosix, mux, and orchestration contracts.
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.sha256_text
+use std.common.text_bytes.text_to_utf8_bytes
+
+use std.common.contracts.distributed_operation_retention_policy_v3.{
+    ReclamationPlanV3, ReclamationPlatformV3, reclamation_plan_to_sdn_v3
+}
+use std.common.contracts.distributed_control_v2.{
+    ExecutionGrantV2, OperationEnvelopeV2, distributed_grant_authorize_v2
+}
+use std.common.contracts.provider_cli.{
+    ProviderCliProviderV1, SubscriptionAuthModeV1,
+    subscription_profile_new, subscription_registry_decode_sdn_v1,
+    login_challenge_parse_output_v1
+}
+use std.common.contracts.sosix.containment_v1.{
+    SosixContainBytesV1, SosixContainCountV1, SosixContainCpuRateV1,
+    SosixContainMillisV1, SosixContainFlagV1, SosixContainLimitsV1,
+    SosixContainRequestV1, SosixContainQualifyRequestV1,
+    sosix_contain_support_none_v1, sosix_contain_request_reason_v1,
+    sosix_contain_qualify_request_reason_v1
+}
+use std.common.contracts.mux.core_v1.{
+    MuxHandleV1, MuxObjectKindV1, MuxObjectRefV1, MuxCommitStateV1,
+    MuxErrorKindV1, MuxErrorV1
+}
+use std.common.contracts.mux.execution_v1.{
+    MuxLaunchV1, MuxLaunchModeV1, MuxCellSizeV1, MuxRequestKnowledgeV1,
+    MuxRequestReceiptV1, MuxOperationV1, MuxCommandV1, MuxDeadlineV1
+}
+use std.common.contracts.mux.request_validation_v1.{
+    mux_validate_launch_v1, mux_validate_receipt_v1
+}
+use std.common.contracts.mux.wire_types_v1.{MuxWireCallV1, MUX_WIRE_MIN_FRAME_V1, MUX_WIRE_MAX_FRAME_V1}
+use std.common.contracts.mux.wire_validation_v1.{
+    mux_wire_bounded_text_v1, mux_wire_validate_call_v1, mux_wire_validate_error_v1
+}
+use std.common.contracts.orchestration.host_control_operation_v6.{
+    HostControlSubRequestV6, host_control_sub_encode_v6
+}
+use std.common.contracts.orchestration.host_execute_request_v1.{host_execute_request_decode_v1}
+use std.common.contracts.orchestration.host_remote_build_chunk_v4.{
+    HostRemoteBuildChunkManifestV4, host_remote_build_chunk_manifest_v4,
+    host_remote_build_chunk_assemble_v4, HOST_REMOTE_BUILD_REPLY_CHUNK_MAX_V4
+}
+use std.common.contracts.orchestration.host_service_handoff_v1.{
+    HostServiceHandoffV1, HOST_SERVICE_HANDOFF_WIRE_V1,
+    host_service_handoff_bytes_v1, host_service_handoff_abandon_match_v1,
+    HostServiceHandoffAbandonV1, HOST_SERVICE_HANDOFF_ABANDON_WIRE_V1,
+    host_service_handoff_abandon_digest_v1
+}
+use std.common.contracts.container.execution_v2.ContainerHostScopeV2
+use std.common.contracts.orchestration.host_helper_abandon_v1.{
+    HostHelperAbandonV1, HOST_HELPER_ABANDON_WIRE_V1,
+    HOST_HELPER_ABANDON_OPERATION_V1, HOST_HELPER_ABANDON_CUSTODY_V1,
+    host_helper_abandon_digest_v1, host_helper_abandon_match_v1
+}
+use std.common.contracts.orchestration.worker_auto_registration_v1.{
+    WorkerEnrollmentGrantV1, WorkerChannelAckV1,
+    worker_enrollment_grant_finalize_v1, worker_enrollment_grant_encode_v1,
+    worker_enrollment_grant_decode_v1, worker_channel_ack_encode_v1,
+    worker_channel_ack_decode_v1, worker_reconnect_backoff_ms_v1,
+    worker_outbound_ssh_argv_v1, WORKER_RECONNECT_MIN_MS_V1,
+    WORKER_RECONNECT_MAX_MS_V1, WORKER_HEARTBEAT_INTERVAL_MS_V1,
+    WORKER_STALE_AFTER_MS_V1, WORKER_PLACEMENT_LEASE_MS_V1
+}
+use std.common.contracts.orchestration.netboot_profile_v1.{
+    BootProfileV1, OsImageV1, NetbootModeV1, NetbootArchV1, DiskWritePolicyV1,
+    netboot_safe_rel_path_v1, netboot_stable_disk_id_valid_v1,
+    netboot_validate_image_v1, netboot_profile_decode_sdn_v1
+}
+use std.common.contracts.orchestration.netboot_ipxe_http_v1.{
+    HttpRangeResponseCheckV1,
+    netboot_ipxe_script_generate_v1, netboot_sha256_bytes_hex_v1,
+    netboot_chunk_manifest_build_v1, netboot_chunk_range_request_v1,
+    netboot_chunk_verify_http_206_v1, netboot_uefi_http_boot_response_v1
+}
+use std.common.contracts.orchestration.netboot_tftp_v1.{
+    TftpPacketV1, TftpOptionV1,
+    tftp_encode_packet_v1, tftp_parse_packet_v1, tftp_negotiate_options_v1
+}
+use std.common.contracts.orchestration.netboot_dhcp_pxe_v1.{
+    DhcpServerConfigV1, DHCP_OPT_VENDOR_CLASS_V1,
+    dhcp_build_discover_v1, dhcp_build_reply_v1, dhcp_parse_packet_v1
+}
+use std.common.contracts.orchestration.agent_cli_v1.{
+    agent_cli_capability_v1, agent_cli_invocation_v1, AgentCliRequestV1
+}
+
+fn _d64() -> text:
+    sha256_text("hardening-digest-seed")
+
+fn _sample_env_op(op_id: text, action: text, digest: text, host: text) -> OperationEnvelopeV2:
+    OperationEnvelopeV2(
+        version: 2, id: op_id, payload_digest: digest,
+        principal: "principal-a", project: "project-a", host_id: host,
+        operation: action, environment_digest: _d64(),
+        policy_revision: 1, revocation_epoch: 0, session_generation: 1,
+        memory_bytes: 1024, duration_ms: 1000
+    )
+
+describe "common contracts part 2 hardening":
+    it "escapes CR, NUL, and ESC in retention policy SDN output":
+        val plan = ReclamationPlanV3(
+            platform: ReclamationPlatformV3.Posix,
+            reclaimable_ids: ["obj\r\0\x1b1"],
+            skipped_ids: [],
+            limitation: "note\rline"
+        )
+        val sdn = reclamation_plan_to_sdn_v3(plan)
+        expect(sdn.contains("\r")).to_equal(false)
+        expect(sdn.contains("\0")).to_equal(false)
+        expect(sdn.contains("\x1b")).to_equal(false)
+        expect(sdn).to_contain("\\r")
+        expect(sdn).to_contain("\\x00")
+        expect(sdn).to_contain("\\x1b")
+
+    it "rejects duplicate operations and oversized integers in distributed_grant_authorize_v2":
+        val grant = ExecutionGrantV2(
+            id: "grant-1", principal: "principal-a", project: "project-a", host_id: "h1",
+            operations: ["build", "build"], environment_digest: _d64(),
+            policy_revision: 1, revocation_epoch: 0, expires_at: 100,
+            maximum_memory_bytes: 1024, maximum_duration_ms: 1000
+        )
+        val req = _sample_env_op("op-1", "build", _d64(), "h1")
+        expect(distributed_grant_authorize_v2(grant, req, 10, 1, 0, 1)).to_equal("OPERATIONS_DUPLICATE")
+        var grant2 = grant
+        grant2.operations = ["build"]
+        grant2.maximum_memory_bytes = 99999999999999999
+        expect(distributed_grant_authorize_v2(grant2, req, 10, 1, 0, 1)).to_equal("INTEGER_TOO_LARGE")
+
+    it "hardens provider_cli path traversal, loopback host-prefix spoofing, and duplicate sub_id":
+        expect(subscription_profile_new("sub-1", ProviderCliProviderV1.Claude, "ok", "/tmp/../etc", SubscriptionAuthModeV1.BrowserOAuth).is_err()).to_equal(true)
+        val spoof = "Open http://127.0.0.1.evil.example/login to authenticate"
+        val ch = login_challenge_parse_output_v1(ProviderCliProviderV1.Codex, "sub-1", spoof)
+        expect(ch.auth_url).to_equal("")
+        val dup_sdn = "subscription_registry_v1 |field, value|\n" +
+            "    \"schema\", \"simple-subscription-registry-v1\"\n" +
+            "    \"schema_version\", \"1\"\n" +
+            "    \"active_sub_id\", \"\"\n" +
+            "    \"profile_count\", \"2\"\n" +
+            "subscription_profiles |index, field, value|\n" +
+            "    \"0\", \"sub_id\", \"dup\"\n    \"0\", \"provider\", \"claude\"\n    \"0\", \"label\", \"A\"\n    \"0\", \"config_dir\", \"/tmp/a\"\n    \"0\", \"auth_mode\", \"browser_oauth\"\n" +
+            "    \"1\", \"sub_id\", \"dup\"\n    \"1\", \"provider\", \"codex\"\n    \"1\", \"label\", \"B\"\n    \"1\", \"config_dir\", \"/tmp/b\"\n    \"1\", \"auth_mode\", \"browser_oauth\"\n"
+        expect(subscription_registry_decode_sdn_v1(dup_sdn).unwrap_err()).to_equal("subscription-registry-duplicate-sub-id")
+
+    it "rejects NUL bytes in sosix containment launch and qualify requests":
+        val no = SosixContainFlagV1(false)
+        val limits = SosixContainLimitsV1(
+            memory: SosixContainBytesV1(0), processes: SosixContainCountV1(0),
+            cpu_rate: SosixContainCpuRateV1(0), wall: SosixContainMillisV1(0)
+        )
+        val req = SosixContainRequestV1(
+            program: "/bin/true", program_digest: _d64(), args: ["ok\0bad"],
+            environment: [], directory: "/", stdout_path: "", stderr_path: "",
+            limits: limits, identity: "inherit", scope: "", network: "host",
+            readonly_dirs: [], writable_dirs: [], private_pids: no, root_dir: ""
+        )
+        expect(sosix_contain_request_reason_v1(req, sosix_contain_support_none_v1("none"))).to_equal("containment-request-invalid")
+        val qreq = SosixContainQualifyRequestV1(
+            probe_program: "/bin/probe", probe_digest: _d64(),
+            probe_script: "/bin/script\0x", work_dir: "/tmp/w",
+            scope: "scope-1", wall: SosixContainMillisV1(1000)
+        )
+        expect(sosix_contain_qualify_request_reason_v1(qreq)).to_equal("containment-request-invalid")
+
+    it "rejects C1 controls, invalid frame limits, duplicate affected refs, and control chars in mux":
+        val c1 = "ok\u{009b}bad"
+        expect(mux_wire_bounded_text_v1(c1, 64, false).is_err()).to_equal(true)
+        val h = MuxHandleV1(owner_id: "owner-a", owner_generation: 1, lease_id: "lease-a")
+        val w = MuxObjectRefV1(owner_id: "owner-a", owner_generation: 1, kind: MuxObjectKindV1.Window, object_id: "w1")
+        val bad_err = MuxErrorV1(kind: MuxErrorKindV1.InvalidRequest, detail: "bad", request_id: 1,
+            commit_state: MuxCommitStateV1.NotApplied, observed_revision: None, affected: [w], cleanup_pending: false)
+        expect(mux_wire_validate_error_v1(bad_err).is_err()).to_equal(true)
+        val dup_receipt = MuxRequestReceiptV1(handle: h, request_id: 1, operation: Some(MuxOperationV1.SplitPane),
+            knowledge: MuxRequestKnowledgeV1.Retained, commit_state: MuxCommitStateV1.Partial,
+            prior_revision: Some(5), observed_revision: Some(4), affected: [w, w],
+            error_kind: Some(MuxErrorKindV1.PartialFailure), detail: "dup", cleanup_pending: false)
+        expect(mux_validate_receipt_v1(dup_receipt).is_err()).to_equal(true)
+        val bad_launch = MuxLaunchV1(mode: MuxLaunchModeV1.Exec("/bin/sh\x1b", []), cwd: None,
+            environment: [], size: MuxCellSizeV1(columns: 80, rows: 24))
+        expect(mux_validate_launch_v1(bad_launch).is_err()).to_equal(true)
+        val call = MuxWireCallV1.Disconnect(MuxDisconnectRequestV1(handle: h, request_id: 1, deadline: MuxDeadlineV1(timeout_ms: 1000)))
+        expect(mux_wire_validate_call_v1(call, MUX_WIRE_MAX_FRAME_V1 + 1).is_err()).to_equal(true)
+        expect(mux_wire_validate_call_v1(call, MUX_WIRE_MIN_FRAME_V1 - 1).is_err()).to_equal(true)
+
+    it "rejects handoff path traversal, self-referential helper abandon, empty chunk assembly, and invalid control sub size":
+        val scope = ContainerHostScopeV2(physical_host_id: "h1", service_scope_id: "s1", boot_id: "b1", provider_generation: 1)
+        val handoff = HostServiceHandoffV1(
+            wire_version: HOST_SERVICE_HANDOFF_WIRE_V1, sequence: 1, scope: scope,
+            from_current_relative: "linux-service-current/../../etc/passwd",
+            from_current_digest: _d64(), retained_operation_digest: ""
+        )
+        expect(host_service_handoff_bytes_v1(handoff).is_err()).to_equal(true)
+        val abandon = HostServiceHandoffAbandonV1(
+            wire_version: HOST_SERVICE_HANDOFF_ABANDON_WIRE_V1, sequence: 1,
+            pending_digest: _d64(), physical_host_id: "h1"
+        )
+        val adig = host_service_handoff_abandon_digest_v1(abandon).unwrap()
+        var bad_op = _sample_env_op("op-ab", "service-handoff-abandon", adig, "h1")
+        bad_op.version = 1
+        expect(host_service_handoff_abandon_match_v1(abandon, bad_op).is_err()).to_equal(true)
+        val hab = HostHelperAbandonV1(
+            wire_version: HOST_HELPER_ABANDON_WIRE_V1, operation_id: "same-id",
+            operation_digest: _d64(), request_digest: _d64(), prepared_receipt_digest: _d64(),
+            observed: "state=pending", custody: HOST_HELPER_ABANDON_CUSTODY_V1, physical_host_id: "h1"
+        )
+        val hdig = host_helper_abandon_digest_v1(hab).unwrap()
+        val same_op = _sample_env_op("same-id", HOST_HELPER_ABANDON_OPERATION_V1, hdig, "h1")
+        expect(host_helper_abandon_match_v1(hab, same_op).is_err()).to_equal(true)
+        val empty_bytes: [u8] = []
+        expect(host_remote_build_chunk_manifest_v4(empty_bytes, true).is_err()).to_equal(true)
+        val data = text_to_utf8_bytes("hello")
+        val man = host_remote_build_chunk_manifest_v4(data, true).unwrap()
+        expect(host_remote_build_chunk_assemble_v4(man, [empty_bytes]).is_err()).to_equal(true)
+        val cap = agent_cli_capability_v1("codex", "codex-cli 0.167.0", _d64()).unwrap()
+        expect(agent_cli_invocation_v1(cap, AgentCliRequestV1(mode: "noninteractive", prompt: "hi", model: "m\x1b", resume_id: "")).is_err()).to_equal(true)
+
+    it "hardens worker registration grants, acks, i64 MIN backoff, and SSH alias":
+        val grant = WorkerEnrollmentGrantV1(
+            grant_id: "g1", worker_id: "w1",
+            expected_host_key_fp: "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg",
+            controller_id: "c1", controller_generation: 1,
+            issued_at_unix_ms: 1000, expires_at_unix_ms: 2000,
+            allowed_os: "linux", allowed_arch: "x86_64", allowed_runtime_class: "podman-rootless",
+            authorized_principals: ["alice", "alice"]
+        )
+        expect(worker_enrollment_grant_finalize_v1(grant).unwrap_err()).to_equal("worker-grant-principal-duplicate")
+        var g_ok = grant
+        g_ok.authorized_principals = ["bob", "alice"]
+        val enc = worker_enrollment_grant_encode_v1(g_ok).unwrap()
+        val dec = worker_enrollment_grant_decode_v1(enc).unwrap()
+        expect(dec.authorized_principals).to_equal(["alice", "bob"])
+        val bad_ack = WorkerChannelAckV1(
+            ok: true, status: "ok", code: "", worker_id: "w1", controller_id: "c1",
+            controller_generation: 0, session_nonce: "session-nonce-0001",
+            heartbeat_interval_ms: WORKER_HEARTBEAT_INTERVAL_MS_V1,
+            stale_after_ms: WORKER_STALE_AFTER_MS_V1, placement_lease_ms: WORKER_PLACEMENT_LEASE_MS_V1
+        )
+        expect(worker_channel_ack_decode_v1(worker_channel_ack_encode_v1(bad_ack)).is_err()).to_equal(true)
+        val d_min = worker_reconnect_backoff_ms_v1(3, -9223372036854775808)
+        expect(d_min >= WORKER_RECONNECT_MIN_MS_V1).to_equal(true)
+        expect(d_min <= WORKER_RECONNECT_MAX_MS_V1).to_equal(true)
+        expect(worker_outbound_ssh_argv_v1("orch.home.arpa", 22, "svc", "/a/k", "/a/h", "-bad", "/opt/bin").is_err()).to_equal(true)
+
+    it "hardens netboot iPXE, profile, TFTP, and DHCP contracts":
+        expect(netboot_safe_rel_path_v1("boot/%2e%2e/secret")).to_equal(false)
+        expect(netboot_stable_disk_id_valid_v1("serial:")).to_equal(false)
+        expect(netboot_stable_disk_id_valid_v1("serial:/dev/sda")).to_equal(false)
+        val big_img = OsImageV1(
+            image_id: "img-big", os_family: "linux", release: "1.0", arch: NetbootArchV1.X86_64Uefi,
+            digest_sha256: _d64(), byte_length: 9223372036854775807, installer_type: "squashfs",
+            chunk_size: 1024, chunk_count: 1, license_policy: "mit", signed_manifest_ref: "m/a.sdn"
+        )
+        expect(netboot_validate_image_v1(big_img).is_err()).to_equal(true)
+        expect(netboot_profile_decode_sdn_v1("apiVersion: \"orchestration.simple/v1\"\nkind: \"BootProfile\"\n").is_err()).to_equal(true)
+        val data = text_to_utf8_bytes("kernel-bytes")
+        val digest = netboot_sha256_bytes_hex_v1(data)
+        val img = OsImageV1(
+            image_id: "img-1", os_family: "linux", release: "1.0", arch: NetbootArchV1.X86_64Uefi,
+            digest_sha256: digest, byte_length: data.len() as i64, installer_type: "squashfs",
+            chunk_size: data.len() as i64, chunk_count: 1, license_policy: "mit", signed_manifest_ref: "m/a.sdn"
+        )
+        val prof = BootProfileV1(
+            name: "p1", mode: NetbootModeV1.DisklessImage, os_image_ref: "img-1",
+            boot_server_ref: "srv-1", host_ref: "h-1", target_disk_ref: "",
+            state_volume_ref: "vol-1", cache_profile_ref: "",
+            disk_write_policy: DiskWritePolicyV1.DenyAllLocalWrites, boot_after: "network",
+            root_overlay: "tmpfs", cache_missing: "", post_boot_package_lock: "", state_policy: "private"
+        )
+        expect(netboot_ipxe_script_generate_v1(prof, img, "https://user:pw@192.0.2.1/boot", "k/vmlinuz", "", "").is_err()).to_equal(true)
+        expect(netboot_ipxe_script_generate_v1(prof, img, "https://192.0.2.1/boot", "k/vmlinuz", "", "TOKEN=abc").is_err()).to_equal(true)
+        expect(netboot_ipxe_script_generate_v1(prof, img, "https://192.0.2.1/boot", "k/vmlinuz", "", "a||reboot").is_err()).to_equal(true)
+        expect(netboot_chunk_manifest_build_v1("img-1", data, 12, "").is_err()).to_equal(true)
+        val m_ok_etag = netboot_chunk_manifest_build_v1("img-1", data, 12, "\"etag-1\"").unwrap()
+        var req_empty_etag = netboot_chunk_range_request_v1(m_ok_etag, 0).unwrap()
+        req_empty_etag.if_range_etag = ""
+        val resp_empty = HttpRangeResponseCheckV1(status_code: 206, content_range: "bytes 0-11/12", etag: "", body: data)
+        expect(netboot_chunk_verify_http_206_v1(req_empty_etag, m_ok_etag, resp_empty).is_err()).to_equal(true)
+        expect(netboot_uefi_http_boot_response_v1("https://192.0.2.1/boot.efi", 10, "").is_err()).to_equal(true)
+        val dup_opts: [TftpOptionV1] = [TftpOptionV1(name: "blksize", value: "512"), TftpOptionV1(name: "blksize", value: "1024")]
+        expect(tftp_negotiate_options_v1(dup_opts, 1024).is_err()).to_equal(true)
+        val ack_trailing: [u8] = [0u8, 4u8, 0u8, 1u8, 99u8]
+        expect(tftp_parse_packet_v1(ack_trailing).is_err()).to_equal(true)
+        val cfg = DhcpServerConfigV1(
+            server_ip: "192.0.2.10", offered_ip: "192.0.2.20", subnet_mask: "255.255.255.0",
+            router_ip: "192.0.2.1", lease_seconds: 600, next_server_ip: "192.0.2.10",
+            tftp_server_name: "lab", bios_bootfile: "b.kpxe", efi_x64_bootfile: "x.efi",
+            efi_arm64_bootfile: "a.efi", uefi_http_boot_url: "https://192.0.2.10/x.efi",
+            ipxe_script_url: "https://192.0.2.10/m.ipxe", allow_legacy_bios: false
+        )
+        val http_req = dhcp_build_discover_v1(7, "52:54:00:11:22:33", 0x0010, "", "HTTPClient:Arch:00016").unwrap()
+        val proxy_reply = dhcp_build_reply_v1(http_req, cfg, true).unwrap()
+        var opt60_count = 0
+        for o in proxy_reply.options:
+            if o.code == DHCP_OPT_VENDOR_CLASS_V1:
+                opt60_count = opt60_count + 1
+        expect(opt60_count).to_equal(1)
