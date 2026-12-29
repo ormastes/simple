@@ -4,8 +4,9 @@ use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.value.{SdnValue}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_write, secure_temp_dir}
 use app.pkg.add_manifest.{package_add_request}
+use app.pkg.install.{do_remove}
 use app.pkg.archive_integrity.{require_package_writer_member_layout_v1}
 use app.pkg.archive_lifecycle.{
     link_active_generation_entrypoints,
@@ -263,3 +264,46 @@ describe "package archive and manifest hardening":
             if not prepare_git_update_inputs(m, _git_lock(m, url), ["dep"],
                 GitUpdateDevSelection.Exclude, GitUpdateMode.FollowBranches).is_err(): failed.push("upd-branch-" + bad_branch)
         expect(failed.join(",")).to_equal("")
+
+    it "removes tab-indented multi-line dependencies and nested tab-indented sections":
+        val root = secure_temp_dir("/tmp", "simple-pkg-remove-tabs-").unwrap()
+        val manifest_path = root + "/package.sdn"
+
+        val multi_manifest =
+            "name: consumer\n" +
+            "version: 1.0.0\n" +
+            "dependencies:\n" +
+            "\tfoo:\n" +
+            "\t\tgit: https://example.com/foo.git\n" +
+            "\t\tbranch: main\n" +
+            "\tbar: 2.0.0\n"
+        file_write(manifest_path, multi_manifest)
+        expect(do_remove(root, "foo", false)).to_equal(0)
+        val after_multi = file_read(manifest_path)
+        expect(after_multi.contains("foo:")).to_equal(false)
+        expect(after_multi.contains("git:")).to_equal(false)
+        expect(after_multi.contains("branch:")).to_equal(false)
+        expect(after_multi.contains("\tbar: 2.0.0")).to_equal(true)
+
+        val nested_manifest =
+            "project:\n" +
+            "\tname: nested-consumer\n" +
+            "\tdependencies:\n" +
+            "\t\tabcd: 1.0.0\n" +
+            "\t\tmulti:\n" +
+            "\t\t\tgit: https://example.com/multi.git\n" +
+            "\t\t\tbranch: main\n" +
+            "\t\tkeep: 2.0.0\n"
+        file_write(manifest_path, nested_manifest)
+        expect(do_remove(root, "abcd", false)).to_equal(0)
+        val after_nested = file_read(manifest_path)
+        expect(after_nested.contains("abcd:")).to_equal(false)
+        expect(after_nested.contains("\t\tkeep: 2.0.0")).to_equal(true)
+        expect(do_remove(root, "multi", false)).to_equal(0)
+        val after_nested_multi = file_read(manifest_path)
+        expect(after_nested_multi.contains("multi:")).to_equal(false)
+        expect(after_nested_multi.contains("git:")).to_equal(false)
+        expect(after_nested_multi.contains("branch:")).to_equal(false)
+        expect(after_nested_multi.contains("\t\tkeep: 2.0.0")).to_equal(true)
+
+        dir_remove_all(root)
