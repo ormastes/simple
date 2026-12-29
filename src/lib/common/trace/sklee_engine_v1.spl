@@ -366,12 +366,12 @@ fn _read_lp_text(bytes: [u8], off: i64, limit: i64) -> (text, i64, bool):
     val slen = _read_le_u64(bytes, off, 2) as i64
     if slen < 0 or slen > SKLEE_WITNESS_MAX_FIELD_BYTES_V1 or limit - (off + 2) < slen:
         return ("", off, false)
-    var out = ""
+    var parts: [text] = []
     var i: i64 = 0
     while i < slen:
-        out = "{out}{_ascii_char_from_byte(bytes[off + 2 + i] as i64)}"
+        parts.push(_ascii_char_from_byte(bytes[off + 2 + i] as i64))
         i = i + 1
-    (out, off + 2 + slen, true)
+    (parts.join(""), off + 2 + slen, true)
 
 pub fn sklee_witness_encode_v1(w: SkleeWitnessV1) -> [u8]:
     var buf: [u8] = [83 as u8, 75 as u8, 76 as u8, 87 as u8]
@@ -497,13 +497,19 @@ pub struct SkleeAnalysisOutcomeV1:
     error_reason: text
 
 fn _parse_nonneg_i64_text(s: text) -> i64:
+    val n = s.byte_len()
+    if n == 0:
+        return -1
+    val max_div10: i64 = 922337203685477580
     var acc: i64 = 0
     var i: i64 = 0
-    val n = s.byte_len()
     while i < n:
         val d = (s.byte_at(i) as i64) - 48
-        if d >= 0 and d <= 9:
-            acc = acc * 10 + d
+        if d < 0 or d > 9:
+            return -1
+        if acc > max_div10 or (acc == max_div10 and d > 7):
+            return -1
+        acc = acc * 10 + d
         i = i + 1
     acc
 
@@ -523,6 +529,27 @@ pub fn sklee_analyze_bucket_boundary_v1(
     if profile.symbolic.len() > 0:
         lo = _parse_nonneg_i64_text(profile.symbolic[0].lo_text)
         hi = _parse_nonneg_i64_text(profile.symbolic[0].hi_text)
+    val prop_id = "post.ret_le_{post_upper_bound}"
+    val aid = "an-{profile.name}-{post_upper_bound}"
+    if lo < 0 or hi < lo or (hi - lo) > 65536:
+        return SkleeAnalysisOutcomeV1(
+            analysis_id: aid,
+            finding_status: SkleeFindingStatusV1.NoneObserved,
+            exploration_status: SkleeExplorationStatusV1.IncompleteLimit,
+            branch_arms_visited: 0,
+            pending_states: 0,
+            inputs_checked: 0,
+            finding_count: 0,
+            property_id: prop_id,
+            branch_arm: "",
+            model_return_opt: None,
+            witness_opt: None,
+            profile_digest: profile.canonical_digest,
+            build_id: build_id,
+            mir_digest: mir_digest,
+            runtime_epoch_opt: None,
+            error_reason: "symbolic domain bounds invalid or exceed 65536"
+        )
 
     var visited_low = false
     var visited_high = false
@@ -551,8 +578,6 @@ pub fn sklee_analyze_bucket_boundary_v1(
     var arms: i64 = 0
     if visited_low: arms = arms + 1
     if visited_high: arms = arms + 1
-    val prop_id = "post.ret_le_{post_upper_bound}"
-    val aid = "an-{profile.name}-{post_upper_bound}"
 
     if fail_count > 0:
         val raw_wit = SkleeWitnessV1(

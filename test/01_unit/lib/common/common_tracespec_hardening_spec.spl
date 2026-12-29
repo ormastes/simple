@@ -1,0 +1,448 @@
+# Purpose and audience: regression guards for bounds, overflow, depth, escaping, and invariant hardening across std.common.spec and std.common.trace.
+# @req REQ-SSPEC-UNIT
+
+use std.spec.*
+use std.common.spec.evidence.format.json_document.{
+    JSON_EVIDENCE_MAX_DEPTH, json_to_evidence, json_pointer_escape
+}
+use std.common.spec.evidence.format.layout_schema.{
+    WordLayout, compare_field, layout_schema_errors, layout_words
+}
+use std.common.spec.evidence.format.binary_layout.{
+    BinaryLayout, ByteOrder, BitOrder, binary_field, layout_errors,
+    field_extract, field_insert
+}
+use std.common.spec.evidence.format.audio_profile.{
+    audio_duration_ms, audio_rms_scaled, audio_peak_scaled, audio_silence_ratio_permille
+}
+use std.common.spec.evidence.format.ml_profile.{
+    MlMetric, evaluate_metrics
+}
+use std.common.spec.evidence.format.simulation_profile.{
+    KpiSpec, TimelineEvent, SampleSet, evaluate_kpis, sample_min, sample_max,
+    sample_mean_scaled, sample_percentile, distribution_within
+}
+use std.common.spec.evidence.format.scene_profile.{
+    DrawScene, draw_node_default, hit_test
+}
+use std.common.spec.evidence.format.terminal_grid.{
+    TerminalRegion, terminal_snapshot_from_rows, scoped_region_text_detailed
+}
+use std.common.spec.evidence.format.peer_receipt.{
+    peer_parse_i64, peer_split_row
+}
+use std.common.spec.evidence.format.text_protocol.{
+    parse_http_like_frame
+}
+use std.common.spec.evidence.evidence_comparator.{
+    pattern_matches, compare_evidence
+}
+use std.common.spec.evidence.model.{
+    canonical_evidence, evidence_node, oracle_spec, check_numeric_tolerance,
+    EvidenceStatus, ManualBlockKind, EvidenceAudience, manual_block,
+    selector_pixel_region, pixel_region_x, pixel_region_y,
+    pixel_region_width, pixel_region_height
+}
+use std.common.spec.evidence.manual_render.{
+    escape_cell, render_block
+}
+use std.common.spec.scenario_helpers.{
+    html_visible_text, is_sensitive_api_field, api_field_list_summary, capture_log
+}
+use std.common.spec.scenario_protocol_evidence.{
+    ScenarioProtocolFieldEvidence, scenario_protocol_field_evidence_validate
+}
+use std.common.spec.scenario_text_evidence.{
+    scenario_text_evidence_policy, scenario_text_match
+}
+use std.common.spec.terminal_frame.{
+    terminal_frame_new, terminal_frame_feed, terminal_frame_cell, terminal_frame_row_text
+}
+use std.common.spec.ui_target.{ui_target_pattern}
+use std.common.spec.ui_target_resolver.{
+    UiManifest, UiManifestNode, resolve
+}
+use std.common.trace.observer_contract_v1.{
+    TraceFailureV1, TraceEventV1, TraceEventKindV1
+}
+use std.common.trace.spy_evidence_codec_v1.{
+    SPY_EVD_HEADER_BYTES_V1, SpyEvdRecordKindV1, SpyEvdDecodeStatusV1,
+    SpyRunIndexV1, SpyRunArtifactRefV1,
+    spy_evd_encode_stream_header_v1, spy_evd_encode_frame_v1,
+    spy_evd_decode_stream_v1, spy_run_index_to_sdn_v1
+}
+use std.common.rt_base.semantic_origin_v1.{SemanticBuildIdV1}
+use std.common.trace.spy_session_contract_v1.{
+    spy_controller_new_v1, spy_controller_pin_frame_v1, spy_controller_release_pin_v1,
+    spy_controller_active_pin_count_v1, spy_activation_receipt_to_sdn_v1,
+    SpyActivationReceiptV1, SpyControlOpErrorV1, SpyFindingStatusV1,
+    SpyCountersV1, SpyVerdictV1, SpySessionKindV1,
+    SpyCoverageStatusV1, SpyExecutionStatusV1
+}
+use std.common.trace.xray_native_map_format_v1.{
+    XrayMapV1, XrayMapFunctionV1, XrayMapSiteV1,
+    XRAY_MAP_ISA_X86_64_V1, XRAY_MAP_ABI_X86_64_SYSV_V1, XRAY_MAP_SLED_ABI_V1,
+    XRAY_MAP_KIND_ENTRY_V1, xray_map_x86_64_site_v1
+}
+use std.common.trace.xray_native_selection_v1.{xray_native_selection_v1}
+use std.common.trace.xray_native_trampoline_win64_v1.{
+    xray_win64_entry_sled_unwind_admissible_v1
+}
+use std.common.trace.observer_lazy_log_redact_v1.{
+    LazyLogLevelV1, LogPayloadStateV1, RedactionBoundaryTierV1, LogFieldV1,
+    RedactedLogRecordV1, redacted_log_record_to_sdn, apply_four_layer_redaction_v1,
+    default_d14_redaction_policy_v1
+}
+use std.common.trace.observer_site_plan_map_v1.{
+    SiteCaptureModeV1, CapturePlanV1, SitePlanMapV1, site_plan_map_to_sdn
+}
+use std.common.trace.observer_contract_v1.{TraceSiteV1}
+use std.common.trace.observer_memory_aspect_v1.{
+    MemoryCheckpointV1, memory_checkpoint_to_sdn
+}
+use std.common.trace.data.data_sprof_v1.{
+    DATA_SPROF_MAX_DIAGNOSTICS_V1, data_sprof_load_v1
+}
+
+fn _make_bytes(count: i64, fill: u8) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < count:
+        out.push(fill)
+        i = i + 1
+    out
+
+fn _repeat_text(unit: text, count: i64) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < count:
+        parts.push(unit)
+        i = i + 1
+    parts.join("")
+
+describe "common.spec hardening regressions":
+    it "bounds JSON evidence nesting depth and escapes pointers cleanly":
+        val depth = JSON_EVIDENCE_MAX_DEPTH + 10
+        val deep_json = _repeat_text("[", depth) + "1" + _repeat_text("]", depth)
+        val evd = json_to_evidence(deep_json, "deep/1")
+        expect(evd.parse_ok).to_equal(false)
+        expect(evd.parse_error).to_contain("nesting depth")
+        expect(json_pointer_escape("~a/b~1")).to_equal("~0a~1b~01")
+
+    it "rejects zero/invalid word_bits and overflowing bit ranges in layout_schema":
+        val zero_bits = WordLayout(
+            layout_id: "bad_zero",
+            word_bits: 0,
+            word_count: 1,
+            byte_order: ByteOrder.little,
+            bit_order: BitOrder.lsb0,
+            fields: [compare_field("f", 0, 8, 1, "")],
+            word_label: "W",
+            first_word: 0,
+            source_ref: "test"
+        )
+        expect(layout_schema_errors(zero_bits).len() > 0).to_equal(true)
+        expect(layout_words(zero_bits).len()).to_equal(0)
+
+        val ovf_field = WordLayout(
+            layout_id: "bad_ovf",
+            word_bits: 64,
+            word_count: 1,
+            byte_order: ByteOrder.little,
+            bit_order: BitOrder.lsb0,
+            fields: [compare_field("f", 9223372036854775800, 16, 0, "")],
+            word_label: "W",
+            first_word: 0,
+            source_ref: "test"
+        )
+        expect(layout_schema_errors(ovf_field).len() > 0).to_equal(true)
+
+    it "guards binary_layout total_bits, full-width 64-bit masks, and invalid shifts":
+        val bad = BinaryLayout(
+            layout_id: "bad",
+            total_bits: 128,
+            byte_order: ByteOrder.little,
+            bit_order: BitOrder.lsb0,
+            fields: [binary_field("f", 0, 64, "")],
+            source_ref: "test"
+        )
+        expect(layout_errors(bad).len() > 0).to_equal(true)
+        expect(field_extract(0x0123456789ABCDEF, 0, 64)).to_equal(0x0123456789ABCDEF)
+        expect(field_extract(42, -1, 4)).to_equal(0)
+        expect(field_insert(42, 64, 4, 7)).to_equal(42)
+
+    it "guards audio_profile math against overflow and negative inputs":
+        val i64_min: i64 = -9223372036854775807 - 1
+        expect(audio_duration_ms(-10, 48000, 2)).to_equal(-1)
+        expect(audio_duration_ms(9223372036854775800, 48000, 1)).to_equal(-1)
+        expect(audio_rms_scaled([4000000000], 1)).to_equal(-1)
+        expect(audio_rms_scaled([10, 10], -1)).to_equal(-1)
+        expect(audio_peak_scaled([i64_min]) > 0).to_equal(true)
+        expect(audio_silence_ratio_permille([0, 1], -5)).to_equal(0)
+
+    it "prevents signed subtraction wraparound in ml_profile and simulation_profile":
+        val metrics = [MlMetric(name: "loss", value_scaled: -9000000000000000000, scale: 1, tolerance_scaled: 5, reason: "test")]
+        expect(evaluate_metrics(metrics, [9000000000000000000]).len()).to_equal(1)
+        val neg_tol = [MlMetric(name: "loss", value_scaled: 10, scale: 1, tolerance_scaled: -1, reason: "test")]
+        expect(evaluate_metrics(neg_tol, [10]).len()).to_equal(1)
+
+        val kpis = [KpiSpec(name: "k", signal: "s", expected: -9000000000000000000, tolerance: 5, reason: "test")]
+        val events = [TimelineEvent(t_us: 1, signal: "s", value: 9000000000000000000)]
+        expect(evaluate_kpis(events, kpis).len()).to_equal(1)
+
+        val empty = SampleSet(metric: "m", unit: "u", samples: [], scale: 1)
+        expect(sample_min(empty)).to_equal(0)
+        expect(sample_max(empty)).to_equal(0)
+        expect(sample_mean_scaled(empty)).to_equal(0)
+        expect(distribution_within(empty, 0, 10)).to_equal(false)
+
+        val huge = SampleSet(metric: "m", unit: "u", samples: [9000000000000000000, 9000000000000000000], scale: 1)
+        expect(sample_mean_scaled(huge)).to_equal(9000000000000000000)
+        expect(sample_percentile([10, 20, 30], 9223372036854775800, 1)).to_equal(30)
+
+    it "guards scene_profile and terminal_grid against coordinate overflow":
+        var node = draw_node_default("n1")
+        node.x = 9223372036854775800
+        node.y = 0
+        node.width = 100
+        node.height = 10
+        node.hit_testable = true
+        val scene = DrawScene(scene_id: "s", nodes: [node])
+        expect(hit_test(scene, 9223372036854775805, 5)).to_equal("n1")
+        expect(hit_test(scene, -10, 5)).to_equal("")
+
+        val snap = terminal_snapshot_from_rows(["abcd"], 4)
+        var bad_snap = snap
+        bad_snap.semantic_regions = [TerminalRegion(node_id: "ovf", row: 0, col: 2, width: 9223372036854775807, height: 1)]
+        val (_, _, ok) = scoped_region_text_detailed(bad_snap, "ovf")
+        expect(ok).to_equal(false)
+
+    it "rejects overflowing integers in peer_receipt and evidence_comparator":
+        expect(peer_parse_i64("99999999999999999999")).to_equal(-1)
+        expect(peer_parse_i64("9223372036854775807")).to_equal(9223372036854775807)
+        expect(peer_parse_i64("9223372036854775808")).to_equal(-1)
+        expect(peer_split_row("a,\"b,c\",d # comment")).to_equal(["a", "b,c", "d"])
+
+        expect(pattern_matches("hex:0", "a")).to_equal(false)
+        expect(pattern_matches("hex:abc", "a")).to_equal(false)
+        expect(pattern_matches("hex:-2", "ab")).to_equal(false)
+        expect(pattern_matches("hex:4", "dead")).to_equal(true)
+
+        val evd = canonical_evidence("test", "p", [evidence_node("n", "99999999999999999999999999")])
+        val spec = oracle_spec("p", [check_numeric_tolerance("n", "0", 10, "check")])
+        val res = compare_evidence(evd, spec)
+        expect(res.status).to_equal(EvidenceStatus.failed)
+
+    it "guards manual_render code fences and table cells against breakouts":
+        val block = manual_block(ManualBlockKind.code_block, "Code", ["```", "injected", "```"])
+        val lines = render_block(block)
+        expect(lines[0]).to_equal("````")
+        expect(lines[lines.len() - 1]).to_equal("````")
+        expect(escape_cell("a|b\nc\rd")).to_equal("a\\|b<br>c<br>d")
+
+    it "masks negative pixel_region components cleanly":
+        val sel = selector_pixel_region(10, -5, 20, -3)
+        expect(pixel_region_x(sel)).to_equal(10)
+        expect(pixel_region_width(sel)).to_equal(20)
+        expect(pixel_region_y(sel) != 0).to_equal(true)
+        expect(pixel_region_height(sel) != 0).to_equal(true)
+
+    it "handles scenario_helpers redaction case-insensitively and avoids double-unescaping":
+        expect(is_sensitive_api_field("Authorization")).to_equal(true)
+        expect(is_sensitive_api_field("COOKIE")).to_equal(true)
+        expect(api_field_list_summary(["Authorization", "Accept"], ["Bearer secret", "text/plain"])).to_equal("Authorization=<redacted>; Accept=text/plain")
+        expect(html_visible_text("<p>&amp;lt;b&amp;gt;</p>")).to_equal("&lt;b&gt;")
+        expect(capture_log("L", ["a", "b"]).body).to_equal("a\nb")
+
+    it "rejects overflowing protocol/text bounds and empty status tokens":
+        val bad_field = ScenarioProtocolFieldEvidence(
+            byte_offset: 9223372036854775800,
+            byte_length: 1,
+            bit_offset: 0,
+            bit_width: 8,
+            mask: "0xff",
+            endianness: "big",
+            name: "f",
+            actual: "1",
+            expected: "1",
+            status: "pass",
+            importance: "critical",
+            note: ""
+        )
+        expect(scenario_protocol_field_evidence_validate(bad_field) != "ok").to_equal(true)
+        val policy = scenario_text_evidence_policy(true, true, [], 9223372036854775807)
+        expect(scenario_text_match("alpha\nbeta", ["alpha", "beta"], policy).passed).to_equal(true)
+        val parsed = parse_http_like_frame("GET /ok\n\nbody\n", "req")
+        expect(parsed.parse_ok).to_equal(true)
+
+    it "guards terminal_frame allocation, bounds wrapping, and CSI parameter overflow":
+        val bad = terminal_frame_new(100000, 100000)
+        expect(bad.width).to_equal(0)
+        expect(bad.height).to_equal(0)
+        val f0 = terminal_frame_new(4, 2)
+        val f1 = terminal_frame_feed(f0, "\x1b[99999999999999999999;99999999999999999999HX")
+        expect(terminal_frame_row_text(f1, 1)).to_equal("   X")
+        expect(terminal_frame_cell(f1, 0, 4).grapheme).to_equal(" ")
+
+    it "rejects overlapping prefix/suffix patterns without slicing backward in ui_target_resolver":
+        val manifest = UiManifest(
+            app_id: "app",
+            nodes: [UiManifestNode(id: "abc", kind: "btn", actions: ["click"], source_file: "f.spl", source_line: 1)]
+        )
+        val res = resolve(ui_target_pattern(r"ab{X}bc"), manifest)
+        expect(res.ok).to_equal(false)
+        expect(res.code).to_equal("UIE1001")
+
+describe "common.trace hardening regressions":
+    it "rejects truncated spy finding payload tail without out-of-bounds read":
+        val hdr = spy_evd_encode_stream_header_v1("run1", "build1", 0u32)
+        # 8 minimal LP strings (16 zero bytes) + 58 numeric tail bytes (< 62 required)
+        val payload = _make_bytes(74, 0u8)
+        val frame = spy_evd_encode_frame_v1(SpyEvdRecordKindV1.Finding, 0u32, 1u64, 1u64, payload).unwrap()
+        var stream = hdr
+        for b in frame:
+            stream.push(b)
+        val decoded = spy_evd_decode_stream_v1(stream, None)
+        expect(decoded.status).to_equal(SpyEvdDecodeStatusV1.IncompleteTail)
+        expect(decoded.findings.len()).to_equal(0)
+
+    it "deduplicates repeated spy frames and escapes SDN index strings":
+        val hdr = spy_evd_encode_stream_header_v1("run1", "build1", 0u32)
+        val f1 = spy_evd_encode_frame_v1(SpyEvdRecordKindV1.Receipt, 0u32, 1u64, 7u64, [1u8, 2u8]).unwrap()
+        val f_dup = spy_evd_encode_frame_v1(SpyEvdRecordKindV1.Receipt, 0u32, 1u64, 7u64, [1u8, 2u8]).unwrap()
+        val f_end = spy_evd_encode_frame_v1(SpyEvdRecordKindV1.TerminalSummary, 0u32, 1u64, 8u64, []).unwrap()
+        var stream = hdr
+        for b in f1: stream.push(b)
+        for b in f_dup: stream.push(b)
+        for b in f_end: stream.push(b)
+        val decoded = spy_evd_decode_stream_v1(stream, None)
+        expect(decoded.status).to_equal(SpyEvdDecodeStatusV1.CleanComplete)
+        expect(decoded.dedup_skipped).to_equal(1)
+
+        val idx = SpyRunIndexV1(
+            schema_id: "s",
+            schema_version: 1,
+            run_id: "r\"1\nevil: true",
+            session_kind: SpySessionKindV1.CompletedCapture,
+            semantic_build_id: SemanticBuildIdV1(digest: "b1"),
+            parent_analysis_id: None,
+            witness_id: None,
+            execution_mode: "interp",
+            terminal_state: "ok",
+            counters: SpyCountersV1(map_epoch: 1u64, code_generation: 0u64, activation_epoch: 0u64),
+            verdict: SpyVerdictV1(
+                finding_status: SpyFindingStatusV1.CleanZeroFindings,
+                execution_status: SpyExecutionStatusV1.Completed,
+                coverage_status: SpyCoverageStatusV1.Complete,
+                confirmed_findings: 0u64,
+                trace_lost_events: 0u64,
+                finding_lost_records: 0u64,
+                shadow_exhausted: false,
+                pre_attach_unknown_history: false,
+                suppressed_count: 0u64,
+                clean_run_gate_pass: true,
+                negative_scenario_gate_pass: false
+            ),
+            artifacts: [SpyRunArtifactRefV1(role: "log", path: "a\nb\"c", byte_len: 1, digest64: 1u64)]
+        )
+        val sdn = spy_run_index_to_sdn_v1(idx)
+        expect(sdn).to_contain("r\\\"1\\nevil: true")
+        expect(sdn).to_contain("a\\nb\\\"c")
+
+    it "reuses released pin slots in spy_session_contract_v1 and escapes receipt SDN":
+        var ctrl = spy_controller_new_v1("s1", SpySessionKindV1.ConcreteTarget, 1u64, "mir_interpreter")
+        var i: u64 = 0u64
+        while i < 16u64:
+            expect(spy_controller_pin_frame_v1(ctrl, i + 1u64, 1u64).ok.?).to_equal(true)
+            expect(spy_controller_release_pin_v1(ctrl, i + 1u64, 1u64)).to_equal(true)
+            i = i + 1u64
+        expect(spy_controller_active_pin_count_v1(ctrl)).to_equal(0)
+        expect(ctrl.pin_slots.len()).to_equal(1)
+
+        val receipt = SpyActivationReceiptV1(
+            ok: true,
+            error: SpyControlOpErrorV1.None_,
+            request_id: "req\n\"1",
+            request_digest: 1u64,
+            session_id: "sess",
+            target_incarnation: 1u64,
+            provider_id: "prov",
+            counters: SpyCountersV1(map_epoch: 1u64, code_generation: 0u64, activation_epoch: 1u64),
+            admitted_ops: [],
+            excluded_regions: [],
+            pending_old_frames: 0,
+            coverage_status: SpyCoverageStatusV1.Complete,
+            pre_attach_unknown_history: false,
+            runtime_epoch: Some(1),
+            replay_recovered: false
+        )
+        expect(spy_activation_receipt_to_sdn_v1(receipt)).to_contain("req\\n\\\"1")
+
+    it "rejects duplicate names and u32 overflow in xray_native_selection_v1":
+        val fn1 = XrayMapFunctionV1(local_fn_id: 1u32, first_site: 1u32, site_count: 1u32, name: "foo")
+        val map = XrayMapV1(
+            isa: XRAY_MAP_ISA_X86_64_V1,
+            abi_profile: XRAY_MAP_ABI_X86_64_SYSV_V1,
+            sled_abi_version: XRAY_MAP_SLED_ABI_V1,
+            build_id: _make_bytes(16, 1u8),
+            text_base: 0u64,
+            functions: [fn1],
+            sites: [xray_map_x86_64_site_v1(0u64, 1u32, XRAY_MAP_KIND_ENTRY_V1)]
+        )
+        expect(xray_native_selection_v1(map, ["foo", "foo"], 1u64, 1u64).unwrap_err()).to_equal(TraceFailureV1.InvalidArgument)
+
+        val fn_ovf = XrayMapFunctionV1(local_fn_id: 1u32, first_site: 4294967295u32, site_count: 2u32, name: "bar")
+        val map_ovf = XrayMapV1(
+            isa: XRAY_MAP_ISA_X86_64_V1,
+            abi_profile: XRAY_MAP_ABI_X86_64_SYSV_V1,
+            sled_abi_version: XRAY_MAP_SLED_ABI_V1,
+            build_id: _make_bytes(16, 1u8),
+            text_base: 0u64,
+            functions: [fn_ovf],
+            sites: [xray_map_x86_64_site_v1(0u64, 1u32, XRAY_MAP_KIND_ENTRY_V1)]
+        )
+        expect(xray_native_selection_v1(map_ovf, ["bar"], 1u64, 1u64).unwrap_err()).to_equal(TraceFailureV1.InvalidMap)
+
+    it "rejects negative or truncated unwind slot counts in win64 trampoline admission":
+        expect(xray_win64_entry_sled_unwind_admissible_v1([1, 16, -2, 0], 13).unwrap_err()).to_equal(TraceFailureV1.InvalidMap)
+        # op=1 (ALLOC_LARGE) requires 1 extra slot, but slots=1 provides none
+        expect(xray_win64_entry_sled_unwind_admissible_v1([1, 16, 1, 0, 20, 1], 13).unwrap_err()).to_equal(TraceFailureV1.InvalidMap)
+
+    it "escapes control bytes in trace SDN serializers and caps sprof diagnostics":
+        val rec = RedactedLogRecordV1(
+            log_id: 1u64,
+            subsystem: "net\ninjected: 1",
+            level: LazyLogLevelV1.Info,
+            state: LogPayloadStateV1.Materialized,
+            boundary_tier: RedactionBoundaryTierV1.InternalTrace,
+            payload: "ok",
+            fields: [LogFieldV1(field_name: "k\rv", field_value: "val\nline2")],
+            triggered_layers: [],
+            redaction_count: 0u64
+        )
+        val log_sdn = redacted_log_record_to_sdn(rec)
+        expect(log_sdn).to_contain("net\\ninjected: 1")
+        expect(log_sdn).to_contain("k\\rv")
+        expect(log_sdn).to_contain("val\\nline2")
+
+        val policy = default_d14_redaction_policy_v1()
+        val red = apply_four_layer_redaction_v1("token=abc123 Bearer xyz987", [], policy, RedactionBoundaryTierV1.InternalTrace)
+        expect(red.redacted_text.contains("abc123")).to_equal(false)
+        expect(red.redacted_text.contains("xyz987")).to_equal(false)
+
+        var smap = SitePlanMapV1.create(4).unwrap()
+        val plan = CapturePlanV1(plan_id: 1u64, mode: SiteCaptureModeV1.DYNAMIC_READY, aspect_kind: "a\nb", event_mask: 1u64, sample_rate: 1u64, redaction_required: false)
+        smap.register_site(TraceSiteV1(module_instance: 1u64, site_id: 1u32), plan, 1u64).unwrap()
+        expect(site_plan_map_to_sdn(smap)).to_contain("aspect_kind: a\\nb")
+
+        val cp = MemoryCheckpointV1(checkpoint_id: 1u64, label: "cp\n1", allocators: [], total_live_bytes: 0u64, total_live_count: 0u64, total_peak_bytes: 0u64)
+        expect(memory_checkpoint_to_sdn(cp)).to_contain("label: cp\\n1")
+
+        var bad_lines: [text] = []
+        var j: i64 = 0
+        while j < 20:
+            bad_lines.push("data_opt;tag=999")
+            j = j + 1
+        val loaded = data_sprof_load_v1(bad_lines.join("\n"))
+        expect(loaded.diagnostics.len()).to_equal(DATA_SPROF_MAX_DIAGNOSTICS_V1)
+        expect(loaded.diagnostics_dropped > 0).to_equal(true)

@@ -147,20 +147,48 @@ fn _ascii_lower_byte_v1(b: i64) -> i64:
 
 fn _ascii_lower_text_v1(s: text) -> text:
     val n = s.byte_len()
-    var out = ""
+    var parts: [text] = []
     var seg_start = 0
     var i = 0
     while i < n:
         val b = s.byte_at(i) as i64
         if b >= 65 and b <= 90:
             if i > seg_start:
-                out = out + s.substring(seg_start, i)
-            out = out + _lower_ascii_char_v1(b + 32)
+                parts.push(s.substring(seg_start, i))
+            parts.push(_lower_ascii_char_v1(b + 32))
             seg_start = i + 1
         i = i + 1
+    if seg_start == 0:
+        return s
     if seg_start < n:
-        out = out + s.substring(seg_start, n)
-    out
+        parts.push(s.substring(seg_start, n))
+    parts.join("")
+
+fn _lazy_log_escape_sdn_line_v1(s: text) -> text:
+    val n = s.byte_len()
+    var parts: [text] = []
+    var seg_start = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        var rep = ""
+        if b == 10:
+            rep = "\\n"
+        elif b == 13:
+            rep = "\\r"
+        elif b < 32 or b == 127:
+            rep = "?"
+        if rep != "":
+            if i > seg_start:
+                parts.push(s.substring(seg_start, i))
+            parts.push(rep)
+            seg_start = i + 1
+        i = i + 1
+    if seg_start == 0:
+        return s
+    if seg_start < n:
+        parts.push(s.substring(seg_start, n))
+    parts.join("")
 
 fn _lower_ascii_char_v1(b: i64) -> text:
     val table = "abcdefghijklmnopqrstuvwxyz"
@@ -379,7 +407,7 @@ pub fn default_d14_redaction_policy_v1() -> FourLayerRedactionPolicyV1:
 
 fn _scrub_inline_key_values_v1(input: text, fragments: [text], replacement: text, case_insensitive: bool) -> (text, i64):
     val n = input.byte_len()
-    var out = ""
+    var parts: [text] = []
     var seg_start = 0
     var hits = 0
     var i = 0
@@ -401,15 +429,18 @@ fn _scrub_inline_key_values_v1(input: text, fragments: [text], replacement: text
                     while v_end < n and not _is_delim_byte_v1(input.byte_at(v_end) as i64):
                         v_end = v_end + 1
                     if v_end > v_start:
-                        out = out + input.substring(seg_start, v_start) + replacement
+                        parts.push(input.substring(seg_start, v_start))
+                        parts.push(replacement)
                         seg_start = v_end
                         hits = hits + 1
                         i = v_end
                         continue
         i = i + 1
+    if seg_start == 0:
+        return (input, hits)
     if seg_start < n:
-        out = out + input.substring(seg_start, n)
-    (out, hits)
+        parts.push(input.substring(seg_start, n))
+    (parts.join(""), hits)
 
 fn _scrub_token_patterns_v1(input: text, prefixes: [text], replacement: text) -> (text, i64):
     var current = input
@@ -418,22 +449,25 @@ fn _scrub_token_patterns_v1(input: text, prefixes: [text], replacement: text) ->
         val p_len = prefix.byte_len()
         if p_len == 0:
             continue
-        var rebuilt = ""
+        var parts: [text] = []
         var pos = 0
         val c_len = current.byte_len()
         while pos < c_len:
             val found = _find_bytes_from_v1(current, prefix, pos, false)
             if found < 0:
-                rebuilt = rebuilt + current.substring(pos, c_len)
+                if pos > 0:
+                    parts.push(current.substring(pos, c_len))
                 break
-            rebuilt = rebuilt + current.substring(pos, found)
+            if found > pos:
+                parts.push(current.substring(pos, found))
             var tok_end = found + p_len
             while tok_end < c_len and not _is_delim_byte_v1(current.byte_at(tok_end) as i64):
                 tok_end = tok_end + 1
-            rebuilt = rebuilt + replacement
+            parts.push(replacement)
             hits = hits + 1
             pos = tok_end
-        current = rebuilt
+        if parts.len() > 0:
+            current = parts.join("")
     (current, hits)
 
 fn _scrub_long_hex_and_paths_v1(input: text, scrub_paths: bool, scrub_emails: bool, replacement: text) -> (text, i64):
@@ -448,7 +482,7 @@ fn _scrub_long_hex_and_paths_v1(input: text, scrub_paths: bool, scrub_emails: bo
 
     if scrub_emails:
         val n_e = current.byte_len()
-        var out_e = ""
+        var parts_e: [text] = []
         var seg_e = 0
         var i = 0
         while i < n_e:
@@ -461,19 +495,21 @@ fn _scrub_long_hex_and_paths_v1(input: text, scrub_paths: bool, scrub_emails: bo
                 while right < n_e and _is_ident_byte_v1(current.byte_at(right) as i64):
                     right = right + 1
                 if left < i and right > i + 1:
-                    out_e = out_e + current.substring(seg_e, left) + replacement
+                    parts_e.push(current.substring(seg_e, left))
+                    parts_e.push(replacement)
                     seg_e = right
                     hits = hits + 1
                     i = right
                     continue
             i = i + 1
-        if seg_e < n_e:
-            out_e = out_e + current.substring(seg_e, n_e)
-        current = out_e
+        if seg_e > 0:
+            if seg_e < n_e:
+                parts_e.push(current.substring(seg_e, n_e))
+            current = parts_e.join("")
 
     # Scrub high-entropy hex strings >= 32 hex bytes
     val n_h = current.byte_len()
-    var out_h = ""
+    var parts_h: [text] = []
     var seg_h = 0
     var idx = 0
     while idx < n_h:
@@ -482,15 +518,18 @@ fn _scrub_long_hex_and_paths_v1(input: text, scrub_paths: bool, scrub_emails: bo
             while end_h < n_h and _is_hex_byte_v1(current.byte_at(end_h) as i64):
                 end_h = end_h + 1
             if end_h - idx >= 32:
-                out_h = out_h + current.substring(seg_h, idx) + replacement
+                parts_h.push(current.substring(seg_h, idx))
+                parts_h.push(replacement)
                 seg_h = end_h
                 hits = hits + 1
             idx = end_h
         else:
             idx = idx + 1
+    if seg_h == 0:
+        return (current, hits)
     if seg_h < n_h:
-        out_h = out_h + current.substring(seg_h, n_h)
-    (out_h, hits)
+        parts_h.push(current.substring(seg_h, n_h))
+    (parts_h.join(""), hits)
 
 fn _emergency_check_triggered_v1(text_val: text, policy: FourLayerRedactionPolicyV1) -> bool:
     if policy.force_emergency_fallback:
@@ -651,20 +690,20 @@ fn _render_single_log_record_sdn_v1(record: RedactedLogRecordV1, indent: text) -
         apply_four_layer_redaction_v1(record.payload, record.fields, policy, record.boundary_tier)
     val sorted_fields = _sort_fields_v1(safe.redacted_fields)
     var out = indent + "log_id: " + record.log_id.to_string() + "\n" +
-        indent + "subsystem: " + record.subsystem + "\n" +
+        indent + "subsystem: " + _lazy_log_escape_sdn_line_v1(record.subsystem) + "\n" +
         indent + "level: " + lazy_log_level_name_v1(record.level) + "\n" +
         indent + "state: " + log_payload_state_name_v1(record.state) + "\n" +
         indent + "boundary_tier: " + boundary_tier_name_v1(record.boundary_tier) + "\n" +
         indent + "redaction_count: " + record.redaction_count.to_string() + "\n" +
-        indent + "payload: " + safe.redacted_text + "\n" +
+        indent + "payload: " + _lazy_log_escape_sdn_line_v1(safe.redacted_text) + "\n" +
         indent + "triggered_layers:\n"
     for layer in record.triggered_layers:
         out = out + indent + "  - " + redaction_layer_name_v1(layer) + "\n"
     out = out + indent + "fields:\n"
     for f in sorted_fields:
         out = out +
-            indent + "  - name: " + f.field_name + "\n" +
-            indent + "    value: " + f.field_value + "\n"
+            indent + "  - name: " + _lazy_log_escape_sdn_line_v1(f.field_name) + "\n" +
+            indent + "    value: " + _lazy_log_escape_sdn_line_v1(f.field_value) + "\n"
     out
 
 pub fn redacted_log_record_to_sdn(record: RedactedLogRecordV1) -> text:

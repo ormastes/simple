@@ -320,14 +320,23 @@ pub fn spy_controller_new_v1(
 
 pub fn spy_controller_pin_frame_v1(ctrl: SpySessionControllerV1, fiber_id: u64, generation: u64) -> Result<bool, SpyControlOpErrorV1>:
     var active_pins: i64 = 0
-    for slot in ctrl.pin_slots:
+    var free_idx: i64 = -1
+    var i: i64 = 0
+    while i < ctrl.pin_slots.len():
+        val slot = ctrl.pin_slots[i]
         if slot.pinned:
             active_pins = active_pins + 1
             if slot.generation == generation and slot.fiber_id == fiber_id:
                 return Ok(true)
+        elif free_idx < 0:
+            free_idx = i
+        i = i + 1
     if active_pins >= SPY_MAX_RESIDENT_GENERATIONS_V1:
         return Err(SpyControlOpErrorV1.PinCapacityExhausted)
-    ctrl.pin_slots.push(SpyFiberPinSlotV1(generation: generation, fiber_id: fiber_id, pinned: true))
+    if free_idx >= 0:
+        ctrl.pin_slots[free_idx] = SpyFiberPinSlotV1(generation: generation, fiber_id: fiber_id, pinned: true)
+    else:
+        ctrl.pin_slots.push(SpyFiberPinSlotV1(generation: generation, fiber_id: fiber_id, pinned: true))
     Ok(true)
 
 pub fn spy_controller_release_pin_v1(ctrl: SpySessionControllerV1, fiber_id: u64, generation: u64) -> bool:
@@ -439,10 +448,10 @@ pub fn spy_controller_apply_control_v1(
         )
 
     # 5. Bound site plan capacity cleanly without truncation (SPY-07).
-    if req.selected_site_count > SITE_PLAN_MAP_MAX_SITES_V1:
+    if req.selected_site_count < 0 or req.selected_site_count > SITE_PLAN_MAP_MAX_SITES_V1:
         return SpyActivationReceiptV1(
             ok: false,
-            error: SpyControlOpErrorV1.SiteCapacityExhausted,
+            error: if req.selected_site_count < 0: SpyControlOpErrorV1.InvalidRequest else: SpyControlOpErrorV1.SiteCapacityExhausted,
             request_id: req.request_id,
             request_digest: req.request_digest,
             session_id: ctrl.session_id,
@@ -683,17 +692,52 @@ pub fn spy_verdict_to_sdn_v1(v: SpyVerdictV1) -> text:
     "  clean_run_gate_pass: {clean_s}\n" +
     "  negative_scenario_gate_pass: {neg_s}\n"
 
+fn _spy_escape_sdn_quoted_v1(value: text) -> text:
+    var parts: [text] = []
+    val n = value.byte_len()
+    var seg_start = 0
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        var rep = ""
+        if b == 92:
+            rep = "\\\\"
+        elif b == 34:
+            rep = "\\\""
+        elif b == 10:
+            rep = "\\n"
+        elif b == 13:
+            rep = "\\r"
+        elif b == 9:
+            rep = "\\t"
+        elif b < 32 or b == 127:
+            rep = "?"
+        if rep != "":
+            if i > seg_start:
+                parts.push(value.substring(seg_start, i))
+            parts.push(rep)
+            seg_start = i + 1
+        i = i + 1
+    if seg_start == 0:
+        return value
+    if seg_start < n:
+        parts.push(value.substring(seg_start, n))
+    parts.join("")
+
 pub fn spy_activation_receipt_to_sdn_v1(r: SpyActivationReceiptV1) -> text:
     val ok_s = if r.ok: "true" else: "false"
     val pre_s = if r.pre_attach_unknown_history: "true" else: "false"
     val rep_s = if r.replay_recovered: "true" else: "false"
     val rt_s = if r.runtime_epoch.is_some(): "{r.runtime_epoch!}" else: "null"
+    val req_s = _spy_escape_sdn_quoted_v1(r.request_id)
+    val sess_s = _spy_escape_sdn_quoted_v1(r.session_id)
+    val prov_s = _spy_escape_sdn_quoted_v1(r.provider_id)
     "receipt:\n" +
     "  ok: {ok_s}\n" +
     "  error: \"{spy_control_error_name_v1(r.error)}\"\n" +
-    "  request_id: \"{r.request_id}\"\n" +
-    "  session_id: \"{r.session_id}\"\n" +
-    "  provider_id: \"{r.provider_id}\"\n" +
+    "  request_id: \"{req_s}\"\n" +
+    "  session_id: \"{sess_s}\"\n" +
+    "  provider_id: \"{prov_s}\"\n" +
     "  map_epoch: {r.counters.map_epoch}\n" +
     "  code_generation: {r.counters.code_generation}\n" +
     "  activation_epoch: {r.counters.activation_epoch}\n" +
