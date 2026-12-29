@@ -48,7 +48,10 @@ specs. Items 7-9 rested wholly or partly on lane reports. Items 10-11 were repro
 9. **`pane_backend_spec` executes nothing.** It ends with outcome=ERROR because
    it matches `Some(previous)` on the text returned by `env_get`, so the pane
    backend has no unit cover on this host.
-   **Fixed:** the pull request of this update
+   **Fixed:** the pull request of this update; the examples execute again. In the
+   layout with the simple-os and caret-suite sources 17 pass and 2 are skipped.
+   In a plain checkout of this repository 5 still fail, because
+   `smux_list_sessions` comes from ormastes/simple-os.
 10. **`f()?.field` turns an `Err` into a success.** With `fails()` returning
     `Err("boom")`, `Ok(fails()?.n)` gives an `Ok` value, while `Ok((fails()?).n)`
     returns the `Err`. It looks like `?.` is taken as optional chaining, which is
@@ -88,5 +91,5 @@ Three more reports from the engineering lane did not reproduce in the first run:
     Palette commands that fall through to the extension lookup, Save and Quit
     among them, stopped with "private fn ... is not visible".
     **Fixed in the IDE:** ormastes/simple-ide#47 reads the fields instead.
-    **Open, found by reading only:** `src/ide/capabilities.spl` imports
+    **Open, found by reading only:** `src/ide/capabilities.spl` in ormastes/simple-ide imports
     `extension_host_with_builtin_handlers`, which is private too.
