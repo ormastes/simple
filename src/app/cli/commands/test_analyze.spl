@@ -67,9 +67,29 @@ struct PatternMatch:
     count: i64
     files: [text]
 
+fn _analyze_has_control_byte(value: text) -> bool:
+    val n = value.byte_len()
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _analyze_safe_dir(dir: text) -> text:
+    if dir == "" or _analyze_has_control_byte(dir):
+        return ""
+    if dir.starts_with("-"):
+        return "./" + dir
+    dir
+
 fn detect_pattern(dir: text, pattern: text) -> PatternMatch:
-    # Use grep to find pattern occurrences
-    val result = process_run("grep", ["-r", "-l", "-E", pattern, dir])
+    val safe_dir = _analyze_safe_dir(dir)
+    if safe_dir == "" or pattern == "" or _analyze_has_control_byte(pattern):
+        return PatternMatch(count: 0, files: [])
+    # Use grep with explicit -e/-- terminators
+    val result = process_run("grep", ["-r", "-l", "-E", "-e", pattern, "--", safe_dir])
     val stdout = result.0
     var files: [text] = []
 
@@ -85,25 +105,38 @@ fn detect_pattern(dir: text, pattern: text) -> PatternMatch:
     PatternMatch(count: files.len(), files: files)
 
 fn detect_bare_imports(dir: text) -> PatternMatch:
-    # Find "use module" without .* or .{}
-    val result = process_run("grep", ["-r", "-h", "-E", "^use [a-z]", dir])
+    val safe_dir = _analyze_safe_dir(dir)
+    if safe_dir == "":
+        return PatternMatch(count: 0, files: [])
+    # Single full-tree grep with explicit -e/-- terminators; extract both count and unique files.
+    val result = process_run("grep", ["-r", "-H", "-E", "-e", "^use [a-z]", "--", safe_dir])
     val stdout = result.0
     var count = 0
     var files: [text] = []
+    var seen: Dict<text, bool> = {}
 
     if stdout.len() > 0:
         val lines = stdout.split("\n")
         for line in lines:
-            val trimmed = line.trim()
-            if trimmed.len() > 0:
-                # Check if it has .* or .{
-                if not trimmed.contains(".*") and not trimmed.contains(".{"):
-                    count = count + 1
-
-    # Get unique files
-    val file_result = process_run("grep", ["-r", "-l", "-E", "^use [a-z]", dir])
-    if file_result.0.len() > 0:
-        files = file_result.0.split("\n")
+            val n = line.byte_len()
+            if n == 0:
+                continue
+            var colon = -1
+            var i = 0
+            while i < n:
+                if line.byte_at(i) == 58:
+                    colon = i
+                    break
+                i = i + 1
+            if colon <= 0:
+                continue
+            val file_path = line.substring(0, colon)
+            val content = line.substring(colon + 1, n).trim()
+            if not seen.contains_key(file_path):
+                seen[file_path] = true
+                files.push(file_path)
+            if content != "" and not content.contains(".*") and not content.contains(".{"):
+                count = count + 1
 
     PatternMatch(count: count, files: files)
 
