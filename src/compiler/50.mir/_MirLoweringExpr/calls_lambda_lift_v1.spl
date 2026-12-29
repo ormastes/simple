@@ -381,8 +381,11 @@ impl MirLowering:
                     il_init_i = il_init_i + 1
                 lw.outside_function_body = self.outside_function_body
                 # A lambda nested in this lift is lowered by `lw`, whose
-                # free_returned_structs stays false: carry the RC opt-in.
-                lw.native_rc_lifts = self.free_returned_structs or self.native_rc_lifts
+                # free_returned_structs stays false: carry the RC opt-ins.
+                val lift_noalloc_carry = self.current_fn_is_no_alloc or self.m6_module_or_target_is_noalloc_v1()
+                lw.native_rc_lifts = (self.free_returned_structs or self.native_rc_lifts) and not lift_noalloc_carry
+                lw.native_bnr_lifts = (self.free_returned_structs or self.free_boxed_numbers or self.native_rc_lifts or self.native_bnr_lifts) and not lift_noalloc_carry
+                lw.noalloc_callee_names = self.noalloc_callee_names
                 # nested_lowerer (P6): the lift is a child task with its own overlay.
                 lw.symbol_write_ledger = mir_symbol_write_ledger_child(self.symbol_write_ledger, "lambda{lift_n}")
                 lw.configure_mcdc_mode(
@@ -967,13 +970,16 @@ impl MirLowering:
                 var mir_fn = b3.end_function()
                 if rt_hal_compilation_requires_finalize():
                     mir_fn = inject_rt_hal_worker_complete(mir_fn)
-                # Lifted lambdas get the same native RC instrumentation as
-                # function bodies: devirtualised closure calls reach them as
-                # direct Source calls (see native_text_rc_v1).
-                if self.free_returned_structs or self.native_rc_lifts:
+                # Lifted lambdas and callable adapters get the same native RC
+                # instrumentation as function bodies: devirtualised closure
+                # calls reach them as direct Source calls (see native_text_rc_v1
+                # and boxed_number_rc_v1).
+                val lift_noalloc = self.current_fn_is_no_alloc or self.m6_module_or_target_is_noalloc_v1()
+                if (self.free_returned_structs or self.native_rc_lifts) and not lift_noalloc:
                     # No tuple drops in a lift: its body is not scanned for hazards.
                     val no_tuples: Dict<text, i64> = {}
                     mir_fn = native_text_rc_v1(mir_fn, no_tuples, false)
+                if (self.free_returned_structs or self.free_boxed_numbers or self.native_rc_lifts or self.native_bnr_lifts) and not lift_noalloc:
                     mir_fn = boxed_number_rc_v1(mir_fn, self.noalloc_callee_names)
                 lw.builder = b3
                 mir_fn.name = gen_name
