@@ -1,0 +1,104 @@
+# @cover src/lib/nogc_async_mut/engine/physics/narrowphase/collision2d.spl 80%
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+
+use std.spec.{describe, it, expect, step}
+use std.common.math.{math_abs}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.engine.math2d.{Vec2}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_2d}
+use std.nogc_async_mut.engine.physics.world2d.{PhysicsWorld2D}
+use std.nogc_async_mut.engine.physics.narrowphase.shapes2d.{Collider2D}
+use std.nogc_async_mut.engine.physics.narrowphase.collision2d.{collide_pair}
+
+fn node(idx: i64) -> NodeId:
+    NodeId(raw: RawHandle.new(idx, 1))
+
+# A static box at the origin and a ball of radius 0.5. The collider added first is
+# collider a of the pair.
+fn box_and_ball(half_w: f64, half_h: f64, x: f64, y: f64, gravity: f64, restitution: f64, ball_first: bool) -> PhysicsWorld2D:
+    var config = default_physics_config_2d()
+    config.gravity = Vec2(x: 0.0, y: gravity)
+    config.restitution = restitution
+    var world = PhysicsWorld2D.create(config)
+    world.add_static_body(node(1), 0.0, 0.0)
+    world.add_dynamic_body(node(2), x, y, 1.0)
+    if ball_first: world.add_circle_collider(node(2), 0.5)
+    world.add_box_collider(node(1), half_w, half_h)
+    if not ball_first: world.add_circle_collider(node(2), 0.5)
+    world
+
+fn run_steps(world: PhysicsWorld2D, steps: i64):
+    for k in 0..steps: world.fixed_step(1.0 / 120.0)
+
+# "nx,ny" of the contact between shape a at the origin and shape b at (x, y).
+fn normal_text(a: Collider2D, b: Collider2D, x: f64, y: f64) -> text:
+    val c = collide_pair(a, 0.0, 0.0, b, x, y)
+    if not c.has_contact: return "none"
+    "{c.normal_x},{c.normal_y}"
+
+fn ball() -> Collider2D: Collider2D.circle(0, node(1), 0.5)
+fn wide_box() -> Collider2D: Collider2D.box_shape(1, node(2), 2.0, 1.0)
+
+describe "2D contact normals":
+    it "point from the first shape to the second for every pair":
+        """The solver pushes b along the normal and a against it."""
+        # @req REQ-SSPEC-LIB
+        step("place the second shape right, left, above and below the first")
+        # oracle: b lies on the +x, -x, +y or -y side of a, so that is the normal
+        expect(normal_text(ball(), ball(), 0.75, 0.0)).to_equal("1.0,0.0")
+        expect(normal_text(ball(), ball(), 0.0, -0.75)).to_equal("0.0,-1.0")
+        expect(normal_text(wide_box(), wide_box(), 3.5, 0.0)).to_equal("1.0,0.0")
+        expect(normal_text(wide_box(), wide_box(), -3.5, 0.0)).to_equal("-1.0,0.0")
+        expect(normal_text(wide_box(), wide_box(), 0.0, 1.5)).to_equal("0.0,1.0")
+        expect(normal_text(wide_box(), wide_box(), 0.0, -1.5)).to_equal("0.0,-1.0")
+        for first in [true, false]:
+            val a = if first: ball() else: wide_box()
+            val b = if first: wide_box() else: ball()
+            expect(math_abs(collide_pair(a, 0.0, 0.0, b, 2.25, 0.0).normal_x - 1.0) < 0.000001).to_equal(true)
+            expect(math_abs(collide_pair(a, 0.0, 0.0, b, -2.25, 0.0).normal_x + 1.0) < 0.000001).to_equal(true)
+            expect(math_abs(collide_pair(a, 0.0, 0.0, b, 0.0, 1.25).normal_y - 1.0) < 0.000001).to_equal(true)
+            expect(math_abs(collide_pair(a, 0.0, 0.0, b, 0.0, -1.25).normal_y + 1.0) < 0.000001).to_equal(true)
+
+    it "push a ball whose centre is inside the box out through the nearest side":
+        """The same rule holds when the ball centre is inside the box."""
+        # @req REQ-SSPEC-LIB
+        step("put the ball centre 0.25 inside each side of the box")
+        # oracle: from a to b again; depth is 0.25 to the side plus the radius 0.5
+        for first in [true, false]:
+            val a = if first: ball() else: wide_box()
+            val b = if first: wide_box() else: ball()
+            expect(collide_pair(a, 0.0, 0.0, b, 1.75, 0.0).normal_x).to_equal(1.0)
+            expect(collide_pair(a, 0.0, 0.0, b, -1.75, 0.0).normal_x).to_equal(-1.0)
+            expect(collide_pair(a, 0.0, 0.0, b, 0.0, 0.75).normal_y).to_equal(1.0)
+            expect(collide_pair(a, 0.0, 0.0, b, 0.0, -0.75).normal_y).to_equal(-1.0)
+            expect(collide_pair(a, 0.0, 0.0, b, 0.0, 0.75).penetration).to_equal(0.75)
+
+describe "PhysicsWorld2D ball and box":
+    it "rests a dropped ball on the floor":
+        """The ball ends on top of the floor in both collider orders."""
+        # @req REQ-SSPEC-LIB
+        step("drop the ball from y 2 and wait 3 seconds")
+        # oracle: floor top 0.5 + radius 0.5 = 1. The solver leaves the slop 0.01 of overlap
+        # plus what gravity adds in one substep: g/240^2 = 0.00017, of which 0.4 is removed
+        # per substep, so 0.00017 * 0.6 / 0.4 = 0.00026. Rest height 0.98974.
+        for ball_first in [true, false]:
+            for restitution in [0.0, default_physics_config_2d().restitution]:
+                val world = box_and_ball(10.0, 0.5, 0.0, 2.0, -9.81, restitution, ball_first)
+                run_steps(world, 360)
+                expect(math_abs(world.get_position(node(2)).y - 0.98974) < 0.0001).to_equal(true)
+                expect(math_abs(world.get_velocity(node(2)).y) < 0.001).to_equal(true)
+
+    it "sends a ball back to the side of the wall it came from":
+        """A ball at 4 m/s leaves the wall at 2 m/s on its own side."""
+        # @req REQ-SSPEC-LIB
+        step("throw the ball at the wall from the left and from the right for 0.1 s")
+        # oracle: restitution 0.5 of 4 m/s, less damping of 0.01/s for 0.1 s: 1.998 m/s;
+        # the ball touches the wall at 0.5 + 0.5 = 1 from its centre
+        for ball_first in [true, false]:
+            for side in [-1.0, 1.0]:
+                val world = box_and_ball(0.5, 5.0, side * 1.05, 0.0, 0.0, 0.5, ball_first)
+                world.set_velocity(node(2), side * -4.0, 0.0)
+                run_steps(world, 12)
+                expect(world.get_position(node(2)).x * side > 1.0).to_equal(true)
+                expect(math_abs(world.get_velocity(node(2)).x * side - 1.998) < 0.0001).to_equal(true)
