@@ -3,7 +3,7 @@
 ## Environment and Compiler Identity
 
 - **Host:** `linux-x86_64` (Ubuntu Linux, 61 GiB RAM)
-- **Worktree Base:** `origin/release/1.0.0` (`a095cee527`)
+- **Worktree Base:** `origin/release/1.0.0` (`a095cee527da7ca8bb106fa3029c1fb9ac0b2235`)
 - **Admitted Stage-2 Compiler (`S2`, `stage=stage2`):** `/home/yoon/dev/bootstrap-stage2-tip/stage2/x86_64-unknown-linux-gnu/simple`
   - **Source SHA:** `22f83b6c195eea7b55869a98cc67b3d157056a66`
   - **Binary SHA256:** `a302cade03a41b4d38de11bb560657b0dcc32c20218b193dad566afdb5c65528`
