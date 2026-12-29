@@ -1829,6 +1829,11 @@ class FontRenderer:
     # the wipe, i.e. to the previous behaviour.
     atlas_parks: [FontAtlasPark] = []
     active_render_config_identity: text = ""
+    # The config `_config_identity` answered last, field by field, and its answer.
+    identity_memo_fields: [text] = []
+    identity_memo_size: i32 = 0
+    identity_memo_policy: FontExecutionPolicy = FontExecutionPolicy.Suggested
+    identity_memo: text = ""
     # LCD subpixel glyphs (Chrome/Skia LCD16 parity) for sizes up to
     # FONT_LCD_MAX_SIZE_PX. Off by default: only a consumer that composites
     # per channel (Engine2D's CPU lane via `set_lcd_text`) turns it on. An
@@ -2803,8 +2808,25 @@ class FontRenderer:
         self.staged_quads = quads
         resolved
 
+    # `font_render_config_identity`, which builds some thirty texts. Every text
+    # run asks twice, nearly always for the config of the run before.
+    me _config_identity(config: FontRenderConfig) -> text:
+        val f = self.identity_memo_fields
+        if (f.len() == 10 and config.size == self.identity_memo_size and config.execution_policy == self.identity_memo_policy and
+            f[0] == config.family and f[1] == config.category and f[2] == config.language and f[3] == config.script and
+            f[4] == config.weight and f[5] == config.style and f[6] == config.hinting and f[7] == config.antialiasing and
+            f[8] == config.atlas_policy and f[9] == config.execution_target):
+            return self.identity_memo
+        self.identity_memo_fields = [
+            config.family, config.category, config.language, config.script, config.weight,
+            config.style, config.hinting, config.antialiasing, config.atlas_policy, config.execution_target]
+        self.identity_memo_size = config.size
+        self.identity_memo_policy = config.execution_policy
+        self.identity_memo = font_render_config_identity(config)
+        self.identity_memo
+
     me _activate_render_config(config: FontRenderConfig):
-        val identity = font_render_config_identity(config)
+        val identity = self._config_identity(config)
         if identity != self.active_render_config_identity:
             var cache = self.cache
             cache.sync_render_config_identity(identity)
@@ -3019,7 +3041,7 @@ class FontRenderer:
     # Config-derived overrides, applied exactly as _font_render_batch_with_config
     # used to apply them on the way out.
     me _apply_staged_config(config: FontRenderConfig):
-        self.staged_render_config_identity = font_render_config_identity(config)
+        self.staged_render_config_identity = self._config_identity(config)
         self.staged_execution_target = font_render_config_normalize(config.execution_target)
         self.staged_execution_policy = config.execution_policy
 
@@ -4969,16 +4991,14 @@ class FontRenderer:
         self.staged_run_clock = self.staged_run_clock + 1
         var runs = self.staged_runs
         var used = self.staged_run_used
-        var index = self.staged_run_index
         self.staged_runs = []
         self.staged_run_used = []
-        self.staged_run_index = {}
-        index[key] = runs.len()
+        # In place: a dict taken off its field is copied, every key hashed again.
+        self.staged_run_index[key] = runs.len()
         runs = runs.push(FontStagedRun(key: key, owner: self.atlas_active_park_key, coverage: coverage, advances: advance_widths, quads: self.staged_quads))
         used = used.push(self.staged_run_clock)
         self.staged_runs = runs
         self.staged_run_used = used
-        self.staged_run_index = index
         self.staged_run_coverage = self.staged_run_coverage + coverage
 
     # Evict the least recently used half of the kept runs by count: the

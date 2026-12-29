@@ -245,3 +245,16 @@ either atomic or written before the handle is published. Reach it only through
 `spl_thread_data_acquire`, which holds a reference: another thread may free the handle
 during a join. The Rust twins are `native_callable` and `thread_of` in `executor.rs`;
 isolated and limited threads share one table there.
+
+## Tables keyed by an object's address (2026-12-30)
+
+`rt_pointer_hash` (`src/runtime/rt_pointer_hash_private.h`) keeps the objects of one
+kilobyte together, so neighbours in memory share cache lines in the table; a hash that
+scatters each object cost 44 % of a rendered web page. A wider window clusters too much:
+with 4 KiB a miss takes three times as long at 70 % load. Not for the heap
+registry: `core_dict_scope_read_heap_v1` gives up after 64 slots, so it needs short runs. Tables and arrays from 4 MB up
+ask for huge pages (`rt_huge_pages`, `runtime_oom_private.h`). A changing 1280x800 web
+page went from 65 to 49 ms and at 4K from 116 to 86 ms, with the same pixels, together
+with fewer copies in the font renderer and in `_html_draw_ir_resolved_text_command`.
+On the hosted native lane a changing web frame still keeps about 36 MB: objects are not
+freed there.
