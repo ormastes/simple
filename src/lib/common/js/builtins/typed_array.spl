@@ -45,13 +45,21 @@ fn element_size(kind: TypedArrayKind) -> i64:
 
 # --- ArrayBuffer ---
 
+fn _max_arraybuffer_bytes() -> i64:
+    16777216
+
 fn arraybuffer_new(byte_length: i64) -> ArrayBuffer:
+    var clamped = byte_length
+    if clamped < 0:
+        clamped = 0
+    if clamped > _max_arraybuffer_bytes():
+        clamped = 0
     var data: [i64] = []
     var i = 0
-    while i < byte_length:
+    while i < clamped:
         data.push(0)
         i = i + 1
-    ArrayBuffer(id: -1, byte_length: byte_length, data: data)
+    ArrayBuffer(id: -1, byte_length: clamped, data: data)
 
 fn arraybuffer_byte_length(buffer: ArrayBuffer) -> i64:
     buffer.byte_length
@@ -67,6 +75,10 @@ fn arraybuffer_slice(buffer: ArrayBuffer, start: i64, end_idx: i64) -> ArrayBuff
         e = buffer.byte_length + e
     if e > buffer.byte_length:
         e = buffer.byte_length
+    if e > buffer.data.len():
+        e = buffer.data.len()
+    if s >= e:
+        return ArrayBuffer(id: -1, byte_length: 0, data: [])
     var data: [i64] = []
     var i = s
     while i < e:
@@ -89,18 +101,32 @@ fn typed_array_new(buffer: ArrayBuffer, kind: TypedArrayKind) -> TypedArrayView:
 
 fn typed_array_new_with_offset(buffer: ArrayBuffer, kind: TypedArrayKind, offset: i64, length: i64) -> TypedArrayView:
     val es = element_size(kind)
+    val safe_offset = if offset < 0: 0 else: offset
+    val avail = if safe_offset >= buffer.byte_length: 0 else: buffer.byte_length - safe_offset
+    val max_len = avail / es
+    var safe_len = if length < 0: 0 else: length
+    if safe_len > max_len:
+        safe_len = max_len
     TypedArrayView(
         buffer_id: buffer.id,
-        byte_offset: offset,
-        length: length,
+        byte_offset: safe_offset,
+        length: safe_len,
         element_size: es,
         kind: kind
     )
+
+fn _view_in_bounds(view: TypedArrayView, buffer: ArrayBuffer, byte_pos: i64) -> bool:
+    if byte_pos < 0 or view.element_size <= 0:
+        return false
+    val dlen = buffer.data.len()
+    byte_pos <= dlen and view.element_size <= dlen - byte_pos
 
 fn typed_array_get(view: TypedArrayView, buffer: ArrayBuffer, index: i64) -> JsValue:
     if index < 0 or index >= view.length:
         return JsValue.Undefined
     val byte_pos = view.byte_offset + index * view.element_size
+    if not _view_in_bounds(view, buffer, byte_pos):
+        return JsValue.Undefined
     match view.kind:
         TypedArrayKind.Uint8:
             val b = buffer.data.get(byte_pos)
@@ -200,6 +226,8 @@ me typed_array_set(view: TypedArrayView, buffer: ArrayBuffer, index: i64, value:
     if index < 0 or index >= view.length:
         return
     val byte_pos = view.byte_offset + index * view.element_size
+    if not _view_in_bounds(view, buffer, byte_pos):
+        return
     val num = _js_to_i64(value)
     match view.kind:
         TypedArrayKind.Uint8:
@@ -272,9 +300,25 @@ fn typed_array_byte_offset(view: TypedArrayView) -> i64:
 # --- DataView ---
 
 fn dataview_new(buffer: ArrayBuffer, byte_offset: i64, byte_length: i64) -> DataView:
-    DataView(buffer_id: buffer.id, byte_offset: byte_offset, byte_length: byte_length)
+    val safe_offset = if byte_offset < 0: 0 else: byte_offset
+    val avail = if safe_offset >= buffer.byte_length: 0 else: buffer.byte_length - safe_offset
+    var safe_len = if byte_length < 0: 0 else: byte_length
+    if safe_len > avail:
+        safe_len = avail
+    DataView(buffer_id: buffer.id, byte_offset: safe_offset, byte_length: safe_len)
+
+fn _dv_in_bounds(dv: DataView, buffer: ArrayBuffer, offset: i64, width: i64) -> bool:
+    if offset < 0 or width <= 0:
+        return false
+    if offset > dv.byte_length or width > dv.byte_length - offset:
+        return false
+    val pos = dv.byte_offset + offset
+    val dlen = buffer.data.len()
+    pos >= 0 and pos <= dlen and width <= dlen - pos
 
 fn dataview_getInt32(dv: DataView, buffer: ArrayBuffer, offset: i64) -> i64:
+    if not _dv_in_bounds(dv, buffer, offset, 4):
+        return 0
     val pos = dv.byte_offset + offset
     val b0 = buffer.data.get(pos)
     val b1 = buffer.data.get(pos + 1)
@@ -286,6 +330,8 @@ fn dataview_getInt32(dv: DataView, buffer: ArrayBuffer, offset: i64) -> i64:
     value
 
 me dataview_setInt32(dv: DataView, buffer: ArrayBuffer, offset: i64, value: i64):
+    if not _dv_in_bounds(dv, buffer, offset, 4):
+        return
     val pos = dv.byte_offset + offset
     var v = value
     if v < 0:
@@ -296,9 +342,13 @@ me dataview_setInt32(dv: DataView, buffer: ArrayBuffer, offset: i64, value: i64)
     buffer.data.set(pos + 3, (v / 16777216) % 256)
 
 fn dataview_getUint8(dv: DataView, buffer: ArrayBuffer, offset: i64) -> i64:
+    if not _dv_in_bounds(dv, buffer, offset, 1):
+        return 0
     buffer.data.get(dv.byte_offset + offset)
 
 me dataview_setUint8(dv: DataView, buffer: ArrayBuffer, offset: i64, value: i64):
+    if not _dv_in_bounds(dv, buffer, offset, 1):
+        return
     buffer.data.set(dv.byte_offset + offset, value % 256)
 
 # --- Internal helper ---
@@ -389,12 +439,16 @@ fn typed_array_subarray(view: TypedArrayView, start: i64, end_idx: i64) -> Typed
 # --- TypedArray set (copy from source array into this view) ---
 
 me typed_array_set_from(target: TypedArrayView, target_buf: ArrayBuffer, source: TypedArrayView, source_buf: ArrayBuffer, offset: i64):
+    if offset < 0:
+        return
     var i = 0
     val count = source.length
+    val tlen = target_buf.data.len()
+    val slen = source_buf.data.len()
     while i < count:
         val src_pos = source.byte_offset + i * source.element_size
         val dst_pos = target.byte_offset + (offset + i) * target.element_size
-        if dst_pos + target.element_size <= target_buf.byte_length:
+        if dst_pos >= 0 and dst_pos <= tlen and target.element_size <= tlen - dst_pos and src_pos >= 0 and src_pos <= slen and source.element_size <= slen - src_pos:
             # Copy byte-by-byte for the element size
             var b = 0
             while b < target.element_size and b < source.element_size:
@@ -421,27 +475,33 @@ me typed_array_copyWithin(view: TypedArrayView, buffer: ArrayBuffer, target_idx:
         t = view.length + t
     if t < 0:
         t = 0
-    val count = e - s
+    if s >= e or t >= view.length:
+        return
+    var count = e - s
+    if count > view.length - t:
+        count = view.length - t
     # Copy byte-by-byte, handle overlap by direction
     if t < s:
         var i = 0
-        while i < count and t + i < view.length:
+        while i < count:
             val src_pos = view.byte_offset + (s + i) * view.element_size
             val dst_pos = view.byte_offset + (t + i) * view.element_size
-            var b = 0
-            while b < view.element_size:
-                val byte_val = buffer.data.get(src_pos + b)
-                buffer.data.set(dst_pos + b, byte_val)
-                b = b + 1
+            if _view_in_bounds(view, buffer, src_pos) and _view_in_bounds(view, buffer, dst_pos):
+                var b = 0
+                while b < view.element_size:
+                    val byte_val = buffer.data.get(src_pos + b)
+                    buffer.data.set(dst_pos + b, byte_val)
+                    b = b + 1
             i = i + 1
     else:
         var i = count - 1
-        while i >= 0 and t + i < view.length:
+        while i >= 0:
             val src_pos = view.byte_offset + (s + i) * view.element_size
             val dst_pos = view.byte_offset + (t + i) * view.element_size
-            var b = 0
-            while b < view.element_size:
-                val byte_val = buffer.data.get(src_pos + b)
-                buffer.data.set(dst_pos + b, byte_val)
-                b = b + 1
+            if _view_in_bounds(view, buffer, src_pos) and _view_in_bounds(view, buffer, dst_pos):
+                var b = 0
+                while b < view.element_size:
+                    val byte_val = buffer.data.get(src_pos + b)
+                    buffer.data.set(dst_pos + b, byte_val)
+                    b = b + 1
             i = i - 1

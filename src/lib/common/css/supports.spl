@@ -86,21 +86,22 @@ fn _split_top_level(source: text, keyword: text) -> [text]:
     var depth = 0
     var start = 0
     var i = 0
+    val slen = source.byte_len()
     val klen = keyword.byte_len()
-    while i < source.len():
+    while i < slen:
         val c = source.slice(i, i + 1)
         if c == "(":
             depth = depth + 1
         elif c == ")":
             if depth > 0:
                 depth = depth - 1
-        val fits = i + klen <= source.len()
+        val fits = i + klen <= slen
         if depth == 0 and fits:
             val candidate: text = source.slice(i, i + klen).to_lower()
             if candidate == keyword:
                 val before_ok = i == 0 or _is_ws(source.slice(i - 1, i))
                 val after_at = i + klen
-                val after_ok = after_at >= source.len() or _is_ws(source.slice(after_at, after_at + 1))
+                val after_ok = after_at >= slen or _is_ws(source.slice(after_at, after_at + 1))
                 if before_ok and after_ok:
                     val part: text = source.slice(start, i)
                     out.push(part.trim())
@@ -108,7 +109,7 @@ fn _split_top_level(source: text, keyword: text) -> [text]:
                     start = i
                     continue
         i = i + 1
-    val tail: text = source.slice(start, source.byte_len())
+    val tail: text = source.slice(start, slen)
     out.push(tail.trim())
     out
 
@@ -116,11 +117,12 @@ fn _split_top_level(source: text, keyword: text) -> [text]:
 # or -1 when the parens are unbalanced.
 fn _match_paren(source: text, start: i64) -> i64:
     """Return the index after the paren group starting at `start`, or -1."""
-    if start >= source.len() or source.slice(start, start + 1) != "(":
+    val slen = source.byte_len()
+    if start < 0 or start >= slen or source.slice(start, start + 1) != "(":
         return -1
     var depth = 0
     var i = start
-    while i < source.len():
+    while i < slen:
         val c = source.slice(i, i + 1)
         if c == "(":
             depth = depth + 1
@@ -153,14 +155,15 @@ fn _is_unevaluated_function(inner: text) -> bool:
         i = i + 1
     false
 
-# Evaluate a supports condition. Grammar handled:
-#   condition   := not condition | group (and group)* | group (or group)*
-#   group       := "(" condition ")" | "(" declaration ")"
-#   declaration := property ":" value
-fn evaluate_supports_condition(condition: text, registry: SupportsRegistry) -> bool?:
-    """Return whether `condition` is supported, or nil when not evaluated."""
+fn _max_supports_depth() -> i64:
+    64
+
+fn _evaluate_supports_depth(condition: text, registry: SupportsRegistry, depth: i64) -> bool?:
+    if depth > _max_supports_depth():
+        return None
     val s: text = condition.trim()
-    if s.len() == 0:
+    val slen = s.byte_len()
+    if slen == 0:
         return None
 
     if _is_unevaluated_function(s):
@@ -171,7 +174,7 @@ fn evaluate_supports_condition(condition: text, registry: SupportsRegistry) -> b
         var any_unknown = false
         var i = 0
         while i < or_parts.len():
-            if val part = evaluate_supports_condition(or_parts[i as i32], registry):
+            if val part = _evaluate_supports_depth(or_parts[i as i32], registry, depth + 1):
                 if part:
                     return true
             else:
@@ -186,7 +189,7 @@ fn evaluate_supports_condition(condition: text, registry: SupportsRegistry) -> b
         var any_unknown = false
         var i = 0
         while i < and_parts.len():
-            if val part = evaluate_supports_condition(and_parts[i as i32], registry):
+            if val part = _evaluate_supports_depth(and_parts[i as i32], registry, depth + 1):
                 if not part:
                     return false
             else:
@@ -198,20 +201,22 @@ fn evaluate_supports_condition(condition: text, registry: SupportsRegistry) -> b
 
     val lowered: text = s.to_lower()
     if lowered.starts_with("not "):
-        val rest: text = s.slice(4, s.byte_len())
-        if val inner = evaluate_supports_condition(rest, registry):
+        val rest: text = s.slice(4, slen)
+        if val inner = _evaluate_supports_depth(rest, registry, depth + 1):
             return not inner
         return None
 
     if not s.starts_with("("):
         return None
     val close = _match_paren(s, 0)
-    if close != s.len():
+    if close != slen:
         # Trailing junk after the group, or unbalanced parens.
         return None
-    val body_raw: text = s.slice(1, s.byte_len() - 1)
+    if slen < 2:
+        return None
+    val body_raw: text = s.slice(1, slen - 1)
     val body: text = body_raw.trim()
-    if body.len() == 0:
+    if body.byte_len() == 0:
         return None
 
     if _is_unevaluated_function(body):
@@ -223,15 +228,23 @@ fn evaluate_supports_condition(condition: text, registry: SupportsRegistry) -> b
         or _split_top_level(body, "and").len() > 1
         or _split_top_level(body, "or").len() > 1)
     if nested:
-        return evaluate_supports_condition(body, registry)
+        return _evaluate_supports_depth(body, registry, depth + 1)
 
     val colon = body.index_of(":")
     if colon < 0:
         return None
     val property: text = body.slice(0, colon)
     val value: text = body.slice(colon + 1, body.byte_len())
-    if property.trim().len() == 0 or value.trim().len() == 0:
+    if property.trim().byte_len() == 0 or value.trim().byte_len() == 0:
         # A malformed declaration is a decided "not supported", per CSS: the
         # declaration is invalid, so nothing supports it.
         return false
     registry_supports(registry, property, value)
+
+# Evaluate a supports condition. Grammar handled:
+#   condition   := not condition | group (and group)* | group (or group)*
+#   group       := "(" condition ")" | "(" declaration ")"
+#   declaration := property ":" value
+fn evaluate_supports_condition(condition: text, registry: SupportsRegistry) -> bool?:
+    """Return whether `condition` is supported, or nil when not evaluated."""
+    _evaluate_supports_depth(condition, registry, 0)
