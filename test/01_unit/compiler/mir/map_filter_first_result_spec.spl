@@ -1,0 +1,256 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_hofs_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Native `map(...).first()` and `filter(...).first()` preserve array element HIR types (Wave 5F-8b)
+
+Regression spec for `native_map_result_first_unresolved_2026-12-24`:
+- `ys.map(\\x: x - 1).first() ?? 5`
+- `ys.map(\\x: x).first() ?? 5` (identity lambda over primitive/text elements)
+- `ys.filter(\\x: x > 2).first() ?? 5`
+- `d.map(\\x: x - 1).first() ?? 5` and `d.map(\\x: x).first() ?? 5` on `list`
+- `ys.map(f).first() ?? 5` with named function, function-typed param, and closure local
+"""
+
+# @tag: unit, compiler, mir, stage2
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_json.{serialize_mir_inst_kind}
+
+fn lower_to_mir_and_errors(source: text) -> (MirModule, text):
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    var prescan_mods: Dict<text, HirModule> = {}
+    prescan_mods["hir"] = hir
+    mir_lowering.prescan_module_struct_names(prescan_mods, "hir")
+    val mir = mir_lowering.lower_module(hir, [hir])
+    var out = ""
+    for e in lowering.errors:
+        out = out + "hir: " + e.message + "\n"
+    for e in mir_lowering.errors:
+        if e.fatal:
+            out = out + "mir: " + e.message + "\n"
+    (mir, out)
+
+fn has_mir_block(mir: MirModule, fn_suffix: text, label_sub: text) -> bool:
+    for _, func in mir.functions:
+        if func.name.ends_with(fn_suffix):
+            for blk in func.blocks:
+                val label = blk.label ?? ""
+                if label.contains(label_sub):
+                    return true
+    false
+
+describe "map/filter result .first() native MIR lowering":
+    it "lowers ys.map(\\x: x - 1).first() ?? 5 on [i64]":
+        val src = "fn c() -> i64:\n    val ys: [i64] = [4, 5]\n    ys.map(\\x: x - 1).first() ?? 5\n"
+        val (mir, errs) = lower_to_mir_and_errors(src)
+        expect(errs).to_equal("")
+        expect(has_mir_block(mir, "c", "first_some")).to_equal(true)
+
+    it "REPRO: lowers ys.map(\\x: x).first() ?? 5 identity lambda on [i64], [text], [f64], [bool]":
+        val src = "fn c_i64() -> i64:\n    val ys: [i64] = [4, 5]\n    ys.map(\\x: x).first() ?? 5\nfn c_str() -> text:\n    val ss: [text] = [\"a\", \"b\"]\n    ss.map(\\x: x).first() ?? \"z\"\nfn c_f64() -> f64:\n    val fs: [f64] = [1.5, 2.5]\n    fs.map(\\x: x).first() ?? 0.0\nfn c_bool() -> bool:\n    val bs: [bool] = [true, false]\n    bs.map(\\x: x).first() ?? false\n"
+        val (mir, errs) = lower_to_mir_and_errors(src)
+        expect(errs).to_equal("")
+        expect(has_mir_block(mir, "c_i64", "first_some")).to_equal(true)
+        expect(has_mir_block(mir, "c_str", "first_some")).to_equal(true)
+        expect(has_mir_block(mir, "c_f64", "first_some")).to_equal(true)
+        expect(has_mir_block(mir, "c_bool", "first_some")).to_equal(true)
+
+    it "lowers ys.filter(\\x: x > 2).first() ?? 5":
+        val src = "fn c() -> i64:\n    val ys: [i64] = [1, 4, 5]\n    ys.filter(\\x: x > 2).first() ?? 5\n"
+        val (mir, errs) = lower_to_mir_and_errors(src)
+        expect(errs).to_equal("")
+        expect(has_mir_block(mir, "c", "first_some")).to_equal(true)
+
+    it "lowers d.map(\\x: x - 1).first() ?? 5 and d.map(\\x: x).first() ?? 5 on list":
+        val src = "fn c1(d: list) -> i64:\n    d.map(\\x: x - 1).first() ?? 5\nfn c2(d: list) -> i64:\n    d.map(\\x: x).first() ?? 5\n"
+        val (mir, errs) = lower_to_mir_and_errors(src)
+        expect(errs).to_equal("")
+        expect(has_mir_block(mir, "c1", "first_some")).to_equal(true)
+        expect(has_mir_block(mir, "c2", "first_some")).to_equal(true)
+
+    it "REPRO: lowers ys.map(f).first() ?? 5 with named fn, fn param, and typed closure local":
+        val src = r"""fn dec(x: i64) -> i64:
+    x - 1
+fn c_named() -> i64:
+    val ys: [i64] = [4, 5]
+    ys.map(dec).first() ?? 5
+fn c_param(ys: [i64], f: fn(i64) -> i64) -> i64:
+    ys.map(f).first() ?? 5
+fn c_local() -> text:
+    val ys: [i64] = [4, 5]
+    val fmt: fn(i64) -> text = \x: "{x}"
+    ys.map(fmt).first() ?? "none"
+fn c_last() -> i64:
+    val ys: [i64] = [4, 5]
+    ys.map(dec).last() ?? 5
+fn c_list_fn(d: list) -> i64:
+    d.map(dec).first() ?? 5
+"""
+        val (mir, errs) = lower_to_mir_and_errors(src)
+        expect(errs).to_equal("")
+        expect(has_mir_block(mir, "c_named", "first_some")).to_equal(true)
+        expect(has_mir_block(mir, "c_param", "first_some")).to_equal(true)
+        expect(has_mir_block(mir, "c_local", "first_some")).to_equal(true)
+        expect(has_mir_block(mir, "c_last", "last_some")).to_equal(true)
+        expect(has_mir_block(mir, "c_list_fn", "first_some")).to_equal(true)
+
+    it "native LLVM execution: map/filter .first()/.last() with lambdas, list, and named/closure fns":
+        if host_os() == "linux":
+            val native_src = r"""fn dec(x: i64) -> i64:
+    x - 1
+
+fn apply_map(ys: [i64], f: fn(i64) -> i64) -> i64:
+    ys.map(f).first() ?? 5
+
+fn list_map_sub(d: list) -> i64:
+    d.map(\x: x - 1).first() ?? 5
+
+fn list_map_id(d: list) -> i64:
+    d.map(\x: x).first() ?? 5
+
+fn list_map_fn(d: list) -> i64:
+    d.map(dec).first() ?? 5
+
+fn main():
+    val ys: [i64] = [4, 5]
+    val empty: [i64] = []
+    print "sub={ys.map(\x: x - 1).first() ?? 5}"
+    print "id={ys.map(\x: x).first() ?? 5}"
+    print "empty={empty.map(\x: x).first() ?? 5}"
+    val ss: [text] = ["hi", "yo"]
+    print "str={ss.map(\x: x).first() ?? "z"}"
+    val zs: [i64] = [1, 4, 5]
+    print "flt={zs.filter(\x: x > 2).first() ?? 5}"
+    print "lsub={list_map_sub([4, 5])}"
+    print "lid={list_map_id([4, 5])}"
+    print "lfn={list_map_fn([4, 5])}"
+    print "named={ys.map(dec).first() ?? 5}"
+    print "param={apply_map(ys, dec)}"
+    val k = 2
+    val sub_k: fn(i64) -> i64 = \x: x - k
+    print "clos={ys.map(sub_k).first() ?? 5}"
+    val fmt: fn(i64) -> text = \x: "{x}!"
+    print "fmt={ys.map(fmt).first() ?? "none"}"
+    print "last={ys.map(dec).last() ?? 5}"
+"""
+            expect(native_program_output(native_src, "map_filter_first_result_w5f8b")).to_equal("sub=3\nid=4\nempty=5\nstr=hi\nflt=4\nlsub=3\nlid=4\nlfn=3\nnamed=3\nparam=3\nclos=2\nfmt=4!\nlast=4\n")
+
+    it "PREVENTION (P1-1/P1-2/P1-4): fails closed on incompatible param types, generic [T] -> concrete fn, and Unit return":
+        val bad_int_str = r"""fn takes_str(s: text) -> i64:
+    s.len()
+fn f() -> i64:
+    val ys: [i64] = [1, 2]
+    ys.map(takes_str).first() ?? 0
+"""
+        val (_, errs_is) = lower_to_mir_and_errors(bad_int_str)
+        expect(errs_is.contains("does not match array element type")).to_equal(true)
+
+        val bad_f64_i64 = r"""fn takes_i64(x: i64) -> i64:
+    x + 1
+fn f() -> i64:
+    val fs: [f64] = [1.5, 2.5]
+    fs.map(takes_i64).first() ?? 0
+"""
+        val (_, errs_fi) = lower_to_mir_and_errors(bad_f64_i64)
+        expect(errs_fi.contains("does not match array element type")).to_equal(true)
+
+        val bad_struct = r"""struct A:
+    x: i64
+struct B:
+    y: i64
+fn takes_b(b: B) -> i64:
+    b.y
+fn f() -> i64:
+    val xs: [A] = [A(x: 1)]
+    xs.map(takes_b).first() ?? 0
+"""
+        val (_, errs_ab) = lower_to_mir_and_errors(bad_struct)
+        expect(errs_ab.contains("does not match array element type")).to_equal(true)
+
+        val bad_generic = r"""fn takes_i64(x: i64) -> i64:
+    x + 1
+fn g<T>(xs: [T]) -> i64:
+    xs.map(takes_i64).first() ?? 0
+"""
+        val (_, errs_gen) = lower_to_mir_and_errors(bad_generic)
+        expect(errs_gen.contains("incompatible with generic element type")).to_equal(true)
+
+        val bad_unit = r"""fn sink(x: i64):
+    val _ = x
+fn f():
+    val ys: [i64] = [1, 2]
+    val _ = ys.map(sink)
+"""
+        val (_, errs_unit) = lower_to_mir_and_errors(bad_unit)
+        expect(errs_unit.contains("Unit-returning callable")).to_equal(true)
+
+    it "native LLVM execution (P1-2/P1-3/P1-5): enum return, [i64?].map(any_fn), [Unit].map(any_fn), list.map(opt_fn), generic [T].map(fn(T) -> R)":
+        if host_os() == "linux":
+            val native_src = r"""unit Dist: i64
+
+enum Tag:
+    Val(i64)
+    Empty
+
+fn to_tag(x: i64) -> Tag:
+    if x > 0: Tag.Val(x * 10) else: Tag.Empty
+
+fn describe_any(v: any) -> text:
+    "{v}"
+
+fn unwrap_opt(v: i64?) -> i64:
+    v ?? -1
+
+fn takes_dist(d: Dist) -> i64:
+    (d as i64) * 2
+
+fn map_generic<T>(xs: [T], f: fn(T) -> text) -> text:
+    xs.map(f).first() ?? "none"
+
+fn show_tag(t: Tag) -> text:
+    match t:
+        case Tag.Val(n): "Val({n})"
+        case Tag.Empty: "Empty"
+
+fn main():
+    val ys: [i64] = [3, 0]
+    val tags = ys.map(to_tag)
+    print "enum0={show_tag(tags[0])}"
+    print "enum1={show_tag(tags[1])}"
+    val opts: [i64?] = [Some(3), nil, Some(7)]
+    val opt_strs = opts.map(describe_any)
+    print "opt_any={opt_strs[0]}|{opt_strs[1]}|{opt_strs[2]}"
+    val dists: [Dist] = [Dist(5), Dist(8)]
+    val dist_strs = dists.map(describe_any)
+    print "unit_any={dist_strs[0]}|{dist_strs[1]}"
+    val d_dist: list = [Dist(5), Dist(8)]
+    val dist_nums = d_dist.map(takes_dist)
+    print "list_unit={dist_nums[0]}|{dist_nums[1]}"
+    val d: list = [Some(9), nil, 3]
+    val d_nums = d.map(unwrap_opt)
+    print "list_opt={d_nums[0]}|{d_nums[1]}|{d_nums[2]}"
+    print "gen={map_generic([42, 99], describe_any)}"
+"""
+            expect(native_program_output(native_src, "map_fn_boundary_w5f8b")).to_equal("enum0=Val(30)\nenum1=Empty\nopt_any=3|nil|7\nunit_any=5|8\nlist_unit=10|16\nlist_opt=9|-1|3\ngen=42\n")
