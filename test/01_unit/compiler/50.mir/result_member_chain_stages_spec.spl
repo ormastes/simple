@@ -1,0 +1,88 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_try_construct_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# `f()?.member` through type inference and MIR of the self-hosted compiler
+
+HIR lowering turns `recv?.member` into `(recv?).member` for a Result, a presence
+test for an optional, and a presence test plus `?` on the opened receiver when
+the type is unknown. The program of `result_member_chain_spec` has to pass both
+later stages, and the run-time test for an `Err` may appear only in a function
+whose receiver has an unknown type.
+"""
+use std.spec.*
+use std.io_runtime.{read_file_text}
+use compiler.common.config.{Logger}
+use compiler.core.ast.{ast_reset}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
+use compiler.types.type_infer.*
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+
+val PROGRAM = "test/fixtures/language/result_member_chain/main.spl"
+val DEFERS = """
+class Leaf:
+    size: i64
+fn load(ok: bool) -> Result<Leaf, text>:
+    if ok: Ok(Leaf(size: 4)) else: Err("q")
+fn note():
+    pass
+fn on_result(ok: bool) -> Result<i64, text>:
+    defer:
+        note()
+    Ok(load(ok)?.size)
+fn on_optional(o: Leaf?) -> Result<i64, text>:
+    defer:
+        note()
+    Ok(o?.size ?? 0)
+fn on_any(x: Any) -> Result<i64, text>:
+    defer:
+        note()
+    val n = x?.size
+    Ok(0)
+"""
+
+fn lowered(source: text) -> HirModule:
+    ast_reset()
+    val parsed = parse_full_frontend(source, "chain.spl", "chain", Logger(level: 0))
+    var lowering = HirLowering.with_filename("chain.spl")
+    val hir = lowering.lower_module(parsed)
+    expect(lowering.errors.len()).to_equal(0)
+    hir
+
+fn type_errors(source: text) -> [text]:
+    var ctx = HmInferContext.with_builtins()
+    ctx.infer_module(lowered(source))
+    var found: [text] = []
+    for e in ctx.errors:
+        found.push("{e}")
+    found
+
+# Fatal MIR errors, then the functions that test a value for an Err at run time.
+fn mir_report(source: text) -> [text]:
+    val hir = lowered(source)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    var found: [text] = []
+    for e in lowering.errors:
+        if e.fatal:
+            found.push("error: " + e.message)
+    for function in mir.functions.values():
+        if "{function.blocks}".contains("rt_try_is_absent"):
+            found.push(function.name)
+    found.sort()
+    found
+
+describe "`?.` on a Result in the later stages":
+    it "type checks":
+        expect(type_errors(read_file_text(PROGRAM))).to_equal([])
+        expect(type_errors(DEFERS)).to_equal([])
+
+    it "lowers to MIR, with a run-time test only for an unknown receiver":
+        expect(mir_report(read_file_text(PROGRAM))).to_equal(["dynamic_field", "dynamic_method"])
+
+    it "lowers to MIR with pending defers":
+        expect(mir_report(DEFERS)).to_equal(["on_any"])

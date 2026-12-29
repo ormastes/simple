@@ -1,6 +1,6 @@
 # `f(x)?.g()` on a Result drops the error
 
-**Status:** open. The three sites outside frozen code are repaired; five frozen sites and the missing refusal are left.
+**Status:** fixed in source on 2026-12-29: on a `Result`, `f(x)?.g()` is `(f(x)?).g()`. The text below describes the state before.
 **Date:** 2026-12-23
 
 `?.` is safe navigation. When `f` returns a `Result`, `val s = f(x)?.trim()` does not return the `Err` to the caller, as
@@ -48,8 +48,13 @@ Neighbours with the new code: `object_handoff_link_bridge_spec` 3/3, `archive_st
 `archive_stream_writer_spec` 3/3, `pack_fixed_spec` 2/2, `posix_package_view_spec` 7/7. Red with the same cases before and after: `memory_qualification_receipt_spec` (calls `step` with two arguments)
 and `windows_path_package_view_spec` (3 of 5).
 
-## Next
+## Repair (2026-12-29)
 
-1. The type checker can refuse `?.` on a `Result`: the type is known, and no lane gives a useful value. "Write
-   `val v = f(x)?` and then `v.g()`." Not built.
-2. The five browser sites, in the repository or by the owner that carries the browser.
+The owner decided on the meaning Rust gives it instead of a refusal. An `Err` returns from the function in the seed
+interpreter, the seed JIT and the self-hosted compiler (HIR lowering, type inference, MIR, HIR interpreter). An optional
+receiver navigates as before. A receiver of unknown type is decided by its value at run time. Specs:
+`test/01_unit/language/result_member_chain_spec.spl`,
+`test/01_unit/compiler/50.mir/result_member_chain_stages_spec.spl`.
+
+The five browser reads now report "missing '<key>'" without a change to the browser. A binary built before this date
+keeps the old meaning.
