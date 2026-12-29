@@ -1,0 +1,62 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/collections.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: tested accessor bindings stored in [T?] via append, insert, and push
+
+Prevention spec for `seed_jit_tested_binding_appended_into_optional_array_stops_2026-12-24`:
+Verifies that both absent and present tested accessor bindings (`pop`, `first`,
+`last`) are retargeted cleanly into optional array slots (`[text?]`, `[i64?]`)
+via `append`, `insert`, and `push` in strict JIT mode.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, file_delete, getpid}
+
+fn run_strict_jit_snippet(tag: text, src: text) -> (i64, text, text):
+    val path = "/tmp/seed_jit_tested_opt_arr_prev_{getpid()}_{tag}.spl"
+    file_write(path, src)
+    val (out, err, code) = process_run("env", ["SIMPLE_JIT_STRICT=1", simple_binary(), "run", path])
+    file_delete(path)
+    (code, out.trim(), err.trim())
+
+val PRESENT_TEXT_SRC = """
+fn main():
+    var a: [text] = ["alpha", "beta"]
+    val p = a.pop()
+    val ok = p.is_some()
+    var l: [text?] = []
+    l.append(p)
+    l.insert(0, p)
+    l.push(p)
+    print "{ok} {l.len()} {l[0].unwrap()} {l[1].unwrap()} {l[2].unwrap()}"
+"""
+
+val I64_BOTH_SRC = """
+fn main():
+    var empty: [i64] = []
+    val absent = empty.first()
+    val a_none = absent.is_none()
+    var nums: [i64] = [7, 42]
+    val present = nums.last()
+    val p_some = present.is_some()
+    var out: [i64?] = []
+    out.append(absent)
+    out.insert(0, present)
+    out.append(present)
+    out.insert(1, absent)
+    print "{a_none} {p_some} {out.len()} {out[0].unwrap()} {out[1].is_none()} {out[2].is_none()} {out[3].unwrap()}"
+"""
+
+describe "Seed JIT tested accessor bindings into optional arrays (prevention)":
+    it "preserves present tested text accessor bindings across append, insert, and push":
+        val (code, out, err) = run_strict_jit_snippet("present_text", PRESENT_TEXT_SRC)
+        expect(code).to_equal(0)
+        expect(out).to_equal("true 3 beta beta beta")
+        expect(err.contains("unwrap on None")).to_equal(false)
+
+    it "handles absent and present tested i64 accessor bindings in [i64?]":
+        val (code, out, err) = run_strict_jit_snippet("i64_both", I64_BOTH_SRC)
+        expect(code).to_equal(0)
+        expect(out).to_equal("true true 4 42 true true 42")
+        expect(err.contains("unwrap on None")).to_equal(false)
