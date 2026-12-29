@@ -62,6 +62,28 @@ fn builtin_extra_rt_operand(name: text, params: [MirType], return_type: MirType)
         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: params, return_type: return_type, is_variadic: false)))
     ), call_origin: MirCallOrigin.Runtime)
 
+fn comp_normalize_tuple_mir_v1(ty: MirType, text_ty: MirType) -> MirType:
+    match ty.kind:
+        case MirTypeKind.Tuple(fields):
+            if fields.len() == 2:
+                var is_fat_str = false
+                match fields[0].kind:
+                    case MirTypeKind.Ptr(inner_ptr, _):
+                        match inner_ptr.kind:
+                            case MirTypeKind.U8:
+                                match fields[1].kind:
+                                    case MirTypeKind.U64: is_fat_str = true
+                                    case _: ()
+                            case _: ()
+                    case _: ()
+                if is_fat_str:
+                    return text_ty
+            var norm_fields: [MirType] = []
+            for f in fields:
+                norm_fields = norm_fields.push(comp_normalize_tuple_mir_v1(f, text_ty))
+            MirType(kind: MirTypeKind.Tuple(norm_fields))
+        case _: ty
+
 impl MirLowering:
     me try_lower_saturating_float_to_i64_v1(receiver: LocalId) -> LocalId?:
         # Float.to_int/to_i64 truncate toward zero, saturate overflow and map
@@ -2460,19 +2482,23 @@ impl MirLowering:
         result_local
 
     me lower_list_comprehension(kind: HirComprehensionKind, value_expr: HirExpr, clauses: [HirCompClause], span: Span) -> LocalId:
-        """`[f(x) for x in xs if c]` -> counted loop + push into a fresh array.
+        """`[f(x) for x in xs if c]` and `{k(x): v(x) for x in xs if c}` ->
+        counted loop + push/dict_set into a fresh array or dict.
 
-        Lowered: a LIST comprehension with exactly one `for` clause (first)
-        over a runtime array, a text or an integer range, followed by any number of
-        `if` filters (seed: `[y*y for y in [1,-2,3] if y > 0] == [1, 9]`).
-        Dict/set/generator comprehensions, nested `for` clauses and other
-        iterables fail CLOSED with an error naming the construct."""
+        Lowered: a LIST or DICT comprehension with exactly one `for` clause (first)
+        over a runtime array, a text, a runtime dict or an integer range, followed
+        by any number of `if` filters (including tuple-pattern binders desugared in
+        HIR to per-iteration Let bindings).
+        Set/generator comprehensions, nested `for` clauses and other iterables fail
+        CLOSED with an error naming the construct."""
         var is_list = false
+        var is_dict = false
         match kind:
             case HirComprehensionKind.List: is_list = true
+            case HirComprehensionKind.Dict: is_dict = true
             case _: ()
-        if not is_list:
-            return self.builtin_extra_fail_closed("E-MIR-EXPR-Comprehension: unsupported in stage2: dict/set/generator comprehension expression (stage2 lowers list comprehensions only)", Some(span))
+        if not is_list and not is_dict:
+            return self.builtin_extra_fail_closed("E-MIR-EXPR-Comprehension: unsupported in stage2: set/generator comprehension expression (stage2 lowers list and dict comprehensions only)", Some(span))
         var loop_symbol = -1
         var for_count = 0
         var clause_index = 0
@@ -2515,13 +2541,16 @@ impl MirLowering:
         if iter_is_range and not range_supported:
             return self.builtin_extra_fail_closed("E-MIR-EXPR-Comprehension: unsupported in stage2: comprehension over an unbounded or stepped range", Some(span))
 
-        # Loop source: either the range bounds or a proven array + its length.
+        # Loop source: either the range bounds or a proven array/text/dict + its length.
         var counter_start: LocalId = 0
         var bound_local: LocalId = 0
         var collection_local: LocalId = 0
         var elem_type = MirType.i64()
         var elem_is_u8 = false
         var elem_is_u32 = false
+        var dict_entry_mir: MirType? = None
+        var dict_entry_hir: HirType? = None
+        var temp_collection_to_free: LocalId? = None
         if iter_is_range:
             if val start_expr = range_start:
                 counter_start = self.lower_plain_operand_v1(start_expr)
@@ -2537,9 +2566,55 @@ impl MirLowering:
                 # The characters, as in a `for` loop over a text.
                 val chars_local = self.text_chars_array_v1(collection_local)
                 collection_local = self.builtin_mark_array_result(chars_local, Some(self.bootstrap_text_type()), None, chars_local)
+                temp_collection_to_free = Some(collection_local)
+            else:
+                var is_dict_iter = self.local_is_runtime_dict(collection_local)
+                if not is_dict_iter:
+                    if val coll_mir_chk = self.local_mir_type_of(collection_local):
+                        match coll_mir_chk.kind:
+                            case MirTypeKind.Dict(_, _): is_dict_iter = true
+                            case _: ()
+                if is_dict_iter:
+                    var dict_key_hir: HirType? = None
+                    var dict_value_hir: HirType? = None
+                    if val decl_dict_hir = self.for_collection_declared_type(collection_local, iter_expr):
+                        var d_hir = decl_dict_hir
+                        match d_hir.kind:
+                            case HirTypeKind.Ref(inner_d, _): d_hir = inner_d
+                            case _: ()
+                        match d_hir.kind:
+                            case HirTypeKind.Dict(dk, dv):
+                                dict_key_hir = Some(dk)
+                                dict_value_hir = Some(dv)
+                            case _: ()
+                    var entry_key_mir = MirType.i64()
+                    var entry_value_mir = MirType.i64()
+                    if val dict_mir_type = self.local_mir_type_of(collection_local):
+                        match dict_mir_type.kind:
+                            case MirTypeKind.Dict(dict_key_m, dict_val_m):
+                                entry_key_mir = if self.mir_type_is_str(dict_key_m): self.bootstrap_text_type() else: dict_key_m
+                                entry_value_mir = if self.mir_type_is_str(dict_val_m): self.bootstrap_text_type() else: dict_val_m
+                            case _: ()
+                    var entry_key_field = self.builtin_dict_entry_field_type(dict_key_hir, entry_key_mir)
+                    if val declared_entry_key = dict_key_hir:
+                        if val struct_entry_key = self.word_struct_key_mir_type_v1(declared_entry_key):
+                            entry_key_field = struct_entry_key
+                    val entry_value_field = self.builtin_dict_entry_field_type(dict_value_hir, entry_value_mir)
+                    val entry_fields: [MirType] = [entry_key_field, entry_value_field]
+                    dict_entry_mir = Some(MirType(kind: MirTypeKind.Tuple(entry_fields)))
+                    if val dk_h = dict_key_hir:
+                        if val dv_h = dict_value_hir:
+                            dict_entry_hir = Some(HirType(kind: HirTypeKind.Tuple([dk_h, dv_h]), span: span))
+                    val native_entries = self.builtin_dict_entries_array(collection_local, entry_fields, dict_key_hir)
+                    collection_local = native_entries
+                    temp_collection_to_free = Some(native_entries)
             if not self.builtin_array_receiver_proven(iter_expr, collection_local):
-                return self.builtin_extra_fail_closed("E-MIR-EXPR-Comprehension: unsupported in stage2: comprehension over an iterable that is not a typed array or an integer range", Some(span))
-            var known_elem = self.builtin_array_elem_mir_type(iter_expr, collection_local)
+                return self.builtin_extra_fail_closed("E-MIR-EXPR-Comprehension: unsupported in stage2: comprehension over an iterable that is not a typed array, text, dict or an integer range", Some(span))
+            var known_elem: MirType? = dict_entry_mir
+            if known_elem == None:
+                known_elem = self.builtin_array_elem_mir_type(iter_expr, collection_local)
+            if known_elem == None:
+                known_elem = self.noted_runtime_elem_type(collection_local)
             if known_elem == None:
                 # A literal `[1, 2, 3]` carries only its own MIR element type.
                 if val coll_mir = self.local_mir_type_of(collection_local):
@@ -2549,7 +2624,7 @@ impl MirLowering:
                         case _: ()
             if known_elem == None:
                 return self.builtin_extra_fail_closed("E-MIR-EXPR-Comprehension: unsupported in stage2: comprehension over an array whose element type is not statically known", Some(span))
-            elem_type = known_elem ?? MirType.i64()
+            elem_type = comp_normalize_tuple_mir_v1(known_elem ?? MirType.i64(), self.bootstrap_text_type())
             elem_is_u8 = match elem_type.kind:
                 case MirTypeKind.U8: true
                 case _: false
@@ -2566,9 +2641,14 @@ impl MirLowering:
         val word_array = MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
         var b_init = self.builder
         val new_cap = b_init.emit_const_int(0)
-        val result_arr = b_init.emit_call_value(
-            builtin_extra_rt_operand("rt_array_new", [MirType.i64()], word_array),
-            [mir_operand_copy(new_cap)], word_array)
+        val result_container = if is_dict:
+            b_init.emit_call_value(
+                builtin_extra_rt_operand("rt_dict_new", [MirType.i64()], MirType.i64()),
+                [mir_operand_copy(new_cap)], MirType.i64())
+        else:
+            b_init.emit_call_value(
+                builtin_extra_rt_operand("rt_array_new", [MirType.i64()], word_array),
+                [mir_operand_copy(new_cap)], word_array)
         val counter = b_init.new_local(None, loop_ty, LocalKind.Var)
         b_init.emit_copy(counter, counter_start)
         val one = b_init.emit_const_int(1)
@@ -2583,8 +2663,11 @@ impl MirLowering:
         b_init.terminate_if(mir_operand_copy(in_range), body_block, exit_block)
         b_init.switch_to_block(body_block)
         self.builder = b_init
-        self.runtime_array_locals[result_arr.id] = true
-        self.mark_runtime_value_local(result_arr.id)
+        if is_dict:
+            self.runtime_dict_locals[result_container.id] = true
+        else:
+            self.runtime_array_locals[result_container.id] = true
+        self.mark_runtime_value_local(result_container.id)
 
         # The comprehension variable is scoped to the comprehension.
         val saved_ids = self.local_symbol_ids
@@ -2619,7 +2702,7 @@ impl MirLowering:
                 # Same element-struct handling as lower_for_array_indexed.
                 val elem_struct_name = self.array_element_struct_syms.get(collection_local.id) ?? ""
                 val has_struct_name = elem_struct_name != "" and elem_struct_name != "__runtime_array__"
-                val iter_elem_hir = self.builtin_array_elem_hir_type(iter_expr, collection_local)
+                val iter_elem_hir = if dict_entry_hir.is_some(): dict_entry_hir else: self.builtin_array_elem_hir_type(iter_expr, collection_local)
                 var iter_elem_is_optional = false
                 if val ieh = iter_elem_hir:
                     match ieh.kind:
@@ -2672,31 +2755,176 @@ impl MirLowering:
             self.builder = b_filter
             cond_index = cond_index + 1
 
-        val value_local = self.lower_expr(value_expr)
+        # Unwrap tuple-destructuring Let prefix block (if HIR emitted one) so the
+        # inner value / (key, val) pair keeps full type and ownership provenance.
+        var body_value_expr = value_expr
+        match value_expr.kind:
+            case HirExprKind.Block(prefix_blk):
+                if prefix_blk.has:
+                    for prefix_stmt in prefix_blk.stmts:
+                        self.lower_stmt(prefix_stmt)
+                    body_value_expr = prefix_blk.value
+            case _: ()
+
         var value_type = MirType.i64()
-        if val found_value_type = self.local_mir_type_of(value_local):
-            value_type = found_value_type
-        val value_tagged = self.box_runtime_value(value_local)
-        var b_push = self.builder
-        b_push.emit_call(self.rt_array_push_operand(), [mir_operand_copy(result_arr), mir_operand_copy(value_tagged)], MirType(kind: MirTypeKind.I8))
-        if not b_push.current_block_has_explicit_terminator():
-            b_push.terminate_goto(inc_block)
-        b_push.switch_to_block(inc_block)
-        val incremented = b_push.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), loop_ty)
-        b_push.emit_copy(counter, incremented)
-        b_push.terminate_goto(cond_block)
-        b_push.switch_to_block(exit_block)
-        self.builder = b_push
+        var list_value_local: LocalId = 0
+        var list_val_struct_name = ""
+        var dict_key_mir = MirType.i64()
+        var dict_val_mir = MirType.i64()
+        var dict_key_hir: HirType? = None
+        var dict_val_hir: HirType? = None
+        var dict_val_struct_name = ""
+
+        if is_dict:
+            var dc_has_pair = false
+            var dc_key_expr = body_value_expr
+            var dc_val_expr = body_value_expr
+            match body_value_expr.kind:
+                case HirExprKind.TupleLit(pair_elems):
+                    if pair_elems.len() == 2:
+                        dc_has_pair = true
+                        dc_key_expr = pair_elems[0]
+                        dc_val_expr = pair_elems[1]
+                case _: ()
+            if not dc_has_pair:
+                self.local_symbol_ids = saved_ids
+                self.local_symbol_values = saved_values
+                self.local_symbol_index_slots = saved_index_slots
+                return self.builtin_extra_fail_closed("E-MIR-EXPR-Comprehension: unsupported in stage2: dict comprehension body must be a (key, value) pair", Some(span))
+            val key_local_raw = self.lower_expr(dc_key_expr)
+            if val km = self.local_mir_type_of(key_local_raw):
+                dict_key_mir = km
+            var k_hir_cand = self.option_map_value_hir_type(key_local_raw, dc_key_expr.span)
+            if k_hir_cand == None:
+                val agg_k = self.aggregate_literal_source_type(dc_key_expr, key_local_raw)
+                match agg_k.kind:
+                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Unit: ()
+                    case _: k_hir_cand = Some(agg_k)
+            if k_hir_cand == None:
+                if self.local_is_str(key_local_raw):
+                    k_hir_cand = Some(HirType(kind: HirTypeKind.Str, span: dc_key_expr.span))
+                else:
+                    val nk = self.builtin_numeric_expr_kind(dc_key_expr)
+                    if nk == 1:
+                        k_hir_cand = Some(HirType(kind: HirTypeKind.Int(64, true), span: dc_key_expr.span))
+                    elif nk == 3:
+                        k_hir_cand = Some(HirType(kind: HirTypeKind.Float(64), span: dc_key_expr.span))
+            if k_hir_cand == None:
+                k_hir_cand = self.receiver_declared_or_result_type(dc_key_expr, key_local_raw)
+            dict_key_hir = k_hir_cand
+            var key_is_tuple_lit = false
+            match dc_key_expr.kind:
+                case HirExprKind.TupleLit(_): key_is_tuple_lit = true
+                case _: ()
+            val key_boxed = self.box_struct_or_runtime_value_key_v1(key_local_raw, key_is_tuple_lit)
+
+            var val_local_raw = self.lower_expr(dc_val_expr)
+            if val vm = self.local_mir_type_of(val_local_raw):
+                dict_val_mir = vm
+            var v_hir_cand = self.option_map_value_hir_type(val_local_raw, dc_val_expr.span)
+            if v_hir_cand == None:
+                val agg_v = self.aggregate_literal_source_type(dc_val_expr, val_local_raw)
+                match agg_v.kind:
+                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Unit: ()
+                    case _: v_hir_cand = Some(agg_v)
+            if v_hir_cand == None:
+                if self.local_is_str(val_local_raw):
+                    v_hir_cand = Some(HirType(kind: HirTypeKind.Str, span: dc_val_expr.span))
+                elif val arr_v = self.array_literal_type_v1(dc_val_expr):
+                    v_hir_cand = Some(arr_v)
+                else:
+                    val nv = self.builtin_numeric_expr_kind(dc_val_expr)
+                    if nv == 1:
+                        v_hir_cand = Some(HirType(kind: HirTypeKind.Int(64, true), span: dc_val_expr.span))
+                    elif nv == 3:
+                        v_hir_cand = Some(HirType(kind: HirTypeKind.Float(64), span: dc_val_expr.span))
+            if v_hir_cand == None:
+                v_hir_cand = self.receiver_declared_or_result_type(dc_val_expr, val_local_raw)
+            dict_val_hir = v_hir_cand
+            dict_val_struct_name = self.struct_value_syms.get(val_local_raw.id) ?? ""
+            var val_for_store = val_local_raw
+            if self.m6_value_ownership_enabled_v1():
+                if self.local_is_runtime_array(val_for_store):
+                    val_for_store = self.m6_materialize_stored_array_v1(dc_val_expr, val_for_store, None)
+                else:
+                    val_for_store = self.m6_materialize_stored_record_v1(dc_val_expr, val_for_store)
+            val val_boxed = self.box_runtime_value(val_for_store)
+            val set_op = builtin_extra_rt_operand("rt_dict_set", [MirType.i64(), MirType.i64(), MirType.i64()], MirType(kind: MirTypeKind.I8))
+            var b_set = self.builder
+            b_set.emit_call(set_op, [
+                mir_operand_copy(result_container),
+                self.aggregate_literal_operand(dc_key_expr, key_local_raw, key_boxed),
+                self.aggregate_literal_operand(dc_val_expr, val_for_store, val_boxed)
+            ], MirType(kind: MirTypeKind.I8))
+            if not b_set.current_block_has_explicit_terminator():
+                b_set.terminate_goto(inc_block)
+            b_set.switch_to_block(inc_block)
+            val incremented = b_set.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), loop_ty)
+            b_set.emit_copy(counter, incremented)
+            b_set.terminate_goto(cond_block)
+            b_set.switch_to_block(exit_block)
+            self.builder = b_set
+        else:
+            list_value_local = self.lower_expr(body_value_expr)
+            if val found_value_type = self.local_mir_type_of(list_value_local):
+                value_type = found_value_type
+            list_val_struct_name = self.struct_value_syms.get(list_value_local.id) ?? ""
+            var elem_for_push = list_value_local
+            if self.m6_value_ownership_enabled_v1():
+                if self.local_is_runtime_array(elem_for_push):
+                    elem_for_push = self.m6_materialize_stored_array_v1(body_value_expr, elem_for_push, None)
+                else:
+                    elem_for_push = self.m6_materialize_stored_record_v1(body_value_expr, elem_for_push)
+            val value_tagged = self.box_runtime_value(elem_for_push)
+            var b_push = self.builder
+            b_push.emit_call(self.rt_array_push_operand(), [mir_operand_copy(result_container), mir_operand_copy(value_tagged)], MirType(kind: MirTypeKind.I8))
+            if not b_push.current_block_has_explicit_terminator():
+                b_push.terminate_goto(inc_block)
+            b_push.switch_to_block(inc_block)
+            val incremented = b_push.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), loop_ty)
+            b_push.emit_copy(counter, incremented)
+            b_push.terminate_goto(cond_block)
+            b_push.switch_to_block(exit_block)
+            self.builder = b_push
+
+        if val tmp_coll = temp_collection_to_free:
+            if self.packed_f64_lane_target_v1():
+                var b_free = self.builder
+                b_free.emit_call(
+                    builtin_extra_rt_operand("rt_array_free", [MirType.i64()], MirType.unit()),
+                    [mir_operand_copy(tmp_coll)], MirType.unit())
+                self.builder = b_free
+
         self.local_symbol_ids = saved_ids
         self.local_symbol_values = saved_values
         self.local_symbol_index_slots = saved_index_slots
 
+        if is_dict:
+            val dict_mir_type = MirType(kind: MirTypeKind.Dict(dict_key_mir, dict_val_mir))
+            var b_typed = self.builder
+            val typed_dict = b_typed.new_temp(dict_mir_type)
+            b_typed.emit_copy(typed_dict, result_container)
+            self.builder = b_typed
+            self.runtime_dict_locals[typed_dict.id] = true
+            self.mark_runtime_value_local(typed_dict.id)
+            match dict_val_mir.kind:
+                case MirTypeKind.F64 | MirTypeKind.F32:
+                    self.runtime_elem_value_type[typed_dict.id] = dict_val_mir
+                case _: ()
+            if val dk = dict_key_hir:
+                if val dv = dict_val_hir:
+                    self.remember_local_hir_type(typed_dict.id,
+                        HirType(kind: HirTypeKind.Dict(dk, dv), span: span), 0, 0)
+            if dict_val_struct_name != "" and dict_val_struct_name != "__runtime_array__":
+                self.array_element_struct_syms[typed_dict.id] = dict_val_struct_name
+            return typed_dict
+
         var value_array_hir: HirType? = None
-        var comp_elem_hir = self.option_map_value_hir_type(value_local, span)
+        var comp_elem_hir = self.option_map_value_hir_type(list_value_local, span)
         if comp_elem_hir == None:
-            comp_elem_hir = self.receiver_declared_or_result_type(value_expr, value_local)
+            comp_elem_hir = self.receiver_declared_or_result_type(body_value_expr, list_value_local)
         if comp_elem_hir == None:
-            comp_elem_hir = self.generic_spec_static_type_v1(value_expr)
+            comp_elem_hir = self.generic_spec_static_type_v1(body_value_expr)
         if val value_hir = comp_elem_hir:
             val declared_value: HirType = value_hir
             match declared_value.kind:
@@ -2707,9 +2935,12 @@ impl MirLowering:
                     value_array_hir = Some(HirType(kind: HirTypeKind.Array(declared_value, None), span: span))
                 case _:
                     value_array_hir = Some(HirType(kind: HirTypeKind.Array(declared_value, None), span: span))
-        if self.option_value_locals.contains(value_local.id):
+        if self.option_value_locals.contains(list_value_local.id):
             value_type = MirType.i64()
-        self.builtin_mark_array_result(result_arr, Some(value_type), value_array_hir, result_arr)
+        val marked_list = self.builtin_mark_array_result(result_container, Some(value_type), value_array_hir, result_container)
+        if list_val_struct_name != "" and list_val_struct_name != "__runtime_array__":
+            self.array_element_struct_syms[marked_list.id] = list_val_struct_name
+        marked_list
 
     me lower_for_range_stepped(var_symbol_id: i64, start: HirExpr?, end: HirExpr, inclusive: bool, step: HirExpr, body: HirBlock, source_span: Span) -> LocalId:
         """`for i in (a..b).step(n)`: counted loop advancing by `n`.
