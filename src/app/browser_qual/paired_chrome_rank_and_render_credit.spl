@@ -779,12 +779,15 @@ fn _is_sensitive_param_name(name_lower: text) -> bool:
         name_lower.ends_with("-cookie")
     )
 
+fn _escape_sdn(raw: text) -> text:
+    raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+
 fn _scrub_bearer_tokens(raw: text) -> text:
     val n = raw.byte_len()
     if n < 8:
         return raw
     val lower = raw.lower()
-    var out = ""
+    var parts: [text] = []
     var i: i64 = 0
     while i < n:
         var matched = false
@@ -794,7 +797,8 @@ fn _scrub_bearer_tokens(raw: text) -> text:
             else:
                 not _is_ascii_alnum(raw.slice(i - 1, i))
             if boundary_ok:
-                out = out + raw.slice(i, i + 7) + "[REDACTED]"
+                parts.push(raw.slice(i, i + 7))
+                parts.push("[REDACTED]")
                 i = i + 7
                 while i < n:
                     val ch = raw.slice(i, i + 1)
@@ -803,16 +807,16 @@ fn _scrub_bearer_tokens(raw: text) -> text:
                     i = i + 1
                 matched = true
         if not matched:
-            out = out + raw.slice(i, i + 1)
+            parts.push(raw.slice(i, i + 1))
             i = i + 1
-    out
+    parts.join("")
 
 fn _scrub_cookie_headers(raw: text) -> text:
     val n = raw.byte_len()
     if n < 7:
         return raw
     val lower = raw.lower()
-    var out = ""
+    var parts: [text] = []
     var i: i64 = 0
     while i < n:
         var hdr_len: i64 = 0
@@ -827,32 +831,32 @@ fn _scrub_cookie_headers(raw: text) -> text:
                 val prev = raw.slice(i - 1, i)
                 not _is_ascii_alnum(prev) and prev != "-" and prev != "_"
             if boundary_ok:
-                out = out + raw.slice(i, i + hdr_len)
+                parts.push(raw.slice(i, i + hdr_len))
                 i = i + hdr_len
                 if i < n and raw.slice(i, i + 1) == " ":
-                    out = out + " "
+                    parts.push(" ")
                     i = i + 1
-                out = out + "[REDACTED]"
+                parts.push("[REDACTED]")
                 while i < n:
                     val ch = raw.slice(i, i + 1)
                     if ch == "\n" or ch == "\r" or ch == "\"":
                         break
                     i = i + 1
                 continue
-        out = out + raw.slice(i, i + 1)
+        parts.push(raw.slice(i, i + 1))
         i = i + 1
-    out
+    parts.join("")
 
 fn _scrub_sensitive_query_params(raw: text) -> text:
     val n = raw.byte_len()
     if n < 3:
         return raw
-    var out = ""
+    var parts: [text] = []
     var i: i64 = 0
     while i < n:
         val ch = raw.slice(i, i + 1)
         if ch == "?" or ch == "&" or ch == ";":
-            out = out + ch
+            parts.push(ch)
             i = i + 1
             var eq_pos: i64 = -1
             var j = i
@@ -867,7 +871,8 @@ fn _scrub_sensitive_query_params(raw: text) -> text:
             if eq_pos > i:
                 val pname = raw.slice(i, eq_pos)
                 if _is_sensitive_param_name(pname.lower()):
-                    out = out + pname + "=[REDACTED]"
+                    parts.push(pname)
+                    parts.push("=[REDACTED]")
                     i = eq_pos + 1
                     while i < n:
                         val vc = raw.slice(i, i + 1)
@@ -876,9 +881,9 @@ fn _scrub_sensitive_query_params(raw: text) -> text:
                         i = i + 1
                     continue
         else:
-            out = out + ch
+            parts.push(ch)
             i = i + 1
-    out
+    parts.join("")
 
 pub fn scrub_sensitive_evidence_text(raw: text) -> text:
     """Scrub cookies, Bearer tokens, and sensitive URL query params to [REDACTED]."""
@@ -900,32 +905,32 @@ pub fn format_immutable_evidence_row_sdn(row: EvidenceRowInput) -> ImmutableEvid
     val preserved_txt = if preserved == BrowserFlag.On: "true" else: "false"
 
     val body_lines = [
-        "schema: \"{BROWSER_EVIDENCE_ROW_SCHEMA_V1}\"",
-        "build_id: \"{row.build_id}\"",
-        "slot_id: \"{row.slot_id}\"",
-        "region: \"{row.region}\"",
+        "schema: \"{_escape_sdn(BROWSER_EVIDENCE_ROW_SCHEMA_V1)}\"",
+        "build_id: \"{_escape_sdn(row.build_id)}\"",
+        "slot_id: \"{_escape_sdn(row.slot_id)}\"",
+        "region: \"{_escape_sdn(row.region)}\"",
         "rank: {row.rank}",
-        "journey_id: \"{row.journey_id}\"",
+        "journey_id: \"{_escape_sdn(row.journey_id)}\"",
         "attempt: {row.attempt}",
-        "engine: \"{row.engine}\"",
-        "cache_state: \"{row.cache_state}\"",
-        "paint_mode: \"{row.paint_mode}\"",
-        "frame_id: \"{row.frame_id}\"",
-        "url: \"{s_url}\"",
-        "live_verdict: \"{row.live_verdict}\"",
-        "replay_verdict: \"{row.replay_verdict}\"",
-        "effective_verdict: \"{effective_verdict}\"",
+        "engine: \"{_escape_sdn(row.engine)}\"",
+        "cache_state: \"{_escape_sdn(row.cache_state)}\"",
+        "paint_mode: \"{_escape_sdn(row.paint_mode)}\"",
+        "frame_id: \"{_escape_sdn(row.frame_id)}\"",
+        "url: \"{_escape_sdn(s_url)}\"",
+        "live_verdict: \"{_escape_sdn(row.live_verdict)}\"",
+        "replay_verdict: \"{_escape_sdn(row.replay_verdict)}\"",
+        "effective_verdict: \"{_escape_sdn(effective_verdict)}\"",
         "replay_preserved_live_failure: {preserved_txt}",
-        "stage_outcomes: \"{s_stages}\"",
-        "critical_resource_outcomes: \"{s_res}\"",
-        "event_trace: \"{s_trace}\"",
-        "exception_fingerprint: \"{s_exc}\"",
-        "headers_summary: \"{s_hdrs}\"",
-        "screenshot_path: \"{row.screenshot_path}\"",
-        "diff_path: \"{row.diff_path}\"",
-        "reference_status: \"{row.reference_status}\"",
-        "issue_id: \"{row.issue_id}\"",
-        "owner: \"{row.owner}\"",
+        "stage_outcomes: \"{_escape_sdn(s_stages)}\"",
+        "critical_resource_outcomes: \"{_escape_sdn(s_res)}\"",
+        "event_trace: \"{_escape_sdn(s_trace)}\"",
+        "exception_fingerprint: \"{_escape_sdn(s_exc)}\"",
+        "headers_summary: \"{_escape_sdn(s_hdrs)}\"",
+        "screenshot_path: \"{_escape_sdn(row.screenshot_path)}\"",
+        "diff_path: \"{_escape_sdn(row.diff_path)}\"",
+        "reference_status: \"{_escape_sdn(row.reference_status)}\"",
+        "issue_id: \"{_escape_sdn(row.issue_id)}\"",
+        "owner: \"{_escape_sdn(row.owner)}\"",
         "timestamp_ms: {row.timestamp_ms}"
     ]
     val canonical_body = body_lines.join("\n")
@@ -1011,10 +1016,13 @@ fn _sort_reduction_groups(groups: [FailureReductionGroup]) -> [FailureReductionG
 pub fn reduce_failure_earliest_divergence(observations: [FailureObservation]) -> FailureReductionReport:
     """Reduce failure observations by earliest divergence stage & root signature without dropping live PRODUCT_FAIL."""
     var group_keys: [text] = []
+    var seen_groups: Dict<text, bool> = {}
     var group_stages: Dict<text, text> = {}
     var group_sigs: Dict<text, text> = {}
     var group_slots: Dict<text, [text]> = {}
+    var group_slots_seen: Dict<text, bool> = {}
     var group_regions: Dict<text, [text]> = {}
+    var group_regions_seen: Dict<text, bool> = {}
 
     var effective_failures: i64 = 0
     var preserved_product_fails: i64 = 0
@@ -1031,22 +1039,27 @@ pub fn reduce_failure_earliest_divergence(observations: [FailureObservation]) ->
         val clean_sig = scrub_sensitive_evidence_text(obs.root_signature)
         val gkey = "{stage}|{clean_sig}"
 
-        if not _contains_text(group_keys, gkey):
+        if not (seen_groups.get(gkey) ?? false):
+            seen_groups[gkey] = true
             group_keys.push(gkey)
             group_stages[gkey] = stage
             group_sigs[gkey] = clean_sig
             group_slots[gkey] = []
             group_regions[gkey] = []
 
-        var slots_list = group_slots.get(gkey) ?? []
-        if not _contains_text(slots_list, obs.slot_id):
+        val slot_seen_key = "{gkey.byte_len()}:{gkey}|{obs.slot_id}"
+        if not (group_slots_seen.get(slot_seen_key) ?? false):
+            group_slots_seen[slot_seen_key] = true
+            var slots_list = group_slots.get(gkey) ?? []
             slots_list.push(obs.slot_id)
-        group_slots[gkey] = slots_list
+            group_slots[gkey] = slots_list
 
-        var regs_list = group_regions.get(gkey) ?? []
-        if not _contains_text(regs_list, obs.region):
+        val reg_seen_key = "{gkey.byte_len()}:{gkey}|{obs.region}"
+        if not (group_regions_seen.get(reg_seen_key) ?? false):
+            group_regions_seen[reg_seen_key] = true
+            var regs_list = group_regions.get(gkey) ?? []
             regs_list.push(obs.region)
-        group_regions[gkey] = regs_list
+            group_regions[gkey] = regs_list
 
     var groups: [FailureReductionGroup] = []
     for gkey in group_keys:
@@ -1078,7 +1091,7 @@ pub fn reduce_failure_earliest_divergence(observations: [FailureObservation]) ->
         "groups |root_issue_id, earliest_stage, affected_slot_count, affected_region_count, root_signature|"
     ]
     for g in sorted_groups:
-        sdn_lines.push("    {g.root_issue_id}, {g.earliest_stage}, {g.affected_slot_count}, {g.affected_region_count}, \"{g.root_signature}\"")
+        sdn_lines.push("    {g.root_issue_id}, {g.earliest_stage}, {g.affected_slot_count}, {g.affected_region_count}, \"{_escape_sdn(g.root_signature)}\"")
 
     FailureReductionReport(
         total_observations: observations.len().to_i64(),
@@ -1106,12 +1119,12 @@ fn _build_render_credit_verdict(
     val w_sha = inp.witness_sha256.lower()
     val c_sha = inp.control_sha256.lower()
     val sdn = [
-        "schema: \"{BROWSER_DRAW_IR_RENDER_CREDIT_SCHEMA_V1}\"",
-        "feature_id: \"{inp.feature_id}\"",
-        "fixture_id: \"{inp.fixture_id}\"",
-        "verdict: \"{verdict}\"",
+        "schema: \"{_escape_sdn(BROWSER_DRAW_IR_RENDER_CREDIT_SCHEMA_V1)}\"",
+        "feature_id: \"{_escape_sdn(inp.feature_id)}\"",
+        "fixture_id: \"{_escape_sdn(inp.fixture_id)}\"",
+        "verdict: \"{_escape_sdn(verdict)}\"",
         "rendered_credit: {credit_txt}",
-        "source_revision: \"{inp.source_revision}\"",
+        "source_revision: \"{_escape_sdn(inp.source_revision)}\"",
         "witness_sha256: \"{w_sha}\"",
         "control_sha256: \"{c_sha}\"",
         "witness_draw_ops: {inp.witness_draw_ops}",
@@ -1120,7 +1133,7 @@ fn _build_render_credit_verdict(
         "witness_ink_pixels: {inp.witness_ink_pixels}",
         "control_ink_pixels: {inp.control_ink_pixels}",
         "ink_pixels_delta: {ink_delta}",
-        "reason: \"{reason}\""
+        "reason: \"{_escape_sdn(reason)}\""
     ].join("\n")
 
     FeatureDrawIrCreditVerdict(
@@ -1143,6 +1156,9 @@ pub fn evaluate_feature_draw_ir_render_credit(inp: FeatureDrawIrCreditInput) -> 
     """Evaluate per-feature DrawIR render credit against a declaration-free control scene (TODO 1340).
     Syntax/comment/attribute-only decoys (draw_ops_delta <= 0 or ink_pixels_delta <= 0) receive
     structural_only (rendered_credit: false); genuine painted witnesses emit observed_rendered."""
+    if inp.witness_draw_ops < 0 or inp.control_draw_ops < 0 or inp.witness_ink_pixels < 0 or inp.control_ink_pixels < 0:
+        return _build_render_credit_verdict(inp, "FAIL_INVALID_METRICS", false, 0, 0, "negative draw_ops or ink_pixels metric")
+
     val draw_delta = inp.witness_draw_ops - inp.control_draw_ops
     val ink_delta = inp.witness_ink_pixels - inp.control_ink_pixels
 
@@ -1151,9 +1167,6 @@ pub fn evaluate_feature_draw_ir_render_credit(inp: FeatureDrawIrCreditInput) -> 
 
     if inp.witness_scene_payload == "" or inp.control_scene_payload == "":
         return _build_render_credit_verdict(inp, "FAIL_MISSING_SCENE_PAYLOAD", false, draw_delta, ink_delta, "empty witness or control scene payload")
-
-    if inp.witness_draw_ops < 0 or inp.control_draw_ops < 0 or inp.witness_ink_pixels < 0 or inp.control_ink_pixels < 0:
-        return _build_render_credit_verdict(inp, "FAIL_INVALID_METRICS", false, draw_delta, ink_delta, "negative draw_ops or ink_pixels metric")
 
     val w_claim = inp.witness_sha256.lower()
     val c_claim = inp.control_sha256.lower()

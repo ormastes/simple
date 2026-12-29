@@ -246,11 +246,12 @@ pub class BrowserEventLoopScheduler:
 
     @allow(primitive_api)  # Drain frames until queues are idle or starvation cap trips
     me run_until_idle(max_frames: i64 = 64) -> SchedulerStepResult:
+        val safe_max = if max_frames <= 0: 1 elif max_frames > 10000: 10000 else: max_frames
         var frames: i64 = 1
         var last = self.step_frame(0)
         if last.status != "PASS":
             return last
-        while frames < max_frames:
+        while frames < safe_max:
             val has_more = self.tasks.len() > 0 or self.microtasks.len() > 0 or self.mutations.len() > 0 or self.raf_callbacks.len() > 0 or self.paint_pending
             if not has_more:
                 break
@@ -473,6 +474,7 @@ pub fn dispatch_composed_event(
     var warnings: [text] = []
     var deliveries: [EventDeliveryRecord] = []
     var removed_ids: [text] = []
+    var removed_set: Dict<text, bool> = {}
 
     if eff_nodes.len() == 0:
         return ComposedEventDispatchResult(
@@ -506,12 +508,13 @@ pub fn dispatch_composed_event(
         for l in listeners:
             if imm_stopped:
                 break
-            if l.node_id != cur_node_id or l.event_type != event.event_type or _contains_text(removed_ids, l.listener_id):
+            if l.node_id != cur_node_id or l.event_type != event.event_type or (removed_set.get(l.listener_id) ?? false):
                 continue
             val phase_matches = if phase_name == "capture": l.use_capture == BrowserFlag.On elif phase_name == "bubble": l.use_capture == BrowserFlag.Off else: true
             if not phase_matches:
                 continue
             if l.once == BrowserFlag.On:
+                removed_set[l.listener_id] = true
                 removed_ids.push(l.listener_id)
             deliveries.push(EventDeliveryRecord(listener_id: l.listener_id, current_target_id: cur_node_id, observed_target_id: obs_target, phase: phase_name))
             if l.action.contains("prevent_default"):
@@ -530,7 +533,7 @@ pub fn dispatch_composed_event(
 
     var remaining: [DomEventListener] = []
     for l in listeners:
-        if not _contains_text(removed_ids, l.listener_id):
+        if not (removed_set.get(l.listener_id) ?? false):
             remaining.push(l)
 
     ComposedEventDispatchResult(default_prevented: default_prevented, propagation_stopped: prop_stopped, immediate_propagation_stopped: imm_stopped, passive_warning_count: passive_warnings, warnings: warnings, deliveries: deliveries, removed_once_listener_ids: removed_ids, remaining_listeners: remaining)
@@ -696,24 +699,27 @@ pub fn evaluate_interactive_control_family(
 
     ProofFamilyResult(family_id: family_id, ok: true, status: "PASS", visible_mutation_count: mut_count, unsupported_dependencies: unsupported, detail: "title={session.current_title}; {dep_note}")
 
+fn _esc_sdn(raw: text) -> text:
+    raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+
 pub fn format_js_event_loop_report_sdn(report: JsAndRepoProofReport) -> text:
     var lines: [text] = [
         "js_event_loop_and_input_proof_report {",
-        "  schema: \"" + report.schema + "\"",
-        "  status: \"" + report.status + "\"",
+        "  schema: \"" + _esc_sdn(report.schema) + "\"",
+        "  status: \"" + _esc_sdn(report.status) + "\"",
         "  overall_ok: " + (if report.overall_ok: "true" else: "false"),
         "  live_js {",
         "    positive_ok: " + (if report.live_js.positive_ok: "true" else: "false"),
-        "    positive_title: \"" + report.live_js.positive_title + "\"",
+        "    positive_title: \"" + _esc_sdn(report.live_js.positive_title) + "\"",
         "    negative_exception_ok: " + (if report.live_js.negative_exception_ok: "true" else: "false"),
-        "    exception_fingerprint: \"" + report.live_js.exception_fingerprint + "\"",
+        "    exception_fingerprint: \"" + _esc_sdn(report.live_js.exception_fingerprint) + "\"",
         "  }",
         "  families |family_id, ok, status, visible_mutation_count, unsupported_dependencies, detail|"
     ]
     for fam in report.families:
         val ok_txt = if fam.ok: "true" else: "false"
         val deps = fam.unsupported_dependencies.join(";")
-        lines.push("    \"" + fam.family_id + "\", " + ok_txt + ", \"" + fam.status + "\", " + fam.visible_mutation_count.to_text() + ", \"" + deps + "\", \"" + fam.detail + "\"")
+        lines.push("    \"" + _esc_sdn(fam.family_id) + "\", " + ok_txt + ", \"" + _esc_sdn(fam.status) + "\", " + fam.visible_mutation_count.to_text() + ", \"" + _esc_sdn(deps) + "\", \"" + _esc_sdn(fam.detail) + "\"")
     lines.push("}")
     lines.join("\n") + "\n"
 

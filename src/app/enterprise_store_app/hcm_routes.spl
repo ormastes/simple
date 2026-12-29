@@ -61,6 +61,7 @@ fn payroll_max_epoch() -> i64:
 # Returns [] when the HCM schema was never applied to this store.
 fn hcm_employee_ids(store: EnterpriseStore, tenant_id: text) -> [text]:
     var out: [text] = []
+    var seen: Dict<text, bool> = {}
     if not store_migration_applied(store, "hcm_001_employee_events"):
         return out
     for row in store_rows(store, "hcm_employee_events", "id, tenant_id, employee_id, event, detail"):
@@ -69,11 +70,8 @@ fn hcm_employee_ids(store: EnterpriseStore, tenant_id: text) -> [text]:
         if sqlite_row_get(row, "event") != "hired":
             continue
         val emp = sqlite_row_get(row, "employee_id")
-        var known = false
-        for x in out:
-            if x == emp:
-                known = true
-        if not known:
+        if not (seen.get(emp) ?? false):
+            seen[emp] = true
             out.push(emp)
     out
 
@@ -92,40 +90,56 @@ fn hcm_employee_name(store: EnterpriseStore, tenant_id: text, employee_id: text)
     name
 
 fn page_employees(store: EnterpriseStore, tenant_id: text) -> text:
-    var body = "<h1>Employees</h1><ul class=\"employees\">"
-    for emp in hcm_employee_ids(store, tenant_id):
-        val name = hcm_employee_name(store, tenant_id, emp)
+    var ids: [text] = []
+    var names: Dict<text, text> = {}
+    if store_migration_applied(store, "hcm_001_employee_events"):
+        for row in store_rows(store, "hcm_employee_events", "id, tenant_id, employee_id, event, detail"):
+            if sqlite_row_get(row, "tenant_id") != tenant_id:
+                continue
+            if sqlite_row_get(row, "event") != "hired":
+                continue
+            val emp = sqlite_row_get(row, "employee_id")
+            if not (names.contains_key(emp)):
+                ids.push(emp)
+            names[emp] = sqlite_row_get(row, "detail")
+    var parts: [text] = ["<h1>Employees</h1><ul class=\"employees\">"]
+    for emp in ids:
+        val name = names.get(emp) ?? ""
         val status = hcm_employee_status(store, tenant_id, emp)
         val wage = hcm_wage_at(store, tenant_id, emp, wage_as_of())
-        body = body + "<li data-employee=\"" + esc(emp) + "\">"
-        body = body + "<span class=\"emp-id\">" + esc(emp) + "</span>"
-        body = body + " — <span class=\"emp-name\">" + esc(name) + "</span>"
-        body = body + " — <span class=\"emp-status\">" + esc(status) + "</span>"
-        body = body + " — <span class=\"emp-wage\">" + esc("{wage}") + "</span>"
-        body = body + "</li>"
-    body + "</ul>"
+        parts.push("<li data-employee=\"" + esc(emp) + "\">")
+        parts.push("<span class=\"emp-id\">" + esc(emp) + "</span>")
+        parts.push(" — <span class=\"emp-name\">" + esc(name) + "</span>")
+        parts.push(" — <span class=\"emp-status\">" + esc(status) + "</span>")
+        parts.push(" — <span class=\"emp-wage\">" + esc("{wage}") + "</span>")
+        parts.push("</li>")
+    parts.push("</ul>")
+    parts.join("")
 
 # page_payroll renders the boundary export as a table, labelled for what it
 # is: INPUT for an external payroll engine, never a payslip. Each export line
 # is `employee|wage_cents_per_hour|worked_seconds|approved_leave_days`.
 fn page_payroll(store: EnterpriseStore, tenant_id: text, period_start: i64, period_end: i64) -> text:
     val export = hcm_payroll_export(store, tenant_id, period_start, period_end)
-    var body = "<h1>Payroll Export</h1>"
-    body = body + "<p class=\"payroll-notice\">Calculation INPUT for an external payroll engine — NOT a payslip. No gross or net pay, no tax, no deductions are computed here.</p>"
-    body = body + "<p class=\"payroll-window\">Window: <span class=\"from\">" + esc("{period_start}") + "</span> to <span class=\"to\">" + esc("{period_end}") + "</span></p>"
-    body = body + "<table class=\"payroll\"><tr><th>Employee</th><th>Wage cents/hour</th><th>Worked seconds</th><th>Approved leave days</th></tr>"
+    var parts: [text] = [
+        "<h1>Payroll Export</h1>",
+        "<p class=\"payroll-notice\">Calculation INPUT for an external payroll engine — NOT a payslip. No gross or net pay, no tax, no deductions are computed here.</p>",
+        "<p class=\"payroll-window\">Window: <span class=\"from\">" + esc("{period_start}") + "</span> to <span class=\"to\">" + esc("{period_end}") + "</span></p>",
+        "<table class=\"payroll\"><tr><th>Employee</th><th>Wage cents/hour</th><th>Worked seconds</th><th>Approved leave days</th></tr>"
+    ]
     if export != "":
         for line in export.split("\n"):
             val cols = line.split("|")
             if cols.len() != 4:
                 continue
-            body = body + "<tr data-employee=\"" + esc(cols[0]) + "\">"
-            body = body + "<td class=\"emp\">" + esc(cols[0]) + "</td>"
-            body = body + "<td class=\"wage\">" + esc(cols[1]) + "</td>"
-            body = body + "<td class=\"worked\">" + esc(cols[2]) + "</td>"
-            body = body + "<td class=\"leave\">" + esc(cols[3]) + "</td>"
-            body = body + "</tr>"
-    body + "</table>"
+            parts.push("<tr data-employee=\"" + esc(cols[0]) + "\">")
+            parts.push("<td class=\"emp\">" + esc(cols[0]) + "</td>")
+            parts.push("<td class=\"wage\">" + esc(cols[1]) + "</td>")
+            parts.push("<td class=\"worked\">" + esc(cols[2]) + "</td>")
+            parts.push("<td class=\"leave\">" + esc(cols[3]) + "</td>")
+            parts.push("</tr>")
+    parts.push("</table>")
+    parts.join("")
 
 fn command_page(reason: text, detail: text) -> HttpResponse:
     secured(HttpResponse.html("<p class=\"result\">" + esc(reason) + ": " + esc(detail) + "</p>"))
