@@ -62,6 +62,16 @@ pub fn compare_view_mode_parse(value: text) -> text:
 pub fn compare_view_is_comparable_size(w: i32, h: i32) -> bool:
     w >= 128 and h >= 96
 
+fn _cv_clamp_i32(v: i64) -> i32:
+    if v < -2147483648:
+        return -2147483648
+    if v > 2147483647:
+        return 2147483647
+    v.to_i32()
+
+fn _cv_nonneg_i32(v: i32) -> i64:
+    if v < 0: 0 else: v.to_i64()
+
 # "1920x1040" -> size; anything else -> 0x0 (unknown)
 pub fn compare_view_screen_parse(value: text) -> CompareViewSize:
     val parts = value.trim().lower().split("x")
@@ -69,7 +79,7 @@ pub fn compare_view_screen_parse(value: text) -> CompareViewSize:
         return CompareViewSize(w: 0, h: 0)
     val w = parts[0].trim().to_i64()
     val h = parts[1].trim().to_i64()
-    if w <= 0 or h <= 0:
+    if w <= 0 or h <= 0 or w > 2147483647 or h > 2147483647:
         return CompareViewSize(w: 0, h: 0)
     CompareViewSize(w: w.to_i32(), h: h.to_i32())
 
@@ -80,55 +90,100 @@ pub fn compare_view_plan(screen_w: Length, screen_h: Length, aw: Length, ah: Len
 pub fn compare_view_plan_diff(screen_w_len: Length, screen_h_len: Length, aw_len: Length, ah_len: Length, bw_len: Length, bh_len: Length, dw_len: Length) -> CompareViewPlan:
     val screen_w = screen_w_len.value.to_i32()
     val screen_h = screen_h_len.value.to_i32()
-    val aw = aw_len.value.to_i32()
-    val ah = ah_len.value.to_i32()
-    val bw = bw_len.value.to_i32()
-    val bh = bh_len.value.to_i32()
-    val dw = dw_len.value.to_i32()
-    val max_h = _cv_max(ah, bh)
-    val diff_w = if dw > 0: dw + COMPARE_VIEW_GAP else: 0
-    val side_w = aw + bw + COMPARE_VIEW_GAP + diff_w + COMPARE_VIEW_DECOR_W
-    val tab_w = _cv_max(aw, bw) + COMPARE_VIEW_DECOR_W
-    val need_h = max_h + COMPARE_VIEW_BAR_H + COMPARE_VIEW_DECOR_H
+    val aw = _cv_nonneg_i32(aw_len.value.to_i32())
+    val ah = _cv_nonneg_i32(ah_len.value.to_i32())
+    val bw = _cv_nonneg_i32(bw_len.value.to_i32())
+    val bh = _cv_nonneg_i32(bh_len.value.to_i32())
+    val dw = _cv_nonneg_i32(dw_len.value.to_i32())
+    val max_h = if ah > bh: ah else: bh
+    val diff_w = if dw > 0: dw + COMPARE_VIEW_GAP.to_i64() else: 0
+    val side_w = aw + bw + COMPARE_VIEW_GAP.to_i64() + diff_w + COMPARE_VIEW_DECOR_W.to_i64()
+    val tab_w = (if aw > bw: aw else: bw) + COMPARE_VIEW_DECOR_W.to_i64()
+    val need_h = max_h + COMPARE_VIEW_BAR_H.to_i64() + COMPARE_VIEW_DECOR_H.to_i64()
     if screen_w <= 0 or screen_h <= 0:
         return CompareViewPlan(side_by_side: false, needs_fit: false, maximized: true,
-            window_w: _cv_max(side_w, COMPARE_VIEW_MIN_W), window_h: _cv_max(need_h, COMPARE_VIEW_MIN_H))
-    val side = side_w <= screen_w and need_h <= screen_h
-    val want_w = if side: side_w else: tab_w
-    val fit = (not side) and (tab_w > screen_w or need_h > screen_h)
+            window_w: _cv_max(_cv_clamp_i32(side_w), COMPARE_VIEW_MIN_W), window_h: _cv_max(_cv_clamp_i32(need_h), COMPARE_VIEW_MIN_H))
+    val side = side_w <= screen_w.to_i64() and need_h <= screen_h.to_i64()
+    val want_w = if side: _cv_clamp_i32(side_w) else: _cv_clamp_i32(tab_w)
+    val fit = (not side) and (tab_w > screen_w.to_i64() or need_h > screen_h.to_i64())
     CompareViewPlan(
         side_by_side: side,
         needs_fit: fit,
         maximized: false,
         window_w: _cv_min(_cv_max(want_w, COMPARE_VIEW_MIN_W), screen_w),
-        window_h: _cv_min(_cv_max(need_h, COMPARE_VIEW_MIN_H), screen_h)
+        window_h: _cv_min(_cv_max(_cv_clamp_i32(need_h), COMPARE_VIEW_MIN_H), screen_h)
     )
 
 # reason: pane layout geometry calculator over i32 screen/image pixel dimensions
 # @allow(primitive_api)
 pub fn compare_view_plan_panes(screen_w: i32, screen_h: i32, aw: i32, ah: i32, bw: i32, bh: i32, panes: i32) -> CompareViewPlan:
-    val extra = if panes > 2: panes - 2 else: 0
-    val extra_h = if panes > 2: 20 else: 0
-    val max_h = _cv_max(ah, bh)
-    val side_w = aw + bw + COMPARE_VIEW_GAP + extra * (aw + COMPARE_VIEW_GAP) + COMPARE_VIEW_DECOR_W
-    val tab_w = _cv_max(aw, bw) + COMPARE_VIEW_DECOR_W
-    val need_h = max_h + COMPARE_VIEW_BAR_H + extra_h + COMPARE_VIEW_DECOR_H
+    val extra: i64 = if panes > 2: (panes.to_i64() - 2) else: 0
+    val extra_h: i64 = if panes > 2: 20 else: 0
+    val aw64 = _cv_nonneg_i32(aw)
+    val ah64 = _cv_nonneg_i32(ah)
+    val bw64 = _cv_nonneg_i32(bw)
+    val bh64 = _cv_nonneg_i32(bh)
+    val max_h = if ah64 > bh64: ah64 else: bh64
+    val side_w = aw64 + bw64 + COMPARE_VIEW_GAP.to_i64() + extra * (aw64 + COMPARE_VIEW_GAP.to_i64()) + COMPARE_VIEW_DECOR_W.to_i64()
+    val tab_w = (if aw64 > bw64: aw64 else: bw64) + COMPARE_VIEW_DECOR_W.to_i64()
+    val need_h = max_h + COMPARE_VIEW_BAR_H.to_i64() + extra_h + COMPARE_VIEW_DECOR_H.to_i64()
     if screen_w <= 0 or screen_h <= 0:
         return CompareViewPlan(side_by_side: false, needs_fit: false, maximized: true,
-            window_w: _cv_max(side_w, COMPARE_VIEW_MIN_W), window_h: _cv_max(need_h, COMPARE_VIEW_MIN_H))
-    val side = side_w <= screen_w and need_h <= screen_h
-    val want_w = if side: side_w else: tab_w
-    val fit = (not side) and (tab_w > screen_w or need_h > screen_h)
+            window_w: _cv_max(_cv_clamp_i32(side_w), COMPARE_VIEW_MIN_W), window_h: _cv_max(_cv_clamp_i32(need_h), COMPARE_VIEW_MIN_H))
+    val side = side_w <= screen_w.to_i64() and need_h <= screen_h.to_i64()
+    val want_w = if side: _cv_clamp_i32(side_w) else: _cv_clamp_i32(tab_w)
+    val fit = (not side) and (tab_w > screen_w.to_i64() or need_h > screen_h.to_i64())
     CompareViewPlan(
         side_by_side: side,
         needs_fit: fit,
         maximized: false,
         window_w: _cv_min(_cv_max(want_w, COMPARE_VIEW_MIN_W), screen_w),
-        window_h: _cv_min(_cv_max(need_h, COMPARE_VIEW_MIN_H), screen_h)
+        window_h: _cv_min(_cv_max(_cv_clamp_i32(need_h), COMPARE_VIEW_MIN_H), screen_h)
     )
 
 fn _cv_escape(s: text) -> text:
-    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    s.replace("\0", "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+
+fn _cv_strip_controls(s: text) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    val n = s.byte_len()
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b > 32 and b != 127:
+            parts.push(s.slice(i, i + 1))
+        i = i + 1
+    parts.join("")
+
+fn _cv_sanitize_src(src: text) -> text:
+    val norm = _cv_strip_controls(src).lower()
+    if norm.starts_with("javascript:") or norm.starts_with("vbscript:") or norm.starts_with("file:"):
+        return ""
+    if norm.starts_with("data:"):
+        val ok_img = norm.starts_with("data:image/png;base64,") or
+            norm.starts_with("data:image/jpeg;base64,") or
+            norm.starts_with("data:image/gif;base64,") or
+            norm.starts_with("data:image/webp;base64,") or
+            norm.starts_with("data:image/jxl;base64,") or
+            norm.starts_with("data:image/bmp;base64,")
+        if not ok_img:
+            return ""
+    # Strip characters that can break out of an unquoted HTML attribute while
+    # preserving clean relative paths like `a.png` byte-identically.
+    var parts: [text] = []
+    var i: i64 = 0
+    val n = src.byte_len()
+    while i < n:
+        val b = src.byte_at(i) as i64
+        val bad = b <= 32 or b == 127 or b == 34 or b == 39 or b == 60 or b == 62 or b == 96 or b == 61
+        if not bad:
+            parts.push(src.slice(i, i + 1))
+        elif b == 61:
+            # Preserve `=` inside safe base64 padding of raster data URIs.
+            if norm.starts_with("data:image/"):
+                parts.push("=")
+        i = i + 1
+    parts.join("")
 
 # A is orange, B is cyan, everywhere: tab, pane border, side-by-side header.
 # Tab mode: the selected tab is lit, the other is dim, and a hint says how to
@@ -149,7 +204,10 @@ fn _cv_match_pct_text(total_px: i64, diff_count: i64) -> text:
         return "0.00%"
     val clamped = if diff_count < 0: 0 else: if diff_count > total_px: total_px else: diff_count
     val matched = total_px - clamped
-    val x100 = (matched * 10000) / total_px
+    val x100 = if matched > 922337203685477:
+        (matched / total_px) * 10000
+    else:
+        (matched * 10000) / total_px
     val whole = x100 / 100
     val frac = x100 % 100
     val frac_s = if frac < 10: "0" + frac.to_text() else: frac.to_text()
@@ -345,11 +403,11 @@ pub fn compare_view_html_rich(title: text, label_a: text, src_a: text, aw: i32, 
     if small_buf:
         html = html + "<span class=cv-warn style='background:#f59e0b;color:#111;padding:1px 6px;border-radius:3px;font-weight:bold'>SMALL BUFFER (&lt;128x96)</span>"
     html = html + "</div>"
-    html = html + "<main><div class='pane a'><img src=" + src_a + " alt=A></div><div class='pane b'><img src=" + src_b + " alt=B></div>"
+    html = html + "<main><div class='pane a'><img src=" + _cv_sanitize_src(src_a) + " alt=A></div><div class='pane b'><img src=" + _cv_sanitize_src(src_b) + " alt=B></div>"
     if has_d:
-        html = html + "<div class='pane d'><img src=" + src_d + " alt=diff></div>"
+        html = html + "<div class='pane d'><img src=" + _cv_sanitize_src(src_d) + " alt=diff></div>"
     if has_h:
-        html = html + "<div class='pane h'><img src=" + src_heat + " alt=heatmap></div>"
+        html = html + "<div class='pane h'><img src=" + _cv_sanitize_src(src_heat) + " alt=heatmap></div>"
     html + "</main>"
 
 # Same page plus a third DIFF tab/pane when src_d != "" (same-size pairs only).
@@ -384,9 +442,9 @@ pub fn compare_view_html_diff(title: text, label_a: text, src_a: text, aw_len: L
     if small_buf:
         html = html + "<span class=cv-warn style='background:#f59e0b;color:#111;padding:2px 6px;border-radius:3px;font-weight:bold'>SMALL BUFFER (&lt;128x96)</span>"
     html = html + "</nav>"
-    html = html + "<main><div class='pane a'><img src=" + src_a + " alt=A></div><div class='pane b'><img src=" + src_b + " alt=B></div>"
+    html = html + "<main><div class='pane a'><img src=" + _cv_sanitize_src(src_a) + " alt=A></div><div class='pane b'><img src=" + _cv_sanitize_src(src_b) + " alt=B></div>"
     if has_d:
-        html = html + "<div class='pane d'><img src=" + src_d + " alt=diff></div>"
+        html = html + "<div class='pane d'><img src=" + _cv_sanitize_src(src_d) + " alt=diff></div>"
     html + "</main>"
 
 # Diff image: differing pixels magenta, equal pixels a dim grey of A.
@@ -444,7 +502,7 @@ pub fn compare_view_browser_args_offset(url: text, plan: CompareViewPlan, profil
     if plan.maximized:
         args.push("--start-maximized")
     else:
-        val idx = if win_index < 0: 0 else: win_index
+        val idx: i64 = if win_index < 0: 0 else: win_index.to_i64()
         val pos_x = (idx * 36) % 280
         val pos_y = (idx * 32) % 192
         args.push("--window-size=" + plan.window_w.to_text() + "," + plan.window_h.to_text())
@@ -457,17 +515,17 @@ pub fn compare_view_browser_args(url: text, plan: CompareViewPlan, profile_dir: 
     compare_view_browser_args_offset(url, plan, profile_dir, 0)
 
 pub fn compare_view_file_url(path: text) -> text:
-    val p = path.replace("\\", "/")
+    val p = path.replace("\0", "").replace("\r", "").replace("\n", "").replace("\\", "/")
     if p.starts_with("/"):
         return "file://" + p
     "file:///" + p
 
 pub fn compare_view_slug(name: text) -> text:
-    var out = ""
+    var parts: [text] = []
     for c in name.lower().chars():
         val ok = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-' or c == '.'
-        out = out + (if ok: c.to_text() else: "_")
-    out
+        parts.push(if ok: c.to_text() else: "_")
+    parts.join("")
 
 # Skia CPU bitmaps are RGBA8 bytes; the viewer and PNG encoder take ARGB words.
 pub fn compare_view_argb_from_rgba8(bytes: [u8]) -> [u32]:

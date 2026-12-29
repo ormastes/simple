@@ -29,7 +29,12 @@ use common.layout.constraint_space.{
 fn _apply_scale(v: i32, scale_permille: i32) -> i32:
     if scale_permille == 1000:
         return v
-    (v * scale_permille) / 1000
+    val scaled = (v.to_i64() * scale_permille.to_i64()) / 1000
+    if scaled < -2147483648:
+        return -2147483648
+    if scaled > 2147483647:
+        return 2147483647
+    scaled.to_i32()
 
 # Scale an authored size constraint into device units. `max_*` accessors
 # return -1 for "unset" (uncapped), which is a sentinel and not a length.
@@ -206,7 +211,11 @@ pub fn compute_layout_for_profile(node: WidgetNode, x: i32, y: i32, space: Const
     val sh = _apply_scale(space.available_h, space.scale_permille)
     _layout_scaled(node, sx, sy, sw, sh, space.scale_permille, space.panel_title_height, Some(profile))
 
-fn _layout_scaled(node: WidgetNode, sx: i32, sy: i32, sw: i32, sh: i32, scale_permille: i32, panel_title_height: i32, profile: LayoutProfile? = None) -> [WidgetRect]:
+val _LAYOUT_MAX_DEPTH: i32 = 128
+
+fn _layout_scaled(node: WidgetNode, sx: i32, sy: i32, sw: i32, sh: i32, scale_permille: i32, panel_title_height: i32, profile: LayoutProfile? = None, depth: i32 = 0) -> [WidgetRect]:
+    if depth > _LAYOUT_MAX_DEPTH:
+        return []
     if not node.is_visible():
         return [WidgetRect(id: node.id, x: sx, y: sy, w: sw, h: sh)]
     if val Some(p) = profile:
@@ -267,11 +276,11 @@ fn _layout_scaled(node: WidgetNode, sx: i32, sy: i32, sw: i32, sh: i32, scale_pe
     else:
         node.layout_name()
     if layout_kind == "vbox":
-        val child_rects = _layout_axis_children(visible_children, inner_x, inner_y, inner_w, inner_h, false, gaps.row_gap, justify, scale_permille, panel_title_height, profile)
+        val child_rects = _layout_axis_children(visible_children, inner_x, inner_y, inner_w, inner_h, false, gaps.row_gap, justify, scale_permille, panel_title_height, profile, depth + 1)
         for cr in child_rects:
             rects.push(cr)
     elif layout_kind == "hbox":
-        val child_rects = _layout_axis_children(visible_children, inner_x, inner_y, inner_w, inner_h, true, gaps.col_gap, justify, scale_permille, panel_title_height, profile)
+        val child_rects = _layout_axis_children(visible_children, inner_x, inner_y, inner_w, inner_h, true, gaps.col_gap, justify, scale_permille, panel_title_height, profile, depth + 1)
         for cr in child_rects:
             rects.push(cr)
     elif layout_kind == "grid":
@@ -279,11 +288,11 @@ fn _layout_scaled(node: WidgetNode, sx: i32, sy: i32, sw: i32, sh: i32, scale_pe
             resolve_responsive_columns(node, p)
         else:
             get_grid_columns(node)
-        val child_rects = _layout_grid_with_gaps(visible_children, inner_x, inner_y, inner_w, inner_h, cols, gaps.col_gap, gaps.row_gap, scale_permille, panel_title_height, profile)
+        val child_rects = _layout_grid_with_gaps(visible_children, inner_x, inner_y, inner_w, inner_h, cols, gaps.col_gap, gaps.row_gap, scale_permille, panel_title_height, profile, depth + 1)
         for cr in child_rects:
             rects.push(cr)
     else:
-        val child_rects = layout_fixed(visible_children, inner_x, inner_y, inner_w, inner_h, scale_permille, panel_title_height, profile)
+        val child_rects = layout_fixed(visible_children, inner_x, inner_y, inner_w, inner_h, scale_permille, panel_title_height, profile, depth + 1)
         for cr in child_rects:
             rects.push(cr)
 
@@ -343,7 +352,8 @@ fn _layout_axis_children(
     justify: text,
     scale_permille: i32,
     panel_title_height: i32,
-    profile: LayoutProfile? = None
+    profile: LayoutProfile? = None,
+    depth: i32 = 0
 ) -> [WidgetRect]:
     """Shared vertical/horizontal stack allocator preserving UI flex remainder & clamping."""
     var rects: [WidgetRect] = []
@@ -361,7 +371,7 @@ fn _layout_axis_children(
             val cy = if horizontal: y else: y + slot.offset
             val cw = if horizontal: slot.size else: w
             val ch = if horizontal: h else: slot.size
-            val child_rects = _layout_scaled(children[i], cx, cy, cw, ch, scale_permille, panel_title_height, profile)
+            val child_rects = _layout_scaled(children[i], cx, cy, cw, ch, scale_permille, panel_title_height, profile, depth)
             for cr in child_rects:
                 rects.push(cr)
         i = i + 1
@@ -400,7 +410,8 @@ fn _layout_grid_with_gaps(
     row_gap: i32,
     scale_permille: i32,
     panel_title_height: i32,
-    profile: LayoutProfile? = None
+    profile: LayoutProfile? = None,
+    depth: i32 = 0
 ) -> [WidgetRect]:
     """Lay out grid children with explicit/auto column tracks, col_span, gaps, and exact track remainder."""
     var rects: [WidgetRect] = []
@@ -411,7 +422,7 @@ fn _layout_grid_with_gaps(
     var cols = columns
     if cols <= 0:
         cols = 1
-        while cols * cols < count:
+        while (cols.to_i64() * cols.to_i64()) < count.to_i64():
             cols = cols + 1
 
     var place_row: [i32] = []
@@ -453,7 +464,7 @@ fn _layout_grid_with_gaps(
         val cell_span_w = (end_col_slot.offset + end_col_slot.size) - start_col_slot.offset
         val cell_span_h = row_slot.size
 
-        val child_rects = _layout_scaled(child, cell_x, cell_y, cell_span_w, cell_span_h, scale_permille, panel_title_height, profile)
+        val child_rects = _layout_scaled(child, cell_x, cell_y, cell_span_w, cell_span_h, scale_permille, panel_title_height, profile, depth)
         for cr in child_rects:
             rects.push(cr)
         idx = idx + 1
@@ -491,7 +502,7 @@ fn get_col_span(node: WidgetNode) -> i32:
 # Fixed Layout (absolute positioning)
 # =========================================================================
 
-fn layout_fixed(children: [WidgetNode], x: i32, y: i32, w: i32, h: i32, scale_permille: i32 = 1000, panel_title_height: i32 = 0, profile: LayoutProfile? = None) -> [WidgetRect]:
+fn layout_fixed(children: [WidgetNode], x: i32, y: i32, w: i32, h: i32, scale_permille: i32 = 1000, panel_title_height: i32 = 0, profile: LayoutProfile? = None, depth: i32 = 0) -> [WidgetRect]:
     val child_count = children.len()
     if child_count == 0:
         return []
@@ -500,7 +511,7 @@ fn layout_fixed(children: [WidgetNode], x: i32, y: i32, w: i32, h: i32, scale_pe
     val first_h = _apply_scale(get_fixed_height(first), scale_permille)
     val first_actual_w = if first_w > 0: first_w else: w
     val first_actual_h = if first_h > 0: first_h else: h
-    var rects: [WidgetRect] = _layout_scaled(first, x, y, first_actual_w, first_actual_h, scale_permille, panel_title_height, profile)
+    var rects: [WidgetRect] = _layout_scaled(first, x, y, first_actual_w, first_actual_h, scale_permille, panel_title_height, profile, depth)
     var idx = 1
     while idx < child_count:
         val child = children[idx]
@@ -508,7 +519,7 @@ fn layout_fixed(children: [WidgetNode], x: i32, y: i32, w: i32, h: i32, scale_pe
         val child_h = _apply_scale(get_fixed_height(child), scale_permille)
         val actual_w = if child_w > 0: child_w else: w
         val actual_h = if child_h > 0: child_h else: h
-        val child_rects = _layout_scaled(child, x, y, actual_w, actual_h, scale_permille, panel_title_height, profile)
+        val child_rects = _layout_scaled(child, x, y, actual_w, actual_h, scale_permille, panel_title_height, profile, depth)
         for cr in child_rects:
             rects.push(cr)
         idx = idx + 1

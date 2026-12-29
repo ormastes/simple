@@ -41,25 +41,104 @@ fn html_gen_escape_text(value: text) -> text:
 fn html_gen_escape_attr(value: text) -> text:
     html_escape_core(value)
 
-fn _render_attrs(attrs: [HtmlAttr]) -> text:
-    var out = ""
-    for a in attrs:
-        out = out + " " + a.key + "=\"" + html_gen_escape_attr(a.value) + "\""
-    return out
+val _MOBILE_HTML_MAX_DEPTH: i32 = 128
 
-# Recursively render a node tree to an HTML string.
-fn html_node_render(node: HtmlNode) -> text:
+fn _mh_is_valid_name(s: text) -> bool:
+    val n = s.byte_len()
+    if n == 0:
+        return false
+    val first = s.byte_at(0) as i64
+    val first_ok = (first >= 65 and first <= 90) or (first >= 97 and first <= 122)
+    if not first_ok:
+        return false
+    var i: i64 = 1
+    while i < n:
+        val b = s.byte_at(i) as i64
+        val ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or
+            (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 58
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _mh_is_url_attr(key: text) -> bool:
+    val k = key.trim().lower()
+    k == "href" or k == "src" or k == "action" or k == "formaction" or
+        k == "poster" or k == "data" or k == "xlink:href" or k == "srcset" or
+        k == "background" or k == "cite" or k == "longdesc" or k == "usemap"
+
+fn _mh_strip_controls(value: text) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b > 32 and b != 127:
+            parts.push(value.slice(i, i + 1))
+        i = i + 1
+    parts.join("")
+
+fn _mh_is_safe_url(value: text) -> bool:
+    val norm = _mh_strip_controls(value).lower()
+    if norm.starts_with("javascript:") or norm.starts_with("vbscript:") or
+        norm.starts_with("file:"):
+        return false
+    if norm.starts_with("data:"):
+        return norm.starts_with("data:image/png;base64,") or
+            norm.starts_with("data:image/jpeg;base64,") or
+            norm.starts_with("data:image/gif;base64,") or
+            norm.starts_with("data:image/webp;base64,") or
+            norm.starts_with("data:image/jxl;base64,") or
+            norm.starts_with("data:image/bmp;base64,")
+    true
+
+fn _mh_sanitize_css(css: text) -> text:
+    val clean = css.replace("\0", "")
+    var out: [text] = []
+    var i: i64 = 0
+    val n = clean.byte_len()
+    while i < n:
+        if i + 7 <= n and clean.slice(i, i + 7).lower() == "</style":
+            out.push("<\\/style")
+            i = i + 7
+        else:
+            out.push(clean.slice(i, i + 1))
+            i = i + 1
+    out.join("")
+
+fn _render_attrs(attrs: [HtmlAttr]) -> text:
+    var parts: [text] = []
+    for a in attrs:
+        if not _mh_is_valid_name(a.key):
+            continue
+        val safe_val = if _mh_is_url_attr(a.key) and not _mh_is_safe_url(a.value):
+            ""
+        else:
+            a.value
+        parts.push(" " + a.key + "=\"" + html_gen_escape_attr(safe_val) + "\"")
+    return parts.join("")
+
+fn _html_node_render_depth(node: HtmlNode, depth: i32) -> text:
+    if depth > _MOBILE_HTML_MAX_DEPTH:
+        return ""
+    if not _mh_is_valid_name(node.tag):
+        return ""
     val open = "<" + node.tag + _render_attrs(node.attrs)
     if node.self_closing:
         return open + ">"
-    var inner = html_gen_escape_text(node.text_content)
+    var parts: [text] = [open, ">", html_gen_escape_text(node.text_content)]
     for child in node.children:
-        inner = inner + html_node_render(child)
-    return open + ">" + inner + "</" + node.tag + ">"
+        parts.push(_html_node_render_depth(child, depth + 1))
+    parts.push("</" + node.tag + ">")
+    return parts.join("")
+
+# Recursively render a node tree to an HTML string.
+fn html_node_render(node: HtmlNode) -> text:
+    _html_node_render_depth(node, 0)
 
 # Wrap a body fragment + css into a full mobile document.
 fn html_gen_document(title: text, body_html: text, css: text) -> text:
     "<!doctype html><html><head><meta charset=\"utf-8\">" +
     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
-    "<title>" + html_gen_escape_text(title) + "</title><style>" + css + "</style></head>" +
+    "<title>" + html_gen_escape_text(title) + "</title><style>" + _mh_sanitize_css(css) + "</style></head>" +
     "<body>" + body_html + "</body></html>"
