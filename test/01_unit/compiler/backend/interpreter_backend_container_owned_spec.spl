@@ -1,0 +1,520 @@
+# HIR interpreter: owned-container fast paths for local/global Dicts and
+# Value.Object (class) Array/Dict fields preserve strict value semantics under
+# adversarial aliasing and side-effecting subexpressions while avoiding O(N^2)
+# copies on repeated mutations.
+#
+# @cover src/compiler/70.backend/backend/env.spl
+# @cover src/compiler/70.backend/backend/objects.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter.spl
+#
+# doc/08_tracking/bug/interp_frontend_hir_lowering_rss_over_6gb_2026-12-14.md
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.env.{Environment, EvalContext, GlobalKeys}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+
+fn ico_run(src: text) -> text:
+    val module = parse_full_frontend(src, "ico_main.spl", "ico_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("ico_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+fn ico_run_with_env(src: text) -> (text, Environment):
+    val module = parse_full_frontend(src, "ico_env_main.spl", "ico_env_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("ico_env_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    val no_providers: Dict<text, HirModule> = {}
+    val ctx_res = backend.init_hir_eval_context_and_consts_v1(hir, no_providers, false)
+    match ctx_res:
+        case Err(e):
+            return ("error:" + e.message, Environment.new())
+        case Ok(ctx):
+            for fn_ in hir.functions.values():
+                val f: HirFunction = fn_
+                if f.name == "main" and not f.is_method and not f.is_static:
+                    match backend.call_hir_function(f, [], ctx):
+                        case Ok(Value.Int(n)): return ("int:" + n.to_text(), ctx.env)
+                        case Ok(Value.String(s)): return ("str:" + s, ctx.env)
+                        case Ok(_): return ("other", ctx.env)
+                        case Err(e): return ("error:" + e.message, ctx.env)
+            return ("error:no main", ctx.env)
+
+fn ico_global_object_handle(env: Environment, name: text) -> i64:
+    match env.resolve_binding_peek(name).value ?? Value.Nil:
+        case Value.Object(ov): ov.handle
+        case _: -1
+
+fn ico_global_int(env: Environment, name: text) -> i64:
+    match env.resolve_binding_peek(name).value ?? Value.Nil:
+        case Value.Int(n): n
+        case _: -999999
+
+describe "HIR interpreter owned Dict and Object-field container value semantics":
+    it "keeps a rebound Dict alias unchanged by later index and method mutations":
+        val src =
+            "fn main() -> i64:\n" +
+            "    var a: Dict<text, i64> = {}\n" +
+            "    a[\"x\"] = 10\n" +
+            "    a[\"y\"] = 20\n" +
+            "    val b = a\n" +
+            "    a[\"x\"] = 99\n" +
+            "    a[\"z\"] = 30\n" +
+            "    a.remove(\"y\")\n" +
+            "    val b_has_z = if b.has(\"z\"): 1 else: 0\n" +
+            "    val b_has_y = if b.has(\"y\"): 1 else: 0\n" +
+            "    val a_has_y = if a.has(\"y\"): 1 else: 0\n" +
+            "    b[\"x\"] * 10000 + b[\"y\"] * 100 + a[\"x\"] + b_has_z * 1000000 + b_has_y * 10 + a_has_y\n"
+        expect(ico_run(src)).to_equal("int:102109")
+
+    it "keeps Dict aliases taken inside index-key and Dict.set side effects unchanged":
+        val src =
+            "var g_dict: Dict<text, i64> = {}\n" +
+            "var g_snap1: Dict<text, i64> = {}\n" +
+            "var g_snap2: Dict<text, i64> = {}\n" +
+            "fn grab_key() -> text:\n" +
+            "    g_snap1 = g_dict\n" +
+            "    \"k\"\n" +
+            "fn grab_val() -> i64:\n" +
+            "    g_snap2 = g_dict\n" +
+            "    77\n" +
+            "fn main() -> i64:\n" +
+            "    g_dict[\"k\"] = 1\n" +
+            "    g_dict[\"m\"] = 2\n" +
+            "    g_dict[grab_key()] = 55\n" +
+            "    g_dict.set(\"k\", grab_val())\n" +
+            "    g_snap1[\"k\"] * 10000 + g_snap2[\"k\"] * 100 + g_dict[\"k\"]\n"
+        expect(ico_run(src)).to_equal("int:15577")
+
+    it "keeps captured closure Dict and kept Dict.set result unchanged":
+        val src =
+            "fn main() -> i64:\n" +
+            "    var d: Dict<text, i64> = {}\n" +
+            "    d[\"a\"] = 5\n" +
+            "    d[\"b\"] = 6\n" +
+            "    val read_a = \\: d[\"a\"]\n" +
+            "    d[\"a\"] = 50\n" +
+            "    val kept = d.set(\"c\", 7)\n" +
+            "    d.set(\"a\", 90)\n" +
+            "    d[\"c\"] = 88\n" +
+            "    val d_len = d.len()\n" +
+            "    val kept_a = kept[\"a\"]\n" +
+            "    val kept_c = kept[\"c\"]\n" +
+            "    read_a() * 1000000 + kept_a * 10000 + kept_c * 1000 + d[\"a\"] * 10 + d_len\n"
+        expect(ico_run(src)).to_equal("int:5507903")
+
+    it "keeps Value.Object array field aliases unchanged across push, self-assign push, and index store":
+        val src =
+            "class Holder:\n" +
+            "    xs: [i64]\n" +
+            "var saved_alias: [i64] = []\n" +
+            "fn read_during_idx(h: Holder) -> i64:\n" +
+            "    saved_alias = h.xs\n" +
+            "    0\n" +
+            "fn read_during_push(h: Holder) -> i64:\n" +
+            "    saved_alias = h.xs\n" +
+            "    99\n" +
+            "fn main() -> i64:\n" +
+            "    var h = Holder(xs: [1, 2])\n" +
+            "    h.xs.push(3)\n" +
+            "    val a1 = h.xs\n" +
+            "    h.xs.push(4)\n" +
+            "    h.xs[read_during_idx(h)] = 70\n" +
+            "    val a2 = saved_alias\n" +
+            "    h.xs = h.xs.push(read_during_push(h))\n" +
+            "    val a3 = saved_alias\n" +
+            "    val res = h.xs.push(88)\n" +
+            "    h.xs.push(77)\n" +
+            "    h.xs[0] = 11\n" +
+            "    a1.len() * 10000000 + a2[0] * 1000000 + a3.len() * 100000 + res.len() * 10000 + res[0] * 100 + h.xs.len() * 10 + (if h.xs[0] == 11: 1 else: 0)\n"
+        expect(ico_run(src)).to_equal("int:31467071")
+
+    it "preserves Value.Object reference semantics while enforcing field container value semantics across aliased handles":
+        val src =
+            "class Bag:\n" +
+            "    xs: [i64]\n" +
+            "    m: Dict<text, i64>\n" +
+            "var leaked: [i64] = []\n" +
+            "fn leak_and_return(xs: [i64]) -> [i64]:\n" +
+            "    leaked = xs\n" +
+            "    xs\n" +
+            "fn main() -> i64:\n" +
+            "    var o1 = Bag(xs: [1], m: {})\n" +
+            "    var o2 = o1\n" +
+            "    o1.xs.push(2)\n" +
+            "    val snap_xs = o2.xs\n" +
+            "    o1.xs.push(3)\n" +
+            "    o1.xs[0] = 9\n" +
+            "    o1.m[\"k\"] = 10\n" +
+            "    val snap_m = o2.m\n" +
+            "    o1.m[\"k\"] = 42\n" +
+            "    o1.m[\"z\"] = 5\n" +
+            "    var o3 = Bag(xs: [7], m: {})\n" +
+            "    o3.xs = o1.xs.push(4)\n" +
+            "    o3.xs.push(5)\n" +
+            "    o1.xs = leak_and_return(o1.xs.push(6))\n" +
+            "    o1.xs.push(8)\n" +
+            "    snap_xs.len() * 10000000 + snap_xs[0] * 1000000 + snap_m[\"k\"] * 10000 + o2.m[\"k\"] * 100 + leaked.len() * 10 + o3.xs.len()\n"
+        expect(ico_run(src)).to_equal("int:21104255")
+
+    it "keeps Value.Object dict field side-effecting key reads and Value.Struct value-copy intact":
+        val src =
+            "class MapHolder:\n" +
+            "    m: Dict<text, i64>\n" +
+            "struct StructHolder:\n" +
+            "    xs: [i64]\n" +
+            "var m_snap: Dict<text, i64> = {}\n" +
+            "fn key_reads_m(h: MapHolder) -> text:\n" +
+            "    m_snap = h.m\n" +
+            "    \"a\"\n" +
+            "fn main() -> i64:\n" +
+            "    var mh = MapHolder(m: {})\n" +
+            "    mh.m[\"a\"] = 3\n" +
+            "    mh.m[\"b\"] = 4\n" +
+            "    mh.m[key_reads_m(mh)] = 88\n" +
+            "    var s1 = StructHolder(xs: [1, 2])\n" +
+            "    val s2 = s1\n" +
+            "    s1.xs.push(3)\n" +
+            "    m_snap[\"a\"] * 10000 + mh.m[\"a\"] * 100 + s2.xs.len() * 10 + s1.xs.len()\n"
+        expect(ico_run(src)).to_equal("int:38823")
+
+    it "preserves alias safety for compound assignments, val _ = field push, nested objects, and Dict method queries":
+        val src =
+            "class Inner:\n" +
+            "    xs: [i64]\n" +
+            "    m: Dict<text, i64>\n" +
+            "class Outer:\n" +
+            "    inner: Inner\n" +
+            "fn main() -> i64:\n" +
+            "    var d: Dict<text, i64> = {}\n" +
+            "    val empty0 = if d.is_empty(): 1 else: 0\n" +
+            "    d.set(\"a\", 10)\n" +
+            "    d.insert(\"b\", 20)\n" +
+            "    val d_snap = d\n" +
+            "    d[\"a\"] += 5\n" +
+            "    val has_ck = if d.contains_key(\"b\") and d.contains(\"a\"): 1 else: 0\n" +
+            "    val def_v = d.get(\"missing\", 7)\n" +
+            "    var o = Outer(inner: Inner(xs: [1, 2], m: {}))\n" +
+            "    val _ = o.inner.xs.push(3)\n" +
+            "    val in_snap = o.inner.xs\n" +
+            "    o.inner.xs[0] += 8\n" +
+            "    o.inner.xs.push(4)\n" +
+            "    o.inner.m[\"k\"] = 30\n" +
+            "    val om_snap = o.inner.m\n" +
+            "    o.inner.m[\"k\"] += 6\n" +
+            "    val om_def = o.inner.m.get(\"none\", 4)\n" +
+            "    val om_has = if o.inner.m.contains_key(\"k\") and not o.inner.m.is_empty(): 1 else: 0\n" +
+            "    empty0 * 100000000 + d_snap[\"a\"] * 1000000 + d[\"a\"] * 10000 + has_ck * 1000 + def_v * 100 + in_snap[0] * 10 + (if o.inner.xs[0] == 9 and om_snap[\"k\"] == 30 and o.inner.m[\"k\"] == 36 and om_def == 4 and om_has == 1: 1 else: 0)\n"
+        expect(ico_run(src)).to_equal("int:110151711")
+
+    it "scales linearly on repeated Dict and Object-field container growth":
+        val src =
+            "class Table:\n" +
+            "    buckets: [i64]\n" +
+            "    keys: [i64]\n" +
+            "    memo: Dict<text, i64>\n" +
+            "fn main() -> i64:\n" +
+            "    var t = Table(buckets: [], keys: [], memo: {})\n" +
+            "    var i = 0\n" +
+            "    while i < 1024:\n" +
+            "        t.buckets = t.buckets.push(-1)\n" +
+            "        t.keys.push(i)\n" +
+            "        i = i + 1\n" +
+            "    var j = 0\n" +
+            "    while j < 1024:\n" +
+            "        t.buckets[j] = t.keys[j]\n" +
+            "        j = j + 1\n" +
+            "    var d: Dict<text, i64> = {}\n" +
+            "    var k = 0\n" +
+            "    while k < 500:\n" +
+            "        val key = \"k\" + k.to_text()\n" +
+            "        d[key] = k\n" +
+            "        t.memo[key] = k\n" +
+            "        if d.has(key) and t.memo.has(key):\n" +
+            "            val _ = d[key] + t.memo[key] + (d.get(key) ?? 0) + (t.memo.get(key) ?? 0)\n" +
+            "        k = k + 1\n" +
+            "    t.buckets.len() + t.buckets[1023] + t.keys.len() + d.len() + t.memo.len()\n"
+        expect(ico_run(src)).to_equal("int:4071")
+
+    it "does not let copyout_prepin_expr steal field_push_keep for another object (P0-1)":
+        val src =
+            "class Box:\n" +
+            "    xs: [i64]\n" +
+            "var g_b = Box(xs: [1])\n" +
+            "var g_arr: [Box] = [Box(xs: [10])]\n" +
+            "var g_alias: [i64] = []\n" +
+            "fn idx_steal() -> i64:\n" +
+            "    g_alias = g_b.xs.push(2)\n" +
+            "    0\n" +
+            "fn main() -> i64:\n" +
+            "    g_b.xs.push(0)\n" +
+            "    g_arr[idx_steal()].xs.push(99)\n" +
+            "    g_alias.len() * 100 + g_b.xs.len() * 10 + g_arr[0].xs.len()\n"
+        val (res, env) = ico_run_with_env(src)
+        expect(res).to_equal("int:332")
+        val b_handle = ico_global_object_handle(env, "g_b")
+        expect(b_handle >= 0).to_equal(true)
+        expect(env.store.owns_field(b_handle, "xs")).to_equal(false)
+
+    it "does not re-own an escaped nested field push via outer Let _ or Assign (P0-2)":
+        val src =
+            "class ABox:\n" +
+            "    xs: [i64]\n" +
+            "struct SBox:\n" +
+            "    xs: [[i64]]\n" +
+            "var g_escaped = ABox(xs: [1])\n" +
+            "var g_self_assign = ABox(xs: [1])\n" +
+            "var g_discard_let = ABox(xs: [1])\n" +
+            "var g_outer_assign = ABox(xs: [1])\n" +
+            "var g_holder = SBox(xs: [])\n" +
+            "fn main() -> i64:\n" +
+            "    g_escaped.xs.push(0)\n" +
+            "    val _ = g_holder.xs.push(g_escaped.xs.push(2))\n" +
+            "    g_self_assign.xs = g_self_assign.xs.push(2)\n" +
+            "    val _ = g_discard_let.xs.push(2)\n" +
+            "    g_outer_assign.xs.push(0)\n" +
+            "    g_holder.xs = g_holder.xs.push(g_outer_assign.xs.push(3))\n" +
+            "    g_holder.xs.len() * 100 + g_escaped.xs.len() * 10 + g_self_assign.xs.len()\n"
+        val (res, env) = ico_run_with_env(src)
+        expect(res).to_equal("int:232")
+        val h_escaped = ico_global_object_handle(env, "g_escaped")
+        val h_self = ico_global_object_handle(env, "g_self_assign")
+        val h_disc = ico_global_object_handle(env, "g_discard_let")
+        val h_outer = ico_global_object_handle(env, "g_outer_assign")
+        expect(env.store.owns_field(h_escaped, "xs")).to_equal(false)
+        expect(env.store.owns_field(h_outer, "xs")).to_equal(false)
+        expect(env.store.owns_field(h_self, "xs")).to_equal(true)
+        expect(env.store.owns_field(h_disc, "xs")).to_equal(true)
+
+    it "re-peeks Dict query receivers after side-effecting arguments (P0-3)":
+        val src =
+            "class MBox:\n" +
+            "    m: Dict<text, i64>\n" +
+            "var d: Dict<text, i64> = {}\n" +
+            "var om = MBox(m: {})\n" +
+            "fn mutate_d() -> text:\n" +
+            "    d[\"a\"] = 99\n" +
+            "    \"a\"\n" +
+            "fn add_b() -> text:\n" +
+            "    d[\"b\"] = 2\n" +
+            "    \"b\"\n" +
+            "fn mutate_om() -> text:\n" +
+            "    om.m[\"a\"] = 77\n" +
+            "    \"a\"\n" +
+            "fn main() -> i64:\n" +
+            "    d[\"a\"] = 1\n" +
+            "    om.m[\"a\"] = 1\n" +
+            "    val v1 = d.get(mutate_d()) ?? -1\n" +
+            "    val h1 = if d.has(add_b()): 1 else: 0\n" +
+            "    val v2 = om.m.get(mutate_om()) ?? -1\n" +
+            "    v1 * 1000 + h1 * 100 + v2\n"
+        expect(ico_run(src)).to_equal("int:99177")
+
+    it "evaluates side-effecting non-encodable Dict key arguments strictly once (P1-1)":
+        val src_get =
+            "var hits = 0\n" +
+            "var d: Dict<text, i64> = {}\n" +
+            "fn bad_key() -> [i64]:\n" +
+            "    hits = hits + 1\n" +
+            "    [1, 2]\n" +
+            "fn main() -> i64:\n" +
+            "    d[\"a\"] = 1\n" +
+            "    val _ = d.get(bad_key())\n" +
+            "    hits\n"
+        val (res_get, env_get) = ico_run_with_env(src_get)
+        expect(res_get.starts_with("error:")).to_equal(true)
+        expect(ico_global_int(env_get, "hits")).to_equal(1)
+
+        val src_has =
+            "var hits = 0\n" +
+            "var d: Dict<text, i64> = {}\n" +
+            "fn bad_key() -> [i64]:\n" +
+            "    hits = hits + 1\n" +
+            "    [1, 2]\n" +
+            "fn main() -> i64:\n" +
+            "    d[\"a\"] = 1\n" +
+            "    val _ = d.has(bad_key())\n" +
+            "    hits\n"
+        val (res_has, env_has) = ico_run_with_env(src_has)
+        expect(res_has.starts_with("error:")).to_equal(true)
+        expect(ico_global_int(env_has, "hits")).to_equal(1)
+
+        val src_rem =
+            "var hits = 0\n" +
+            "var d: Dict<text, i64> = {}\n" +
+            "fn bad_key() -> [i64]:\n" +
+            "    hits = hits + 1\n" +
+            "    [1, 2]\n" +
+            "fn main() -> i64:\n" +
+            "    d[\"a\"] = 1\n" +
+            "    val _ = d.remove(bad_key())\n" +
+            "    hits\n"
+        val (res_rem, env_rem) = ico_run_with_env(src_rem)
+        expect(res_rem.starts_with("error:")).to_equal(true)
+        expect(ico_global_int(env_rem, "hits")).to_equal(1)
+
+    it "clears owned_dicts and owned_arrays across renamed shared global aliases (P1-2)":
+        var env = Environment.new()
+        env.has_shared_globals = true
+        env.running_keys = GlobalKeys(by_name: {
+            "m": "modA\u001fm",
+            "alias_m": "modA\u001fm",
+            "arr": "modA\u001farr",
+            "alias_arr": "modA\u001farr"
+        })
+        val empty_d: Dict<text, Value> = {}
+        env.define_global("m", Value.Dict(empty_d))
+        env.mark_owned_dict("m", -1)
+        expect(env.owns_dict("m", -1)).to_equal(true)
+        val _r1 = env.lookup("alias_m")
+        expect(env.owns_dict("m", -1)).to_equal(false)
+
+        env.mark_owned_dict("alias_m", -1)
+        expect(env.owns_dict("alias_m", -1)).to_equal(true)
+        val _r2 = env.lookup("m")
+        expect(env.owns_dict("alias_m", -1)).to_equal(false)
+
+        val empty_a: [Value] = []
+        env.define_global("arr", Value.Array(empty_a))
+        env.mark_owned_array("arr", -1)
+        expect(env.owns_array("arr", -1)).to_equal(true)
+        val _r3 = env.lookup("alias_arr")
+        expect(env.owns_array("arr", -1)).to_equal(false)
+
+    it "revokes ownership before self-mutating index key expressions while keeping pure peeks owned (P2-1)":
+        val src =
+            "class MBox:\n" +
+            "    m: Dict<text, i64>\n" +
+            "var g_d: Dict<text, i64> = {}\n" +
+            "var g_om = MBox(m: {})\n" +
+            "fn mutate_d_key() -> text:\n" +
+            "    g_d[\"a\"] = 99\n" +
+            "    \"a\"\n" +
+            "fn mutate_om_key() -> text:\n" +
+            "    g_om.m[\"a\"] = 88\n" +
+            "    \"a\"\n" +
+            "fn main() -> i64:\n" +
+            "    g_d[\"a\"] = 1\n" +
+            "    g_om.m[\"a\"] = 2\n" +
+            "    val v1 = g_d[mutate_d_key()]\n" +
+            "    val v2 = g_om.m[mutate_om_key()]\n" +
+            "    val p1 = g_d[\"a\"]\n" +
+            "    val p2 = g_om.m[\"a\"]\n" +
+            "    v1 * 100000 + v2 * 10000 + p1 * 100 + p2\n"
+        val (res, env) = ico_run_with_env(src)
+        expect(res).to_equal("int:129988")
+        expect(env.owns_dict("g_d", -1)).to_equal(true)
+        val om_h = ico_global_object_handle(env, "g_om")
+        expect(env.store.owns_field(om_h, "m")).to_equal(true)
+
+        val src_revoke =
+            "class MBox:\n" +
+            "    m: Dict<text, i64>\n" +
+            "var g_d2: Dict<text, i64> = {}\n" +
+            "var g_om2 = MBox(m: {})\n" +
+            "fn key_fn() -> text:\n" +
+            "    \"a\"\n" +
+            "fn main() -> i64:\n" +
+            "    g_d2[\"a\"] = 5\n" +
+            "    g_om2.m[\"a\"] = 6\n" +
+            "    g_d2[key_fn()] * 10 + g_om2.m[key_fn()]\n"
+        val (res2, env2) = ico_run_with_env(src_revoke)
+        expect(res2).to_equal("int:56")
+        expect(env2.owns_dict("g_d2", -1)).to_equal(false)
+        val om_h2 = ico_global_object_handle(env2, "g_om2")
+        expect(env2.store.owns_field(om_h2, "m")).to_equal(false)
+
+    it "revokes Dict and Object-field ownership before UFCS fallback and on third-module global ref deref":
+        val src_ufcs =
+            "class MBox:\n" +
+            "    m: Dict<text, i64>\n" +
+            "var g_d: Dict<text, i64> = {}\n" +
+            "var g_om = MBox(m: {})\n" +
+            "var g_cap_loc: Dict<text, i64> = {}\n" +
+            "var g_cap_om: Dict<text, i64> = {}\n" +
+            "fn get(d: Dict<text, i64>, ks: [text]) -> i64:\n" +
+            "    if ks[0] == \"a\":\n" +
+            "        g_cap_loc = d\n" +
+            "    else:\n" +
+            "        g_cap_om = d\n" +
+            "    d[ks[0]]\n" +
+            "fn main() -> i64:\n" +
+            "    g_d[\"a\"] = 12\n" +
+            "    g_om.m[\"b\"] = 34\n" +
+            "    var loc: Dict<text, i64> = {}\n" +
+            "    loc[\"a\"] = 56\n" +
+            "    val v1 = loc.get([\"a\"])\n" +
+            "    loc[\"a\"] = 99\n" +
+            "    val v2 = g_om.m.get([\"b\"])\n" +
+            "    v1 * 10000 + g_cap_loc[\"a\"] * 100 + v2\n"
+        val module_u = parse_full_frontend(src_ufcs, "ico_ufcs_main.spl", "ico_ufcs_main", Logger(level: 0))
+        var lowering_u = HirLowering.with_filename("ico_ufcs_main.spl")
+        val hir_u = lowering_u.lower_module(module_u)
+        var backend_u = InterpreterBackendImpl.new()
+        val no_p_u: Dict<text, HirModule> = {}
+        val ctx_u = backend_u.init_hir_eval_context_and_consts_v1(hir_u, no_p_u, false).unwrap()
+        var main_res_u = "error:no main"
+        for fn_u in hir_u.functions.values():
+            val fu: HirFunction = fn_u
+            if fu.name == "main" and not fu.is_method and not fu.is_static:
+                match backend_u.call_hir_function(fu, [], ctx_u):
+                    case Ok(Value.Int(n)): main_res_u = "int:" + n.to_text()
+                    case Err(e): main_res_u = "error:" + e.message
+                    case _: main_res_u = "other"
+        expect(main_res_u).to_equal("int:565634")
+        val om_hu = ico_global_object_handle(ctx_u.env, "g_om")
+        expect(ctx_u.env.store.owns_field(om_hu, "m")).to_equal(false)
+        # Direct plain-var global UFCS fallback (`g_d.get(["a"])`) revokes `owns_dict("g_d", -1)`.
+        expect(ctx_u.env.owns_dict("g_d", -1)).to_equal(true)
+        val unit_ty = HirType(kind: HirTypeKind.Unit, span: Span.empty())
+        val gd_recv = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: -1), "g_d"), has_type_: false, type_: unit_ty, span: Span.empty())
+        val key_elem = HirExpr(kind: HirExprKind.StringLit("a", None), has_type_: false, type_: unit_ty, span: Span.empty())
+        val key_arr = HirExpr(kind: HirExprKind.ArrayLit([key_elem], None), has_type_: false, type_: unit_ty, span: Span.empty())
+        val ufcs_call_args = [HirCallArg(has_name: false, name: "", value: key_arr, span: Span.empty())]
+        match backend_u.eval_builtin_method(gd_recv, "get", ufcs_call_args, ctx_u, Span.empty(), false):
+            case Ok(Value.Int(n)): expect(n).to_equal(12)
+            case _: expect(false).to_equal(true)
+        expect(ctx_u.env.owns_dict("g_d", -1)).to_equal(false)
+
+        # Third-module global ref deref (`scope_idx == -2` with raw table key).
+        var env3 = Environment.new()
+        env3.has_shared_globals = true
+        env3.running_keys = GlobalKeys(by_name: {
+            "alias_m": "modA\u001fm",
+            "alias_arr": "modA\u001farr"
+        })
+        val ed: Dict<text, Value> = {}
+        val ea: [Value] = []
+        env3.define_global("alias_m", Value.Dict(ed))
+        env3.mark_owned_dict("alias_m", -1)
+        env3.define_global("alias_arr", Value.Array(ea))
+        env3.mark_owned_array("alias_arr", -1)
+        # Switch running module to modC where `m` / `arr` map to modC's globals.
+        env3.running_keys = GlobalKeys(by_name: {
+            "m": "modC\u001fm",
+            "arr": "modC\u001farr"
+        })
+        val _rd = env3.read_at_scope(-2, "modA\u001fm")
+        val _ra = env3.read_at_scope(-2, "modA\u001farr")
+        # Switch back to modB/modA to check ownership of `alias_m` / `alias_arr`.
+        env3.running_keys = GlobalKeys(by_name: {
+            "alias_m": "modA\u001fm",
+            "alias_arr": "modA\u001farr"
+        })
+        expect(env3.owns_dict("alias_m", -1)).to_equal(false)
+        expect(env3.owns_array("alias_arr", -1)).to_equal(false)
