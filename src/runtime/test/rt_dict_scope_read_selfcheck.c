@@ -53,6 +53,18 @@ static int64_t slot(int64_t d, int64_t o, int64_t e, int64_t s, int64_t f, int64
     return rt_dict_scope_read_slot_v1(d, o, e, s, f, b, rt_dict_scope_read_bound_v1());
 }
 
+/* The reader looks at 64 slots of the heap registry. A hash that keeps
+ * neighbours together makes longer runs: 3 % of these dicts read as stale. */
+static void check_crowded_registry_finds_every_dict(void) {
+    enum { DICTS = 5000, TEXTS = 20 };
+    static int64_t dicts[DICTS];
+    for (int i = 0; i < DICTS; i++) {
+        for (int k = 0; k < TEXTS; k++) (void)text_key("ab");
+        dicts[i] = rt_dict_new(0);
+    }
+    for (int i = 0; i < DICTS; i++) assert(owner_of(dicts[i]) > 0);
+}
+
 /* The slot view walks hash slots; rt_dict_keys is INSERTION order. Each
  * occupied slot must expose exactly one key of rt_dict_keys (matched by
  * bytes), and the counts must agree. */
@@ -312,6 +324,7 @@ int main(void) {
     assert(rt_dict_scope_read_slot_v1(d, o, e, live, 1, 0, 193) == RT_DICT_SCOPE_READ_BUSY_V1);
     atomic_flag_clear_explicit(&rt_core_immortal_registry_lock, memory_order_release);
     check_concurrent_dict_creation_never_stale(d, o, e, live);
+    check_crowded_registry_finds_every_dict();
     /* Overflow is irreversible while ordinary set still succeeds. */
     RtCoreDict* raw = rt_core_as_dict(d);
     raw->read_epoch = INT64_MAX;

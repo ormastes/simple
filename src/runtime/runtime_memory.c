@@ -26,6 +26,7 @@ const volatile int rt_alloc_observer_memory_owner_v1 = 1;
 #include "runtime_memory_guard.h"
 #include "runtime_object_scope_private.h"
 #include "rt_ptrmap.h"
+#include "rt_pointer_hash_private.h"
 
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
 /* runtime_native.c owns transient graph reachability.  This allocator is only
@@ -71,11 +72,7 @@ static int rt_persistent_raw_lookup_size(void* ptr, size_t* bytes_out);
 static int rt_persistent_raw_lookup_stored(void* ptr, size_t* bytes_out);
 
 static size_t rt_transient_raw_hash(uintptr_t ptr) {
-    uint64_t value = (uint64_t)ptr;
-    value ^= value >> 33;
-    value *= 0xff51afd7ed558ccdULL;
-    value ^= value >> 33;
-    return (size_t)value;
+    return (size_t)rt_pointer_hash(ptr);
 }
 
 static int rt_transient_raw_insert(uintptr_t ptr, size_t bytes) {
