@@ -75,9 +75,9 @@ pub fn task_journal_event_make_v1(
 pub fn task_journal_event_encode_v1(ev: TaskJournalEventV1) -> text:
     if ev.seq < 1 or not _tj_valid_op(ev.op) or not _tj_valid_status(ev.status):
         return ""
-    if ev.task_id == "" or ev.task_id.contains("\t") or ev.task_id.contains("\n"):
+    if ev.task_id == "" or ev.task_id.contains("\t") or ev.task_id.contains("\n") or ev.task_id.contains("\r"):
         return ""
-    if ev.host_id.contains("\t") or ev.host_id.contains("\n"):
+    if ev.host_id.contains("\t") or ev.host_id.contains("\n") or ev.host_id.contains("\r"):
         return ""
     if not builder_digest_valid_v1(ev.identity_digest) or not builder_digest_valid_v1(ev.event_digest):
         return ""
@@ -102,6 +102,8 @@ pub fn task_journal_event_decode_v1(line: text) -> Result<TaskJournalEventV1, te
     val event_digest = f[9]
     if seq < 1 or task_index < 0 or attempt < 1 or str(seq) != f[1] or str(task_index) != f[3] or str(attempt) != f[5]:
         return Err("invalid WAL event numeric fields")
+    if task_id == "" or task_id.contains("\n") or task_id.contains("\r") or host_id.contains("\n") or host_id.contains("\r"):
+        return Err("invalid WAL event identifier")
     if not _tj_valid_op(op) or not _tj_valid_status(status):
         return Err("invalid WAL event op or status")
     if not builder_digest_valid_v1(identity_digest) or not builder_digest_valid_v1(event_digest):
@@ -187,7 +189,11 @@ pub fn task_journal_batch_encode_v1(
     if not builder_digest_valid_v1(manifest_digest) or events.len() == 0:
         return ""
     var lines: [text] = []
+    var prev_seq: i64 = 0
     for ev in events:
+        if prev_seq > 0 and ev.seq <= prev_seq:
+            return ""
+        prev_seq = ev.seq
         val encoded = task_journal_event_encode_v1(ev)
         if encoded == "":
             return ""
@@ -214,6 +220,10 @@ pub fn task_journal_replay_wal_v1(
         return TaskJournalWalReplayV1(
             events: [], committed_batches: 0, discarded_tail_lines: 0,
             last_seq: 0, error: "")
+    if wal_content.byte_len() > 16777216:
+        return TaskJournalWalReplayV1(
+            events: [], committed_batches: 0, discarded_tail_lines: 0,
+            last_seq: 0, error: "WAL content exceeds bound")
     val raw_lines = wal_content.split("\n")
     var committed: [TaskJournalEventV1] = []
     var staged: [TaskJournalEventV1] = []
@@ -223,10 +233,17 @@ pub fn task_journal_replay_wal_v1(
     var line_idx: i64 = 0
     var torn_tail_count: i64 = 0
     var seen_header = false
+    val effective_line_count = if raw_lines.len() > 0 and raw_lines[raw_lines.len() - 1] == "": raw_lines.len() - 1 else: raw_lines.len()
     while line_idx < raw_lines.len():
         val line = raw_lines[line_idx]
         line_idx = line_idx + 1
         if line == "":
+            if staged.len() > 0:
+                val rem = if effective_line_count > line_idx: effective_line_count - line_idx else: 0
+                torn_tail_count = staged_lines.len() + 1 + rem
+                staged = []
+                staged_lines = []
+                break
             continue
         if line.starts_with("BUILDER_WAL_V1\t"):
             val hf = line.split("\t")
@@ -234,6 +251,8 @@ pub fn task_journal_replay_wal_v1(
                 return TaskJournalWalReplayV1(
                     events: [], committed_batches: 0, discarded_tail_lines: 0,
                     last_seq: 0, error: "WAL manifest identity differs")
+            if seen_header and staged.len() > 0:
+                torn_tail_count = torn_tail_count + staged_lines.len()
             if seen_header:
                 # Subsequent reset marker clears earlier staged lines if any
                 staged = []
@@ -243,16 +262,19 @@ pub fn task_journal_replay_wal_v1(
         if line.starts_with("EV\t"):
             match task_journal_event_decode_v1(line):
                 case Ok(ev):
-                    if ev.seq <= last_seq:
-                        # Duplicate sequence from an idempotent replay; keep staged check consistent
-                        staged = staged.push(ev)
-                        staged_lines = staged_lines.push(line)
-                    else:
-                        staged = staged.push(ev)
-                        staged_lines = staged_lines.push(line)
+                    val prev_staged_seq = if staged.len() > 0: staged[staged.len() - 1].seq else: 0
+                    if ev.seq <= last_seq or (prev_staged_seq > 0 and ev.seq <= prev_staged_seq):
+                        val rem = if effective_line_count > line_idx: effective_line_count - line_idx else: 0
+                        torn_tail_count = staged_lines.len() + 1 + rem
+                        staged = []
+                        staged_lines = []
+                        break
+                    staged = staged.push(ev)
+                    staged_lines = staged_lines.push(line)
                 case Err(_):
                     # Torn or corrupted tail event -> discard uncommitted tail
-                    torn_tail_count = staged_lines.len() + 1 + (raw_lines.len() - line_idx)
+                    val rem = if effective_line_count > line_idx: effective_line_count - line_idx else: 0
+                    torn_tail_count = staged_lines.len() + 1 + rem
                     staged = []
                     staged_lines = []
                     break
@@ -260,7 +282,8 @@ pub fn task_journal_replay_wal_v1(
         if line.starts_with("COMMIT_BATCH\t"):
             val cf = line.split("\t")
             if cf.len() != 6 or cf[1] != manifest_digest:
-                torn_tail_count = staged_lines.len() + 1 + (raw_lines.len() - line_idx)
+                val rem = if effective_line_count > line_idx: effective_line_count - line_idx else: 0
+                torn_tail_count = staged_lines.len() + 1 + rem
                 staged = []
                 staged_lines = []
                 break
@@ -268,10 +291,12 @@ pub fn task_journal_replay_wal_v1(
             val end_seq = cf[3].to_int() ?? -1
             val count = cf[4].to_int() ?? -1
             val expected_digest = sha256_text(manifest_digest + "\n" + staged_lines.join("\n"))
-            if (staged.len() == 0 or count != staged.len() or
+            if (staged.len() == 0 or count < 1 or count != staged.len() or
+                    str(first_seq) != cf[2] or str(end_seq) != cf[3] or str(count) != cf[4] or
                     first_seq != staged[0].seq or end_seq != staged[staged.len() - 1].seq or
                     cf[5] != expected_digest):
-                torn_tail_count = staged_lines.len() + 1 + (raw_lines.len() - line_idx)
+                val rem = if effective_line_count > line_idx: effective_line_count - line_idx else: 0
+                torn_tail_count = staged_lines.len() + 1 + rem
                 staged = []
                 staged_lines = []
                 break
@@ -284,7 +309,8 @@ pub fn task_journal_replay_wal_v1(
             staged_lines = []
             continue
         # Unknown/partial trailing line from crash mid-write
-        torn_tail_count = staged_lines.len() + 1 + (raw_lines.len() - line_idx)
+        val rem = if effective_line_count > line_idx: effective_line_count - line_idx else: 0
+        torn_tail_count = staged_lines.len() + 1 + rem
         staged = []
         staged_lines = []
         break

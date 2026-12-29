@@ -74,10 +74,11 @@ pub fn lint_merge_language_results_v1(expectations: [LintLanguageExpectationV1],
             failed = true
         if kpf_digest256_is_zero(first_receipt) and receipt_valid:
             first_receipt = result.provider_receipt_digest
-        if _addition_overflows(completed_units, result.completed_unit_count) or _addition_overflows(completed_rules, result.completed_rule_count) or _addition_overflows(diagnostics, result.diagnostic_count) or _addition_overflows(errors, result.error_count) or _addition_overflows(warnings, result.warning_count):
+        val counted_completed_units = if result.verdict == LintVerdict.NotAnalyzed: 0u32 else: result.completed_unit_count
+        if _addition_overflows(completed_units, counted_completed_units) or _addition_overflows(completed_rules, result.completed_rule_count) or _addition_overflows(diagnostics, result.diagnostic_count) or _addition_overflows(errors, result.error_count) or _addition_overflows(warnings, result.warning_count):
             failed = true
         else:
-            completed_units = completed_units + result.completed_unit_count
+            completed_units = completed_units + counted_completed_units
             completed_rules = completed_rules + result.completed_rule_count
             diagnostics = diagnostics + result.diagnostic_count
             errors = errors + result.error_count
@@ -86,7 +87,12 @@ pub fn lint_merge_language_results_v1(expectations: [LintLanguageExpectationV1],
         match result.verdict:
             LintVerdict.Cancelled: cancelled = true
             LintVerdict.Failed: failed = true
-            LintVerdict.NotAnalyzed: not_analyzed_units = not_analyzed_units + expectation.requested_unit_count
+            LintVerdict.NotAnalyzed:
+                if _addition_overflows(not_analyzed_units, expectation.requested_unit_count):
+                    not_analyzed_units = 4294967295u32
+                    failed = true
+                else:
+                    not_analyzed_units = not_analyzed_units + expectation.requested_unit_count
             LintVerdict.Partial: pass
             LintVerdict.CompleteClean:
                 if not phases_complete or result.completed_unit_count != expectation.requested_unit_count or result.completed_rule_count != expectation.requested_rule_count:
@@ -97,17 +103,26 @@ pub fn lint_merge_language_results_v1(expectations: [LintLanguageExpectationV1],
 
     for expectation in expectations:
         if _language_index(observed_languages, expectation.language_id) < 0:
-            not_analyzed_units = not_analyzed_units + expectation.requested_unit_count
-            skipped_rules = skipped_rules + expectation.requested_rule_count
+            if _addition_overflows(not_analyzed_units, expectation.requested_unit_count):
+                not_analyzed_units = 4294967295u32
+                failed = true
+            else:
+                not_analyzed_units = not_analyzed_units + expectation.requested_unit_count
+            if _addition_overflows(skipped_rules, expectation.requested_rule_count):
+                skipped_rules = 4294967295u32
+                failed = true
+            else:
+                skipped_rules = skipped_rules + expectation.requested_rule_count
 
-    val partial_units = if completed_units + not_analyzed_units < requested_units: requested_units - completed_units - not_analyzed_units else: 0u32
+    val partial_units = if completed_units < requested_units and not_analyzed_units < requested_units - completed_units: requested_units - completed_units - not_analyzed_units else: 0u32
     if completed_rules < requested_rules:
         val uncompleted_rules = requested_rules - completed_rules
         if uncompleted_rules > skipped_rules:
             skipped_rules = uncompleted_rules
+    val admitted_units = if not_analyzed_units <= requested_units: requested_units - not_analyzed_units else: 0u32
     val coverage = AnalysisCoverageV1(
         requested_unit_count: requested_units,
-        admitted_unit_count: requested_units - not_analyzed_units,
+        admitted_unit_count: admitted_units,
         completed_unit_count: completed_units,
         partial_unit_count: partial_units,
         not_analyzed_unit_count: not_analyzed_units,
