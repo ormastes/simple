@@ -94,7 +94,7 @@ val TAER_STR_BORROW_FNS: [text] = [
     "rt_println", "rt_print", "rt_eprint", "rt_eprintln",
     "rt_strcat_tagged", "rt_string_char_count", "rt_string_len",
     "rt_strlen", "rt_len", "rt_text_eq_any", "rt_text_cmp_any",
-    "rt_string_eq", "rt_string_contains", "rt_string_starts_with",
+    "rt_string_eq", "rt_value_is_unit", "rt_string_contains", "rt_string_starts_with",
     "rt_string_ends_with", "rt_string_count",
     "rt_string_to_lower", "rt_string_to_upper",
     "rt_text_to_lower_ascii", "rt_text_to_upper_ascii",
@@ -516,7 +516,31 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                             is_runtime: false, is_copy: false, is_cast: true,
                             is_bounds_check: false, arg_pos: 0, arg_count: 1,
                             arg_repeated: false, is_term: false))
-                case BinOp(dest, _, l, r) | CheckedBinOp(dest, _, l, r):
+                case BinOp(dest, bop, l, r):
+                    def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
+                    def_block[dest.id] = bid
+                    def_index[dest.id] = idx
+                    val is_bitand = match bop:
+                        case MirBinOp.BitAnd: true
+                        case _: false
+                    val lid = taer_op_local(l)
+                    val rid = taer_op_local(r)
+                    if lid >= 0:
+                        use_count[lid] = (use_count.get(lid) ?? 0) + 1
+                        uses = taer_record_use(uses, lid, TaerUse(
+                            block_id: bid, index: idx, def_id: dest.id,
+                            callee: if is_bitand: "__bitand_lhs__" else: "",
+                            is_runtime: false, is_copy: false, is_cast: false,
+                            is_bounds_check: false, arg_pos: 0, arg_count: 2,
+                            arg_repeated: false, is_term: false))
+                    if rid >= 0:
+                        use_count[rid] = (use_count.get(rid) ?? 0) + 1
+                        uses = taer_record_use(uses, rid, TaerUse(
+                            block_id: bid, index: idx, def_id: dest.id, callee: "",
+                            is_runtime: false, is_copy: false, is_cast: false,
+                            is_bounds_check: false, arg_pos: 1, arg_count: 2,
+                            arg_repeated: false, is_term: false))
+                case CheckedBinOp(dest, _, l, r):
                     def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
@@ -994,6 +1018,14 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                     if gu.index > max_use_idx:
                         max_use_idx = gu.index
                     if gu.is_copy or gu.is_cast:
+                        val gdst = gu.def_id
+                        if gdst < 0 or non_var_locals.contains(gdst) or (def_count.get(gdst) ?? 0) != 1:
+                            ok = false
+                            break
+                        if not g_seen.contains(gdst):
+                            g_seen[gdst] = true
+                            g_work.push(gdst)
+                    elif not gu.is_runtime and gu.callee == "__bitand_lhs__":
                         val gdst = gu.def_id
                         if gdst < 0 or non_var_locals.contains(gdst) or (def_count.get(gdst) ?? 0) != 1:
                             ok = false

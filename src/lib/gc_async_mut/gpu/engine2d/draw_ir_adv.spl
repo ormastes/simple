@@ -521,7 +521,9 @@ fn _engine2d_draw_ir_text_font_size(style: [DrawIrStyleProp]) -> i32:
 # layout renderer as packed key/value pairs (colors/widths as decimal strings,
 # `background-image` as `linear-gradient(<from>,<to>)`, `box-shadow` as
 # `<x>px <y>px <color>`). Returns "" when the key is absent.
-fn _engine2d_draw_ir_style_value(props: [DrawIrStyleProp], key: text) -> text:
+# `mut`: the list is only read, but the seed compiler copies a list that it
+# passes to a plain parameter, and a kernel heap never gets that copy back.
+fn _engine2d_draw_ir_style_value(mut props: [DrawIrStyleProp], key: text) -> text:
     for prop in props:
         val prop_key: text = prop.key
         if prop_key == key:
@@ -696,7 +698,8 @@ fn _engine2d_draw_ir_linear_stroke(mut command: DrawIrCommand, offset_x: i32, of
 # for this style, via the "background-gradient-stop-count" prop. 0 means no
 # N-stop gradient was parsed at CSS-apply time and the legacy 2-stop
 # background-image path (from/to only) remains authoritative.
-fn _engine2d_draw_ir_gradient_stop_count(props: [DrawIrStyleProp]) -> i32:
+# `mut`: see `_engine2d_draw_ir_style_value`.
+fn _engine2d_draw_ir_gradient_stop_count(mut props: [DrawIrStyleProp]) -> i32:
     _engine2d_draw_ir_nth_int(
         _engine2d_draw_ir_style_value(props, "background-gradient-stop-count"), 0, 0
     ) as i32
@@ -1057,9 +1060,8 @@ fn _engine2d_draw_ir_render_glass_material(engine: Engine2D, mut command: DrawIr
     var eng = engine
     val unavailable = engine2d_glass_execution_unavailable(
         "glass-material-not-composited")
-    val style: [DrawIrStyleProp] = command.computed_style
     val capability = _engine2d_draw_ir_style_value(
-        style, "backdrop-filter-capability")
+        command.computed_style, "backdrop-filter-capability")
     # LENGTH-gated defect receipts (bounded: only fires for a command whose
     # capability text is contract-length, i.e. a node the paint layer marked
     # material-ready). Length is used instead of `==` so the receipt still
@@ -1103,12 +1105,12 @@ fn _engine2d_draw_ir_render_glass_material(engine: Engine2D, mut command: DrawIr
             print "[engine2d-glass] not-composited reason=bounds x={x} y={y} w={w} h={h} fb_w={framebuffer_width} fb_h={framebuffer_height}"
         return Engine2dDrawIrGlassOutcome(
             engine: eng, composited: false, execution: unavailable)
-    val backdrop = _engine2d_draw_ir_style_value(style, "backdrop-filter")
+    val backdrop = _engine2d_draw_ir_style_value(command.computed_style, "backdrop-filter")
     val requested_blur = _engine2d_draw_ir_nth_int(backdrop, 0, 0)
     val realized_blur_text = _engine2d_draw_ir_style_value(
-        style, "backdrop-filter-realized-blur-radius-px")
+        command.computed_style, "backdrop-filter-realized-blur-radius-px")
     val realized_saturation_text = _engine2d_draw_ir_style_value(
-        style, "backdrop-filter-realized-saturation-milli")
+        command.computed_style, "backdrop-filter-realized-saturation-milli")
     if realized_blur_text == "" or realized_saturation_text == "":
         if cap_is_contract_len:
             print "[engine2d-glass] not-composited reason=realized-props-missing blur_len={realized_blur_text.len()} sat_len={realized_saturation_text.len()}"
@@ -1133,21 +1135,21 @@ fn _engine2d_draw_ir_render_glass_material(engine: Engine2D, mut command: DrawIr
     val command_color_i64: i64 = command.color as i64
     val surface_alpha_milli = _engine2d_draw_ir_nth_int(
         _engine2d_draw_ir_style_value(
-            style, "wm-material-surface-alpha-milli"),
+            command.computed_style, "wm-material-surface-alpha-milli"),
         0,
         (command_alpha as i64) * 1000 / 255
     ) as i32
     val surface_color = _engine2d_draw_ir_nth_int(
-        _engine2d_draw_ir_style_value(style, "background-color"),
+        _engine2d_draw_ir_style_value(command.computed_style, "background-color"),
         0,
         command_color_i64
     ) as u32
     val background_image = _engine2d_draw_ir_style_value(
-        style, "background-image")
+        command.computed_style, "background-image")
     val gradient_enabled = background_image.starts_with("linear-gradient(")
     val gradient_layered_over_surface = (
         _engine2d_draw_ir_style_value(
-            style, "background-image-composite-mode") ==
+            command.computed_style, "background-image-composite-mode") ==
         "surface-then-alpha-gradient")
     val gradient_from = _engine2d_draw_ir_nth_int(
         background_image, 0, command_color_i64) as u32
@@ -1342,9 +1344,8 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, mut command: DrawIrCommand, x:
     var eng = engine
     val paint_decor = paint_mode != ENGINE2D_BOX_PAINT_BACKGROUND_ONLY
     val paint_background = paint_mode != ENGINE2D_BOX_PAINT_NO_BACKGROUND
-    val style: [DrawIrStyleProp] = command.computed_style
-    val typed_shadows = engine2d_draw_ir_typed_box_shadows(style)
-    val typed_corners = engine2d_draw_ir_typed_corner_radii(style)
+    val typed_shadows = engine2d_draw_ir_typed_box_shadows(command.computed_style)
+    val typed_corners = engine2d_draw_ir_typed_corner_radii(command.computed_style)
     var shadow_admitted = (
         typed_shadows.schema_present and typed_shadows.valid and
         engine2d_draw_ir_typed_shadow_geometry_safe(
@@ -1364,7 +1365,7 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, mut command: DrawIrCommand, x:
         not engine2d_draw_ir_mask_geometry_safe(x, y, w, h)):
         shadow_admitted = false
     val legacy_radius = engine2d_draw_ir_clamp_uniform_radius(
-        engine2d_draw_ir_legacy_uniform_radius(style), w, h)
+        engine2d_draw_ir_legacy_uniform_radius(command.computed_style), w, h)
     val typed_nonuniform = corner_admitted and decoded_uniform_radius < 0
     val radius = if typed_nonuniform:
         0
@@ -1386,7 +1387,7 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, mut command: DrawIrCommand, x:
     val knockout = (
         (bg.clipped or ((command.color >> 24) & 0xFFu32) != 0xFFu32) and
         engine2d_draw_ir_has_outer_shadow(
-            typed_shadows.layers, shadow_admitted, style, x, y, w, h,
+            typed_shadows.layers, shadow_admitted, command.computed_style, x, y, w, h,
             fb_w, fb_h)
     )
     val kx = if x > 0: x else: 0
@@ -1397,11 +1398,11 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, mut command: DrawIrCommand, x:
     # own shadow and background: blur first, then the colour functions in
     # order (the glass material path owns material-requested boxes).
     val backdrop_sigma = _engine2d_draw_ir_nth_int(
-        _engine2d_draw_ir_style_value(style, "backdrop-filter-blur-milli"), 0, 0) as i32
+        _engine2d_draw_ir_style_value(command.computed_style, "backdrop-filter-blur-milli"), 0, 0) as i32
     val backdrop_mats = engine2d_backdrop_color_matrices(
-        _engine2d_draw_ir_style_value(style, "backdrop-filter"))
+        _engine2d_draw_ir_style_value(command.computed_style, "backdrop-filter"))
     if (paint_decor and (backdrop_sigma > 0 or backdrop_mats.len() > 0) and kw > 0 and kh > 0 and
-        _engine2d_draw_ir_style_value(style, "wm-material-request") == ""):
+        _engine2d_draw_ir_style_value(command.computed_style, "wm-material-request") == ""):
         var under = eng.read_pixels_region_raw(kx, ky, kw, kh)
         val blurred = engine2d_backdrop_blur_pixels(under, kw, kh, backdrop_sigma)
         # Every array below is a whole box region; without a release a window
@@ -1465,18 +1466,18 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, mut command: DrawIrCommand, x:
     var hole_rows: [i32] = []
     # A box under a CSS transform: its exact edges are off the px grid, so its
     # edge px show what is under them (the shadow included).
-    val off_grid = not bg.clipped and engine2d_draw_ir_has_transformed_box(style)
-    val off_grid_border: u32 = if off_grid: _engine2d_draw_ir_one_border_color(style) else: 0u32
+    val off_grid = not bg.clipped and engine2d_draw_ir_has_transformed_box(command.computed_style)
+    val off_grid_border: u32 = if off_grid: _engine2d_draw_ir_one_border_color(command.computed_style) else: 0u32
     if off_grid and knockout_pre.len() == 0:
         pass_do_nothing
     elif knockout_pre.len() > 0:
         hole_rows = engine2d_draw_ir_box_straight_rows(y, w, h, effective_corners)
     elif (not bg.clipped and ((command.color >> 24) & 0xFFu32) == 0xFFu32 and not typed_nonuniform and
-        _engine2d_draw_ir_style_value(style, "background-gradient-layer-geometry") == "" and
-        _engine2d_draw_ir_gradient_stop_count(style) < 2 and
-        not _engine2d_draw_ir_style_value(style, "background-image").starts_with("linear-gradient(") and
-        _engine2d_draw_ir_style_value(style, "backdrop-filter-capability") == "" and
-        _engine2d_draw_ir_style_value(style, "wm-material-request") == ""):
+        _engine2d_draw_ir_style_value(command.computed_style, "background-gradient-layer-geometry") == "" and
+        _engine2d_draw_ir_gradient_stop_count(command.computed_style) < 2 and
+        not _engine2d_draw_ir_style_value(command.computed_style, "background-image").starts_with("linear-gradient(") and
+        _engine2d_draw_ir_style_value(command.computed_style, "backdrop-filter-capability") == "" and
+        _engine2d_draw_ir_style_value(command.computed_style, "wm-material-request") == ""):
         val fill_r = if radius > 0: radius else: 0
         hole_rows = [y + fill_r, y + h - fill_r]
     val hole_y = if hole_rows.len() == 2: hole_rows[0] else: 0
@@ -1493,7 +1494,7 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, mut command: DrawIrCommand, x:
         # The Engine2D effect owner validates legacy geometry before drawing;
         # an unsafe legacy aggregate is an intentional no-op.
         eng = engine2d_draw_ir_render_legacy_shadow(
-            eng, style, x, y, w, h, fb_w, fb_h,
+            eng, command.computed_style, x, y, w, h, fb_w, fb_h,
             x, hole_y, hole_w, hole_h)
     if knockout_pre.len() > 0:
         # `knockout_out` is `knockout_post`: one plane, released once below.
@@ -1526,23 +1527,23 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, mut command: DrawIrCommand, x:
     # A gradient layer list on a rounded box carries its rounded clip
     # (`background-gradient-layer-clip-radii`, the background-clip box's
     # radii) and paints through the layer branch below on any corners.
-    val layer_clip_radii = _engine2d_draw_ir_style_value(style, "background-gradient-layer-clip-radii")
-    val layered = _engine2d_draw_ir_style_value(style, "background-gradient-layer-geometry") != "" and (layer_clip_radii != "" or (radius <= 0 and not typed_nonuniform))
+    val layer_clip_radii = _engine2d_draw_ir_style_value(command.computed_style, "background-gradient-layer-clip-radii")
+    val layered = _engine2d_draw_ir_style_value(command.computed_style, "background-gradient-layer-geometry") != "" and (layer_clip_radii != "" or (radius <= 0 and not typed_nonuniform))
     if glass.composited and not layered:
         if shadow_admitted:
             eng = engine2d_draw_ir_render_typed_inset_shadows(
-                eng, typed_shadows.layers, x, y, w, h, effective_corners, style)
+                eng, typed_shadows.layers, x, y, w, h, effective_corners, command.computed_style)
         eng = _engine2d_draw_ir_render_borders(
-            eng, style, x, y, w, h, radius, effective_corners, typed_nonuniform)
-        eng = _engine2d_draw_ir_render_outline(eng, style, x, y, w, h)
+            eng, command.computed_style, x, y, w, h, radius, effective_corners, typed_nonuniform)
+        eng = _engine2d_draw_ir_render_outline(eng, command.computed_style, x, y, w, h)
         return Engine2dDrawIrBoxOutcome(
             engine: eng, glass_execution: glass.execution)
-    val bg_image = _engine2d_draw_ir_style_value(style, "background-image")
+    val bg_image = _engine2d_draw_ir_style_value(command.computed_style, "background-image")
     if not paint_background or bg.w <= 0 or bg.h <= 0:
         pass_do_nothing
-    elif (off_grid and not layered and _engine2d_draw_ir_gradient_stop_count(style) < 2 and
+    elif (off_grid and not layered and _engine2d_draw_ir_gradient_stop_count(command.computed_style) < 2 and
         not bg_image.starts_with("linear-gradient(")):
-        eng = engine2d_draw_ir_render_transformed_fill(eng, style, x, y, command.color, off_grid_border)
+        eng = engine2d_draw_ir_render_transformed_fill(eng, command.computed_style, x, y, command.color, off_grid_border)
     elif bg.nonuniform and not layered:
         eng = engine2d_draw_ir_render_typed_background(
             eng, command, bg.x, bg.y, bg.w, bg.h, bg.corners)
@@ -1555,8 +1556,8 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, mut command: DrawIrCommand, x:
         # through the shared Engine2D evaluators and `draw_image_blend`.
         # Glass is painted already and has the box colour in it.
         val under_layers = if glass.composited: 0u32 else: command.color
-        val layer_geom = _engine2d_draw_ir_style_value(style, "background-gradient-layer-geometry")
-        val layer_stop_text = _engine2d_draw_ir_style_value(style, "background-gradient-layer-stops")
+        val layer_geom = _engine2d_draw_ir_style_value(command.computed_style, "background-gradient-layer-geometry")
+        val layer_stop_text = _engine2d_draw_ir_style_value(command.computed_style, "background-gradient-layer-stops")
         val lox = (x as i64) * 1024
         val loy = (y as i64) * 1024
         val pax = x + (_engine2d_draw_ir_nth_int(layer_geom, 0, 0) / 1024) as i32
@@ -1579,8 +1580,8 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, mut command: DrawIrCommand, x:
         val ry1 = if pay + pah > eng.h: eng.h else: pay + pah
         val rw = if rx1 > rx: rx1 - rx else: 0
         val rh = if ry1 > ry: ry1 - ry else: 0
-        val layer_tiles = _engine2d_draw_ir_style_value(style, "background-gradient-layer-tiles")
-        val layer_repeat_text = _engine2d_draw_ir_style_value(style, "background-gradient-layer-repeat")
+        val layer_tiles = _engine2d_draw_ir_style_value(command.computed_style, "background-gradient-layer-tiles")
+        val layer_repeat_text = _engine2d_draw_ir_style_value(command.computed_style, "background-gradient-layer-repeat")
         if shape.len() == 8:
             if rw > 0 and rh > 0:
                 val base_color = if _engine2d_draw_ir_has_visible_alpha(under_layers): under_layers else: 0u32
@@ -1654,7 +1655,7 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, mut command: DrawIrCommand, x:
                     else:
                         eng = _engine2d_draw_ir_gradient_layer(eng, false, pax, pay, paw, pah, lox + g0, loy + g1, lox + g2, loy + g3, lcolors, lpositions)
                 li = li - 1
-    elif _engine2d_draw_ir_gradient_stop_count(style) >= 2 and bg.radius <= 0:
+    elif _engine2d_draw_ir_gradient_stop_count(command.computed_style) >= 2 and bg.radius <= 0:
         # GAP-2: an N-stop/angled/radial gradient was parsed at CSS-apply
         # time (simple_web_html_layout_renderer_decl_apply.spl) and threaded
         # through as flat style props (paint_layout.spl). Rebuild the stop
@@ -1662,12 +1663,12 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, mut command: DrawIrCommand, x:
         # scanner the legacy 2-stop path already uses, then paint with the
         # stop-list-aware Engine2D primitives instead of the legacy 2-color
         # `draw_gradient_rect`.
-        val stop_count = _engine2d_draw_ir_gradient_stop_count(style)
-        val stops_raw = _engine2d_draw_ir_style_value(style, "background-gradient-stops")
+        val stop_count = _engine2d_draw_ir_gradient_stop_count(command.computed_style)
+        val stops_raw = _engine2d_draw_ir_style_value(command.computed_style, "background-gradient-stops")
         val angle_deg = _engine2d_draw_ir_nth_int(
-            _engine2d_draw_ir_style_value(style, "background-gradient-angle-deg"), 0, 180
+            _engine2d_draw_ir_style_value(command.computed_style, "background-gradient-angle-deg"), 0, 180
         ) as i32
-        val is_radial = _engine2d_draw_ir_style_value(style, "background-gradient-is-radial") == "1"
+        val is_radial = _engine2d_draw_ir_style_value(command.computed_style, "background-gradient-is-radial") == "1"
         var stop_colors: [u32] = []
         var stop_positions: [i32] = []
         var gsi: i32 = 0
@@ -1678,7 +1679,7 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, mut command: DrawIrCommand, x:
         while gsi < stop_count:
             stop_positions.push(_engine2d_draw_ir_nth_int(stops_raw, stop_count + gsi, 0) as i32)
             gsi = gsi + 1
-        val radial_geometry = _engine2d_draw_ir_style_value(style, "background-gradient-radial-geometry")
+        val radial_geometry = _engine2d_draw_ir_style_value(command.computed_style, "background-gradient-radial-geometry")
         if is_radial and radial_geometry != "":
             # CSS radial gradient resolved by the producer against the
             # gradient box: centre, radii and paint rect in Q10 px relative
@@ -1719,12 +1720,12 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, mut command: DrawIrCommand, x:
         # gradient pixels outside the glass surface.
         eng.draw_rounded_rect(bg.x, bg.y, bg.w, bg.h, bg.radius, command.color)
     elif _engine2d_draw_ir_has_visible_alpha(command.color):
-        if not bg.clipped and bg.radius > 0 and _engine2d_draw_ir_opaque_hairline_border(style, w, h, effective_corners):
+        if not bg.clipped and bg.radius > 0 and _engine2d_draw_ir_opaque_hairline_border(command.computed_style, w, h, effective_corners):
             # Blink's bleed avoidance shrinks the background half a border
             # width inside an opaque border (kBackgroundBleedShrinkBackground).
             eng = engine2d_draw_ir_render_shrunk_rrect_background(eng, x, y, w, h, command.color, effective_corners)
         elif not bg.clipped and bg.radius > 0:
-            val thick_ins = _engine2d_draw_ir_opaque_thick_border_insets(style)
+            val thick_ins = _engine2d_draw_ir_opaque_thick_border_insets(command.computed_style)
             if thick_ins.len() == 4:
                 val sw = bg.w - thick_ins[3] - thick_ins[1]
                 val sh = bg.h - thick_ins[0] - thick_ins[2]
@@ -1746,12 +1747,12 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, mut command: DrawIrCommand, x:
     if paint_decor:
         if shadow_admitted:
             eng = engine2d_draw_ir_render_typed_inset_shadows(
-                eng, typed_shadows.layers, x, y, w, h, effective_corners, style)
+                eng, typed_shadows.layers, x, y, w, h, effective_corners, command.computed_style)
         if off_grid_border != 0u32:
-            eng = engine2d_draw_ir_render_transformed_border(eng, style, x, y, off_grid_border)
+            eng = engine2d_draw_ir_render_transformed_border(eng, command.computed_style, x, y, off_grid_border)
         else:
-            eng = _engine2d_draw_ir_render_borders(eng, style, x, y, w, h, radius, effective_corners, typed_nonuniform)
-        eng = _engine2d_draw_ir_render_outline(eng, style, x, y, w, h)
+            eng = _engine2d_draw_ir_render_borders(eng, command.computed_style, x, y, w, h, radius, effective_corners, typed_nonuniform)
+        eng = _engine2d_draw_ir_render_outline(eng, command.computed_style, x, y, w, h)
     Engine2dDrawIrBoxOutcome(
         engine: eng,
         glass_execution: if glass.composited: glass.execution else: engine2d_glass_execution_unavailable(
@@ -3257,10 +3258,8 @@ fn engine2d_draw_ir_coalesce_plain_fills(commands: [DrawIrCommand]) -> Engine2dD
     for command in commands:
         if merged.len() > 0:
             val last_index = merged.len() - 1
-            val last = merged[last_index]
-            if (_engine2d_draw_ir_plain_fill(last) and
-                _engine2d_draw_ir_plain_fill(command) and
-                last.color == command.color):
+            if _engine2d_draw_ir_fills_join(merged[last_index], command):
+                val last = merged[last_index]
                 val horizontal = (last.y == command.y and last.height == command.height and
                     last.x.to_i64() + last.width.to_i64() == command.x.to_i64())
                 val vertical = (last.x == command.x and last.width == command.width and
@@ -4486,26 +4485,24 @@ fn _engine2d_draw_ir_render_command_plan(engine: Engine2D, command_plan: Engine2
     var command_index: i64 = 0
     while command_index < total_commands:  # cpu-lane-loop-ok: walks one command plan, grouping contiguous paint-affine-layer runs
         val current_index = command_index
-        val command = command_plan.commands[current_index]
         next_occluder = _engine2d_draw_ir_next_occluder(
             occluders, next_occluder, current_index)
         val command_weight = if command_plan.logical_weights.len() == 0:
             1
         else:
             command_plan.logical_weights[current_index]
-        val affine_meta = if command.? != None:
-            _engine2d_draw_ir_style_value(command.computed_style, "paint-affine-layer")
+        val affine_meta = if command_plan.commands[current_index].? != None:
+            _engine2d_draw_ir_style_value(command_plan.commands[current_index].computed_style, "paint-affine-layer")
         else:
             ""
         if affine_meta != "":
-            var run: [DrawIrCommand] = [command]
+            var run: [DrawIrCommand] = [command_plan.commands[current_index]]
             var run_weight = command_weight
             var j = current_index + 1
             while j < total_commands:  # cpu-lane-loop-ok: extends the same paint-affine-layer run; each command visited once
-                val next_cmd = command_plan.commands[j]
-                if next_cmd.? == None or _engine2d_draw_ir_style_value(next_cmd.computed_style, "paint-affine-layer") != affine_meta:
+                if command_plan.commands[j].? == None or _engine2d_draw_ir_style_value(command_plan.commands[j].computed_style, "paint-affine-layer") != affine_meta:
                     break
-                run.push(next_cmd)
+                run.push(command_plan.commands[j])
                 run_weight = run_weight + (if command_plan.logical_weights.len() == 0: 1 else: command_plan.logical_weights[j])
                 j = j + 1
             val (next_eng, next_budget) = _engine2d_draw_ir_execute_affine_run(
@@ -4517,10 +4514,10 @@ fn _engine2d_draw_ir_render_command_plan(engine: Engine2D, command_plan: Engine2
             command_index = j
             continue
         command_index = command_index + 1
-        if state.skip_if_invalid(command, command_weight):
+        if state.skip_if_invalid(command_plan.commands[current_index], command_weight):
             continue
         val exact_bounds = _engine2d_draw_ir_exact_plain_bounds(
-            command, offset_x, offset_y, active_clip,
+            command_plan.commands[current_index], offset_x, offset_y, active_clip,
             state.surface_fb_w, state.surface_fb_h)
         if prove_occlusion and exact_bounds.present:
             val proof = _engine2d_draw_ir_prove_rect_covered_indexed(
@@ -4534,7 +4531,7 @@ fn _engine2d_draw_ir_render_command_plan(engine: Engine2D, command_plan: Engine2
                 state.occluded = state.occluded + command_weight
                 continue
         state.execute_valid_command(
-            command, command_weight, offset_x, offset_y, images,
+            command_plan.commands[current_index], command_weight, offset_x, offset_y, images,
             blend_images, metal_device_glass_required, active_clip, lcd_enabled)
     unsafe(capabilities: [ffi]):
         heap_release_sole_array(occluders)

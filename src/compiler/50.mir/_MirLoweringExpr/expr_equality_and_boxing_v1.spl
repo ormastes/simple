@@ -132,6 +132,115 @@ fn concat_mir_type_label_v1(ty: MirType) -> text:
         case MirTypeKind.ActorType(_): "ActorType"
         case _: "non-text"
 
+fn mir_inst_writes_local_v1(inst: MirInst, target: i64) -> bool:
+    match inst.kind:
+        case MirInstKind.Const(dest, _, _): dest.id == target
+        case MirInstKind.Copy(dest, _): dest.id == target
+        case MirInstKind.Move(dest, _): dest.id == target
+        case MirInstKind.TransferOut(dest, _, _, _, _, _): dest.id == target
+        case MirInstKind.TransferIn(dest, _, _, _): dest.id == target
+        case MirInstKind.AcquireSnapshot(dest, _): dest.id == target
+        case MirInstKind.CommitUpdates(dest, _, _):
+            if val d = dest: d.id == target else: false
+        case MirInstKind.BinOp(dest, _, _, _): dest.id == target
+        case MirInstKind.UnaryOp(dest, _, _): dest.id == target
+        case MirInstKind.CheckedBinOp(dest, _, _, _): dest.id == target
+        case MirInstKind.Alloc(dest, _): dest.id == target
+        case MirInstKind.Load(dest, _): dest.id == target
+        case MirInstKind.GetElementPtr(dest, _, _): dest.id == target
+        case MirInstKind.LoadGlobal(dest, _): dest.id == target
+        case MirInstKind.GlobalAddr(dest, _, _): dest.id == target
+        case MirInstKind.Aggregate(dest, _, _): dest.id == target
+        case MirInstKind.GetField(dest, _, _): dest.id == target
+        case MirInstKind.Cast(dest, _, _): dest.id == target
+        case MirInstKind.Bitcast(dest, _, _): dest.id == target
+        case MirInstKind.Call(dest, _, _):
+            if val d = dest: d.id == target else: false
+        case MirInstKind.CallIndirect(dest, _, _, _):
+            if val d = dest: d.id == target else: false
+        case MirInstKind.Intrinsic(dest, _, _):
+            if val d = dest: d.id == target else: false
+        case MirInstKind.PipeForward(dest, _, _): dest.id == target
+        case MirInstKind.Compose(dest, _, _, _): dest.id == target
+        case MirInstKind.Parallel(dest, _): dest.id == target
+        case MirInstKind.LayerConnect(dest, _, _): dest.id == target
+        case MirInstKind.CreatePromise(dest, _, _): dest.id == target
+        case MirInstKind.Await(dest, _): dest.id == target
+        case MirInstKind.Spawn(dest, _, _): dest.id == target
+        case MirInstKind.Send(dest, _, _): dest.id == target
+        case MirInstKind.Receive(dest, _): dest.id == target
+        case MirInstKind.Ref(dest, _, _): dest.id == target
+        case MirInstKind.FreezeRegion(_) | MirInstKind.Drop(_) | MirInstKind.Store(_, _) |
+             MirInstKind.StoreGlobal(_, _) | MirInstKind.SetField(_, _, _) |
+             MirInstKind.ResultMatchSemantic(_, _, _, _, _, _, _) |
+             MirInstKind.DecisionProbe(_, _, _, _, _, _) |
+             MirInstKind.ConditionProbe(_, _, _, _, _, _, _) |
+             MirInstKind.InlineAsm(_, _, _, _, _, _, _) |
+             MirInstKind.DebugValue(_, _) | MirInstKind.Nop | MirInstKind.Yield(_) |
+             MirInstKind.GpuKernelDef(_) | MirInstKind.GpuLaunch(_) |
+             MirInstKind.GpuBarrier(_) | MirInstKind.GpuMemFence(_) |
+             MirInstKind.HostGpuLaneBegin(_, _) | MirInstKind.HostGpuLaneEnd(_) |
+             MirInstKind.VhdlProcess(_, _) | MirInstKind.VhdlSignalAssign(_, _, _) |
+             MirInstKind.VhdlVarAssign(_, _) | MirInstKind.VhdlPortMap(_, _, _) |
+             MirInstKind.ScalableVecFence(_) | MirInstKind.MirSimdStore(_, _, _) |
+             MirInstKind.MirSimdScatter(_, _, _) | MirInstKind.MirWarpSync(_):
+            false
+        # Fail closed for any other (e.g. SIMD/GPU/VHDL/future dest-bearing) opcode.
+        case _:
+            true
+
+fn local_is_const_str_v1(emitted: [MirInst], local: LocalId) -> bool:
+    var at = emitted.len() - 1
+    while at >= 0:
+        val inst = emitted[at]
+        match inst.kind:
+            case MirInstKind.Const(dest, value, ty):
+                if dest.id == local.id:
+                    match ty.kind:
+                        case MirTypeKind.FuncPtr(_): return false
+                        case _: ()
+                    return match value:
+                        case MirConstValue.Str(_): true
+                        case _: false
+            case _:
+                if mir_inst_writes_local_v1(inst, local.id):
+                    return false
+        at = at - 1
+    false
+
+fn local_is_tagged_fresh_str_v1(emitted: [MirInst], local: LocalId) -> bool:
+    var wanted = local.id
+    var at = emitted.len() - 1
+    while at >= 0:
+        val inst = emitted[at]
+        match inst.kind:
+            case MirInstKind.Copy(dest, src) | MirInstKind.Move(dest, src):
+                if dest.id == wanted:
+                    wanted = src.id
+            case MirInstKind.Call(dest, func_op, _):
+                if val d = dest:
+                    if d.id == wanted:
+                        if func_op.call_origin != MirCallOrigin.Runtime:
+                            return false
+                        val name = match func_op.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(n), _): n
+                            case _: ""
+                        return (
+                            name == "rt_strcat_tagged" or name == "rt_string_new" or
+                            name == "rt_raw_i64_to_string" or name == "rt_raw_u64_to_string" or
+                            name == "rt_raw_f32_to_string" or name == "rt_raw_f64_to_string" or
+                            name == "rt_raw_bool_to_string" or
+                            name == "rt_string_to_lower" or name == "rt_string_to_upper" or
+                            name == "rt_text_to_lower_ascii" or name == "rt_text_to_upper_ascii" or
+                            name == "rt_string_trim" or name == "rt_string_trim_start" or
+                            name == "rt_string_trim_end"
+                        )
+            case _:
+                if mir_inst_writes_local_v1(inst, wanted):
+                    return false
+        at = at - 1
+    false
+
 impl MirLowering:
     me local_enum_type_id(local: LocalId) -> i64:
         """Return the canonical declared owner id for a proven enum local."""
@@ -2447,33 +2556,92 @@ impl MirLowering:
             # the read side in decode_runtime_value's Str arm. Normalizing
             # through it makes the store idempotent for both representations
             # without needing the static marking to be complete.
+            #
+            # Bug (stage2_mir_shard_flat_pool_text_len_minus1_2026_10_22):
+            # for a dynamic text local whose runtime word is an absent/invalid
+            # small word (< 0x10000, e.g. RT_NIL = 3 from an unset env key),
+            # rt_interp_cstr returns NULL (0). Passing NULL to rt_strlen +
+            # rt_string_new(NULL, 0) silently turned the absent word into a
+            # valid empty string "". Keep compile-time string literals on the
+            # exact straight-line fast path; for dynamic text locals, branch on
+            # `raw_cstr == NULL` and store a fresh Const(3) (RT_NIL, no alias
+            # edge to `local`) on the invalid arm.
+            if local_is_tagged_fresh_str_v1(self.builder.instructions, local):
+                self.mark_runtime_value_local(local.id)
+                return local
+            if local_is_const_str_v1(self.builder.instructions, local):
+                var cb = self.builder
+                val cstr_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_interp_cstr"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val cstr_res = cb.emit_call(cstr_op, [mir_operand_copy(local)], MirType(kind: MirTypeKind.Opaque("str")))
+                self.builder = cb
+                val raw_cstr = cstr_res ?? local
+                val strlen = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_strlen"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var sb = self.builder
+                val len = sb.emit_call(strlen, [mir_operand_copy(raw_cstr)], MirType.i64())
+                self.builder = sb
+                if val length = len:
+                    val string_new = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str("rt_string_new"),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    var nb = self.builder
+                    val tagged = nb.emit_call(string_new, [mir_operand_copy(raw_cstr), mir_operand_copy(length)], MirType.i64())
+                    self.builder = nb
+                    if val value = tagged:
+                        self.mark_runtime_value_local(value.id)
+                        return value
+                return local
             var cb = self.builder
             val cstr_op = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_interp_cstr"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))
             ), call_origin: MirCallOrigin.Runtime)
             val cstr_res = cb.emit_call(cstr_op, [mir_operand_copy(local)], MirType(kind: MirTypeKind.Opaque("str")))
-            self.builder = cb
             val raw_cstr = cstr_res ?? local
+            val raw_cstr_word = cb.emit_bitcast(mir_operand_copy(raw_cstr), MirType.i64())
+            val zero_word = cb.emit_const_int(0)
+            val is_null = cb.emit_binop(MirBinOp.Eq, mir_operand_copy(raw_cstr_word), mir_operand_copy(zero_word), MirType.bool())
+            val invalid_blk = cb.new_block(Some("box_str_invalid_nil"))
+            val valid_blk = cb.new_block(Some("box_str_valid"))
+            val merge_blk = cb.new_block(Some("box_str_merge"))
+            val result = cb.new_temp(MirType.i64())
+            cb.terminate_if(mir_operand_copy(is_null), invalid_blk, valid_blk)
+
+            cb.switch_to_block(invalid_blk)
+            val invalid_nil = cb.emit_const_int(3)
+            cb.emit_copy(result, invalid_nil)
+            cb.terminate_goto(merge_blk)
+
+            cb.switch_to_block(valid_blk)
             val strlen = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_strlen"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
             ), call_origin: MirCallOrigin.Runtime)
-            var sb = self.builder
-            val len = sb.emit_call(strlen, [mir_operand_copy(raw_cstr)], MirType.i64())
-            self.builder = sb
+            val len = cb.emit_call(strlen, [mir_operand_copy(raw_cstr)], MirType.i64())
             if val length = len:
                 val string_new = MirOperand(kind: MirOperandKind.Const(
                     MirConstValue.Str("rt_string_new"),
                     MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
                 ), call_origin: MirCallOrigin.Runtime)
-                var nb = self.builder
-                val tagged = nb.emit_call(string_new, [mir_operand_copy(raw_cstr), mir_operand_copy(length)], MirType.i64())
-                self.builder = nb
+                val tagged = cb.emit_call(string_new, [mir_operand_copy(raw_cstr), mir_operand_copy(length)], MirType.i64())
                 if val value = tagged:
-                    self.mark_runtime_value_local(value.id)
-                    return value
-            return local
+                    cb.emit_copy(result, value)
+                else:
+                    cb.emit_copy(result, cb.emit_const_int(3))
+            else:
+                cb.emit_copy(result, cb.emit_const_int(3))
+            cb.terminate_goto(merge_blk)
+
+            cb.switch_to_block(merge_blk)
+            self.builder = cb
+            self.mark_runtime_value_local(result.id)
+            return result
         val type_ = self.local_mir_type_of(local)
         if type_ == None:
             return local
