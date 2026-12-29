@@ -301,7 +301,10 @@ impl<'a> MirLowerer<'a> {
         } else {
             self.fresh_wrapped_subject_locals.remove(&local_idx);
         }
-        if self.hir_expr_yields_shared_struct(value) && !self.fresh_value_struct_regs.contains(&val_reg) {
+        if self.hir_expr_yields_shared_struct(value)
+            && !self.fresh_value_struct_regs.contains(&val_reg)
+            && !self.is_array_copy_reg(val_reg)?
+        {
             self.uncopied_shared_locals.insert(local_idx);
         } else {
             self.uncopied_shared_locals.remove(&local_idx);
