@@ -3047,6 +3047,10 @@ impl Lowerer {
             self.census_option_method_args(receiver_hir.ty, method, &hir_args, positional, ctx)?;
             // The float-into-int check can only reject a float argument.
             let has_float_arg = positional && hir_args.iter().any(|a| matches!(a.ty, TypeId::F32 | TypeId::F64));
+            let has_any_scalar_arg = hir_args.iter().any(|a| self.is_primitive_scalar_type(a.ty));
+            // For instance methods, named args were already reordered into slot
+            // order by `bind_named_method_args` when `row_args.is_none()`.
+            let has_scalar_arg = (positional || row_args.is_none()) && has_any_scalar_arg;
             // The `[u8]`-into-word-array check can only reject a `[u8]` argument.
             let has_range_arg = hir_args.iter().any(|arg| Self::value_int_literals(arg).is_some());
             let has_array_arg = hir_args.iter().any(|a| self.array_argument_needs_slot_check(a));
@@ -3062,7 +3066,7 @@ impl Lowerer {
                         self.reject_u8_arrays_in_row(row, row_args, &hir_args, &format!("{bare_owner}.{method}"))?;
                     }
                 }
-                if declared_here || has_float_arg || (has_range_arg && (positional || row_args.is_none())) {
+                if declared_here || has_float_arg || has_scalar_arg || (has_range_arg && (positional || row_args.is_none())) {
                     let slot_types: Vec<Option<TypeId>> = self
                         .method_param_type_names
                         .get(&format!("{bare_owner}.{method}"))
@@ -3084,11 +3088,14 @@ impl Lowerer {
                                 let optional = optional_row.and_then(|row| row.get(i)).copied().unwrap_or(false);
                                 self.reject_float_for_method_slot(*pty, optional, arg, &slot)?;
                             }
+                            if declared_here || has_scalar_arg {
+                                self.reject_scalar_for_struct_slot(*pty, arg, &slot)?;
+                            }
                         }
                     }
                 }
             }
-            if has_float_arg || has_array_arg || has_range_arg {
+            if has_float_arg || has_any_scalar_arg || has_array_arg || has_range_arg {
                 if let Some((trait_name, names, array_row)) = self.trait_method_param_rows(&receiver_hir, method, ctx) {
                     self.reject_u8_arrays_in_row(&array_row, row_args, &hir_args, &format!("{trait_name}.{method}"))?;
                     self.reject_trait_literal_ranges(&names, row_args, &hir_args, &format!("{trait_name}.{method}"))?;
@@ -3097,6 +3104,23 @@ impl Lowerer {
                             if let Some(pty) = param.type_name.as_deref().and_then(|n| self.module.types.lookup(n)) {
                                 let slot = format!("argument {} of `{trait_name}.{method}`", i + 1);
                                 self.reject_float_for_method_slot(pty, param.is_optional, arg, &slot)?;
+                            }
+                        }
+                    }
+                    if has_any_scalar_arg {
+                        let source = row_args.filter(|s| s.iter().any(|a| a.name.is_some()));
+                        let mut next = 0;
+                        for (i, arg) in hir_args.iter().enumerate() {
+                            let Some(index) = trait_param_slot_index(&names, source, i, &mut next) else {
+                                continue;
+                            };
+                            if let Some(pty) = names
+                                .get(index)
+                                .and_then(|p| p.type_name.as_deref())
+                                .and_then(|n| self.module.types.lookup(n))
+                            {
+                                let slot = format!("argument {} of `{trait_name}.{method}`", index + 1);
+                                self.reject_scalar_for_struct_slot(pty, arg, &slot)?;
                             }
                         }
                     }
@@ -4104,6 +4128,9 @@ impl Lowerer {
             self.last_method_return_guessed.set(true);
             if matches!(ret_ty, TypeId::F32 | TypeId::F64) {
                 self.guessed_float_in_function.set(true);
+            }
+            if self.is_primitive_scalar_type(ret_ty) {
+                self.guessed_scalar_in_function.set(true);
             }
             return ret_ty;
         }
@@ -5745,7 +5772,7 @@ impl Lowerer {
                 "capitalize" | "swapcase" | "title" | "titlecase" | "chomp" | "trim_start_matches"
                 | "trim_end_matches" | "removeprefix" | "remove_prefix" | "removesuffix" | "remove_suffix"
                 | "squeeze" | "replace_first" | "push_str" | "pad_left" | "pad_start" | "pad_right" | "pad_end"
-                | "center" | "zfill" | "substr" | "rev" | "reversed" | "sorted" | "take" | "taken" | "drop"
+                | "center" | "zfill" | "substr" | "reverse" | "rev" | "reversed" | "sorted" | "take" | "taken" | "drop"
                 | "dropped" | "skip" => Some(TypeId::STRING),
                 // `partition`/`rpartition` return [before, separator, after].
                 "partition" | "rpartition" => Some(self.module.types.register(HirType::Array {
@@ -6091,7 +6118,7 @@ impl Lowerer {
                 // collections.rs). Untyped, a chained `xs.sort().join(",")` fell
                 // to the by-name `.join` suffix search and was typed as an
                 // unrelated user method returning `text?`.
-                "copy" | "clone" | "unique" | "sorted" | "sort" | "reversed" => Some(receiver.ty),
+                "copy" | "clone" | "unique" | "sorted" | "sort" | "reverse" | "rev" | "reversed" => Some(receiver.ty),
                 // `sort_desc` (lane BATCH3) is the interpreter's non-mutating
                 // "return a NEW descending-sorted array" sibling — same
                 // shape as `sorted`/`reversed` just above. The MIR lowering

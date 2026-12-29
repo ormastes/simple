@@ -6114,6 +6114,11 @@ pub extern "C" fn rt_any_add(left: RuntimeValue, right: RuntimeValue) -> Runtime
     {
         return rt_string_concat(rt_to_string(left), rt_to_string(right));
     }
+    if matches!(left.heap_type(), Some(HeapObjectType::Array))
+        && matches!(right.heap_type(), Some(HeapObjectType::Array))
+    {
+        return rt_array_concat(left, right);
+    }
     // Float lane, as in rt_any_sub/mul/div: without it two tagged floats
     // were added as integers (their shifted heap pointers).
     if any_binop_is_float(left, right) {
