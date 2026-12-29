@@ -8,7 +8,8 @@ use common.ui.liquid_glass_optical.{
     liquid_glass_config_dark, liquid_glass_config_light,
     liquid_blur_region_3pass, liquid_sample_bilinear_argb,
     liquid_solve_adaptive_scrim, liquid_wcag_contrast_milli,
-    liquid_glass_render_v2
+    liquid_glass_render_v2, liquid_glass_render_v2_cached,
+    liquid_blur_cache_empty, liquid_refract_perimeter_bevel
 }
 use os.compositor.animation_controller.{
     AnimationController, animate_window_open, animate_window_close,
@@ -200,3 +201,54 @@ describe "Compositor glass_dispatch and AnimationController integration":
         ctrl.set_reduced_motion(true)
         ctrl.tick(0.016)
         expect(ctrl.has_active()).to_equal(false)
+
+describe "Optical Liquid Glass i32 overflow and bounds guards":
+    it "rejects framebuffer dimensions whose i32 product overflows negative":
+        val tiny: [u32] = [0xFF112233u32; 4]
+        val blurred = liquid_blur_region_3pass(tiny, 50000, 50000, 0, 0, 16, 16, 4)
+        expect(blurred[0]).to_equal(0xFF112233u32)
+
+        val sample = liquid_sample_bilinear_argb(tiny, 50000, 50000, 1.5, 1.5)
+        expect(sample).to_equal(0u32)
+
+        val cfg = liquid_glass_config_dark(50000, 50000, 0, 0, 32, 32, 4500)
+        val scrim = liquid_solve_adaptive_scrim(tiny, 50000, 50000, 0, 0, 32, 32, cfg)
+        expect(scrim.predicted_min_contrast_milli).to_equal(21000)
+
+        val aud = liquid_glass_render_v2(tiny, cfg)
+        expect(aud.pixels[0]).to_equal(0xFF112233u32)
+
+        val (aud_c, next_c) = liquid_glass_render_v2_cached(tiny, cfg, liquid_blur_cache_empty(), 1i64)
+        expect(aud_c.pixels[0]).to_equal(0xFF112233u32)
+        expect(next_c.valid).to_equal(false)
+
+        val peri = liquid_refract_perimeter_bevel(tiny, 50000, 50000, 0, 0, 32, 32, 8, false)
+        expect(peri[0]).to_equal(0xFF112233u32)
+
+    it "clamps extreme rect coordinates, bevels, and midpoints without i32 wrap":
+        val bg: [u32] = [0xFFFFFFFFu32; 32 * 32]
+        val blurred = liquid_blur_region_3pass(bg, 32, 32, 2000000000, 0, 500000000, 16, 4)
+        expect(blurred[0]).to_equal(0xFFFFFFFFu32)
+
+        val peri = liquid_refract_perimeter_bevel(bg, 32, 32, 2000000000, 0, 500000000, 32, 8, true)
+        expect(peri[0]).to_equal(0xFFFFFFFFu32)
+
+        var cfg = liquid_glass_config_dark(32, 32, 2000000000, 2000000000, 500000000, 500000000, 4500)
+        expect(cfg.ripple_cx).to_equal(2147483647)
+        expect(cfg.ripple_cy).to_equal(2147483647)
+
+        val huge_bevel = LiquidGlassOpticalConfigV2(
+            framebuffer_width: 32, framebuffer_height: 32,
+            x: 4, y: 4, width: 24, height: 24,
+            corner_radius_px: 4, blur_radius_px: 2, bevel_px: 2000000000,
+            ior_milli: 1480, dispersion_milli: 28, saturation_milli: 1200,
+            fresnel_milli: 500, specular_power: 16,
+            surface_color: 0xFF0E172Au32, surface_alpha_milli: 660,
+            gradient_from: 0xFF16223Cu32, gradient_to: 0xFF0B1324u32,
+            foreground_text_rgba: 0xFFF1F5F9u32, min_contrast_milli: 4500,
+            dark_mode: true, pointer_tilt_x_milli: 0, pointer_tilt_y_milli: 0,
+            ripple_active: false, ripple_cx: 16, ripple_cy: 16, ripple_elapsed_ms: 0
+        )
+        val aud = liquid_glass_render_v2(bg, huge_bevel)
+        expect(aud.pixels.len()).to_equal(32 * 32)
+        expect(aud.realized_min_contrast_milli >= 4500).to_equal(true)
