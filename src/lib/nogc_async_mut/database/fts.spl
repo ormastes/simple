@@ -24,12 +24,13 @@ fn trigram_extract(s: text) -> [text]:
     result
 
 fn trigram_overlap_count(a: [text], b: [text]) -> i64:
+    var b_set: Dict<text, bool> = {}
+    for u in b:
+        b_set[u] = true
     var count: i64 = 0
     for t in a:
-        for u in b:
-            if t == u:
-                count = count + 1
-                break
+        if b_set.contains_key(t):
+            count = count + 1
     count
 
 fn fts_build(table: SdnTable, column: text) -> FtsIndex:
@@ -40,22 +41,36 @@ fn fts_build(table: SdnTable, column: text) -> FtsIndex:
         match val_opt:
             Some(s):
                 val tris = trigram_extract(s)
+                var seen: Dict<text, bool> = {}
                 for tri in tris:
+                    if seen.contains_key(tri):
+                        continue
+                    seen[tri] = true
                     if tmap.contains_key(tri):
                         var list: [i64] = tmap[tri]
                         list.push(row_idx)
                         tmap[tri] = list
                     else:
                         tmap[tri] = [row_idx]
-            nil:
+            None:
                 pass
         row_idx = row_idx + 1
     FtsIndex(column: column, trigram_map: tmap)
 
 fn fts_search(index: FtsIndex, query: text, limit: i64) -> [FtsResult]:
-    val query_tris = trigram_extract(query)
-    if query_tris.len() == 0:
+    if limit <= 0:
         return []
+    val raw_tris = trigram_extract(query)
+    if raw_tris.len() == 0:
+        return []
+
+    # Deduplicate query trigrams so repeated trigrams do not inflate scores above 1.0
+    var seen_q: Dict<text, bool> = {}
+    var query_tris: [text] = []
+    for tri in raw_tris:
+        if not seen_q.contains_key(tri):
+            seen_q[tri] = true
+            query_tris.push(tri)
 
     # Count hits per row index
     var hits: Dict<i64, i64> = {}
@@ -74,24 +89,21 @@ fn fts_search(index: FtsIndex, query: text, limit: i64) -> [FtsResult]:
         val score = hit_count.to_float() / query_len.to_float()
         results.push(FtsResult(row_idx: ridx, score: score))
 
-    # Sort by descending score (simple insertion sort for small result sets)
-    var sorted: [FtsResult] = []
-    for item in results:
-        var inserted = false
-        var out: [FtsResult] = []
-        for existing in sorted:
-            if not inserted and item.score >= existing.score:
-                out.push(item)
-                inserted = true
-            out.push(existing)
-        if not inserted:
-            out.push(item)
-        sorted = out
+    # In-place insertion sort by descending score (no per-element reallocation)
+    var i = 1
+    while i < results.len():
+        val key = results[i]
+        var j = i - 1
+        while j >= 0 and results[j].score < key.score:
+            results[j + 1] = results[j]
+            j = j - 1
+        results[j + 1] = key
+        i = i + 1
 
     # Apply limit
     var final_results: [FtsResult] = []
     var taken: i64 = 0
-    for r in sorted:
+    for r in results:
         if taken >= limit:
             break
         final_results.push(r)
@@ -99,20 +111,31 @@ fn fts_search(index: FtsIndex, query: text, limit: i64) -> [FtsResult]:
     final_results
 
 fn fts_update(mut index: FtsIndex, row_idx: i64, old_value: text, new_value: text):
-    # Remove old trigrams
+    # Remove old trigrams (deduplicated; prune empty posting lists)
+    var seen_old: Dict<text, bool> = {}
     val old_tris = trigram_extract(old_value)
     for tri in old_tris:
+        if seen_old.contains_key(tri):
+            continue
+        seen_old[tri] = true
         if index.trigram_map.contains_key(tri):
             val rows = index.trigram_map[tri]
             var new_rows: [i64] = []
             for r in rows:
                 if r != row_idx:
                     new_rows.push(r)
-            index.trigram_map[tri] = new_rows
+            if new_rows.len() == 0:
+                index.trigram_map.remove(tri)
+            else:
+                index.trigram_map[tri] = new_rows
 
-    # Add new trigrams
+    # Add new trigrams (deduplicated per row)
+    var seen_new: Dict<text, bool> = {}
     val new_tris = trigram_extract(new_value)
     for tri in new_tris:
+        if seen_new.contains_key(tri):
+            continue
+        seen_new[tri] = true
         if index.trigram_map.contains_key(tri):
             var list = index.trigram_map[tri]
             list.push(row_idx)
