@@ -235,6 +235,75 @@ fn _expect_is_nil(candidate: any?) -> bool:
 fn _expect_is_present(candidate: any?) -> bool:
     candidate.is_some()
 
+@unsafe(reason: "native erased dict-identity probe for spec equality and truthiness", capabilities: [ffi])
+extern fn rt_dict_scope_read_bound_v1() -> i64
+
+@unsafe(reason: "native erased dict-identity probe for spec equality and truthiness", capabilities: [ffi, type_erasure])
+extern fn rt_dict_scope_read_owner_v1(dict: any, fuel: i64) -> i64
+
+val _spec_is_aot_native_flag: bool = process_runtime_is_aot_native_v1()
+
+@unsafe(reason: "native erased dict-identity check for spec equality and truthiness", capabilities: [ffi, type_erasure])
+fn _expect_is_dict_native(value: any) -> bool:
+    val bound = rt_dict_scope_read_bound_v1()
+    if bound < 0:
+        return false
+    rt_dict_scope_read_owner_v1(value, bound) > 0
+
+@unsafe(reason: "native erased dict length check for spec truthiness", capabilities: [type_erasure])
+fn _expect_dict_len(dct: Dict<any, any>) -> i64:
+    dct.len()
+
+@unsafe(reason: "native erased dict structural equality for spec matchers", capabilities: [ffi, type_erasure])
+fn _expect_dict_entries_equal(a: Dict<any, any>, b: Dict<any, any>, depth: i64) -> bool:
+    if a.len() != b.len():
+        return false
+    if a.len() == 0:
+        return true
+    for k in a.keys():
+        if not b.contains(k):
+            return false
+        val va: any = a[k]
+        val vb: any = b[k]
+        if va != vb:
+            if not (_expect_is_nil(va) and _expect_is_nil(vb)):
+                if not _expect_native_dict_eq(va, vb, depth + 1):
+                    return false
+    true
+
+@unsafe(reason: "native erased dict structural equality fallback for spec matchers", capabilities: [ffi, type_erasure])
+fn _expect_native_dict_eq(a: any, b: any, depth: i64) -> bool:
+    if not _spec_is_aot_native_flag or depth >= 16:
+        return false
+    if not _expect_is_dict_native(a) or not _expect_is_dict_native(b):
+        return false
+    _expect_dict_entries_equal(a, b, depth)
+
+@unsafe(reason: "native erased truthiness parity for None, empty text, empty array, and empty dict", capabilities: [ffi, type_erasure])
+fn _expect_native_is_falsy_after_truthy(value: any) -> bool:
+    if _expect_subject_is_bool(value):
+        return false
+    if value == None:
+        return true
+    val empty_text: any = ""
+    if value == empty_text:
+        return true
+    val empty_list: any = []
+    if value == empty_list:
+        return true
+    if _expect_is_dict_native(value) and _expect_dict_len(value) == 0:
+        return true
+    false
+
+fn _expect_value_is_truthy(value) -> bool:
+    if not value:
+        return false
+    if _spec_is_aot_native_flag:
+        val falsy = unsafe(capabilities: [ffi, type_erasure]):
+            _expect_native_is_falsy_after_truthy(value)
+        return not falsy
+    value != None
+
 fn _expect_array_contains(arr: [any], item) -> bool:
     if arr.len() <= 0:
         return false
@@ -1793,8 +1862,11 @@ pub class ExpectHelper:
     fn _check_equal(expected, expect_match: bool):
         _expect_begin_matcher(self.implicit_error)
         # `None == nil` is false, but `to_equal(nil)` accepts None on the seed.
-        val matches = self.value == expected or unsafe(capabilities: [type_erasure]):
+        var matches = self.value == expected or unsafe(capabilities: [type_erasure]):
             _expect_is_nil(self.value) and _expect_is_nil(expected)
+        if not matches and _spec_is_aot_native_flag:
+            matches = unsafe(capabilities: [ffi, type_erasure]):
+                _expect_native_dict_eq(self.value, expected, 0)
         if expect_match:
             if not matches:
                 fail_assertion("Expected {expected}, got {self.value}")
@@ -1870,21 +1942,23 @@ pub class ExpectHelper:
 
     fn to_be_truthy():
         _expect_begin_matcher(self.implicit_error)
+        val truthy = _expect_value_is_truthy(self.value)
         if self.negated:
-            if self.value:
+            if truthy:
                 fail_assertion("Expected value to NOT be truthy")
         else:
-            if not self.value:
+            if not truthy:
                 fail_assertion("Expected truthy value, got {self.value}")
         ()
 
     fn to_be_falsy():
         _expect_begin_matcher(self.implicit_error)
+        val truthy = _expect_value_is_truthy(self.value)
         if self.negated:
-            if not self.value:
+            if not truthy:
                 fail_assertion("Expected value to NOT be falsy")
         else:
-            if self.value:
+            if truthy:
                 fail_assertion("Expected falsy value, got {self.value}")
         ()
 
@@ -2421,7 +2495,10 @@ pub fn assert_eq(a, b):
         val both_nil = unsafe(capabilities: [type_erasure]):
             _expect_is_nil(a) and _expect_is_nil(b)
         if not both_nil:
-            fail_assertion("Expected values to be equal")
+            val dict_eq = unsafe(capabilities: [ffi, type_erasure]):
+                _expect_native_dict_eq(a, b, 0)
+            if not dict_eq:
+                fail_assertion("Expected values to be equal")
 
 pub fn assert_ne(a, b):
     note_expectation()
@@ -2432,28 +2509,43 @@ pub fn assert_ne(a, b):
             _expect_is_nil(a) and _expect_is_nil(b)
         if both_nil:
             fail_assertion("Expected values to differ")
+    elif _spec_is_aot_native_flag:
+        val dict_eq = unsafe(capabilities: [ffi, type_erasure]):
+            _expect_native_dict_eq(a, b, 0)
+        if dict_eq:
+            fail_assertion("Expected values to differ")
 
 # In compiled code `None == nil` is false, so a comparison with `nil` alone
 # let `assert_not_nil(None)` pass and `assert_nil(None)` fail. Each helper
 # makes one more comparison, with `None`, and only where the first test did
 # not decide: a call, an Option binding or an `and` / `or` on the passing
 # path made an assert up to twice as slow in the self-hosted interpreter.
-# assert_true / assert_false leave truthiness to the running compiler, except
-# that None is never true (native code read it as true). The seed and the
-# self-hosted interpreter read "", [] and 0 as false; native code reads 0 as
-# false but "" and [] as true
+# On AOT native, `rt_value_truthy` treats None, "", [] and {} as truthy while
+# the seed and self-hosted interpreter treat them as false; gate the extra
+# empty-value check on `_spec_is_aot_native_flag` so interpreter asserts keep
+# their fast path while native asserts match interpreter truthiness
 # (native_spec_matcher_aggregate_equality_and_truthiness_2026-12-24).
 pub fn assert_true(value):
     note_expectation()
     if not value:
         fail_assertion("Expected true")
+    elif _spec_is_aot_native_flag:
+        val falsy = unsafe(capabilities: [ffi, type_erasure]):
+            _expect_native_is_falsy_after_truthy(value)
+        if falsy:
+            fail_assertion("Expected true")
     elif value == None:
         fail_assertion("Expected true")
 
 pub fn assert_false(value):
     note_expectation()
     if value:
-        if value != None:
+        if _spec_is_aot_native_flag:
+            val falsy = unsafe(capabilities: [ffi, type_erasure]):
+                _expect_native_is_falsy_after_truthy(value)
+            if not falsy:
+                fail_assertion("Expected false")
+        elif value != None:
             fail_assertion("Expected false")
 
 pub fn assert_nil(value):
@@ -2475,7 +2567,10 @@ pub fn assert_equal(actual, expected):
         val both_nil = unsafe(capabilities: [type_erasure]):
             _expect_is_nil(actual) and _expect_is_nil(expected)
         if not both_nil:
-            fail_assertion("Assertion failed: expected {expected}, got {actual}")
+            val dict_eq = unsafe(capabilities: [ffi, type_erasure]):
+                _expect_native_dict_eq(actual, expected, 0)
+            if not dict_eq:
+                fail_assertion("Assertion failed: expected {expected}, got {actual}")
 
 pub fn assert_not_equal(actual, expected):
     note_expectation()
@@ -2485,6 +2580,11 @@ pub fn assert_not_equal(actual, expected):
         val both_nil = unsafe(capabilities: [type_erasure]):
             _expect_is_nil(actual) and _expect_is_nil(expected)
         if both_nil:
+            fail_assertion("Assertion failed: expected value to differ from {expected}")
+    elif _spec_is_aot_native_flag:
+        val dict_eq = unsafe(capabilities: [ffi, type_erasure]):
+            _expect_native_dict_eq(actual, expected, 0)
+        if dict_eq:
             fail_assertion("Assertion failed: expected value to differ from {expected}")
 
 pub fn assert_contains(text_value: text, substring: text):
