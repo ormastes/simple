@@ -1,0 +1,367 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_enum_dict_interp_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_string_interp_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_equality_and_boxing_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Native LLVM AOT value formatting for structs, classes, tuples, dicts, Results, and 32-level cycle cap
+
+Regression and prevention spec for:
+`interpolation_struct_tuple_dict_print_labels_not_values_2026-12-26` (Decision 2026-12-26):
+- Structs and classes format as `Name(field1: val1, field2: val2)` in declaration
+  order (including private fields, ignoring `to_text()` / `to_string()`), at top
+  level, inside `Some`/`None`, `Ok`/`Err`, user enums, lists, dicts, tuples,
+  `print`, and `str(...)`.
+- Tuples format as `(a, b)`, dicts as `{k: v}`, Results as `Result::Ok(v)` /
+  `Result::Err(e)`, including inside user enum payloads and nested containers.
+- Depth cap of 32 levels prints `"..."` at depth >= 32: a 20-deep chain prints
+  in full, while a self-cyclic class (`a.next = Some(a)`), mutual cycle,
+  list cycle, and enum cycle terminate cleanly (`RC=0`, `"..."`, no stack
+  overflow) under `mallopt(M_PERTURB, 165)` and `SIMPLE_NATIVE_TEXT_RC=3`.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, cwd_process, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build, native_program_output}
+
+fn run_with_text_rc3(name: text) -> text:
+    val exe = cwd_process() + "/build/test/native_program_run/" + name + "/main.exe"
+    val (out, err, rc) = process_run_timeout("env", ["SIMPLE_NATIVE_TEXT_RC=3", exe], 60000)
+    if rc != 0:
+        return "exit " + rc.to_text() + " after: " + out + err
+    out
+
+describe "native LLVM AOT struct/class/tuple/dict/Result interpolation values and 32-level cycle cap":
+    if host_os() != "linux":
+        skip("formats structs, classes, tuples, dicts, Results, enums, and lists natively under M_PERTURB=165 and SIMPLE_NATIVE_TEXT_RC=3", "the link line uses Linux linker flags")
+        skip("prints 20-level deep class chains in full and caps cyclic class graphs at 32 levels with ...", "the link line uses Linux linker flags")
+        skip("disambiguates generic enum Hold<T> thunks across Tuple, Result, and Dict instantiations without collision", "the link line uses Linux linker flags")
+        skip("enforces 32-level depth cap on cycles through Option<Enum>, [Enum], Dict<text, Enum>, and (i64, Enum)", "the link line uses Linux linker flags")
+    else:
+        it "formats structs, classes, tuples, dicts, Results, enums, and lists natively under M_PERTURB=165 and SIMPLE_NATIVE_TEXT_RC=3":
+            step("Build and run native LLVM binary covering structs, classes, tuples, dicts, Results, and nested containers")
+            val src = r"""struct Empty:
+    pass
+
+unit Meters: i64 as m
+
+struct UnitPair:
+    pair: (Meters, i64)
+
+struct Pt:
+    x: i64
+    y: i64
+
+struct WithToText:
+    n: i64
+    label: text
+    fn to_text() -> text:
+        "CUSTOM_TO_TEXT"
+    fn to_string() -> text:
+        "CUSTOM_TO_STRING"
+
+struct Boxed<T>:
+    item: T
+    ok: bool
+
+class Holder:
+    id: i64
+    pt: Pt
+    note: text?
+
+enum Carrier:
+    Rec(p: Pt)
+    Cls(h: Holder)
+    Tup(t: (i64, text))
+    Map(d: Dict<text, Pt>)
+    OptMaps(xs: [Dict<text, Pt>?])
+    Res(r: Result<Pt, text>)
+
+fn main() -> i64:
+    val emp = Empty()
+    val up = UnitPair(pair: (Meters(5), 6))
+    val p = Pt(x: 1, y: 2)
+    val q = Pt(x: 3, y: 4)
+    val wt = WithToText(n: 9, label: "hi")
+    val gb = Boxed(item: 42, ok: true)
+    val gb_txt = Boxed(item: "abc", ok: false)
+    val gb_pt = Boxed(item: p, ok: true)
+    val h = Holder(id: 7, pt: p, note: Some("ok"))
+    val h_none = Holder(id: 8, pt: q, note: None)
+    val op: Pt? = Some(p)
+    val on: Pt? = None
+    val r_ok: Result<Pt, text> = Ok(p)
+    val r_err: Result<Pt, text> = Err("bad")
+    val t = (1, "a", p)
+    val d: Dict<text, Pt> = {"k": p}
+    val ps = [p, q]
+    val e_rec = Carrier.Rec(p)
+    val e_cls = Carrier.Cls(h)
+    val e_tup = Carrier.Tup((5, "z"))
+    val e_map = Carrier.Map(d)
+    val e_opt_maps = Carrier.OptMaps([Some(d), None])
+    val e_res = Carrier.Res(r_ok)
+
+    print "emp={emp}"
+    print "up={up}"
+    print "p={p}"
+    print "wt={wt}"
+    print "gb={gb}|gb_txt={gb_txt}|gb_pt={gb_pt}"
+    print "h={h}"
+    print "h_none={h_none}"
+    print "op={op}|op_dbg={op:?}|on={on}|on_dbg={on:?}"
+    print "r_ok={r_ok}|r_err={r_err}"
+    print "t={t}"
+    print "d={d}"
+    print "ps={ps}"
+    print "e_rec={e_rec}"
+    print "e_cls={e_cls}"
+    print "e_tup={e_tup}"
+    print "e_map={e_map}"
+    print "e_opt_maps={e_opt_maps}"
+    print "e_res={e_res}"
+    print "str_p={str(p)}"
+    print p
+    print h
+    var total_len = 0
+    var iter = 0
+    while iter < 16:
+        val tmp = "{p}|{h}|{t}|{d}|{ps}|{e_rec}|{e_tup}|{e_map}|{e_res}"
+        total_len = total_len + tmp.len()
+        iter = iter + 1
+    print "loop_ok={total_len > 0}"
+    0
+"""
+            val built = native_program_build(src, "interp_struct_tuple_dict_values_native")
+            expect(built).to_equal("")
+            val out = run_with_text_rc3("interp_struct_tuple_dict_values_native")
+            val expected =
+                "emp=Empty()\n" +
+                "up=UnitPair(pair: (5, 6))\n" +
+                "p=Pt(x: 1, y: 2)\n" +
+                "wt=WithToText(n: 9, label: hi)\n" +
+                "gb=Boxed(item: 42, ok: true)|gb_txt=Boxed(item: abc, ok: false)|gb_pt=Boxed(item: Pt(x: 1, y: 2), ok: true)\n" +
+                "h=Holder(id: 7, pt: Pt(x: 1, y: 2), note: Option::Some(ok))\n" +
+                "h_none=Holder(id: 8, pt: Pt(x: 3, y: 4), note: Option::None)\n" +
+                "op=Pt(x: 1, y: 2)|op_dbg=Option::Some(Pt(x: 1, y: 2))|on=nil|on_dbg=Option::None\n" +
+                "r_ok=Result::Ok(Pt(x: 1, y: 2))|r_err=Result::Err(bad)\n" +
+                "t=(1, a, Pt(x: 1, y: 2))\n" +
+                "d={k: Pt(x: 1, y: 2)}\n" +
+                "ps=[Pt(x: 1, y: 2), Pt(x: 3, y: 4)]\n" +
+                "e_rec=Carrier::Rec(Pt(x: 1, y: 2))\n" +
+                "e_cls=Carrier::Cls(Holder(id: 7, pt: Pt(x: 1, y: 2), note: Option::Some(ok)))\n" +
+                "e_tup=Carrier::Tup((5, z))\n" +
+                "e_map=Carrier::Map({k: Pt(x: 1, y: 2)})\n" +
+                "e_opt_maps=Carrier::OptMaps([Option::Some({k: Pt(x: 1, y: 2)}), nil])\n" +
+                "e_res=Carrier::Res(Result::Ok(Pt(x: 1, y: 2)))\n" +
+                "str_p=Pt(x: 1, y: 2)\n" +
+                "Pt(x: 1, y: 2)\n" +
+                "Holder(id: 7, pt: Pt(x: 1, y: 2), note: Option::Some(ok))\n" +
+                "loop_ok=true\n"
+            expect(out).to_equal(expected)
+
+        it "prints 20-level deep class chains in full and caps cyclic class graphs at 32 levels with ...":
+            step("Build and run native LLVM binary testing 20-level chain, self-cycle, list-cycle, and enum-cycle")
+            val src = r"""class Node:
+    v: i64
+    next: Node?
+
+class TreeNode:
+    tag: i64
+    kids: [TreeNode]
+
+enum Link:
+    End
+    Go(n: EnumNode)
+
+class EnumNode:
+    id: i64
+    link: Link
+
+fn count_substr(haystack: text, needle: text) -> i64:
+    var count = 0
+    var pos = 0
+    val nlen = needle.len()
+    val hlen = haystack.len()
+    while pos + nlen <= hlen:
+        if haystack.substring(pos, pos + nlen) == needle:
+            count = count + 1
+            pos = pos + nlen
+        else:
+            pos = pos + 1
+    count
+
+fn main() -> i64:
+    # 20-node acyclic chain: all 20 levels must print in full without "..."
+    var chain = Node(v: 20, next: None)
+    var i = 19
+    while i >= 1:
+        chain = Node(v: i, next: Some(chain))
+        i = i - 1
+    val s20 = "{chain}"
+    print "chain20_has_v1={s20.contains("v: 1,")}"
+    print "chain20_has_v20={s20.contains("v: 20, next: Option::None")}"
+    print "chain20_has_dots={s20.contains("...")}"
+    print "chain20_nodes={count_substr(s20, "Node(")}"
+
+    # Self-cyclic class graph: must terminate cleanly at depth 32 with "..."
+    var cyc = Node(v: 99, next: None)
+    cyc.next = Some(cyc)
+    val sc = "{cyc}"
+    print "cyc_has_dots={sc.contains("...")}"
+    print "cyc_nodes={count_substr(sc, "Node(")}"
+
+    # Cyclic class through list: must terminate cleanly at depth 32 with "..."
+    var tn = TreeNode(tag: 5, kids: [])
+    tn.kids.push(tn)
+    val st = "{tn}"
+    print "list_cyc_has_dots={st.contains("...")}"
+    print "list_cyc_nodes={count_substr(st, "TreeNode(")}"
+
+    # Cyclic class through enum: must terminate cleanly with "..."
+    var en = EnumNode(id: 3, link: Link.End)
+    en.link = Link.Go(en)
+    val se = "{en}"
+    print "enum_cyc_has_dots={se.contains("...")}"
+    print "enum_cyc_bounded={count_substr(se, "EnumNode(") <= 32}"
+    0
+"""
+            val built = native_program_build(src, "interp_struct_cycle_depth32_native")
+            expect(built).to_equal("")
+            val out = run_with_text_rc3("interp_struct_cycle_depth32_native")
+            val expected =
+                "chain20_has_v1=true\n" +
+                "chain20_has_v20=true\n" +
+                "chain20_has_dots=false\n" +
+                "chain20_nodes=20\n" +
+                "cyc_has_dots=true\n" +
+                "cyc_nodes=32\n" +
+                "list_cyc_has_dots=true\n" +
+                "list_cyc_nodes=32\n" +
+                "enum_cyc_has_dots=true\n" +
+                "enum_cyc_bounded=true\n"
+            expect(out).to_equal(expected)
+
+        it "disambiguates generic enum Hold<T> thunks across Tuple, Result, and Dict instantiations without collision":
+            step("Build and run native LLVM binary with multiple Hold<T> instantiations in one module")
+            val src = r"""struct Pt:
+    x: i64
+    y: i64
+
+enum Hold<T>:
+    Of(v: T)
+    Empty
+
+fn main() -> i64:
+    val p = Pt(x: 1, y: 2)
+    val h_t1: Hold<(i64, text)> = Hold.Of((10, "hi"))
+    val h_t2: Hold<(text, i64)> = Hold.Of(("bye", 20))
+    val h_r1: Hold<Result<Pt, text>> = Hold.Of(Ok(p))
+    val h_r2: Hold<Result<i64, text>> = Hold.Of(Ok(99))
+    val h_d1: Hold<Dict<text, Pt>> = Hold.Of({"k": p})
+    val h_d2: Hold<Dict<text, i64>> = Hold.Of({"n": 7})
+    print "t1={h_t1}"
+    print "t2={h_t2}"
+    print "r1={h_r1}"
+    print "r2={h_r2}"
+    print "d1={h_d1}"
+    print "d2={h_d2}"
+    0
+"""
+            val built = native_program_build(src, "interp_generic_enum_distinct_thunks_native")
+            expect(built).to_equal("")
+            val out = run_with_text_rc3("interp_generic_enum_distinct_thunks_native")
+            val expected =
+                "t1=Hold::Of((10, hi))\n" +
+                "t2=Hold::Of((bye, 20))\n" +
+                "r1=Hold::Of(Result::Ok(Pt(x: 1, y: 2)))\n" +
+                "r2=Hold::Of(Result::Ok(99))\n" +
+                "d1=Hold::Of({k: Pt(x: 1, y: 2)})\n" +
+                "d2=Hold::Of({n: 7})\n"
+            expect(out).to_equal(expected)
+
+        it "enforces 32-level depth cap on cycles through Option<Enum>, [Enum], Dict<text, Enum>, and (i64, Enum)":
+            step("Build and run native LLVM binary with cyclic graphs traversing Option<Enum>, [Enum], Dict<K, Enum>, and Tuple(..., Enum)")
+            val src = r"""enum OptLink:
+    Go(n: OptEnumNode)
+
+class OptEnumNode:
+    id: i64
+    link: OptLink?
+
+enum ListLink:
+    Go(n: ListEnumNode)
+
+class ListEnumNode:
+    id: i64
+    links: [ListLink]
+
+enum DictLink:
+    Go(n: DictEnumNode)
+
+class DictEnumNode:
+    id: i64
+    links: Dict<text, DictLink>
+
+enum TupLink:
+    Go(n: TupEnumNode)
+
+class TupEnumNode:
+    id: i64
+    pair: (i64, TupLink)?
+
+fn count_sub(haystack: text, needle: text) -> i64:
+    var count = 0
+    var pos = 0
+    val nlen = needle.len()
+    val hlen = haystack.len()
+    while pos + nlen <= hlen:
+        if haystack.substring(pos, pos + nlen) == needle:
+            count = count + 1
+            pos = pos + nlen
+        else:
+            pos = pos + 1
+    count
+
+fn main() -> i64:
+    var o = OptEnumNode(id: 1, link: None)
+    o.link = Some(OptLink.Go(o))
+    val so = "{o}"
+    print "opt_enum_dots={so.contains("...")}"
+    print "opt_enum_bounded={count_sub(so, "OptEnumNode(") <= 32}"
+
+    var l = ListEnumNode(id: 2, links: [])
+    l.links.push(ListLink.Go(l))
+    val sl = "{l}"
+    print "list_enum_dots={sl.contains("...")}"
+    print "list_enum_bounded={count_sub(sl, "ListEnumNode(") <= 32}"
+
+    var d = DictEnumNode(id: 3, links: {})
+    d.links["self"] = DictLink.Go(d)
+    val sd = "{d}"
+    print "dict_enum_dots={sd.contains("...")}"
+    print "dict_enum_bounded={count_sub(sd, "DictEnumNode(") <= 32}"
+
+    var t = TupEnumNode(id: 4, pair: None)
+    t.pair = Some((9, TupLink.Go(t)))
+    val st = "{t}"
+    print "tup_enum_dots={st.contains("...")}"
+    print "tup_enum_bounded={count_sub(st, "TupEnumNode(") <= 32}"
+    0
+"""
+            val built = native_program_build(src, "interp_indirect_enum_cycles_depth32_native")
+            expect(built).to_equal("")
+            val out = run_with_text_rc3("interp_indirect_enum_cycles_depth32_native")
+            val expected =
+                "opt_enum_dots=true\n" +
+                "opt_enum_bounded=true\n" +
+                "list_enum_dots=true\n" +
+                "list_enum_bounded=true\n" +
+                "dict_enum_dots=true\n" +
+                "dict_enum_bounded=true\n" +
+                "tup_enum_dots=true\n" +
+                "tup_enum_bounded=true\n"
+            expect(out).to_equal(expected)

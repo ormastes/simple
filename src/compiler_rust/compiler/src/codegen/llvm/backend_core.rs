@@ -689,6 +689,7 @@ impl LlvmBackend {
                 || module_ir.global_init_arrays.contains_key(name)
                 || module_ir.global_init_functions.contains_key(name)
                 || module_ir.global_init_structs.contains_key(name)
+                || module_ir.dynamic_init_globals.contains(name)
             {
                 return true;
             }

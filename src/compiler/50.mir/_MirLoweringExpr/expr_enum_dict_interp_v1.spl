@@ -91,6 +91,717 @@ use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
 
 use compiler.mir._MirLoweringExpr.expr_string_interp_v1.*
 
+# Active `next_depth: i64` SSA local id inside a generated `__record_to_text_*`
+# or `__interp_enum_d_*` thunk; -1 outside any depth-tracking render function.
+var _interp_record_depth_local_id_v1: i64 = -1
+
+fn _interp_record_short_name_v1(raw_name: text) -> text:
+    if raw_name == "":
+        return ""
+    var s = raw_name
+    val lt = s.index_of("<") ?? -1
+    if lt >= 0:
+        s = s.substring(0, lt)
+    val col_parts = s.split("::")
+    val after_col = col_parts[col_parts.len() - 1]
+    val dot_parts = after_col.split(".")
+    dot_parts[dot_parts.len() - 1]
+
+fn _interp_resolve_record_layout_v1(ml: MirLowering, record_type: HirType) -> (text, text):
+    """Resolve `(layout_key, short_name)` for a struct/class HIR type when its
+    field order is known and unambiguous; returns `("", "")` otherwise."""
+    match record_type.kind:
+        case HirTypeKind.Named(sym, _):
+            if not sym.is_valid():
+                return ("", "")
+            val nom_kind = enum_payload_nominal_kind(sym, ml.symbols)
+            if nom_kind != 1 and nom_kind != 2:
+                return ("", "")
+            var raw_name = ml.symbols.symbol_name_scalar_raw(sym.id)
+            var layout_key = ml.enum_eq_resolve_struct_key_v1(sym)
+            if layout_key != "" and not ml.struct_field_order.contains_key(layout_key):
+                layout_key = ml.declared_struct_layout_key(layout_key)
+            if (layout_key == "" or not ml.struct_field_order.contains_key(layout_key)) and raw_name != "":
+                ml.provider_layout_demand_v1(raw_name)
+                val by_raw = ml.declared_struct_layout_key(raw_name)
+                if ml.struct_field_order.contains_key(by_raw):
+                    layout_key = by_raw
+                else:
+                    val bare_raw = _interp_record_short_name_v1(raw_name)
+                    if bare_raw != "":
+                        ml.provider_layout_demand_v1(bare_raw)
+                        val by_bare = ml.declared_struct_layout_key(bare_raw)
+                        if ml.struct_field_order.contains_key(by_bare):
+                            layout_key = by_bare
+            if layout_key == "" or not ml.struct_field_order.contains_key(layout_key):
+                return ("", "")
+            if not layout_key.contains("::") and ml.struct_field_order_conflict_warned.contains(layout_key):
+                return ("", "")
+            val short_name = _interp_record_short_name_v1(if raw_name != "": raw_name else: layout_key)
+            if short_name == "":
+                return ("", "")
+            return (layout_key, short_name)
+        case _: ()
+    ("", "")
+
+fn _interp_type_contains_user_enum_v1(ml: MirLowering, ty: HirType) -> bool:
+    match ty.kind:
+        case HirTypeKind.Named(_, _):
+            if ml.interp_enum_owner_id(ty) >= 0:
+                return true
+            val u_layout = ml.unit_interp_layout_for_type_v1(ty)
+            if u_layout != "":
+                val u_fields = ml.struct_field_hir_type.get(u_layout) ?? []
+                if u_fields.len() > 0:
+                    return _interp_type_contains_user_enum_v1(ml, u_fields[0])
+            false
+        case HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner):
+            _interp_type_contains_user_enum_v1(ml, inner)
+        case HirTypeKind.Dict(dk, dv):
+            _interp_type_contains_user_enum_v1(ml, dk) or _interp_type_contains_user_enum_v1(ml, dv)
+        case HirTypeKind.Tuple(elems):
+            for e in elems:
+                if _interp_type_contains_user_enum_v1(ml, e):
+                    return true
+            false
+        case HirTypeKind.Result(ok_t, err_t):
+            _interp_type_contains_user_enum_v1(ml, ok_t) or _interp_type_contains_user_enum_v1(ml, err_t)
+        case _:
+            false
+
+fn _interp_type_instance_key_v1(ml: MirLowering, ty: HirType) -> text:
+    """Collision-free recursive type key for generic render thunks (enums and
+    records), distinguishing Tuple element order/types, Dict key/value types,
+    Result Ok/Err types, Arrays, Optionals, and Named owners."""
+    val base_key = ml.native_trait_signature_type_key(ty)
+    if base_key != "":
+        return base_key
+    match ty.kind:
+        case HirTypeKind.Any: "any"
+        case HirTypeKind.Nil: "nil"
+        case HirTypeKind.Tuple(elems):
+            var key = "tuple"
+            for e in elems:
+                val ck = _interp_type_instance_key_v1(ml, e)
+                if ck == "":
+                    return ""
+                key = key + "[" + ck + "]"
+            key
+        case HirTypeKind.Dict(dk, dv):
+            val kk = _interp_type_instance_key_v1(ml, dk)
+            val vk = _interp_type_instance_key_v1(ml, dv)
+            if kk == "" or vk == "": "" else: "dict[" + kk + "][" + vk + "]"
+        case HirTypeKind.Result(ok_t, err_t):
+            val ok_k = _interp_type_instance_key_v1(ml, ok_t)
+            val err_k = _interp_type_instance_key_v1(ml, err_t)
+            if ok_k == "" or err_k == "": "" else: "result[" + ok_k + "][" + err_k + "]"
+        case HirTypeKind.Optional(inner):
+            val ik = _interp_type_instance_key_v1(ml, inner)
+            if ik == "": "" else: "optional[" + ik + "]"
+        case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner):
+            val ak = _interp_type_instance_key_v1(ml, inner)
+            if ak == "": "" else: "array[" + ak + "]"
+        case HirTypeKind.Named(sym, args):
+            var key = "named#" + sym.id.to_text()
+            for a in args:
+                val ak = _interp_type_instance_key_v1(ml, a)
+                if ak == "":
+                    return ""
+                key = key + "[" + ak + "]"
+            key
+        case _:
+            ""
+
+fn _interp_record_instance_key_v1(ml: MirLowering, instance: HirType?) -> text:
+    if val inst = instance:
+        match inst.kind:
+            case HirTypeKind.Named(_, args):
+                if args.len() == 0:
+                    return ""
+                for arg in args:
+                    if hir_type_has_unresolved_type_param(arg) or ml.hir_type_is_bare_type_param(arg):
+                        return ""
+                return _interp_type_instance_key_v1(ml, inst)
+            case _: ()
+    ""
+
+fn _interp_subst_hir_type_v1(ty: HirType, names: [text], args: [HirType]) -> HirType:
+    match ty.kind:
+        case HirTypeKind.TypeParam(tp_name, _):
+            var idx = 0
+            while idx < names.len() and idx < args.len():
+                if names[idx] == tp_name:
+                    return args[idx]
+                idx = idx + 1
+            return ty
+        case HirTypeKind.Named(sym, type_args):
+            if type_args.len() == 0:
+                return ty
+            var new_args: [HirType] = []
+            for a in type_args:
+                new_args.push(_interp_subst_hir_type_v1(a, names, args))
+            return HirType(kind: HirTypeKind.Named(sym, new_args), span: ty.span)
+        case HirTypeKind.Optional(inner):
+            return HirType(kind: HirTypeKind.Optional(_interp_subst_hir_type_v1(inner, names, args)), span: ty.span)
+        case HirTypeKind.Array(elem, sz):
+            return HirType(kind: HirTypeKind.Array(_interp_subst_hir_type_v1(elem, names, args), sz), span: ty.span)
+        case HirTypeKind.Slice(elem):
+            return HirType(kind: HirTypeKind.Slice(_interp_subst_hir_type_v1(elem, names, args)), span: ty.span)
+        case HirTypeKind.Dict(k, v):
+            return HirType(kind: HirTypeKind.Dict(_interp_subst_hir_type_v1(k, names, args), _interp_subst_hir_type_v1(v, names, args)), span: ty.span)
+        case HirTypeKind.Tuple(elems):
+            var new_elems: [HirType] = []
+            for e in elems:
+                new_elems.push(_interp_subst_hir_type_v1(e, names, args))
+            return HirType(kind: HirTypeKind.Tuple(new_elems), span: ty.span)
+        case HirTypeKind.Result(ok_t, err_t):
+            return HirType(kind: HirTypeKind.Result(_interp_subst_hir_type_v1(ok_t, names, args), _interp_subst_hir_type_v1(err_t, names, args)), span: ty.span)
+        case _:
+            return ty
+
+fn _interp_substitute_record_field_type_v1(ml: MirLowering, layout_key: text, short_name: text, field_index: i64, declared: HirType, instance: HirType?) -> HirType:
+    val rebound = ml.declared_field_type_in_current_table(layout_key, field_index, declared)
+    var tp_names: [text] = []
+    if ml.struct_type_param_names.has(layout_key):
+        tp_names = ml.struct_type_param_names[layout_key]
+    elif short_name != "" and ml.struct_type_param_names.has(short_name):
+        tp_names = ml.struct_type_param_names[short_name]
+    if tp_names.len() == 0:
+        return rebound
+    if val inst = instance:
+        match inst.kind:
+            case HirTypeKind.Named(_, args):
+                if args.len() == tp_names.len():
+                    return _interp_subst_hir_type_v1(rebound, tp_names, args)
+            case _: ()
+    rebound
+
+fn _interp_render_record_field_v1(ml: MirLowering, base: LocalId, layout_key: text, field_index: i64, field_hir: HirType) -> LocalId:
+    """Load and format field `field_index` of record `base` as a fresh owned
+    tagged string temp (always safe to free after concat)."""
+    val is_bare_tp_field = ml.generic_field_param_name(layout_key, field_index) != "" and not ml.is_class_erased_container_owner_v1(layout_key)
+    val unit_layout = ml.unit_interp_layout_for_type_v1(field_hir)
+    if unit_layout != "":
+        if is_bare_tp_field:
+            var b_ut = ml.builder
+            val raw_ut = b_ut.emit_get_field(mir_operand_copy(base), field_index, MirType.i64())
+            ml.builder = b_ut
+            val unwrapped_ut = ml.unwrap_unit_runtime_word_v1(raw_ut)
+            val target_ut = ml.lower_type(field_hir)
+            val unit_val_t = if ml.mir_type_is_str(target_ut):
+                ml.option_text_value(unwrapped_ut, ml.bootstrap_text_type())
+            else:
+                ml.decode_runtime_value(unwrapped_ut, target_ut)
+            return ml.render_unit_interp_text_v1(unit_val_t, unit_layout, false, Some(field_hir))
+        val unit_mir = ml.lower_type(field_hir)
+        val unit_load_mir = if ml.mir_type_is_str(unit_mir): MirType(kind: MirTypeKind.Opaque("str")) else: unit_mir
+        var b_u = ml.builder
+        val unit_val = b_u.emit_get_field(mir_operand_copy(base), field_index, unit_load_mir)
+        ml.builder = b_u
+        return ml.render_unit_interp_text_v1(unit_val, unit_layout, false, Some(field_hir))
+    match field_hir.kind:
+        case HirTypeKind.Unit:
+            return ml.emit_interpolation_segment("()")
+        case HirTypeKind.Nil:
+            return ml.emit_interpolation_segment("nil")
+        case HirTypeKind.Int(bits, signed):
+            val int_mir = ml.lower_type(field_hir)
+            var raw_int = LocalId(id: -1)
+            if is_bare_tp_field:
+                var b_it = ml.builder
+                val tagged_int = b_it.emit_get_field(mir_operand_copy(base), field_index, MirType.i64())
+                ml.builder = b_it
+                raw_int = ml.decode_runtime_value(tagged_int, int_mir)
+            else:
+                var b_int = ml.builder
+                raw_int = b_int.emit_get_field(mir_operand_copy(base), field_index, int_mir)
+                ml.builder = b_int
+            if signed:
+                var b_ws = ml.builder
+                val wide = if bits == 64: raw_int else: b_ws.emit_cast(mir_operand_copy(raw_int), MirType.i64())
+                ml.builder = b_ws
+                return ml.emit_interp_raw_render(wide, "rt_raw_i64_to_string", MirType.i64()) ?? ml.emit_interpolation_segment("<?>")
+            var b_wu = ml.builder
+            val uwide = if bits == 64: raw_int else: b_wu.emit_cast(mir_operand_copy(raw_int), MirType(kind: MirTypeKind.U64))
+            ml.builder = b_wu
+            return ml.emit_interp_raw_render(uwide, "rt_raw_u64_to_string", MirType.i64()) ?? ml.emit_interpolation_segment("<?>")
+        case HirTypeKind.Float(bits):
+            val flt_mir = if bits == 32: MirType.f32() else: MirType.f64()
+            var raw_flt = LocalId(id: -1)
+            if is_bare_tp_field:
+                var b_ft = ml.builder
+                val tagged_flt = b_ft.emit_get_field(mir_operand_copy(base), field_index, MirType.i64())
+                ml.builder = b_ft
+                raw_flt = ml.decode_runtime_value(tagged_flt, flt_mir)
+            else:
+                var b_flt = ml.builder
+                raw_flt = b_flt.emit_get_field(mir_operand_copy(base), field_index, flt_mir)
+                ml.builder = b_flt
+            var b_f64 = ml.builder
+            val as_f64 = if bits == 32: b_f64.emit_cast(mir_operand_copy(raw_flt), MirType.f64()) else: raw_flt
+            ml.builder = b_f64
+            return ml.emit_interp_raw_render(as_f64, if bits == 32: "rt_raw_f32_to_string" else: "rt_raw_f64_to_string", MirType.f64()) ?? ml.emit_interpolation_segment("<?>")
+        case HirTypeKind.Bool:
+            var raw_bool = LocalId(id: -1)
+            if is_bare_tp_field:
+                var b_bt = ml.builder
+                val tagged_bool = b_bt.emit_get_field(mir_operand_copy(base), field_index, MirType.i64())
+                ml.builder = b_bt
+                raw_bool = ml.decode_runtime_value(tagged_bool, MirType.bool())
+            else:
+                var b_bool = ml.builder
+                raw_bool = b_bool.emit_get_field(mir_operand_copy(base), field_index, MirType.bool())
+                ml.builder = b_bool
+            return ml.emit_interp_raw_render(raw_bool, "rt_raw_bool_to_string", MirType.i64()) ?? ml.emit_interpolation_segment("<?>")
+        case HirTypeKind.Char:
+            var raw_ch = LocalId(id: -1)
+            if is_bare_tp_field:
+                var b_ct = ml.builder
+                val tagged_ch = b_ct.emit_get_field(mir_operand_copy(base), field_index, MirType.i64())
+                ml.builder = b_ct
+                raw_ch = ml.decode_runtime_value(tagged_ch, MirType(kind: MirTypeKind.Char))
+            else:
+                var b_ch = ml.builder
+                raw_ch = b_ch.emit_get_field(mir_operand_copy(base), field_index, MirType(kind: MirTypeKind.Char))
+                ml.builder = b_ch
+            var b_cw = ml.builder
+            val wide_ch = b_cw.emit_cast(mir_operand_copy(raw_ch), MirType.i64())
+            ml.builder = b_cw
+            return ml.emit_interp_raw_render(wide_ch, "rt_char_from_code", MirType.i64()) ?? ml.emit_interpolation_segment("<?>")
+        case HirTypeKind.Str:
+            var b_str = ml.builder
+            val raw_str = b_str.emit_get_field(mir_operand_copy(base), field_index, MirType(kind: MirTypeKind.Opaque("str")))
+            ml.builder = b_str
+            val empty = ml.emit_interpolation_segment("")
+            val copied = ml.emit_interpolation_concat(empty, mir_operand_copy(raw_str))
+            ml.emit_text_temp_free(empty.id)
+            return copied
+        case HirTypeKind.Optional(_):
+            var b_opt = ml.builder
+            val opt_word = b_opt.emit_get_field(mir_operand_copy(base), field_index, MirType.i64())
+            ml.builder = b_opt
+            ml.option_value_locals[opt_word.id] = true
+            ml.remember_local_hir_type(opt_word.id, field_hir, 2, 0)
+            if val opt_op = ml.render_optional_interp_operand(opt_word, true):
+                match opt_op.kind:
+                    case MirOperandKind.Copy(l) | MirOperandKind.Move(l):
+                        return l
+                    case _: ()
+            return ml.emit_interpolation_segment("<?>")
+        case HirTypeKind.Tuple(elems):
+            if elems.len() == 0:
+                return ml.emit_interpolation_segment("()")
+            if ml.hir_type_mentions_type_param(field_hir, ml.symbols):
+                return ml.emit_interpolation_segment("<tuple>")
+            var b_tup = ml.builder
+            val tup_word = b_tup.emit_get_field(mir_operand_copy(base), field_index, MirType.i64())
+            ml.builder = b_tup
+            return ml.render_tuple_from_word_v1(tup_word, elems, false)
+        case HirTypeKind.Result(ok_t, err_t):
+            if ml.hir_type_mentions_type_param(field_hir, ml.symbols):
+                return ml.emit_interpolation_segment("<result>")
+            var b_res = ml.builder
+            val res_word = b_res.emit_get_field(mir_operand_copy(base), field_index, MirType.i64())
+            ml.builder = b_res
+            return ml.render_result_interp_text_v1(res_word, ok_t, err_t)
+        case HirTypeKind.Array(arr_elem, _) | HirTypeKind.Slice(arr_elem):
+            var b_arr = ml.builder
+            val arr_word = b_arr.emit_get_field(mir_operand_copy(base), field_index, MirType.i64())
+            ml.builder = b_arr
+            val needs_depth_arr = _interp_record_depth_local_id_v1 >= 0 and _interp_type_contains_user_enum_v1(ml, arr_elem)
+            if (needs_depth_arr or ml.array_elem_needs_unit_or_opt_render_v1(arr_elem)) and ml.enum_payload_element_renderable_v1(arr_elem):
+                return ml.render_enum_payload_array_elements_v1(arr_word, arr_elem, false)
+            var arr_done: Dict<i64, bool> = {}
+            ml.emit_enum_name_registrations_of_type_v1(field_hir, arr_done)
+            return ml.emit_interp_raw_render(arr_word, "rt_to_string", MirType.i64()) ?? ml.emit_interpolation_segment("<?>")
+        case HirTypeKind.Dict(dk, dv):
+            var b_dict = ml.builder
+            val dict_word = b_dict.emit_get_field(mir_operand_copy(base), field_index, MirType.i64())
+            ml.builder = b_dict
+            val needs_depth_dict = _interp_record_depth_local_id_v1 >= 0 and (_interp_type_contains_user_enum_v1(ml, dk) or _interp_type_contains_user_enum_v1(ml, dv))
+            if needs_depth_dict or ml.dict_needs_typed_render_v1(dk, dv):
+                return ml.render_typed_dict_text_v1(dict_word, dk, dv, false)
+            var dict_done: Dict<i64, bool> = {}
+            ml.emit_enum_name_registrations_of_type_v1(field_hir, dict_done)
+            return ml.emit_interp_raw_render(dict_word, "rt_to_string", MirType.i64()) ?? ml.emit_interpolation_segment("<?>")
+        case HirTypeKind.Named(_, _):
+            val enum_owner = ml.interp_enum_owner_id(field_hir)
+            if enum_owner >= 0:
+                var b_en = ml.builder
+                val en_word = b_en.emit_get_field(mir_operand_copy(base), field_index, MirType.i64())
+                ml.builder = b_en
+                if _interp_record_depth_local_id_v1 >= 0:
+                    return _interp_render_enum_with_depth_v1(ml, en_word, enum_owner, Some(field_hir))
+                return ml.render_enum_interp_text(en_word, enum_owner, Some(field_hir))
+            var b_rec = ml.builder
+            val rec_word = b_rec.emit_get_field(mir_operand_copy(base), field_index, MirType.i64())
+            ml.builder = b_rec
+            return _interp_render_record_value_v1(ml, rec_word, field_hir)
+        case HirTypeKind.Any:
+            var b_any = ml.builder
+            val any_word = b_any.emit_get_field(mir_operand_copy(base), field_index, MirType.i64())
+            ml.builder = b_any
+            val any_raw = ml.emit_interp_raw_render(any_word, "rt_value_to_string", MirType.i64()) ?? ml.emit_interpolation_segment("<?>")
+            ml.fresh_text_temps[any_raw.id] = false
+            val empty_a = ml.emit_interpolation_segment("")
+            val copied_a = ml.emit_interpolation_concat(empty_a, mir_operand_copy(any_raw))
+            ml.emit_text_temp_free(empty_a.id)
+            return copied_a
+        case _: ()
+    val repr_names = ml.struct_field_repr_name.get(layout_key) ?? []
+    if field_index < repr_names.len() and repr_names[field_index] == "str":
+        var b_rs = ml.builder
+        val raw_rs = b_rs.emit_get_field(mir_operand_copy(base), field_index, MirType(kind: MirTypeKind.Opaque("str")))
+        ml.builder = b_rs
+        val empty_rs = ml.emit_interpolation_segment("")
+        val copied_rs = ml.emit_interpolation_concat(empty_rs, mir_operand_copy(raw_rs))
+        ml.emit_text_temp_free(empty_rs.id)
+        return copied_rs
+    ml.emit_interpolation_segment("<?>")
+
+fn _interp_emit_record_render_body_v1(ml: MirLowering, word: LocalId, depth: LocalId, layout_key: text, short_name: text, instance: HirType?) -> LocalId:
+    """Emit `Name(f0: v0, f1: v1, ...)` in declaration order with a 32-level
+    recursion cap (`...` when `depth >= 32`) and null/nil pointer safety."""
+    var b = ml.builder
+    val result = b.new_temp(MirType.i64())
+    val dots_block = b.new_block(Some("interp_rec_dots"))
+    val live_block = b.new_block(Some("interp_rec_live"))
+    val merge_block = b.new_block(Some("interp_rec_merge"))
+    val limit = b.emit_const_int(32)
+    val too_deep = b.emit_binop(MirBinOp.Ge, mir_operand_copy(depth), mir_operand_copy(limit), MirType.bool())
+    b.terminate_if(mir_operand_copy(too_deep), dots_block, live_block)
+    b.switch_to_block(dots_block)
+    ml.builder = b
+    val dots = ml.emit_interpolation_segment("...")
+    ml.fresh_text_temps[dots.id] = false
+    var b_dots = ml.builder
+    b_dots.emit_copy(result, dots)
+    b_dots.terminate_goto(merge_block)
+    b_dots.switch_to_block(live_block)
+    ml.builder = b_dots
+
+    val field_names = ml.struct_field_order.get(layout_key) ?? []
+    val declared_types = ml.struct_field_hir_type.get(layout_key) ?? []
+    if field_names.len() == 0:
+        val empty_rec = ml.emit_interpolation_segment(short_name + "()")
+        ml.fresh_text_temps[empty_rec.id] = false
+        var b_empty = ml.builder
+        b_empty.emit_copy(result, empty_rec)
+        b_empty.terminate_goto(merge_block)
+        b_empty.switch_to_block(merge_block)
+        ml.builder = b_empty
+        ml.mark_tagged_text_local(result.id)
+        ml.fresh_text_temps[result.id] = true
+        return result
+
+    var b_null = ml.builder
+    val nil_block = b_null.new_block(Some("interp_rec_nil"))
+    val body_block = b_null.new_block(Some("interp_rec_body"))
+    val zero_w = b_null.emit_const_int(0)
+    val nil_w = b_null.emit_const_int(3)
+    val is_zero = b_null.emit_binop(MirBinOp.Eq, mir_operand_copy(word), mir_operand_copy(zero_w), MirType.bool())
+    val is_nil_w = b_null.emit_binop(MirBinOp.Eq, mir_operand_copy(word), mir_operand_copy(nil_w), MirType.bool())
+    val is_null = b_null.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_zero), mir_operand_copy(is_nil_w), MirType.bool())
+    b_null.terminate_if(mir_operand_copy(is_null), nil_block, body_block)
+    b_null.switch_to_block(nil_block)
+    ml.builder = b_null
+    val nil_txt = ml.emit_interpolation_segment("nil")
+    ml.fresh_text_temps[nil_txt.id] = false
+    var b_nil_end = ml.builder
+    b_nil_end.emit_copy(result, nil_txt)
+    b_nil_end.terminate_goto(merge_block)
+    b_nil_end.switch_to_block(body_block)
+    val one = b_nil_end.emit_const_int(1)
+    val next_depth = b_nil_end.emit_binop(MirBinOp.Add, mir_operand_copy(depth), mir_operand_copy(one), MirType.i64())
+    ml.builder = b_nil_end
+
+    val prev_depth_id = _interp_record_depth_local_id_v1
+    _interp_record_depth_local_id_v1 = next_depth.id
+
+    var acc = ml.emit_interpolation_segment(short_name + "(")
+    var fi = 0
+    while fi < field_names.len():
+        val fname = field_names[fi]
+        val prefix = ml.emit_interpolation_segment(if fi == 0: fname + ": " else: ", " + fname + ": ")
+        val with_prefix = ml.emit_interpolation_concat(acc, mir_operand_copy(prefix))
+        ml.emit_text_temp_free(acc.id)
+        ml.emit_text_temp_free(prefix.id)
+        acc = with_prefix
+        var field_hir = HirType(kind: HirTypeKind.Error, span: Span.empty())
+        if fi < declared_types.len():
+            field_hir = _interp_substitute_record_field_type_v1(ml, layout_key, short_name, fi, declared_types[fi], instance)
+        val val_txt = _interp_render_record_field_v1(ml, word, layout_key, fi, field_hir)
+        val with_val = ml.emit_interpolation_concat(acc, mir_operand_copy(val_txt))
+        ml.emit_text_temp_free(acc.id)
+        ml.emit_text_temp_free(val_txt.id)
+        acc = with_val
+        fi = fi + 1
+    _interp_record_depth_local_id_v1 = prev_depth_id
+
+    val close = ml.emit_interpolation_segment(")")
+    val closed = ml.emit_interpolation_concat(acc, mir_operand_copy(close))
+    ml.emit_text_temp_free(acc.id)
+    ml.emit_text_temp_free(close.id)
+    ml.fresh_text_temps[closed.id] = false
+    var b_done = ml.builder
+    b_done.emit_copy(result, closed)
+    b_done.terminate_goto(merge_block)
+    b_done.switch_to_block(merge_block)
+    ml.builder = b_done
+    ml.mark_tagged_text_local(result.id)
+    ml.fresh_text_temps[result.id] = true
+    result
+
+fn _interp_define_depth_thunk_v1(ml: MirLowering, name: text, is_enum: bool, key: text, short_name: text, body_instance: HirType?):
+    """Emit a 2-arg `fn(word: i64, depth: i64) -> i64` shared render thunk once
+    per module (for structs/classes or depth-tracked enums inside records)."""
+    for existing in ml.native_trait_thunks:
+        if existing.name == name: return
+    val signature = MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: true)
+    val symbol = ml.symbols.define(name, SymbolKind.Function, None,
+        Span.empty(), Visibility.Private, false, None)
+    ml.symbol_write_ledger = mir_symbol_write_record(ml.symbol_write_ledger, "trait_thunk_writes", name, symbol.id)
+    var placeholder_builder = MirBuilder.new()
+    placeholder_builder.begin_function(symbol, name, signature, Span.empty())
+    placeholder_builder.set_terminator(MirTerminator.Unreachable)
+    val slot = ml.native_trait_thunks.len()
+    ml.native_trait_thunks.push(placeholder_builder.end_function())
+    val saved_depth_id = _interp_record_depth_local_id_v1
+    _interp_record_depth_local_id_v1 = -1
+    val outer_builder = ml.builder
+    val saved_1 = ml.local_symbol_ids
+    val saved_2 = ml.local_symbol_values
+    val saved_3 = ml.local_symbol_index_slots
+    val saved_4 = ml.local_hir_type_ids
+    val saved_5 = ml.local_hir_type_values
+    val saved_6 = ml.local_hir_type_isolation_states
+    val saved_7 = ml.local_hir_type_resource_states
+    val saved_8 = ml.bitfield_value_syms
+    val saved_9 = ml.struct_value_syms
+    val saved_10 = ml.optional_record_owners
+    val saved_11 = ml.optional_record_literal_owners
+    val saved_12 = ml.result_err_record_owners
+    val saved_13 = ml.generic_instance_field_types
+    val saved_14 = ml.generic_instance_field_struct_names
+    val saved_15 = ml.runtime_array_locals
+    val saved_16 = ml.runtime_dict_locals
+    val saved_17 = ml.runtime_elem_value_type
+    val saved_18 = ml.inferred_array_elem_state
+    val saved_19 = ml.array_element_struct_syms
+    val saved_20 = ml.runtime_value_local_ids
+    val saved_21 = ml.tagged_text_locals
+    val saved_22 = ml.fresh_text_temps
+    val saved_23 = ml.decoded_text_option_locals
+    val saved_erased_scalar_results = ml.erased_scalar_result_types
+    val saved_24 = ml.exists_collection_locals
+    val saved_25 = ml.option_none_locals
+    val saved_26 = ml.empty_array_lit_locals
+    val saved_27 = ml.option_value_locals
+    val saved_28 = ml.native_trait_concrete_option_locals
+    val saved_flat_opt_tuple_slots = ml.erased_flat_opt_tuple_slots
+    val saved_29 = ml.nil_locals
+    val saved_30 = ml.untyped_result_ctor_locals
+    val saved_31 = ml.untyped_ok_ctor_payload_types
+    val saved_32 = ml.untyped_err_ctor_payload_types
+    val saved_33 = ml.extern_result_locals
+    val saved_34 = ml.static_scalar_locals
+    val saved_35 = ml.exists_scalar_word_locals
+    val saved_kept_exists_ints = ml.kept_exists_int_locals
+    val saved_36 = ml.presence_word_locals
+    val saved_37 = ml.resource_owned_locals
+    val saved_38 = ml.consumed_resource_locals
+    val saved_39 = ml.last_plain_struct_call_name
+    val saved_40 = ml.last_plain_struct_call_local
+    val saved_41 = ml.last_plain_method_factory_name
+    val saved_42 = ml.last_plain_method_factory_local
+    val saved_active_return_fn = ml.active_return_hir_fn
+    val saved_active_entry_copied = ml.active_entry_copied_param_syms
+    ml.active_return_hir_fn = None
+    ml.active_entry_copied_param_syms = {}
+    val saved_43 = ml.returned_struct_release_syms
+    val saved_44 = ml.returned_struct_bound_locals
+    val saved_44_tok = ml.returned_struct_scope_tokens
+    val saved_45 = ml.returned_struct_inner_syms
+    val saved_46 = ml.returned_struct_wrapped_syms
+    val saved_47 = ml.returned_struct_wrapped_array_syms
+    val saved_48 = ml.returned_struct_release_frames
+    val saved_loop_copies = ml.loop_list_copies
+    val saved_49 = ml.literal_struct_release_syms
+    val saved_50 = ml.literal_struct_lend_count
+    ml.reset_function_local_tracking()
+    var builder = MirBuilder.new()
+    builder.module = outer_builder.module
+    builder.begin_function(symbol, name, signature, Span.empty())
+    var arg_word = LocalId(id: -1)
+    var arg_depth = LocalId(id: -1)
+    for local in builder.locals:
+        match local.kind:
+            case LocalKind.Arg(0): arg_word = local.id
+            case LocalKind.Arg(1): arg_depth = local.id
+            case _: ()
+    ml.builder = builder
+    var rendered = LocalId(id: -1)
+    if is_enum:
+        var b_ed = ml.builder
+        val ed_res = b_ed.new_temp(MirType.i64())
+        val ed_dots = b_ed.new_block(Some("interp_enum_d_dots"))
+        val ed_live = b_ed.new_block(Some("interp_enum_d_live"))
+        val ed_merge = b_ed.new_block(Some("interp_enum_d_merge"))
+        val ed_lim = b_ed.emit_const_int(32)
+        val ed_deep = b_ed.emit_binop(MirBinOp.Ge, mir_operand_copy(arg_depth), mir_operand_copy(ed_lim), MirType.bool())
+        b_ed.terminate_if(mir_operand_copy(ed_deep), ed_dots, ed_live)
+        b_ed.switch_to_block(ed_dots)
+        ml.builder = b_ed
+        val ed_dots_txt = ml.emit_interpolation_segment("...")
+        ml.fresh_text_temps[ed_dots_txt.id] = false
+        var b_ed_d = ml.builder
+        b_ed_d.emit_copy(ed_res, ed_dots_txt)
+        b_ed_d.terminate_goto(ed_merge)
+        b_ed_d.switch_to_block(ed_live)
+        val ed_one = b_ed_d.emit_const_int(1)
+        val ed_next = b_ed_d.emit_binop(MirBinOp.Add, mir_operand_copy(arg_depth), mir_operand_copy(ed_one), MirType.i64())
+        ml.builder = b_ed_d
+        _interp_record_depth_local_id_v1 = ed_next.id
+        val ed_body = ml.emit_enum_render_body_v1(arg_word, key, short_name, body_instance)
+        _interp_record_depth_local_id_v1 = -1
+        ml.fresh_text_temps[ed_body.id] = false
+        var b_ed_end = ml.builder
+        b_ed_end.emit_copy(ed_res, ed_body)
+        b_ed_end.terminate_goto(ed_merge)
+        b_ed_end.switch_to_block(ed_merge)
+        ml.builder = b_ed_end
+        ml.mark_tagged_text_local(ed_res.id)
+        ml.fresh_text_temps[ed_res.id] = true
+        rendered = ed_res
+    else:
+        rendered = _interp_emit_record_render_body_v1(ml, arg_word, arg_depth, key, short_name, body_instance)
+    var done = ml.builder
+    done.set_terminator(MirTerminator.Ret(Some(mir_operand_copy(rendered))))
+    val function = done.end_function()
+    var outer = outer_builder
+    outer.module = done.module
+    ml.builder = outer
+    ml.local_symbol_ids = saved_1
+    ml.local_symbol_values = saved_2
+    ml.local_symbol_index_slots = saved_3
+    ml.local_hir_type_ids = saved_4
+    ml.local_hir_type_values = saved_5
+    ml.local_hir_type_isolation_states = saved_6
+    ml.local_hir_type_resource_states = saved_7
+    ml.bitfield_value_syms = saved_8
+    ml.struct_value_syms = saved_9
+    ml.optional_record_owners = saved_10
+    ml.optional_record_literal_owners = saved_11
+    ml.result_err_record_owners = saved_12
+    ml.generic_instance_field_types = saved_13
+    ml.generic_instance_field_struct_names = saved_14
+    ml.runtime_array_locals = saved_15
+    ml.runtime_dict_locals = saved_16
+    ml.runtime_elem_value_type = saved_17
+    ml.inferred_array_elem_state = saved_18
+    ml.array_element_struct_syms = saved_19
+    ml.runtime_value_local_ids = saved_20
+    ml.tagged_text_locals = saved_21
+    ml.fresh_text_temps = saved_22
+    ml.decoded_text_option_locals = saved_23
+    ml.erased_scalar_result_types = saved_erased_scalar_results
+    ml.exists_collection_locals = saved_24
+    ml.option_none_locals = saved_25
+    ml.empty_array_lit_locals = saved_26
+    ml.option_value_locals = saved_27
+    ml.native_trait_concrete_option_locals = saved_28
+    ml.erased_flat_opt_tuple_slots = saved_flat_opt_tuple_slots
+    ml.nil_locals = saved_29
+    ml.untyped_result_ctor_locals = saved_30
+    ml.untyped_ok_ctor_payload_types = saved_31
+    ml.untyped_err_ctor_payload_types = saved_32
+    ml.extern_result_locals = saved_33
+    ml.static_scalar_locals = saved_34
+    ml.exists_scalar_word_locals = saved_35
+    ml.kept_exists_int_locals = saved_kept_exists_ints
+    ml.presence_word_locals = saved_36
+    ml.resource_owned_locals = saved_37
+    ml.consumed_resource_locals = saved_38
+    ml.last_plain_struct_call_name = saved_39
+    ml.last_plain_struct_call_local = saved_40
+    ml.last_plain_method_factory_name = saved_41
+    ml.last_plain_method_factory_local = saved_42
+    ml.returned_struct_release_syms = saved_43
+    ml.returned_struct_bound_locals = saved_44
+    ml.returned_struct_scope_tokens = saved_44_tok
+    ml.returned_struct_inner_syms = saved_45
+    ml.returned_struct_wrapped_syms = saved_46
+    ml.returned_struct_wrapped_array_syms = saved_47
+    ml.returned_struct_release_frames = saved_48
+    ml.loop_list_copies = saved_loop_copies
+    ml.literal_struct_release_syms = saved_49
+    ml.active_return_hir_fn = saved_active_return_fn
+    ml.active_entry_copied_param_syms = saved_active_entry_copied
+    ml.literal_struct_lend_count = saved_50
+    _interp_record_depth_local_id_v1 = saved_depth_id
+    var thunks = ml.native_trait_thunks
+    thunks[slot] = function
+    ml.native_trait_thunks = thunks
+
+fn _interp_render_enum_with_depth_v1(ml: MirLowering, word: LocalId, owner_id: i64, instance: HirType?) -> LocalId:
+    val table_key = ml.enum_render_table_key_v1(owner_id)
+    if table_key == "":
+        return ml.emit_interpolation_segment(ml.interp_short_name_label(owner_id))
+    val short_label = ml.interp_short_name_label(owner_id)
+    val short = if short_label.byte_len() > 2: short_label.substring(1, short_label.byte_len() - 1) else: ""
+    val inst_key = ml.enum_render_instance_key_v1(instance)
+    val hash_in = if inst_key == "": ml.current_module_id + "\n" + table_key else: ml.current_module_id + "\n" + table_key + "\n" + inst_key
+    val name = "__interp_enum_d_" + short + "_" + sha256_text(hash_in).substring(0, 16)
+    val body_inst: HirType? = if inst_key == "": None else: instance
+    _interp_define_depth_thunk_v1(ml, name, true, table_key, short, body_inst)
+    val render_fn = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str(name),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+    ))
+    var b = ml.builder
+    val depth_arg = if _interp_record_depth_local_id_v1 >= 0: LocalId(id: _interp_record_depth_local_id_v1) else: b.emit_const_int(0)
+    val res = b.emit_call(render_fn, [mir_operand_copy(word), mir_operand_copy(depth_arg)], MirType.i64())
+    ml.builder = b
+    if val text_local = res:
+        ml.mark_tagged_text_local(text_local.id)
+        ml.fresh_text_temps[text_local.id] = true
+        return text_local
+    ml.emit_interpolation_segment(short_label)
+
+fn _interp_render_record_value_v1(ml: MirLowering, raw: LocalId, record_type: HirType) -> LocalId:
+    """Format a struct or class value as `Name(field: val, ...)` via its shared
+    depth-capped `__record_to_text_*` render thunk; falls back to the nominal
+    label only when the layout is absent from this module."""
+    val (layout_key, short_name) = _interp_resolve_record_layout_v1(ml, record_type)
+    if layout_key == "" or short_name == "":
+        val label = ml.nominal_interp_label(record_type)
+        return ml.emit_interpolation_segment(if label != "": label else: "<?>")
+    val inst_key = _interp_record_instance_key_v1(ml, Some(record_type))
+    val hash_in = if inst_key == "": ml.current_module_id + "\n" + layout_key else: ml.current_module_id + "\n" + layout_key + "\n" + inst_key
+    val name = "__record_to_text_" + short_name + "_" + sha256_text(hash_in).substring(0, 16)
+    val body_inst: HirType? = if inst_key == "": None else: Some(record_type)
+    _interp_define_depth_thunk_v1(ml, name, false, layout_key, short_name, body_inst)
+    var word_i64 = raw
+    if val raw_ty = ml.local_mir_type_of(raw):
+        if raw_ty.kind != MirTypeKind.I64:
+            var b_cast = ml.builder
+            word_i64 = b_cast.emit_bitcast(mir_operand_copy(raw), MirType.i64())
+            ml.builder = b_cast
+    val render_fn = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str(name),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+    ))
+    var b = ml.builder
+    val depth_arg = if _interp_record_depth_local_id_v1 >= 0: LocalId(id: _interp_record_depth_local_id_v1) else: b.emit_const_int(0)
+    val res = b.emit_call(render_fn, [mir_operand_copy(word_i64), mir_operand_copy(depth_arg)], MirType.i64())
+    ml.builder = b
+    if val text_local = res:
+        ml.mark_tagged_text_local(text_local.id)
+        ml.fresh_text_temps[text_local.id] = true
+        return text_local
+    val fallback = ml.nominal_interp_label(record_type)
+    ml.emit_interpolation_segment(if fallback != "": fallback else: "<?>")
+
 impl MirLowering:
     me render_enum_payload_slot_text(raw: LocalId, slot_type: HirType, tuple_slot: bool, debug: bool = false) -> LocalId:
         """Fresh tagged text of one enum payload slot, decoded by its DECLARED
@@ -115,16 +826,28 @@ impl MirLowering:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char | HirTypeKind.Optional(_):
                 supported = true
             case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
-                supported = self.enum_payload_array_self_describing_v1(slot_type)
+                val needs_depth_slot_arr = _interp_record_depth_local_id_v1 >= 0 and _interp_type_contains_user_enum_v1(self, element)
+                supported = (not needs_depth_slot_arr) and self.enum_payload_array_self_describing_v1(slot_type)
                 if not supported and self.enum_payload_element_renderable_v1(element):
                     val array_value = if tuple_slot: self.decode_enum_tuple_payload_slot_v1(raw, slot_type) else: self.decode_declared_enum_payload_slot(raw, slot_type)
                     return self.render_enum_payload_array_elements_v1(array_value, element, debug, true)
-            case HirTypeKind.Tuple(_):
-                return self.emit_interpolation_segment("<tuple>")
-            case HirTypeKind.Dict(_, _):
-                return self.emit_interpolation_segment("<dict>")
-            case HirTypeKind.Result(_, _):
-                return self.emit_interpolation_segment("<result>")
+            case HirTypeKind.Tuple(elems):
+                if elems.len() == 0:
+                    return self.emit_interpolation_segment("()")
+                if self.hir_type_mentions_type_param(slot_type, self.symbols):
+                    return self.emit_interpolation_segment("<tuple>")
+                return self.render_tuple_from_word_v1(raw, elems, debug)
+            case HirTypeKind.Dict(dk, dv):
+                val needs_depth_slot_dict = _interp_record_depth_local_id_v1 >= 0 and (_interp_type_contains_user_enum_v1(self, dk) or _interp_type_contains_user_enum_v1(self, dv))
+                if needs_depth_slot_dict or self.dict_needs_typed_render_v1(dk, dv):
+                    return self.render_typed_dict_text_v1(raw, dk, dv, debug)
+                var dict_slot_done: Dict<i64, bool> = {}
+                self.emit_enum_name_registrations_of_type_v1(slot_type, dict_slot_done)
+                return self.emit_interp_raw_render(raw, "rt_to_string", MirType.i64()) ?? self.emit_interpolation_segment("<?>")
+            case HirTypeKind.Result(ok_t, err_t):
+                if self.hir_type_mentions_type_param(slot_type, self.symbols):
+                    return self.emit_interpolation_segment("<result>")
+                return self.render_result_interp_text_v1(raw, ok_t, err_t)
             case HirTypeKind.Named(_, _):
                 val unit_layout = self.unit_interp_layout_for_type_v1(slot_type)
                 if unit_layout != "":
@@ -132,8 +855,7 @@ impl MirLowering:
                     return self.render_unit_interp_text_v1(unit_val, unit_layout, debug, Some(slot_type))
                 val nested_owner = self.interp_enum_owner_id(slot_type)
                 if nested_owner < 0:
-                    val label = self.nominal_interp_label(slot_type)
-                    return self.emit_interpolation_segment(if label != "": label else: "<?>")
+                    return _interp_render_record_value_v1(self, raw, slot_type)
                 supported = true
             case _: ()
         if not supported:
@@ -188,7 +910,10 @@ impl MirLowering:
                 # The slot's own type arguments (`Hold<i64>`, or `Hold<T>`
                 # already instantiated by the enclosing render) select the
                 # nested enum's per-instantiation render function.
-                rendered = Some(self.render_enum_interp_text(value, self.interp_enum_owner_id(slot_type), Some(slot_type)))
+                if _interp_record_depth_local_id_v1 >= 0:
+                    rendered = Some(_interp_render_enum_with_depth_v1(self, value, self.interp_enum_owner_id(slot_type), Some(slot_type)))
+                else:
+                    rendered = Some(self.render_enum_interp_text(value, self.interp_enum_owner_id(slot_type), Some(slot_type)))
             case _: ()
         rendered ?? self.emit_interpolation_segment("<?>")
 
@@ -411,7 +1136,8 @@ impl MirLowering:
             match bare_type.kind:
                 case HirTypeKind.Any: is_any = true
                 case HirTypeKind.Dict(dk, dv):
-                    if not in_enum_payload and self.dict_needs_typed_render_v1(dk, dv):
+                    val needs_depth_bare_dict = _interp_record_depth_local_id_v1 >= 0 and (_interp_type_contains_user_enum_v1(self, dk) or _interp_type_contains_user_enum_v1(self, dv))
+                    if needs_depth_bare_dict or self.dict_needs_typed_render_v1(dk, dv):
                         is_bare_typed_dict = true
                         bare_dict_key = dk
                         bare_dict_val = dv
@@ -458,14 +1184,14 @@ impl MirLowering:
             var elem_is_typed_dict = false
             var elem_dict_key = HirType(kind: HirTypeKind.Error, span: Span.empty())
             var elem_dict_val = HirType(kind: HirTypeKind.Error, span: Span.empty())
-            if not in_enum_payload:
-                match element.kind:
-                    case HirTypeKind.Dict(dk, dv):
-                        if self.dict_needs_typed_render_v1(dk, dv):
-                            elem_is_typed_dict = true
-                            elem_dict_key = dk
-                            elem_dict_val = dv
-                    case _: ()
+            match element.kind:
+                case HirTypeKind.Dict(dk, dv):
+                    val needs_depth_elem_dict = _interp_record_depth_local_id_v1 >= 0 and (_interp_type_contains_user_enum_v1(self, dk) or _interp_type_contains_user_enum_v1(self, dv))
+                    if needs_depth_elem_dict or self.dict_needs_typed_render_v1(dk, dv):
+                        elem_is_typed_dict = true
+                        elem_dict_key = dk
+                        elem_dict_val = dv
+                case _: ()
             if elem_is_typed_dict:
                 item_text = self.render_typed_dict_text_v1(item, elem_dict_key, elem_dict_val, debug)
             else:
@@ -548,13 +1274,15 @@ impl MirLowering:
                 self.fresh_text_temps[nil_slot.id] = true
                 return nil_slot
             case HirTypeKind.Array(arr_elem, _) | HirTypeKind.Slice(arr_elem):
-                if self.array_elem_needs_unit_or_opt_render_v1(arr_elem) and self.enum_payload_element_renderable_v1(arr_elem):
+                val needs_depth_d_arr = _interp_record_depth_local_id_v1 >= 0 and _interp_type_contains_user_enum_v1(self, arr_elem)
+                if (needs_depth_d_arr or self.array_elem_needs_unit_or_opt_render_v1(arr_elem)) and self.enum_payload_element_renderable_v1(arr_elem):
                     return self.render_enum_payload_array_elements_v1(raw, arr_elem, debug)
                 var arr_done: Dict<i64, bool> = {}
                 self.emit_enum_name_registrations_of_type_v1(slot_type, arr_done)
                 return self.emit_interp_raw_render(raw, "rt_to_string", MirType.i64()) ?? self.emit_interpolation_segment("<?>")
             case HirTypeKind.Dict(dk, dv):
-                if self.dict_needs_typed_render_v1(dk, dv):
+                val needs_depth_d_dict = _interp_record_depth_local_id_v1 >= 0 and (_interp_type_contains_user_enum_v1(self, dk) or _interp_type_contains_user_enum_v1(self, dv))
+                if needs_depth_d_dict or self.dict_needs_typed_render_v1(dk, dv):
                     return self.render_typed_dict_text_v1(raw, dk, dv, debug)
                 var dict_done: Dict<i64, bool> = {}
                 self.emit_enum_name_registrations_of_type_v1(slot_type, dict_done)
@@ -576,6 +1304,35 @@ impl MirLowering:
                 val copied = self.emit_interpolation_concat(empty, mir_operand_copy(any_raw))
                 self.emit_text_temp_free(empty.id)
                 return copied
+            case HirTypeKind.Named(key_owner, _):
+                # A 1-field i64/u64 value struct used as a Dict KEY is stored
+                # as its boxed integer field (box_dict_key_v1), not a struct
+                # pointer. Format it from the boxed word without dereferencing.
+                if is_key:
+                    val ks_name = self.mir_struct_symbol_name(key_owner)
+                    if ks_name != "" and self.dict_key_struct_is_word_v1(ks_name):
+                        val ks_layout = self.declared_struct_layout_key(ks_name)
+                        val ks_fields = self.struct_field_order.get(ks_layout) ?? []
+                        val ks_types = self.struct_field_hir_type.get(ks_layout) ?? []
+                        val ks_short = _interp_record_short_name_v1(ks_name)
+                        if ks_short != "" and ks_fields.len() == 1:
+                            var is_u64_key = false
+                            if ks_types.len() >= 1:
+                                match ks_types[0].kind:
+                                    case HirTypeKind.Int(64, false): is_u64_key = true
+                                    case _: ()
+                            val unboxed = self.decode_runtime_value(raw, if is_u64_key: MirType(kind: MirTypeKind.U64) else: MirType.i64())
+                            val num_txt = self.emit_interp_raw_render(unboxed, if is_u64_key: "rt_raw_u64_to_string" else: "rt_raw_i64_to_string", MirType.i64()) ?? self.emit_interpolation_segment("<?>")
+                            val k_open = self.emit_interpolation_segment("{ks_short}({ks_fields[0]}: ")
+                            val k_mid = self.emit_interpolation_concat(k_open, mir_operand_copy(num_txt))
+                            self.emit_text_temp_free(k_open.id)
+                            self.emit_text_temp_free(num_txt.id)
+                            val k_close = self.emit_interpolation_segment(")")
+                            val k_done = self.emit_interpolation_concat(k_mid, mir_operand_copy(k_close))
+                            self.emit_text_temp_free(k_mid.id)
+                            self.emit_text_temp_free(k_close.id)
+                            return k_done
+                return self.render_enum_payload_slot_text(raw, slot_type, true, debug)
             case _:
                 return self.render_enum_payload_slot_text(raw, slot_type, true, debug)
 
@@ -690,8 +1447,13 @@ impl MirLowering:
         shared render function (enum_render_function_v1, TODO 1007), which
         holds the per-variant branches once per module. `instance` is the
         handle's static type: a concrete generic instantiation (`Hold<i64>`)
-        selects that instantiation's own render function. An enum with no
-        variant table keeps the constant `<Enum>` label inline."""
+        selects that instantiation's own render function. Inside a depth-tracked
+        record render thunk (`_interp_record_depth_local_id_v1 >= 0`), routes
+        through `_interp_render_enum_with_depth_v1` so cycles through
+        `Option<Enum>`, `Tuple(..., Enum)`, `[Enum]`, `Dict<K, Enum>`, or
+        `unit`-wrapped `Enum` never reset depth to 0."""
+        if _interp_record_depth_local_id_v1 >= 0:
+            return _interp_render_enum_with_depth_v1(self, word, owner_id, instance)
         val name = self.enum_render_function_v1(owner_id, instance)
         if name == "":
             return self.emit_interpolation_segment(self.interp_short_name_label(owner_id))
@@ -735,31 +1497,21 @@ impl MirLowering:
         ""
 
     me enum_render_instance_key_v1(instance: HirType?) -> text:
-        """Shape key of the concrete generic instantiation (`Hold<i64>`) a
+        """Collision-free key of the concrete generic instantiation (`Hold<i64>`,
+        `Hold<(i64, text)>`, `Hold<Result<Pt, text>>`, `Hold<Dict<text, Pt>>`) a
         render function is specialized for, "" when there is none: no type
         arguments, or an argument still naming a type parameter (a render
         inside a generic body keeps the per-enum function, whose `T` slots
         render `<?>`)."""
         if val inst = instance:
             match inst.kind:
-                case HirTypeKind.Named(inst_sym, args):
+                case HirTypeKind.Named(_, args):
                     if args.len() == 0:
                         return ""
-                    var parts: [text] = []
                     for arg in args:
                         if hir_type_has_unresolved_type_param(arg) or self.hir_type_is_bare_type_param(arg):
                             return ""
-                        # hir_type_shape_key has no Result shape (its or-binding
-                        # check leaves Result slots unknown); a Result argument
-                        # renders the constant `<result>`, so one key serves
-                        # every Result instantiation.
-                        var arg_key = hir_type_shape_key(arg, true)
-                        if arg_key == "":
-                            match arg.kind:
-                                case HirTypeKind.Result(_, _): arg_key = "result"
-                                case _: return ""
-                        parts.push(arg_key)
-                    return "named#{inst_sym.id}<" + parts.join(",") + ">"
+                    return _interp_type_instance_key_v1(self, inst)
                 case _: ()
         ""
 
@@ -808,6 +1560,8 @@ impl MirLowering:
         placeholder_builder.set_terminator(MirTerminator.Unreachable)
         val slot = self.native_trait_thunks.len()
         self.native_trait_thunks.push(placeholder_builder.end_function())
+        val saved_depth_id = _interp_record_depth_local_id_v1
+        _interp_record_depth_local_id_v1 = -1
         val outer_builder = self.builder
         val saved_1 = self.local_symbol_ids
         val saved_2 = self.local_symbol_values
@@ -947,6 +1701,7 @@ impl MirLowering:
         self.active_return_hir_fn = saved_active_return_fn
         self.active_entry_copied_param_syms = saved_active_entry_copied
         self.literal_struct_lend_count = saved_50
+        _interp_record_depth_local_id_v1 = saved_depth_id
         var thunks = self.native_trait_thunks
         thunks[slot] = function
         self.native_trait_thunks = thunks

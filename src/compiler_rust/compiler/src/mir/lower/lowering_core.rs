@@ -5860,11 +5860,19 @@ impl<'a> MirLowerer<'a> {
         if ty == TypeId::ANY {
             return true;
         }
-        matches!(
-            self.type_registry.and_then(|tr| tr.get(ty)),
+        match self.type_registry.and_then(|tr| tr.get(ty)) {
             Some(crate::hir::HirType::Pointer { inner, .. })
-                if Self::is_raw_scalar_type(*inner) || *inner == TypeId::ANY
-        )
+                if Self::is_raw_scalar_type(*inner) || *inner == TypeId::ANY =>
+            {
+                true
+            }
+            Some(crate::hir::HirType::Enum { name, variants, .. }) if name.as_str() == "Option" => variants
+                .iter()
+                .find(|(variant, _)| variant == "Some")
+                .and_then(|(_, fields)| fields.as_deref()?.first().copied())
+                .is_some_and(|inner| Self::is_raw_scalar_type(inner) || inner == TypeId::ANY),
+            _ => false,
+        }
     }
 
     /// `slot_holds_tagged_value`, plus the generic-enum optional form
@@ -5985,6 +5993,16 @@ impl<'a> MirLowerer<'a> {
         };
         let to_ty = match registry.get(declared_ty) {
             Some(crate::hir::HirType::Pointer { inner, .. }) if matches!(*inner, TypeId::F32 | TypeId::F64) => *inner,
+            Some(crate::hir::HirType::Enum { name, variants, .. }) if name == "Option" => {
+                match variants
+                    .iter()
+                    .find(|(variant, _)| variant == "Some")
+                    .and_then(|(_, fields)| fields.as_deref()?.first().copied())
+                {
+                    Some(inner) if matches!(inner, TypeId::F32 | TypeId::F64) => inner,
+                    _ => return Ok(None),
+                }
+            }
             _ => return Ok(None),
         };
         let optional_int = match registry.get(value_ty) {
@@ -6165,7 +6183,7 @@ impl<'a> MirLowerer<'a> {
         // true word, its payload is not.
         let is_option = matches!(self.type_registry.and_then(|tr| tr.get(value_ty)),
             Some(crate::hir::HirType::Enum { name, .. }) if name == "Option");
-        let value = if declared_ty == TypeId::BOOL && is_option {
+        let value = if is_option && Self::is_raw_scalar_type(declared_ty) {
             self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
