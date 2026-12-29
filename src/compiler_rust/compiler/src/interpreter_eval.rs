@@ -1114,6 +1114,134 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
         }
     }
 
+    // Post-Pass-1 alias registration: pre-record all TypeAlias/ClassAlias/FunctionAlias
+    // declarations after all Functions/Structs/Classes/Enums are registered so
+    // forward-declared aliases (`fn total = sum; fn sum = add; fn add(...)`,
+    // `alias P2 = Point` before `struct Point`) resolve regardless of order, and
+    // direct or mutual alias cycles are rejected fail-closed.
+    {
+        let mut type_alias_links: HashMap<String, String> = HashMap::new();
+        let mut fn_alias_links: HashMap<String, String> = HashMap::new();
+        for item in items {
+            match item {
+                Node::TypeAlias(t) => {
+                    super::record_declared_type_alias(&t.name, &t.ty);
+                    if let Type::Simple(tgt) = &t.ty {
+                        type_alias_links.insert(t.name.clone(), tgt.clone());
+                    }
+                }
+                Node::ClassAlias(ca) => {
+                    let target_ty = ca
+                        .target_type
+                        .clone()
+                        .unwrap_or_else(|| Type::Simple(ca.target.clone()));
+                    super::record_declared_type_alias(&ca.name, &target_ty);
+                    if !ca.target.is_empty() {
+                        type_alias_links.insert(ca.name.clone(), ca.target.clone());
+                    }
+                }
+                Node::FunctionAlias(fa) => {
+                    fn_alias_links.insert(fa.name.clone(), fa.target.clone());
+                }
+                _ => {}
+            }
+        }
+        for (alias_name, target) in &type_alias_links {
+            let mut cur = target.as_str();
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(alias_name.as_str());
+            while let Some(next) = type_alias_links.get(cur) {
+                if !seen.insert(cur) {
+                    return Err(CompileError::semantic(format!("cyclic type alias `{alias_name}`")));
+                }
+                cur = next.as_str();
+            }
+        }
+        for (alias_name, target) in &fn_alias_links {
+            let mut cur = target.as_str();
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(alias_name.as_str());
+            while let Some(next) = fn_alias_links.get(cur) {
+                if !seen.insert(cur) {
+                    return Err(CompileError::semantic(format!("cyclic function alias `{alias_name}`")));
+                }
+                cur = next.as_str();
+            }
+        }
+        // Pre-bind same-module TypeAlias/ClassAlias/FunctionAlias targets so
+        // forward references work before Pass 2 runs.
+        for item in items {
+            match item {
+                Node::TypeAlias(t) => {
+                    let resolved_ty = super::resolve_declared_type_alias(&t.ty);
+                    let target_name = match &resolved_ty {
+                        Type::Simple(name) => Some(name.clone()),
+                        Type::Generic { name, .. } => Some(name.clone()),
+                        _ => None,
+                    };
+                    if let Some(ref tgt) = target_name {
+                        if let Some(class_def) = classes.get(tgt).cloned() {
+                            classes.insert(t.name.clone(), class_def);
+                            env.insert(t.name.clone(), Value::Constructor { class_name: tgt.clone() });
+                        } else if enums.contains_key(tgt) {
+                            env.insert(t.name.clone(), Value::EnumType { enum_name: tgt.clone() });
+                        }
+                    }
+                }
+                Node::ClassAlias(ca) => {
+                    let target_ty = ca
+                        .target_type
+                        .clone()
+                        .unwrap_or_else(|| Type::Simple(ca.target.clone()));
+                    let resolved_ty = super::resolve_declared_type_alias(&target_ty);
+                    let target_name = match &resolved_ty {
+                        Type::Simple(name) => Some(name.clone()),
+                        Type::Generic { name, .. } => Some(name.clone()),
+                        _ => if !ca.target.is_empty() { Some(ca.target.clone()) } else { None },
+                    };
+                    if let Some(ref tgt) = target_name {
+                        if let Some(class_def) = classes.get(tgt).cloned() {
+                            classes.insert(ca.name.clone(), class_def);
+                            env.insert(ca.name.clone(), Value::Constructor { class_name: tgt.clone() });
+                        } else if enums.contains_key(tgt) {
+                            env.insert(ca.name.clone(), Value::EnumType { enum_name: tgt.clone() });
+                        }
+                    }
+                }
+                Node::FunctionAlias(fa) => {
+                    let mut cur = fa.target.as_str();
+                    while let Some(next) = fn_alias_links.get(cur) {
+                        cur = next.as_str();
+                    }
+                    if let Some(target_fn) = functions.get(cur).cloned() {
+                        functions.insert(fa.name.clone(), target_fn.clone());
+                        env.insert(
+                            fa.name.clone(),
+                            Value::Function {
+                                name: target_fn.name.clone(),
+                                def: target_fn,
+                                captured_env: Arc::new(Env::new()),
+                            },
+                        );
+                    } else if matches!(
+                        cur,
+                        "print" | "eprint" | "len" | "sqrt" | "floor" | "ceil" | "abs" | "exit" | "panic" | "str" | "int" | "float" | "bool" | "assert"
+                    ) {
+                        super::interpreter_state::record_builtin_function_alias(&fa.name, cur);
+                        env.insert(
+                            fa.name.clone(),
+                            Value::NativeFunction(crate::value::NativeFunction {
+                                name: format!("__builtin_alias__:{cur}"),
+                                func: std::sync::Arc::new(|_| Ok(Value::Nil)),
+                            }),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     // Capture the entry module's `main` as registered by the first pass, BEFORE the
     // second pass merges imported functions into the flat `functions` map. The
     // pipeline flattener strips imported `main` from flattened imports
@@ -1689,8 +1817,9 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             }
             Node::TypeAlias(t) => {
                 super::record_declared_type_alias(&t.name, &t.ty);
+                let resolved_ty = super::resolve_declared_type_alias(&t.ty);
                 // Resolve type alias: if target is a known class, register alias as constructor
-                let target_name = match &t.ty {
+                let target_name = match &resolved_ty {
                     Type::Simple(name) => Some(name.clone()),
                     Type::Generic { name, .. } => Some(name.clone()),
                     _ => None,
@@ -1707,12 +1836,90 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                         );
                         resolved = true;
                     } else if enums.contains_key(tgt) {
-                        env.insert(t.name.clone(), Value::Nil);
+                        env.insert(
+                            t.name.clone(),
+                            Value::EnumType {
+                                enum_name: tgt.clone(),
+                            },
+                        );
                         resolved = true;
                     }
                 }
                 if !resolved {
                     env.insert(t.name.clone(), Value::Nil);
+                }
+            }
+            Node::ClassAlias(ca) => {
+                let target_ty = ca
+                    .target_type
+                    .clone()
+                    .unwrap_or_else(|| Type::Simple(ca.target.clone()));
+                super::record_declared_type_alias(&ca.name, &target_ty);
+                let resolved_ty = super::resolve_declared_type_alias(&target_ty);
+                let target_name = match &resolved_ty {
+                    Type::Simple(name) => Some(name.clone()),
+                    Type::Generic { name, .. } => Some(name.clone()),
+                    _ => if !ca.target.is_empty() { Some(ca.target.clone()) } else { None },
+                };
+                let mut resolved = false;
+                if let Some(ref tgt) = target_name {
+                    if let Some(class_def) = classes.get(tgt).cloned() {
+                        classes.insert(ca.name.clone(), class_def);
+                        env.insert(
+                            ca.name.clone(),
+                            Value::Constructor {
+                                class_name: tgt.clone(),
+                            },
+                        );
+                        resolved = true;
+                    } else if enums.contains_key(tgt) {
+                        env.insert(
+                            ca.name.clone(),
+                            Value::EnumType {
+                                enum_name: tgt.clone(),
+                            },
+                        );
+                        resolved = true;
+                    }
+                }
+                if !resolved {
+                    env.insert(ca.name.clone(), Value::Nil);
+                }
+            }
+            Node::FunctionAlias(fa) => {
+                if fa.name == fa.target {
+                    return Err(CompileError::semantic(format!("cyclic function alias `{}`", fa.name)));
+                }
+                // Already pre-bound in Post-Pass-1 if target was a local fn or builtin;
+                // resolve again here to cover imported targets loaded during Pass 2.
+                if functions.contains_key(&fa.name) || super::interpreter_state::resolve_builtin_function_alias(&fa.name).is_some() {
+                    // Already resolved in Post-Pass-1
+                } else if let Some(target_fn) = functions.get(&fa.target).cloned() {
+                    functions.insert(fa.name.clone(), target_fn.clone());
+                    let val = env.get(&fa.target).cloned().unwrap_or(Value::Function {
+                        name: target_fn.name.clone(),
+                        def: target_fn,
+                        captured_env: Arc::new(Env::new()),
+                    });
+                    env.insert(fa.name.clone(), val);
+                } else if let Some(existing_val) = env.get(&fa.target).cloned() {
+                    env.insert(fa.name.clone(), existing_val);
+                } else if matches!(
+                    fa.target.as_str(),
+                    "print" | "eprint" | "len" | "sqrt" | "floor" | "ceil" | "abs" | "exit" | "panic" | "str" | "int" | "float" | "bool" | "assert"
+                ) || super::interpreter_state::resolve_builtin_function_alias(&fa.target).is_some() {
+                    let resolved_builtin = super::interpreter_state::resolve_builtin_function_alias(&fa.target)
+                        .unwrap_or_else(|| fa.target.clone());
+                    super::interpreter_state::record_builtin_function_alias(&fa.name, &resolved_builtin);
+                    env.insert(fa.name.clone(), Value::NativeFunction(crate::value::NativeFunction {
+                        name: format!("__builtin_alias__:{resolved_builtin}"),
+                        func: std::sync::Arc::new(|_| Ok(Value::Nil)),
+                    }));
+                } else {
+                    return Err(CompileError::semantic(format!(
+                        "unresolved function alias target `{}` for `{}`",
+                        fa.target, fa.name
+                    )));
                 }
             }
             Node::Unit(u) => {
@@ -2719,8 +2926,6 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             | Node::Admit(_)
             | Node::ProofHint(_)
             | Node::Calc(_)
-            | Node::ClassAlias(_)
-            | Node::FunctionAlias(_)
             | Node::Pass(_)
             | Node::Skip(_)
             | Node::Guard(_)

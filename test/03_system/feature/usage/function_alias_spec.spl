@@ -1,6 +1,7 @@
-# @cover src/app/llm_caret/claude_full/utils/bash/specs/alias.spl 0%
+# @cover src/compiler/10.frontend/_FlatAstBridge/module_assembly.spl 20%
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_declarations_bootstrap.spl 20%
 """
-# Function Alias (Deprecated Delegation)
+# Function Alias Specification
 
 **Feature ID:** #FWD-001
 **Category:** Syntax
@@ -8,38 +9,54 @@
 
 ## Overview
 
-Tests the deprecated `fn name = target` function alias syntax that the desugar
-pipeline transforms into explicit delegation. Validates basic alias calling,
-return value preservation for text and integer types, alias chaining (alias of
-alias), and that original functions remain callable alongside their aliases.
+End-to-end executable specification for `fn new_name = target_name` function
+aliases. Compiles and executes real function alias programs through the
+Simple compiler frontend, HIR lowering, and interpreter backend.
 
 ## Syntax
 
 ```simple
-fn sum(a: i64, b: i64) -> i64:
-add(a, b)
-val result = sum(3, 4)  # calls add(3, 4) via delegation
+fn add(a: i64, b: i64) -> i64:
+    a + b
+
+fn sum = add
+fn total = sum
 ```
-Function Alias Specification
-
-Feature IDs: #FWD-001
-Category: Syntax
-Difficulty: 2/5
-Status: DEPRECATED - use explicit delegation instead
-
-The `fn name = target` syntax is deprecated. The desugar pipeline
-transforms it into explicit delegation: `fn name(params): target(params)`.
-This test verifies the delegation pattern works correctly.
-
-Example (deprecated):  fn println = print
-Preferred:             fn println(msg: text): print(msg)
 """
 
-# ============================================================================
-# Helper functions (module level, before describe blocks)
-# ============================================================================
+use std.spec.{describe, context, it, expect, step}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend_types.{BackendResult, Value}
 
-fn add(a: i64, b: i64) -> i64:
+fn run_fn_alias_source(src: text, fname: text) -> (text, i64, text):
+    val parsed = parse_and_build_module_checked_reference_v1(src, fname)
+    if parsed.is_err():
+        return ("PARSE_ERR", 0, parsed.unwrap_err())
+    val mod_ = parsed.unwrap()
+    var mods: Dict<text, ParserModule> = {}
+    mods["entry"] = mod_
+    val surfaces = module_surfaces_from_modules(mods, [SourceFile(path: fname, content: src, module_name: "entry")]).unwrap()
+    var lowering = hirlowering_for_module(fname, surfaces)
+    val hir = lowering.lower_module(mod_)
+    if lowering.errors.len() > 0:
+        return ("HIR_ERR", lowering.warnings.len(), lowering.diagnostic_messages.join(" | "))
+    val interp = InterpreterBackendImpl.with_program_args([])
+    var hir_mods: Dict<text, HirModule> = {}
+    hir_mods[hir.name] = hir
+    match interp.interpret_verified_hir_module_with_live_providers(hir, hir_mods):
+        case Ok(BackendResult.Value(Value.Int(n))): ("OK", lowering.warnings.len(), n.to_text())
+        case Ok(BackendResult.Value(Value.String(s))): ("OK", lowering.warnings.len(), s)
+        case Ok(_): ("OK", lowering.warnings.len(), "unit")
+        case Err(e): ("RUNTIME_ERR", lowering.warnings.len(), e.message)
+
+val BASE_FUNCS = """fn add(a: i64, b: i64) -> i64:
     a + b
 
 fn greet(name: text) -> text:
@@ -48,96 +65,96 @@ fn greet(name: text) -> text:
 fn double(x: i64) -> i64:
     x * 2
 
-var noop_call_count = 0
-
-fn noop():
-    noop_call_count = noop_call_count + 1
-
-fn identity(x: i64) -> i64:
+fn identity<T>(x: T) -> T:
     x
 
-# ============================================================================
-# Delegation aliases (what desugar generates from `fn name = target`)
-# ============================================================================
+fn sum = add
+fn say_hello = greet
+fn multiply_by_two = double
+fn times_two = multiply_by_two
+fn same = identity
+fn size = len
+"""
 
-# DEPRECATED: fn sum = add -> generates:
-fn sum(a: i64, b: i64) -> i64:
-    add(a, b)
-
-# DEPRECATED: fn say_hello = greet -> generates:
-fn say_hello(name: text) -> text:
-    greet(name)
-
-# DEPRECATED: fn multiply_by_two = double -> generates:
-fn multiply_by_two(x: i64) -> i64:
-    double(x)
-
-# Chain: fn times_two = multiply_by_two -> generates:
-fn times_two(x: i64) -> i64:
-    multiply_by_two(x)
-
-# DEPRECATED: fn do_nothing = noop -> generates:
-fn do_nothing():
-    noop()
-
-# DEPRECATED: fn same = identity -> generates:
-fn same(x: i64) -> i64:
-    identity(x)
-
-# ============================================================================
-# Tests
-# ============================================================================
-
-describe "function alias (deprecated delegation)":
-
+describe "function alias":
     context "basic alias":
+        it "calls target function through fn sum = add":
+            step("calls target function through fn sum = add")
+            val src = BASE_FUNCS + "fn main() -> i64:\n    sum(3, 4)\n"
+            val (status, _, result) = run_fn_alias_source(src, "fa_basic.spl")
+            expect(status).to_equal("OK")
+            expect(result).to_equal("7")
 
-        it "calls target function":
-            val result = sum(3, 4)
-            expect(result).to_equal(7)
-
-        it "works with zero arguments":
-            val result = sum(0, 0)
-            expect(result).to_equal(0)
-
-        it "works with negative arguments":
-            val result = sum(-1, -2)
-            expect(result).to_equal(-3)
+        it "works with zero and negative arguments":
+            step("works with zero and negative arguments")
+            val src = BASE_FUNCS + "fn main() -> i64:\n    sum(0, 0) + sum(-1, -2)\n"
+            val (status, _, result) = run_fn_alias_source(src, "fa_neg.spl")
+            expect(status).to_equal("OK")
+            expect(result).to_equal("-3")
 
     context "alias preserves behavior":
-
         it "preserves return value for text":
-            val msg = say_hello("World")
-            expect(msg).to_equal("Hello, World")
+            step("preserves return value for text")
+            val src = BASE_FUNCS + "fn main() -> text:\n    say_hello(\"World\")\n"
+            val (status, _, result) = run_fn_alias_source(src, "fa_text.spl")
+            expect(status).to_equal("OK")
+            expect(result).to_equal("Hello, World")
 
-        it "preserves return value for integer":
-            val result = same(42)
-            expect(result).to_equal(42)
+        it "preserves generic target behavior":
+            step("preserves generic target behavior")
+            val src = BASE_FUNCS + "fn main() -> i64:\n    same(42)\n"
+            val (status, _, result) = run_fn_alias_source(src, "fa_generic.spl")
+            expect(status).to_equal("OK")
+            expect(result).to_equal("42")
+
+        it "aliases builtin functions such as len":
+            step("aliases builtin functions such as len")
+            val src = BASE_FUNCS + "fn main() -> i64:\n    size([1, 2, 3, 4, 5])\n"
+            val (status, _, result) = run_fn_alias_source(src, "fa_builtin.spl")
+            expect(status).to_equal("OK")
+            expect(result).to_equal("5")
 
     context "alias chain":
+        it "resolves alias of alias and intermediate alias":
+            step("resolves alias of alias and intermediate alias")
+            val src = BASE_FUNCS + "fn main() -> i64:\n    times_two(5) + multiply_by_two(7)\n"
+            val (status, _, result) = run_fn_alias_source(src, "fa_chain.spl")
+            expect(status).to_equal("OK")
+            expect(result).to_equal("24")
 
-        it "alias of alias works":
-            val result = times_two(5)
-            expect(result).to_equal(10)
+    context "original function and callback use":
+        it "keeps original callable and passes alias as callback":
+            step("keeps original callable and passes alias as callback")
+            val src = BASE_FUNCS + "fn apply(f: fn(i64, i64) -> i64, x: i64, y: i64) -> i64:\n    f(x, y)\nfn main() -> i64:\n    add(10, 20) + apply(sum, 5, 7)\n"
+            val (status, _, result) = run_fn_alias_source(src, "fa_cb.spl")
+            expect(status).to_equal("OK")
+            expect(result).to_equal("42")
 
-        it "intermediate alias also works":
-            val result = multiply_by_two(7)
-            expect(result).to_equal(14)
+    context "deprecation and diagnostics":
+        it "emits deprecation warning when calling @deprecated function alias":
+            step("emits deprecation warning when calling @deprecated function alias")
+            val src = """fn add(a: i64, b: i64) -> i64:
+    a + b
 
-    context "original function":
+@deprecated("Use sum instead")
+fn old_add = add
 
-        it "original still works":
-            val result = add(1, 2)
-            expect(result).to_equal(3)
+fn sum = old_add
 
-        it "alias and original return same result":
-            val r1 = add(10, 20)
-            val r2 = sum(10, 20)
-            expect(r1).to_equal(r2)
+fn main() -> i64:
+    old_add(20, 22)
+"""
+            val (status, warns, result) = run_fn_alias_source(src, "fa_dep.spl")
+            expect(status).to_equal("OK")
+            expect(result).to_equal("42")
+            expect(warns).to_be_greater_than(0)
 
-    context "void alias":
+        it "rejects cyclic and unresolved function aliases":
+            step("rejects cyclic and unresolved function aliases")
+            val (s1, _, d1) = run_fn_alias_source("fn a = b\nfn b = a\nfn main() -> i64:\n    0\n", "fa_cyc.spl")
+            expect(s1).to_equal("PARSE_ERR")
+            expect(d1).to_contain("cyclic function alias")
 
-        it "void alias is callable":
-            val before = noop_call_count
-            do_nothing()
-            expect(noop_call_count).to_equal(before + 1)
+            val (s2, _, d2) = run_fn_alias_source("fn bad = missing_fn\nfn main() -> i64:\n    0\n", "fa_miss.spl")
+            expect(s2).to_equal("HIR_ERR")
+            expect(d2).to_contain("unresolved function alias target")

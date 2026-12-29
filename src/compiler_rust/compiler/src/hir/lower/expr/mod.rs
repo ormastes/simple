@@ -1657,7 +1657,8 @@ impl Lowerer {
         match self.resolve_function_alias(name) {
             Some(original)
                 if original != name
-                    && (self.own_declared_function_names.contains(original)
+                    && ((self.import_alias_bindings.contains_key(name)
+                        && self.own_declared_function_names.contains(original))
                         || self.qualified_import_functions.as_ref().is_some_and(|imports| imports.contains_key(name))) =>
             {
                 // Native per-module imports are keyed by the authored alias.

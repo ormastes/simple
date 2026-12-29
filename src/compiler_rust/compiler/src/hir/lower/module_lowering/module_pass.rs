@@ -887,15 +887,29 @@ impl Lowerer {
                 self.local_globals.insert(bf.name.clone());
             }
             Node::TypeAlias(ta) => {
-                self.register_type_alias(ta)?;
+                if self.module.types.lookup(&ta.name).is_none() {
+                    self.register_type_alias(ta)?;
+                }
             }
             Node::Unit(u) => {
                 self.register_record_unit_scalar(u);
             }
             Node::ClassAlias(ca) => {
                 self.check_not_builtin_type_name("type", &ca.name, &[])?;
+                if ca.name == ca.target {
+                    return Err(LowerError::Unsupported(format!("cyclic type alias `{}`", ca.name)));
+                }
                 // Register class/struct/enum alias mapping
                 self.register_type_alias_mapping(ca.name.clone(), ca.target.clone());
+                let alias_ty = ca
+                    .target_type
+                    .clone()
+                    .unwrap_or_else(|| ast::Type::Simple(ca.target.clone()));
+                if let Ok(base_type) = self.resolve_type(&alias_ty) {
+                    if base_type != TypeId::ANY {
+                        self.module.types.register_alias(ca.name.clone(), base_type);
+                    }
+                }
 
                 // Check for @deprecated decorator
                 for decorator in &ca.decorators {
@@ -917,6 +931,9 @@ impl Lowerer {
                 }
             }
             Node::FunctionAlias(fa) => {
+                if fa.name == fa.target {
+                    return Err(LowerError::Unsupported(format!("cyclic function alias `{}`", fa.name)));
+                }
                 // Register function alias mapping
                 self.register_function_alias(fa.name.clone(), fa.target.clone());
 
@@ -3038,6 +3055,84 @@ impl Lowerer {
         // their home module was loaded (now that all imports are registered).
         self.populate_global_fn_return_types();
 
+        // Pass 0.5d: Pre-register TypeAlias / ClassAlias chains in fixpoint order
+        // so forward-declared aliases (`type Num2 = Num1; type Num1 = i64`,
+        // `alias P2 = P1; alias P1 = Point`) resolve before struct/fn signatures
+        // and mutual alias cycles are rejected deterministically.
+        {
+            let mut alias_edges: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+            let mut pending_type_aliases: Vec<&ast::TypeAliasDef> = Vec::new();
+            for item in &ast_module.items {
+                match item {
+                    Node::TypeAlias(ta) => {
+                        if let ast::Type::Simple(target) = &ta.ty {
+                            if target == &ta.name {
+                                return Err(LowerError::Unsupported(format!("cyclic type alias `{}`", ta.name)));
+                            }
+                            alias_edges.insert(ta.name.as_str(), target.as_str());
+                        }
+                        pending_type_aliases.push(ta);
+                    }
+                    Node::ClassAlias(ca) => {
+                        if ca.name == ca.target {
+                            return Err(LowerError::Unsupported(format!("cyclic type alias `{}`", ca.name)));
+                        }
+                        alias_edges.insert(ca.name.as_str(), ca.target.as_str());
+                    }
+                    _ => {}
+                }
+            }
+            for (&start, &first_target) in &alias_edges {
+                let mut cur = first_target;
+                let mut visited = std::collections::HashSet::new();
+                visited.insert(start);
+                while let Some(&next) = alias_edges.get(cur) {
+                    if !visited.insert(cur) {
+                        return Err(LowerError::Unsupported(format!("cyclic type alias `{}`", start)));
+                    }
+                    cur = next;
+                }
+                if visited.contains(cur) {
+                    return Err(LowerError::Unsupported(format!("cyclic type alias `{}`", start)));
+                }
+            }
+            while !pending_type_aliases.is_empty() {
+                let mut next_pending: Vec<&ast::TypeAliasDef> = Vec::new();
+                let mut progressed = false;
+                for ta in pending_type_aliases {
+                    if self.resolve_type(&ta.ty).is_ok() {
+                        self.register_type_alias(ta)?;
+                        progressed = true;
+                    } else {
+                        next_pending.push(ta);
+                    }
+                }
+                if !progressed {
+                    // Let remaining unresolved aliases report their exact error in Pass 1
+                    // (or if they reference a later bitfield/unit registered in Pass 1).
+                    break;
+                }
+                pending_type_aliases = next_pending;
+            }
+            for item in &ast_module.items {
+                if let Node::ClassAlias(ca) = item {
+                    let mut cur = ca.target.as_str();
+                    while let Some(&next) = alias_edges.get(cur) {
+                        cur = next;
+                    }
+                    let alias_ty = ca
+                        .target_type
+                        .clone()
+                        .unwrap_or_else(|| ast::Type::Simple(cur.to_string()));
+                    if let Ok(base_type) = self.resolve_type(&alias_ty) {
+                        if base_type != TypeId::ANY {
+                            self.module.types.register_alias(ca.name.clone(), base_type);
+                        }
+                    }
+                }
+            }
+        }
+
         // First pass: collect type and function declarations (with full field resolution)
         for item in &ast_module.items {
             self.register_declarations_from_node(item)?;
@@ -3124,6 +3219,56 @@ impl Lowerer {
                 | Node::Newtype(_)
                 | Node::Extend(_)
                 | Node::DomainBlock(_) => {}
+            }
+        }
+
+        // Resolve forward-declared ClassAlias targets and reject alias cycles now
+        // that all nominal declarations and function aliases have been registered.
+        for item in &ast_module.items {
+            match item {
+                Node::ClassAlias(ca) => {
+                    let mut cur = ca.target.as_str();
+                    let mut visited = std::collections::HashSet::new();
+                    visited.insert(ca.name.as_str());
+                    while let Some(next) = self.type_aliases.get(cur) {
+                        if !visited.insert(cur) {
+                            return Err(LowerError::Unsupported(format!("cyclic type alias `{}`", ca.name)));
+                        }
+                        cur = next.as_str();
+                    }
+                    let alias_ty = ca
+                        .target_type
+                        .clone()
+                        .unwrap_or_else(|| ast::Type::Simple(cur.to_string()));
+                    if let Ok(base_type) = self.resolve_type(&alias_ty) {
+                        if base_type != TypeId::ANY {
+                            self.module.types.register_alias(ca.name.clone(), base_type);
+                        }
+                    }
+                }
+                Node::FunctionAlias(fa) => {
+                    let Some(terminal) = self.resolve_function_alias(&fa.name).map(str::to_string) else {
+                        return Err(LowerError::Unsupported(format!("cyclic function alias `{}`", fa.name)));
+                    };
+                    let is_known_builtin = matches!(
+                        terminal.as_str(),
+                        "print" | "eprint" | "len" | "sqrt" | "floor" | "ceil" | "abs" | "exit" | "panic" | "str" | "int" | "float" | "bool" | "assert"
+                    );
+                    let target_exists = is_known_builtin
+                        || self.globals.contains_key(&terminal)
+                        || self.declared_function_value_types.contains_key(&terminal)
+                        || self.imported_function_names.contains(&terminal)
+                        || self.extern_fn_names.contains(&terminal)
+                        || self.method_return_types.contains_key(&terminal)
+                        || self.own_declared_function_names.contains(&terminal);
+                    if !target_exists {
+                        return Err(LowerError::Unsupported(format!(
+                            "unresolved function alias target `{}` for `{}`",
+                            terminal, fa.name
+                        )));
+                    }
+                }
+                _ => {}
             }
         }
 

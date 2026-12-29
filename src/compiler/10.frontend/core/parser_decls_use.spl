@@ -49,7 +49,7 @@ use compiler.frontend.core.lock_level_parser.{lock_level_reject_non_function}
 use compiler.core.ast.{decl_get_imports, decl_get_name, module_add_decl}
 use compiler.frontend.desugar.placeholder_lambda.{transform_placeholder_lambda}
 use compiler.core.ast.{decl_val_binding, decl_lazy_val_binding, decl_var_binding}
-use compiler.core.ast.{decl_fn, decl_impl_block, decl_ce_block, decl_set_impl_trait_type, decl_set_type_params, decl_set_type_param_constraints, decl_mark_impl_target_concrete_v1}
+use compiler.core.ast.{decl_fn, decl_fn_alias, decl_impl_block, decl_ce_block, decl_set_impl_trait_type, decl_set_type_params, decl_set_type_param_constraints, decl_mark_impl_target_concrete_v1}
 use compiler.frontend.core._Ast.decl_nodes.{decl_impl_block_typed}
 use compiler.core.ast.{decl_set_param_defaults, decl_set_param_muts, decl_encode_assoc_type_entry, decl_set_assoc_types}
 use compiler.frontend.core.parser_identifiers.{declaration_identifier_text}
@@ -588,6 +588,32 @@ fn parse_class_body_method_typed(struct_name: text, is_static: bool, is_me: bool
         parser_expect(6)
     else:
         parser_advance()
+
+    # Method alias in class/impl body: `fn new_method = old_method`
+    if not is_static and not is_me and par_kind_get() == TOK_ASSIGN:
+        val ma_line = par_line_get()
+        val ma_col = par_col_get()
+        val ma_start = lex_token_start_get()
+        parser_advance()
+        val target_method = declaration_identifier_text(par_kind_get(), par_text_get())
+        if target_method == "" or par_line_get() != ma_line:
+            parser_error("expected target method name after '=' in method alias `" + method_name + "`")
+        else:
+            parser_advance()
+            if par_kind_get() == TOK_DOT:
+                parser_error('method alias target must be a simple identifier')
+                while par_kind_get() == TOK_DOT:
+                    parser_advance()
+                    if declaration_identifier_text(par_kind_get(), par_text_get()) != "":
+                        parser_advance()
+        val ma_span = flat_span_new(ma_start, lex_token_start_get(), ma_line, ma_col)
+        val alias_m = decl_fn_alias(method_name, target_method, ma_span)
+        val pending_member = parser_pending_member_asm_placement()
+        if pending_member != "":
+            decl_set_asm_placement(alias_m, pending_member)
+        parser_clear_pending_member_attrs_v1()
+        representation_declaration_end_v1(representation_owner, alias_m, method_name)
+        return alias_m
 
     # Parse optional type parameters: fn map<U>(...)
     val parsed_type_params = parse_type_params_with_trait_bounds()
