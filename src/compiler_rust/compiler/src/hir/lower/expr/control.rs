@@ -6024,9 +6024,11 @@ impl Lowerer {
         // left by then) and gives any other value back as it is.
         let unwrap_fn = if may_hold_err {
             "rt_unwrap_or_trap"
-        } else if is_option {
+        } else if is_option && !matches!(self.module.types.get(payload_ty), Some(HirType::Enum { name, .. }) if name == "Result") {
             "rt_enum_payload"
         } else {
+            // Also an `Option<Result<T, E>>`: it can hold the `Result` itself,
+            // which must not be opened here.
             "rt_unwrap_or_self"
         };
         let payload = HirExpr {

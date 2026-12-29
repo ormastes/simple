@@ -133,12 +133,7 @@ pub(crate) fn open_present_option(value: Value, ty: Option<&Type>) -> Value {
 /// declared `-> Result<T, E>?` return already is, so `slot?.is_err()` navigates
 /// to the `Result` (JIT and self-hosted) instead of returning its `Err`.
 fn wrap_result_into_optional(value: Value, ty: Option<&Type>) -> Value {
-    let inner = match ty {
-        Some(Type::Optional(inner)) => inner.as_ref(),
-        Some(Type::Generic { name, args }) if name == "Option" && args.len() == 1 => &args[0],
-        _ => return value,
-    };
-    if !matches!(inner, Type::Generic { name, .. } if name == "Result") {
+    if !ty.is_some_and(is_optional_result_type) {
         return value;
     }
     match &value {
@@ -231,11 +226,16 @@ fn optional_type_inner(ty: &Type) -> Option<&Type> {
     }
 }
 
+fn is_optional_result_type(ty: &Type) -> bool {
+    matches!(optional_type_inner(ty), Some(Type::Generic { name, .. }) if name == "Result")
+}
+
 /// Inner type `T` of a single-layer optional element type `T?` / `Option<T>`
-/// (excluding nested `T??`, where `Some(None)` must remain distinct from `nil`).
+/// (excluding nested `T??`, where `Some(None)` must remain distinct from `nil`,
+/// and `Result<T, E>?`, where `?.` must see the optional and not the `Result`).
 pub(crate) fn flat_optional_inner(ty: &Type) -> Option<&Type> {
     let inner = optional_type_inner(ty)?;
-    if optional_type_inner(inner).is_some() {
+    if optional_type_inner(inner).is_some() || is_optional_result_type(ty) {
         return None;
     }
     Some(inner)
@@ -270,6 +270,7 @@ pub(crate) fn normalize_optional_array_element(value: Value, inner: &Type) -> Va
 pub(crate) fn has_coercible_slot_type(ty: &Type) -> bool {
     fn check(ty: &Type) -> bool {
         match ty {
+            ty if is_optional_result_type(ty) => true,
             Type::Capability { inner, .. } | Type::Optional(inner) => check(inner),
             Type::Array { element: inner, .. } => flat_optional_inner(inner).is_some() || check(inner),
             Type::Tuple(elems) => elems.iter().any(check),
@@ -307,6 +308,7 @@ fn value_needs_declared_coercion(value: &Value, ty: &Type) -> bool {
         ty = inner.as_ref();
     }
     match ty {
+        ty if is_optional_result_type(ty) => matches!(value, Value::Enum { enum_name, .. } if enum_name == "Result"),
         Type::Simple(name) => match (name.as_str(), value) {
             ("bool", Value::Nil) => true,
             ("bool", Value::Enum { enum_name, .. }) if enum_name == "Option" => true,
