@@ -36,8 +36,22 @@ fn parse_prefix_arg() -> text:
                     found_flag = true
     "/usr/local"
 
+fn _posix_single_quote(value: text) -> text:
+    "'" + value.replace("'", "'\"'\"'") + "'"
+
+fn _safe_install_rel(rel: text) -> bool:
+    if rel == "" or rel.starts_with("/") or rel.contains("\\") or rel.contains("\0"):
+        return false
+    for part in rel.split("/"):
+        if part == "" or part == "." or part == "..":
+            return false
+    true
+
 fn main() -> i64:
     val prefix = parse_prefix_arg()
+    if prefix == "" or prefix.contains("\0") or prefix.contains("\r") or prefix.contains("\n"):
+        print "  ERROR: invalid install prefix"
+        return 1
     val script_dir = cwd()
 
     print "Simple Language Installer"
@@ -72,7 +86,7 @@ fn main() -> i64:
         if not file_copy(runtime_src, runtime_dst):
             print "  ERROR: simple_runtime copy failed"
             return 1
-        val runtime_chmod = process_run("chmod", ["+x", runtime_dst])
+        val runtime_chmod = process_run("chmod", ["+x", "--", runtime_dst])
         if runtime_chmod.2 != 0:
             print "  ERROR: simple_runtime chmod failed"
             return 1
@@ -82,12 +96,15 @@ fn main() -> i64:
         return 1
 
     # Create CLI wrapper
-    val wrapper = "#!/bin/sh\nSHARE_DIR=\"" + prefix + "/share/simple\"\nRUNTIME=\"" + prefix + "/bin/simple_runtime\"\nexport SIMPLE_ASSET_ROOT=\"$SHARE_DIR\"\nexport LD_LIBRARY_PATH=\"" + prefix + "/lib:$LD_LIBRARY_PATH\"\nexec \"$RUNTIME\" \"$SHARE_DIR/src/app/cli/main.spl\" \"$@\"\n"
+    val share_quoted = _posix_single_quote(prefix + "/share/simple")
+    val runtime_quoted = _posix_single_quote(prefix + "/bin/simple_runtime")
+    val lib_quoted = _posix_single_quote(prefix + "/lib")
+    val wrapper = "#!/bin/sh\nSHARE_DIR=" + share_quoted + "\nRUNTIME=" + runtime_quoted + "\nexport SIMPLE_ASSET_ROOT=\"$SHARE_DIR\"\nexport LD_LIBRARY_PATH=" + lib_quoted + ":\"$LD_LIBRARY_PATH\"\nexec \"$RUNTIME\" \"$SHARE_DIR/src/app/cli/main.spl\" \"$@\"\n"
     val wrapper_path = prefix + "/bin/simple"
     if not file_write(wrapper_path, wrapper):
         print "  ERROR: simple CLI wrapper write failed"
         return 1
-    val wrapper_chmod = process_run("chmod", ["+x", wrapper_path])
+    val wrapper_chmod = process_run("chmod", ["+x", "--", wrapper_path])
     if wrapper_chmod.2 != 0:
         print "  ERROR: simple CLI wrapper chmod failed"
         return 1
@@ -133,6 +150,7 @@ fn copy_source_tree(src: text, dst: text) -> bool:
     for f in files:
         if f.ends_with(".spl") or f.ends_with(".shs"):
             val rel = f.slice(src.byte_len() + 1)
+            if not _safe_install_rel(rel): return false
             val dst_file = dst + "/" + rel
             val parent = get_parent(dst_file)
             if not dir_create(parent, true): return false
@@ -154,6 +172,7 @@ fn copy_font_tree(src: text, dst: text) -> bool:
 
     for f in files:
         val rel = f.slice(src.byte_len() + 1)
+        if not _safe_install_rel(rel): return false
         var pinned = false
         for pin in pins:
             if pin.path == "assets/fonts/" + rel:
@@ -192,7 +211,7 @@ fn copy_file_unchanged(src: text, dst: text) -> bool:
 fn get_parent(p: text) -> text:
     var i = p.byte_len() - 1
     while i >= 0:
-        if p.char_at(i) == "/":
+        if p.byte_at(i) == 47:
             return p.slice(0, i)
         i = i - 1
     "."
