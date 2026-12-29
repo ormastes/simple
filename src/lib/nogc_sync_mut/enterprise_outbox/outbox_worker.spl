@@ -87,28 +87,22 @@ struct OutboxEvent:
     event_type: text
     payload: text
 
-fn dispatched_ids(store: EnterpriseStore, tenant_id: text) -> [text]:
-    var ids: [text] = []
+fn dispatched_id_set(store: EnterpriseStore, tenant_id: text) -> Dict<text, bool>:
+    var ids: Dict<text, bool> = {}
     for row in store_rows(store, "outbox_dispatch", "id, tenant_id, outbox_id, dispatched_at"):
         if sqlite_row_get(row, "tenant_id") == tenant_id:
-            ids.push(sqlite_row_get(row, "outbox_id"))
+            ids[sqlite_row_get(row, "outbox_id")] = true
     ids
-
-fn id_listed(ids: [text], id: text) -> bool:
-    for x in ids:
-        if x == id:
-            return true
-    false
 
 # outbox_worker_pending lists the tenant's undispatched outbox rows in insertion order.
 fn outbox_worker_pending(store: EnterpriseStore, tenant_id: text) -> [OutboxEvent]:
-    val done = dispatched_ids(store, tenant_id)
+    val done = dispatched_id_set(store, tenant_id)
     var out: [OutboxEvent] = []
     for row in store_rows(store, "outbox", "id, tenant_id, event_type, payload"):
         if sqlite_row_get(row, "tenant_id") != tenant_id:
             continue
         val oid = sqlite_row_get(row, "id")
-        if id_listed(done, oid):
+        if done.contains_key(oid):
             continue
         out.push(OutboxEvent(
             outbox_id: oid,
@@ -138,6 +132,8 @@ struct DispatchReport:
 # one unit of work; failure records a retry row and leaves the event
 # pending (at-least-once — see module docstring for the dedup contract).
 fn outbox_dispatch_batch(store: EnterpriseStore, tenant_id: text, target: DispatchTarget, now_epoch: int, max_batch: int) -> DispatchReport:
+    if max_batch <= 0:
+        return DispatchReport(attempted: 0, dispatched: 0, failed: 0)
     val pending = outbox_worker_pending(store, tenant_id)
     var attempted = 0
     var ok_count = 0
@@ -180,28 +176,44 @@ struct ReconcileReport:
 # corruption (a dispatch record whose outbox row is absent).
 fn reconcile_report(store: EnterpriseStore, tenant_id: text, max_retries: int) -> ReconcileReport:
     var row_ids: [text] = []
+    var row_set: Dict<text, bool> = {}
     for row in store_rows(store, "outbox", "id, tenant_id, event_type, payload"):
         if sqlite_row_get(row, "tenant_id") == tenant_id:
-            row_ids.push(sqlite_row_get(row, "id"))
-    val done = dispatched_ids(store, tenant_id)
+            val oid = sqlite_row_get(row, "id")
+            row_ids.push(oid)
+            row_set[oid] = true
+    var done_ids: [text] = []
+    var done_set: Dict<text, bool> = {}
+    for row in store_rows(store, "outbox_dispatch", "id, tenant_id, outbox_id, dispatched_at"):
+        if sqlite_row_get(row, "tenant_id") == tenant_id:
+            val did = sqlite_row_get(row, "outbox_id")
+            done_ids.push(did)
+            done_set[did] = true
+    var retries: Dict<text, int> = {}
+    for row in store_rows(store, "outbox_retry", "id, tenant_id, outbox_id, reason"):
+        if sqlite_row_get(row, "tenant_id") == tenant_id:
+            val rid = sqlite_row_get(row, "outbox_id")
+            val cur = if retries.contains_key(rid): retries[rid] else: 0
+            retries[rid] = cur + 1
 
     var dead: [text] = []
     var pending_n = 0
     for oid in row_ids:
-        if id_listed(done, oid):
+        if done_set.contains_key(oid):
             continue
         pending_n = pending_n + 1
-        if outbox_retry_count(store, tenant_id, oid) > max_retries:
+        val retry_n = if retries.contains_key(oid): retries[oid] else: 0
+        if retry_n > max_retries:
             dead.push(oid)
 
     var orphans: [text] = []
-    for did in done:
-        if not id_listed(row_ids, did):
+    for did in done_ids:
+        if not row_set.contains_key(did):
             orphans.push(did)
 
     ReconcileReport(
         total_rows: row_ids.len(),
-        dispatched_count: done.len() - orphans.len(),
+        dispatched_count: done_ids.len() - orphans.len(),
         pending_count: pending_n,
         dead_letter_ids: dead,
         orphan_dispatch_ids: orphans)

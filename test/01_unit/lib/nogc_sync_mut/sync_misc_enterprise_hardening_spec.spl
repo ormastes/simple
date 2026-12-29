@@ -1,0 +1,224 @@
+use std.spec
+use std.nogc_sync_mut.i18n.bundle.{ResourceBundle, list_available_locales}
+use std.nogc_sync_mut.compress.upx.{upx_path_bytes_to_text, create_self_extracting}
+use std.nogc_sync_mut.tmux.mod.{
+    tmux_list_windows_checked,
+    tmux_list_panes_checked,
+    tmux_capture_checked,
+    tmux_send_checked,
+    tmux_resize_checked
+}
+use std.nogc_sync_mut.channel.backpressure.{backpressure_monitor_new}
+use std.nogc_sync_mut.channel.bounded_channel.{bounded_channel_new}
+use std.nogc_sync_mut.crash.crash_bundle.{CrashBundleV1, crash_ring_register, crash_ring_unregister}
+use std.nogc_sync_mut.domain_pack.manifest.{domain_pack_parse}
+use std.nogc_sync_mut.lsp.lsp_code_action.{lsp_edit_source_map, lsp_code_actions_convert_output}
+use std.nogc_sync_mut.mem.global_dataset.{RcPort, GlobalDatasetLimits, global_dataset_with_port}
+use std.nogc_sync_mut.enterprise_store.store.{
+    store_open, store_open_file, store_close, store_verify,
+    store_insert_row, store_migrate
+}
+use std.nogc_sync_mut.enterprise_store.file_backend.{fb_open, fb_insert, fb_encode, fb_decode}
+use std.nogc_sync_mut.enterprise_store.records.{outbox_append, audit_append}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, Money, CommandEnvelope
+}
+use std.nogc_sync_mut.enterprise_fx.fx.{fx_setup, fx_round_half_up, fx_rate_set, fx_convert_result}
+use std.nogc_sync_mut.enterprise_tax.tax.{tax_round_half_up}
+use std.nogc_sync_mut.enterprise_pricing.pricing.{pricing_percent_discount}
+use std.nogc_sync_mut.enterprise_session.session.{
+    session_setup, credential_seed, session_issue, session_resolve
+}
+use std.nogc_sync_mut.enterprise_session.throttle.{throttle_setup, throttle_admit}
+use std.nogc_sync_mut.enterprise_payment.payment.{
+    payment_setup, payment_reconcile
+}
+use std.nogc_sync_mut.enterprise_outbox.outbox_worker.{
+    outbox_worker_setup, outbox_dispatch_batch, reconcile_report, dispatch_target_ok
+}
+use std.nogc_sync_mut.enterprise_notifications.notifications.{
+    notify_setup, notify_enqueue, notify_mark_sent, notify_pending
+}
+use std.nogc_sync_mut.enterprise_storefront.storefront.{
+    sf_setup, cart_add, cart_remove, sf_cart_count, sf_cart_total
+}
+use std.io_runtime.{file_delete, getpid}
+
+fn _noop_rc_bool(v: i64) -> bool:
+    true
+
+fn _noop_rc_count(v: i64) -> i64:
+    1
+
+fn _huge_rc_bytes(v: i64) -> i64:
+    v
+
+describe "S93d nogc_sync_mut misc and enterprise hardening":
+    it "rejects path-traversal locales and avoids shell listing in i18n":
+        val missing = ResourceBundle.load("/nonexistent_s93d_dir", "../../etc/passwd")
+        expect(missing.is_err()).to_equal(true)
+        val locales = list_available_locales("/nonexistent_s93d_dir'; echo pwned; '")
+        expect(locales.len()).to_equal(0)
+
+    it "decodes upx path bytes and validates self-extract level bounds":
+        val decoded = upx_path_bytes_to_text([47u8, 117u8, 115u8, 114u8, 47u8, 98u8, 105u8, 110u8, 13u8, 10u8, 9u8, 200u8])
+        expect(decoded).to_equal("/usr/bin\r\n\t?")
+        expect(create_self_extracting("in", "out", -1).is_err()).to_equal(true)
+        expect(create_self_extracting("in", "out", 10).is_err()).to_equal(true)
+
+    it "rejects invalid tmux session names, negative indices, and bad dimensions":
+        expect(tmux_list_windows_checked("").is_err()).to_equal(true)
+        expect(tmux_list_panes_checked("", 0).is_err()).to_equal(true)
+        expect(tmux_list_panes_checked("s", -1).is_err()).to_equal(true)
+        expect(tmux_capture_checked("s", 0, -1, None).is_err()).to_equal(true)
+        expect(tmux_capture_checked("s", 0, 0, Some(-10)).is_err()).to_equal(true)
+        expect(tmux_send_checked("s", -1, 0, "x", true).is_err()).to_equal(true)
+        expect(tmux_resize_checked("s", 0, 0, 0, 24).is_err()).to_equal(true)
+        expect(tmux_resize_checked("s", 0, 0, 80, 0).is_err()).to_equal(true)
+
+    it "guards backpressure negative capacity and clamps bounded channel capacity":
+        var mon = backpressure_monitor_new(8, 2)
+        mon.update(10, -5)
+        expect(mon.is_clear()).to_equal(true)
+        var ch = bounded_channel_new(-3)
+        expect(ch.is_full()).to_equal(true)
+        expect(ch.send(1)).to_equal(false)
+
+    it "returns empty ring records when CrashBundleV1 max_records is non-positive":
+        val pair = crash_ring_register(8)
+        val bundle = CrashBundleV1.capture_n("test", "msg", "loc", pair.0, -5)
+        crash_ring_unregister(pair.1)
+        expect(bundle.ring_records.len()).to_equal(0)
+
+    it "detects duplicate domain-pack fields and capability ids":
+        val manifest = "name: demo\nname: demo2\nversion: \"1.0\"\nvocabulary: [a]\ninvariants: [b]\nworkflows: [c]\nrequires: [cap, cap]\nprovides: []\n"
+        val parsed = domain_pack_parse(manifest)
+        expect(parsed.1.len()).to_be_greater_than(1)
+
+    it "parses single-line LSP code-action objects and rejects overflowing legacy integers":
+        val sm = lsp_edit_source_map("a\r\nb\nc")
+        expect(sm.line_starts.len()).to_equal(3)
+        val lbrace = "{"
+        val rbrace = "}"
+        val single_obj = "log: ready\n" + lbrace + "\"title\":\"Fix\",\"kind\":\"quickfix\",\"command\":" + lbrace + "\"title\":\"Run\",\"command\":\"x\"" + rbrace + rbrace
+        val converted = lsp_code_actions_convert_output(single_obj, "file:///a.spl")
+        expect(converted).to_contain("Fix")
+        val overflow_edit = "[" + lbrace + "\"title\":\"Bad\",\"editLine\":\"99999999999999999999999999\",\"newText\":\"x\"" + rbrace + "]"
+        val overflow_out = lsp_code_actions_convert_output(overflow_edit, "file:///a.spl")
+        expect(overflow_out).to_contain("disabled")
+
+    it "avoids i64 overflow in GlobalDataset byte-budget check":
+        val port = RcPort<i64>(
+            share: _noop_rc_bool,
+            retain: _noop_rc_bool,
+            release: _noop_rc_bool,
+            count: _noop_rc_count,
+            graph_bytes: _huge_rc_bytes
+        )
+        var ds = global_dataset_with_port(port, GlobalDatasetLimits(max_entries: 10, max_bytes: 100))
+        val r1 = ds.put("a", 90)
+        expect(r1.is_ok()).to_equal(true)
+        val r2 = ds.put("b", 20)
+        expect(r2.is_ok()).to_equal(true)
+        expect(ds.stats().evictions).to_be_greater_than(0)
+
+    it "escapes CR and rejects delimiter-injected identifiers in enterprise file backend":
+        val raw = "a\tb\nc\rd=e%f"
+        expect(fb_decode(fb_encode(raw))).to_equal(raw)
+        val tmp = "/tmp/s93d_fb_{getpid()}.store"
+        file_delete(tmp)
+        expect(fb_open(tmp)).to_equal(true)
+        expect(fb_insert(tmp, "bad\ttable", ["k"], ["v"])).to_equal(false)
+        expect(fb_insert(tmp, "good_table", ["bad=col"], ["v"])).to_equal(false)
+        expect(fb_insert(tmp, "good_table", [""], ["v"])).to_equal(false)
+        expect(fb_insert(tmp, "good_table", ["msg"], [raw])).to_equal(true)
+        file_delete(tmp)
+
+    it "guards FX, tax, and pricing math against i64 overflow":
+        expect(fx_round_half_up(10, 0)).to_equal(0)
+        expect(fx_round_half_up(9223372036854775807, 1000000)).to_equal(9223372036855)
+        expect(tax_round_half_up(1000, 875)).to_equal(88)
+        expect(tax_round_half_up(1000000000000000, 875)).to_equal(87500000000000)
+        expect(pricing_percent_discount(1000, 875)).to_equal(88)
+        expect(pricing_percent_discount(1000000000000000, 875)).to_equal(87500000000000)
+
+        val store = store_open(":memory:")
+        expect(fx_setup(store)).to_equal(true)
+        val tenant = TenantContext(tenant_id: "t1", name: "T1")
+        val who = ActorContext(actor_id: "admin1", role: "admin")
+        val session = SessionContext(token: "tok", actor_id: "admin1", tenant_id: "t1", active: true)
+        val set_res = fx_rate_set(store, session, tenant, who, CommandEnvelope(request_id: "r1", idempotency_key: "k1", action: "fx.rate.set", payload: ""), "USD", "EUR", 2000000)
+        expect(set_res.ok).to_equal(true)
+        val neg_res = fx_convert_result(store, session, tenant, who, Money(amount_cents: -5, currency: "USD"), "EUR")
+        expect(neg_res.ok).to_equal(false)
+        val ovf_res = fx_convert_result(store, session, tenant, who, Money(amount_cents: 9000000000000000, currency: "USD"), "EUR")
+        expect(ovf_res.ok).to_equal(false)
+        val ok_res = fx_convert_result(store, session, tenant, who, Money(amount_cents: 100, currency: "USD"), "EUR")
+        expect(ok_res.ok).to_equal(true)
+        expect(ok_res.detail).to_equal("200:EUR")
+        store_close(store)
+
+    it "guards session TTL overflow and throttle non-positive window":
+        val store = store_open(":memory:")
+        expect(session_setup(store)).to_equal(true)
+        expect(throttle_setup(store)).to_equal(true)
+        val tenant = TenantContext(tenant_id: "t1", name: "T1")
+        val admin = ActorContext(actor_id: "adm", role: "admin")
+        val adm_sess = SessionContext(token: "tok", actor_id: "adm", tenant_id: "t1", active: true)
+        expect(credential_seed(store, adm_sess, tenant, admin, "u1", "sales", "salt1", "secret1").ok).to_equal(true)
+        val issued = session_issue(store, "t1", "u1", "secret1", 1000, 9223372036854775807, "entropy123456")
+        expect(issued.ok).to_equal(true)
+        val resolved = session_resolve(store, "t1", issued.detail, 2000)
+        expect(resolved.0.active).to_equal(true)
+        expect(throttle_admit(store, "k", 100, 0, 5)).to_equal(false)
+        expect(throttle_admit(store, "k", 100, -10, 5)).to_equal(false)
+        expect(store_verify(store)).to_equal("")
+        store_close(store)
+
+    it "keeps single-pass payment, outbox, notification, and storefront folds accurate":
+        val store = store_open(":memory:")
+        expect(payment_setup(store)).to_equal(true)
+        expect(outbox_worker_setup(store)).to_equal(true)
+        expect(notify_setup(store)).to_equal(true)
+        expect(sf_setup(store)).to_equal(true)
+        store_migrate(store, "sale_002_order_events", "CREATE TABLE IF NOT EXISTS order_events (id INTEGER PRIMARY KEY, tenant_id TEXT, order_id TEXT, event TEXT, detail TEXT)")
+
+        val tenant = TenantContext(tenant_id: "t1", name: "T1")
+        val admin = ActorContext(actor_id: "adm", role: "admin")
+        val sess = SessionContext(token: "tok", actor_id: "adm", tenant_id: "t1", active: true)
+
+        # Payment reconcile: pending stale, captured unpaid, paid uncaptured
+        store_insert_row(store, "INSERT INTO payment_intent_events (tenant_id, intent_id, order_id, event, provider_ref, detail, at) VALUES (?, ?, ?, ?, ?, ?, ?)", ["t1", "i1", "o1", "pending", "p1", "100", "10"])
+        store_insert_row(store, "INSERT INTO payment_intent_events (tenant_id, intent_id, order_id, event, provider_ref, detail, at) VALUES (?, ?, ?, ?, ?, ?, ?)", ["t1", "i2", "o2", "pending", "p2", "100", "10"])
+        store_insert_row(store, "INSERT INTO payment_intent_events (tenant_id, intent_id, order_id, event, provider_ref, detail, at) VALUES (?, ?, ?, ?, ?, ?, ?)", ["t1", "i2", "o2", "captured", "p2", "e2", "20"])
+        store_insert_row(store, "INSERT INTO order_events (tenant_id, order_id, event, detail) VALUES (?, ?, ?, ?)", ["t1", "o3", "paid", ""])
+        val prec = payment_reconcile(store, "t1", 100, 30)
+        expect(prec.pending_over_ttl.len()).to_equal(1)
+        expect(prec.captured_without_paid_order.len()).to_equal(1)
+        expect(prec.paid_order_without_captured_intent.len()).to_equal(1)
+
+        # Outbox max_batch <= 0 and reconcile
+        outbox_append(store, "t1", "ev.test", "payload")
+        val zero_batch = outbox_dispatch_batch(store, "t1", dispatch_target_ok(), 100, 0)
+        expect(zero_batch.attempted).to_equal(0)
+        val orec = reconcile_report(store, "t1", 2)
+        expect(orec.pending_count).to_be_greater_than(0)
+
+        # Notifications single-pass pending
+        expect(notify_enqueue(store, sess, tenant, admin, CommandEnvelope(request_id: "n1", idempotency_key: "nk1", action: "notify.enqueue", payload: ""), "n1", "r@x", "email", "tpl", "p").ok).to_equal(true)
+        expect(notify_enqueue(store, sess, tenant, admin, CommandEnvelope(request_id: "n2", idempotency_key: "nk2", action: "notify.enqueue", payload: ""), "n2", "r@x", "email", "tpl", "p").ok).to_equal(true)
+        expect(notify_mark_sent(store, sess, tenant, admin, CommandEnvelope(request_id: "n3", idempotency_key: "nk3", action: "notify.mark_sent", payload: ""), "n1").ok).to_equal(true)
+        val pend = notify_pending(store, "t1")
+        expect(pend.len()).to_equal(1)
+        expect(pend[0]).to_equal("n2")
+
+        # Storefront single-pass cart count/total
+        expect(cart_add(store, sess, tenant, admin, CommandEnvelope(request_id: "c1", idempotency_key: "ck1", action: "sf.cart.add", payload: ""), "cart1", "sku1", 2, 500).ok).to_equal(true)
+        expect(cart_add(store, sess, tenant, admin, CommandEnvelope(request_id: "c2", idempotency_key: "ck2", action: "sf.cart.add", payload: ""), "cart1", "sku2", 3, 100).ok).to_equal(true)
+        expect(cart_remove(store, sess, tenant, admin, CommandEnvelope(request_id: "c3", idempotency_key: "ck3", action: "sf.cart.remove", payload: ""), "cart1", "sku2").ok).to_equal(true)
+        expect(sf_cart_count(store, "t1", "cart1")).to_equal(1)
+        expect(sf_cart_total(store, "t1", "cart1")).to_equal(1000)
+
+        expect(audit_append(store, "t1", "adm", "test.done", "ok")).to_equal(true)
+        expect(store_verify(store)).to_equal("")
+        store_close(store)

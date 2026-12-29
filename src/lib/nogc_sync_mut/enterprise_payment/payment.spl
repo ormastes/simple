@@ -259,40 +259,53 @@ fn payment_reconcile(store: EnterpriseStore, tenant_id: text, now: i64, ttl_seco
     var pending_stale: [text] = []
     var captured_unpaid: [text] = []
     var paid_uncaptured: [text] = []
-    # Collect each intent's latest state, creation time, and order.
+    # Single-pass fold over payment_intent_events (O(N) instead of O(N^2) table scans).
     var intent_ids: [text] = []
+    var seen_intents: Dict<text, bool> = {}
+    var latest_status: Dict<text, text> = {}
+    var intent_order: Dict<text, text> = {}
+    var intent_created: Dict<text, i64> = {}
     val rows = store_rows(store, "payment_intent_events", "id, tenant_id, intent_id, order_id, event, provider_ref, detail, at")
     for row in rows:
         if sqlite_row_get(row, "tenant_id") != tenant_id:
             continue
         val iid = sqlite_row_get(row, "intent_id")
-        if not intent_ids.contains(iid):
+        val ev = sqlite_row_get(row, "event")
+        if not seen_intents.contains_key(iid):
+            seen_intents[iid] = true
             intent_ids.push(iid)
-    var captured_orders: [text] = []
-    for iid in intent_ids:
-        val status = payment_intent_status(store, tenant_id, iid)
-        var order_id = ""
-        var created_at: i64 = 0
-        for row in rows:
-            if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "intent_id") == iid:
-                if sqlite_row_get(row, "event") == "pending":
-                    order_id = sqlite_row_get(row, "order_id")
-                    created_at = int(sqlite_row_get(row, "at"))
-        if status == "pending" and now - created_at > ttl_seconds:
-            pending_stale.push(iid)
-        if status == "captured":
-            captured_orders.push(order_id)
-            if sale_order_status(store, tenant_id, order_id) != "paid":
-                captured_unpaid.push(iid)
-    # paid orders lacking a captured intent
+        latest_status[iid] = ev
+        if ev == "pending":
+            intent_order[iid] = sqlite_row_get(row, "order_id")
+            intent_created[iid] = int(sqlite_row_get(row, "at"))
+    # Single-pass fold over order_events for order statuses and paid order ids.
+    var order_status: Dict<text, text> = {}
+    var paid_orders: [text] = []
+    var seen_paid: Dict<text, bool> = {}
     val order_rows = store_rows(store, "order_events", "id, tenant_id, order_id, event, detail")
     for row in order_rows:
         if sqlite_row_get(row, "tenant_id") != tenant_id:
             continue
-        if sqlite_row_get(row, "event") != "paid":
-            continue
         val oid = sqlite_row_get(row, "order_id")
-        if not captured_orders.contains(oid) and not paid_uncaptured.contains(oid):
+        val ev = sqlite_row_get(row, "event")
+        order_status[oid] = ev
+        if ev == "paid" and not seen_paid.contains_key(oid):
+            seen_paid[oid] = true
+            paid_orders.push(oid)
+    var captured_orders: Dict<text, bool> = {}
+    for iid in intent_ids:
+        val status = if latest_status.contains_key(iid): latest_status[iid] else: ""
+        val order_id = if intent_order.contains_key(iid): intent_order[iid] else: ""
+        val created_at = if intent_created.contains_key(iid): intent_created[iid] else: 0
+        if status == "pending" and (ttl_seconds < 0 or (now >= created_at and now - created_at > ttl_seconds)):
+            pending_stale.push(iid)
+        if status == "captured":
+            captured_orders[order_id] = true
+            val ostat = if order_status.contains_key(order_id): order_status[order_id] else: ""
+            if ostat != "paid":
+                captured_unpaid.push(iid)
+    for oid in paid_orders:
+        if not captured_orders.contains_key(oid):
             paid_uncaptured.push(oid)
     PaymentReconcileReport(pending_over_ttl: pending_stale, captured_without_paid_order: captured_unpaid, paid_order_without_captured_intent: paid_uncaptured)
 

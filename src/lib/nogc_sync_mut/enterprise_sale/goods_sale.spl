@@ -260,6 +260,8 @@ fn sale_place_order_taxed(store: EnterpriseStore, session: SessionContext, tenan
     val posted_at = time_now()
     if not journal_post_allowed(store, tenant.tenant_id, posted_at):
         return denied("invalid-transition", order_id)
+    if price > 0 and qty > 9223372036854775807 / price:
+        return denied("invalid-record", order_id)
     val net_cents = price * qty
     # Per-line round-half-up on the minor unit (tax.spl tax_round_half_up).
     val tax_cents = tax_round_half_up(net_cents, rate_bp)
@@ -317,9 +319,16 @@ fn sale_place_order_lines(store: EnterpriseStore, session: SessionContext, tenan
         val rate_bp = sale_order_rate_bp(store, tenant.tenant_id, jurisdictions[i])
         if rate_bp < 0:
             return denied("invalid-record", jurisdictions[i])
+        if price > 0 and qtys[i] > 9223372036854775807 / price:
+            return denied("invalid-record", order_id)
         val line_net = price * qtys[i]
+        if line_net > 9223372036854775807 - net_total:
+            return denied("invalid-record", order_id)
         net_total = net_total + line_net
-        tax_total = tax_total + tax_round_half_up(line_net, rate_bp)
+        val line_tax = tax_round_half_up(line_net, rate_bp)
+        if line_tax > 9223372036854775807 - tax_total:
+            return denied("invalid-record", order_id)
+        tax_total = tax_total + line_tax
         details.push(skus[i] + ":{qtys[i]}@" + jurisdictions[i])
         i = i + 1
     val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
