@@ -9,9 +9,56 @@
 #
 # Arrays are VALUE TYPES in Simple — all mutation returns a new struct.
 
+use common.web.html_escape.{html_escape_core}
+
 struct HtmlCssPair:
     html_path: text
     css_paths: [text]
+
+fn _has_control_bytes(s: text) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 32u8 or b == 127u8:
+            return true
+        i = i + 1
+    false
+
+fn _is_ascii_ws_byte(b: u8) -> bool:
+    b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8 or b == 12u8
+
+fn _ascii_lower_str(s: text) -> text:
+    val lower = "abcdefghijklmnopqrstuvwxyz"
+    var parts: [text] = []
+    val n = s.byte_len()
+    var i: i64 = 0
+    var run: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b >= 65u8 and b <= 90u8:
+            if i > run:
+                parts.push(s.slice(run, i))
+            val j = (b - 65u8) as i64
+            parts.push(lower.slice(j, j + 1))
+            run = i + 1
+        i = i + 1
+    if run < n:
+        parts.push(s.slice(run, n))
+    parts.join("")
+
+fn _is_safe_css_href(href: text) -> bool:
+    if href.byte_len() == 0 or _has_control_bytes(href):
+        return false
+    val lowered = _ascii_lower_str(href.trim())
+    if lowered.byte_len() == 0:
+        return false
+    if (lowered.starts_with("javascript:") or
+        lowered.starts_with("vbscript:") or
+        lowered.starts_with("data:") or
+        lowered.starts_with("file:")):
+        return false
+    true
 
 # ============================================================================
 # Pure helpers (used directly by pair_io.spl's I/O functions)
@@ -22,28 +69,33 @@ struct HtmlCssPair:
 fn _discover_css(html_path: text, content: text) -> [text]:
     val dir = _dir_of(html_path)
     var css: [text] = []
-    var pos = 0
-    while pos < content.len():
+    val n = content.byte_len()
+    var pos: i64 = 0
+    while pos < n:
         val link_pos = _index_of(content, "<link", pos)
         if link_pos < 0:
-            pos = content.len()
+            pos = n
         else:
             val tag_end = _index_of(content, ">", link_pos)
             if tag_end < 0:
-                pos = content.len()
+                pos = n
             else:
                 val tag_text = content.slice(link_pos, tag_end + 1)
                 if _has_attr(tag_text, "rel", "stylesheet"):
                     val href = _attr_value(tag_text, "href")
-                    if href.len() > 0:
+                    if _is_safe_css_href(href):
                         val resolved = _resolve_path(dir, href)
-                        css = css + [resolved]
+                        if resolved.byte_len() > 0:
+                            css.push(resolved)
                 pos = tag_end + 1
     css
 
 # Inject a <link rel="stylesheet" href="css_path"> before </head> or at end.
 fn _inject_link(html: text, css_path: text) -> text:
-    val tag = "<link rel=" + "\"" + "stylesheet" + "\"" + " href=" + "\"" + css_path + "\">"
+    if not _is_safe_css_href(css_path):
+        return html
+    val safe_href = html_escape_core(css_path)
+    val tag = "<link rel=" + "\"" + "stylesheet" + "\"" + " href=" + "\"" + safe_href + "\">"
     val head_close = _index_of(html, "</head>", 0)
     if head_close >= 0:
         html.slice(0, head_close) + tag + "\n" + html.slice(head_close, html.byte_len())
@@ -52,27 +104,28 @@ fn _inject_link(html: text, css_path: text) -> text:
 
 # Remove all <link rel="stylesheet" ...> tags from HTML text.
 fn _strip_links(html: text) -> text:
-    var result = ""
-    var pos = 0
-    while pos < html.len():
+    var parts: [text] = []
+    val n = html.byte_len()
+    var pos: i64 = 0
+    while pos < n:
         val link_pos = _index_of(html, "<link", pos)
         if link_pos < 0:
-            result = result + html.slice(pos, html.byte_len())
-            pos = html.len()
+            parts.push(html.slice(pos, n))
+            pos = n
         else:
             val tag_end = _index_of(html, ">", link_pos)
             if tag_end < 0:
-                result = result + html.slice(pos, html.byte_len())
-                pos = html.len()
+                parts.push(html.slice(pos, n))
+                pos = n
             else:
                 val tag_text = html.slice(link_pos, tag_end + 1)
                 if _has_attr(tag_text, "rel", "stylesheet"):
-                    result = result + html.slice(pos, link_pos)
+                    parts.push(html.slice(pos, link_pos))
                     pos = tag_end + 1
                 else:
-                    result = result + html.slice(pos, tag_end + 1)
+                    parts.push(html.slice(pos, tag_end + 1))
                     pos = tag_end + 1
-    result
+    parts.join("")
 
 # ============================================================================
 # Internal helpers
@@ -80,10 +133,11 @@ fn _strip_links(html: text) -> text:
 
 # Return directory part of a path (everything before last '/').
 fn _dir_of(path: text) -> text:
-    var last = -1
-    var i = 0
-    while i < path.len():
-        if path.char_at(i) == "/":
+    var last: i64 = -1
+    var i: i64 = 0
+    val n = path.byte_len()
+    while i < n:
+        if path.byte_at(i) == 47u8:
             last = i
         i = i + 1
     if last < 0:
@@ -92,8 +146,10 @@ fn _dir_of(path: text) -> text:
         path.slice(0, last)
 
 # Resolve href relative to dir. Absolute hrefs (start with /) or URLs are
-# returned as-is.
+# returned as-is. Rejects control bytes and unsafe URL schemes.
 fn _resolve_path(dir: text, href: text) -> text:
+    if not _is_safe_css_href(href) or _has_control_bytes(dir):
+        return ""
     if href.starts_with("/") or href.starts_with("http://") or href.starts_with("https://"):
         href
     else if dir == ".":
@@ -104,23 +160,35 @@ fn _resolve_path(dir: text, href: text) -> text:
 # Return the value of an attribute by name from a tag fragment, or "".
 fn _attr_value(tag_text: text, attr_name: text) -> text:
     val needle = attr_name + "="
-    val pos = _index_of(tag_text, needle, 0)
+    val nlen = needle.byte_len()
+    val tlen = tag_text.byte_len()
+    var search_from: i64 = 0
+    var pos: i64 = -1
+    while search_from <= tlen - nlen:
+        val found = _index_of(tag_text, needle, search_from)
+        if found < 0:
+            return ""
+        if found == 0 or _is_ascii_ws_byte(tag_text.byte_at(found - 1)) or tag_text.byte_at(found - 1) == 47u8:
+            pos = found
+            break
+        search_from = found + 1
     if pos < 0:
         return ""
-    val after = pos + needle.len()
-    if after >= tag_text.len():
+    val after = pos + nlen
+    if after >= tlen:
         return ""
-    val quote = tag_text.char_at(after)
-    if quote == "\"" or quote == "'":
+    val qb = tag_text.byte_at(after)
+    if qb == 34u8 or qb == 39u8:
+        val quote = tag_text.slice(after, after + 1)
         val close = _index_of(tag_text, quote, after + 1)
         if close < 0:
             return ""
         return tag_text.slice(after + 1, close)
     # unquoted value — read until space or >
     var end = after
-    while end < tag_text.len():
-        val c = tag_text.char_at(end)
-        if c == " " or c == ">" or c == "/":
+    while end < tlen:
+        val c = tag_text.byte_at(end)
+        if _is_ascii_ws_byte(c) or c == 62u8 or c == 47u8:
             return tag_text.slice(after, end)
         end = end + 1
     tag_text.slice(after, end)
@@ -128,15 +196,18 @@ fn _attr_value(tag_text: text, attr_name: text) -> text:
 # Check that a tag fragment has attr=value (case-insensitive for rel).
 fn _has_attr(tag_text: text, attr_name: text, attr_value: text) -> bool:
     val v = _attr_value(tag_text, attr_name)
-    v == attr_value
+    _ascii_lower_str(v) == _ascii_lower_str(attr_value)
 
-# Find needle in haystack starting from start_pos. Returns -1 if not found.
+# Find needle in haystack starting from start_pos. Returns byte offset or -1.
 fn _index_of(haystack: text, needle: text, start_pos: i64) -> i64:
-    val hlen = haystack.len()
+    val hlen = haystack.byte_len()
     val nlen = needle.byte_len()
+    val from = if start_pos < 0: 0 else: start_pos
     if nlen == 0:
-        return start_pos
-    var i = start_pos
+        return if from <= hlen: from else: -1
+    if nlen > hlen or from > hlen - nlen:
+        return -1
+    var i = from
     while i <= hlen - nlen:
         if haystack.slice(i, i + nlen) == needle:
             return i

@@ -98,37 +98,69 @@ pub struct IosTouchResult:
     events: [UIEvent]
     gestures: [IosGestureKind]
 
+val _IOS_MAX_ACTIVE_TOUCHES: i64 = 32
+val _IOS_DIST_COORD_LIMIT: i64 = 2000000000
+val _IOS_I64_MAX: i64 = 9223372036854775807
+val _IOS_MAX_MUL_1000: i64 = 9223372036854775
+
 fn _isqrt_i64(n: i64) -> i64:
     if n <= 0:
         return 0
     var x = n
-    var y = (x + 1) / 2
+    var y = (x - 1) / 2 + 1
     while y < x:
         x = y
         y = (x + n / x) / 2
     x
 
+fn _ios_safe_dist_sq(dx: i64, dy: i64) -> i64:
+    if dx > _IOS_DIST_COORD_LIMIT or dx < -_IOS_DIST_COORD_LIMIT:
+        return _IOS_I64_MAX
+    if dy > _IOS_DIST_COORD_LIMIT or dy < -_IOS_DIST_COORD_LIMIT:
+        return _IOS_I64_MAX
+    val x2 = dx * dx
+    val y2 = dy * dy
+    if x2 > _IOS_I64_MAX - y2:
+        return _IOS_I64_MAX
+    x2 + y2
+
+fn _ios_safe_sub_i64(a: i64, b: i64) -> i64:
+    if b < 0 and a > _IOS_I64_MAX + b:
+        return _IOS_I64_MAX
+    if b > 0 and a < (-_IOS_I64_MAX - 1) + b:
+        return -_IOS_I64_MAX
+    a - b
+
 pub fn touch_distance_pt(a: IosTouchPoint, b: IosTouchPoint) -> i64:
     """Compute integer Euclidean distance in points between two UITouch samples."""
-    val dx = a.x_pt - b.x_pt
-    val dy = a.y_pt - b.y_pt
-    _isqrt_i64(dx * dx + dy * dy)
+    val dx = _ios_safe_sub_i64(a.x_pt, b.x_pt)
+    val dy = _ios_safe_sub_i64(a.y_pt, b.y_pt)
+    _isqrt_i64(_ios_safe_dist_sq(dx, dy))
 
 pub fn compute_pinch_ratio_permille(prev_dist_pt: i64, curr_dist_pt: i64) -> i64:
     """Compute pinch scale ratio in permille (1000 = 1.0x)."""
     if prev_dist_pt <= 0:
         return 1000
+    if curr_dist_pt <= 0:
+        return 0
+    if curr_dist_pt > _IOS_MAX_MUL_1000:
+        val q = curr_dist_pt / prev_dist_pt
+        if q > _IOS_MAX_MUL_1000:
+            return _IOS_I64_MAX
+        return q * 1000
     (curr_dist_pt * 1000) / prev_dist_pt
 
 pub fn is_tap_within_slop_pt(down_x_pt: i64, down_y_pt: i64, up_x_pt: i64, up_y_pt: i64) -> bool:
     """True when pointer movement stayed strictly below IOS_TOUCH_SLOP_PT (10pt)."""
-    val dx = up_x_pt - down_x_pt
-    val dy = up_y_pt - down_y_pt
-    (dx * dx + dy * dy) < (IOS_TOUCH_SLOP_PT * IOS_TOUCH_SLOP_PT)
+    val dx = _ios_safe_sub_i64(up_x_pt, down_x_pt)
+    val dy = _ios_safe_sub_i64(up_y_pt, down_y_pt)
+    _ios_safe_dist_sq(dx, dy) < (IOS_TOUCH_SLOP_PT * IOS_TOUCH_SLOP_PT)
 
 pub fn is_long_press_duration(down_ms: i64, now_ms: i64) -> bool:
     """True when elapsed press duration is at least IOS_LONG_PRESS_MS (500ms)."""
-    (now_ms - down_ms) >= IOS_LONG_PRESS_MS
+    if now_ms < down_ms:
+        return false
+    _ios_safe_sub_i64(now_ms, down_ms) >= IOS_LONG_PRESS_MS
 
 fn _upsert_touch(points: [IosTouchPoint], pt: IosTouchPoint) -> [IosTouchPoint]:
     var out: [IosTouchPoint] = []
@@ -139,7 +171,7 @@ fn _upsert_touch(points: [IosTouchPoint], pt: IosTouchPoint) -> [IosTouchPoint]:
             replaced = true
         else:
             out.push(existing)
-    if not replaced:
+    if not replaced and out.len() < _IOS_MAX_ACTIVE_TOUCHES:
         out.push(pt)
     out
 

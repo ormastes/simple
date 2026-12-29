@@ -59,6 +59,9 @@ class PaintChunkRects:
         self.rect_count = idx + 1
         idx
 
+val _RASTER_MAX_PIXELS: i64 = 16777216
+val _RASTER_I64_MAX: i64 = 9223372036854775807
+
 class ChunkRasterBuffer:
     # owned, non-aliased pixel storage: this module's own [u32], created and
     # written only here — never `get_pixel_buffer()`, never shared.
@@ -67,6 +70,8 @@ class ChunkRasterBuffer:
     height: i64
 
     static fn create(stride: i64, height: i64) -> ChunkRasterBuffer:
+        if stride <= 0 or height <= 0 or stride > _RASTER_MAX_PIXELS / height:
+            return ChunkRasterBuffer(pixels: [], stride: 0, height: 0)
         var buf: [u32] = []
         var i: i64 = 0
         val total = stride * height
@@ -76,6 +81,8 @@ class ChunkRasterBuffer:
         ChunkRasterBuffer(pixels: buf, stride: stride, height: height)
 
     me get(x: i64, y: i64) -> u32:
+        if x < 0 or y < 0 or x >= self.stride or y >= self.height:
+            return 0u32
         self.pixels[(y * self.stride + x).to_i32()]
 
 # Rasterize exactly the chunks `paint_chunks_raster` reports dirty this frame
@@ -140,14 +147,22 @@ fn paint_chunk_rasterizer_run(chunks: PaintChunks, rects: PaintChunkRects,
 # PRECEDING row's flat pixel storage, and the fill then bleeds forward across
 # the row boundary into that unrelated row instead of clipping to this one.
 fn paint_rect(buf: ChunkRasterBuffer, x: i64, y: i64, w: i64, h: i64, argb: i64):
+    if w <= 0 or h <= 0 or buf.stride <= 0 or buf.height <= 0:
+        return
+    if x >= buf.stride or y >= buf.height:
+        return
     var row: i64 = 0
     while row < h:
+        if y >= 0 and row >= buf.height - y:
+            break
+        if y < 0 and row > _RASTER_I64_MAX + y:
+            break
         val py = y + row
         if py >= 0 and py < buf.height:
             var x0 = x
             if x0 < 0:
                 x0 = 0
-            var x1 = x + w
+            var x1 = if x >= 0 and w > _RASTER_I64_MAX - x: buf.stride else: x + w
             if x1 > buf.stride:
                 x1 = buf.stride
             if x1 > x0:
