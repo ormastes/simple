@@ -23,72 +23,90 @@ val MD_STAR: i64 = 42         # *
 # one index past the last character and appended a nil. Pure ASCII was correct
 # by accident because there byte index == character index.
 fn markdown_inline_text(value: text) -> text:
-    if value.len() == 0:
+    if value.byte_len() == 0:
         return ""
-    var out = ""
+    var parts: [text] = []
     var i = 0
     val n = value.byte_len()
+    var no_close_tick = false
+    var no_close_bold = false
+    var no_close_italic = false
     while i < n:
         val cb = value.byte_at(i)
         # Escaped character: backslash before * or `
         if cb == MD_BACKSLASH and i + 1 < n:
             val nb = value.byte_at(i + 1)
             if nb == MD_STAR or nb == MD_BACKTICK or nb == MD_BACKSLASH:
-                out = out + value.slice(i + 1, i + 2)
+                parts.push(value.slice(i + 1, i + 2))
                 i = i + 2
             else:
-                out = out + value.slice(i, i + 1)
+                parts.push(value.slice(i, i + 1))
                 i = i + 1
         # Code span: find closing backtick, protect interior
         elif cb == MD_BACKTICK:
-            var j = i + 1
             var found_close = false
-            while j < n:
-                if value.byte_at(j) == MD_BACKTICK:
-                    found_close = true
-                    break
-                j = j + 1
+            var j = i + 1
+            if not no_close_tick:
+                while j < n:
+                    if value.byte_at(j) == MD_BACKTICK:
+                        found_close = true
+                        break
+                    j = j + 1
+                if not found_close:
+                    no_close_tick = true
             if found_close:
                 val interior = value.slice(i + 1, j)
-                out = out + "<code>" + interior + "</code>"
+                parts.push("<code>")
+                parts.push(interior)
+                parts.push("</code>")
                 i = j + 1
             else:
                 # Unbalanced backtick — emit as literal
-                out = out + value.slice(i, i + 1)
+                parts.push(value.slice(i, i + 1))
                 i = i + 1
         # Bold: **text**
         elif cb == MD_STAR and i + 1 < n and value.byte_at(i + 1) == MD_STAR:
-            var j = i + 2
             var found_close = false
-            while j + 1 < n:
-                if value.byte_at(j) == MD_STAR and value.byte_at(j + 1) == MD_STAR:
-                    found_close = true
-                    break
-                j = j + 1
+            var j = i + 2
+            if not no_close_bold:
+                while j + 1 < n:
+                    if value.byte_at(j) == MD_STAR and value.byte_at(j + 1) == MD_STAR:
+                        found_close = true
+                        break
+                    j = j + 1
+                if not found_close:
+                    no_close_bold = true
             if found_close:
                 val interior = value.slice(i + 2, j)
-                out = out + "<strong>" + interior + "</strong>"
+                parts.push("<strong>")
+                parts.push(interior)
+                parts.push("</strong>")
                 i = j + 2
             else:
                 # Unbalanced ** — emit as literal
-                out = out + "**"
+                parts.push("**")
                 i = i + 2
         # Italic: *text*
         elif cb == MD_STAR:
-            var j = i + 1
             var found_close = false
-            while j < n:
-                if value.byte_at(j) == MD_STAR:
-                    found_close = true
-                    break
-                j = j + 1
+            var j = i + 1
+            if not no_close_italic:
+                while j < n:
+                    if value.byte_at(j) == MD_STAR:
+                        found_close = true
+                        break
+                    j = j + 1
+                if not found_close:
+                    no_close_italic = true
             if found_close:
                 val interior = value.slice(i + 1, j)
-                out = out + "<em>" + interior + "</em>"
+                parts.push("<em>")
+                parts.push(interior)
+                parts.push("</em>")
                 i = j + 1
             else:
                 # Unbalanced * — emit as literal
-                out = out + value.slice(i, i + 1)
+                parts.push(value.slice(i, i + 1))
                 i = i + 1
         else:
             # Literal text: advance by the WHOLE UTF-8 sequence so a
@@ -97,9 +115,9 @@ fn markdown_inline_text(value: text) -> text:
             var e = i + (if seq > 0: seq else: 1)
             if e > n:
                 e = n
-            out = out + value.slice(i, e)
+            parts.push(value.slice(i, e))
             i = e
-    out
+    parts.join("")
 
 # Escape HTML special characters including quote chars for attribute-context safety.
 pub fn markdown_escape_html(value: text) -> text:
@@ -117,63 +135,75 @@ pub fn markdown_escape_html(value: text) -> text:
 # INDEX SPACE: BYTE-indexed throughout, for the same reason as
 # `markdown_inline_text` above.
 fn markdown_plain_inline(value: text) -> text:
-    if value.len() == 0:
+    if value.byte_len() == 0:
         return ""
-    var out = ""
+    var parts: [text] = []
     var i = 0
     val n = value.byte_len()
+    var no_close_tick = false
+    var no_close_bold = false
+    var no_close_italic = false
     while i < n:
         val cb = value.byte_at(i)
         # Escaped marker: skip the backslash, keep the char
         if cb == MD_BACKSLASH and i + 1 < n:
             val nb = value.byte_at(i + 1)
             if nb == MD_STAR or nb == MD_BACKTICK or nb == MD_BACKSLASH:
-                out = out + value.slice(i + 1, i + 2)
+                parts.push(value.slice(i + 1, i + 2))
                 i = i + 2
             else:
-                out = out + value.slice(i, i + 1)
+                parts.push(value.slice(i, i + 1))
                 i = i + 1
         # Code span: keep interior, skip backticks
         elif cb == MD_BACKTICK:
-            var j = i + 1
             var found_close = false
-            while j < n:
-                if value.byte_at(j) == MD_BACKTICK:
-                    found_close = true
-                    break
-                j = j + 1
+            var j = i + 1
+            if not no_close_tick:
+                while j < n:
+                    if value.byte_at(j) == MD_BACKTICK:
+                        found_close = true
+                        break
+                    j = j + 1
+                if not found_close:
+                    no_close_tick = true
             if found_close:
-                out = out + value.slice(i + 1, j)
+                parts.push(value.slice(i + 1, j))
                 i = j + 1
             else:
                 # Unbalanced — drop the lone backtick
                 i = i + 1
         # Bold **
         elif cb == MD_STAR and i + 1 < n and value.byte_at(i + 1) == MD_STAR:
-            var j = i + 2
             var found_close = false
-            while j + 1 < n:
-                if value.byte_at(j) == MD_STAR and value.byte_at(j + 1) == MD_STAR:
-                    found_close = true
-                    break
-                j = j + 1
+            var j = i + 2
+            if not no_close_bold:
+                while j + 1 < n:
+                    if value.byte_at(j) == MD_STAR and value.byte_at(j + 1) == MD_STAR:
+                        found_close = true
+                        break
+                    j = j + 1
+                if not found_close:
+                    no_close_bold = true
             if found_close:
-                out = out + value.slice(i + 2, j)
+                parts.push(value.slice(i + 2, j))
                 i = j + 2
             else:
                 # Unbalanced — drop the **
                 i = i + 2
         # Italic *
         elif cb == MD_STAR:
-            var j = i + 1
             var found_close = false
-            while j < n:
-                if value.byte_at(j) == MD_STAR:
-                    found_close = true
-                    break
-                j = j + 1
+            var j = i + 1
+            if not no_close_italic:
+                while j < n:
+                    if value.byte_at(j) == MD_STAR:
+                        found_close = true
+                        break
+                    j = j + 1
+                if not found_close:
+                    no_close_italic = true
             if found_close:
-                out = out + value.slice(i + 1, j)
+                parts.push(value.slice(i + 1, j))
                 i = j + 1
             else:
                 # Unbalanced — drop the lone *
@@ -184,6 +214,6 @@ fn markdown_plain_inline(value: text) -> text:
             var e = i + (if seq > 0: seq else: 1)
             if e > n:
                 e = n
-            out = out + value.slice(i, e)
+            parts.push(value.slice(i, e))
             i = e
-    out
+    parts.join("")
