@@ -177,7 +177,10 @@ impl LlvmBackend {
                 let rv_type = self.runtime_int_type();
                 let i64_type = rv_type; // alias for compatibility (i32 on freestanding 32-bit targets, i64 otherwise)
                 let rv_width = rv_type.get_bit_width();
-                let use_sext_l = matches!(op, BinOp::ShiftRight) && lhs_signed.unwrap_or(true);
+                let use_sext_l = (matches!(op, BinOp::ShiftRight) && lhs_signed.unwrap_or(true))
+                    || (matches!(op, BinOp::Div | BinOp::Mod) && lhs_signed == Some(true));
+                let use_sext_r = matches!(op, BinOp::Div | BinOp::Mod)
+                    && matches!(rhs_type, Some(TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64));
                 let l = if l.get_type().get_bit_width() < rv_width {
                     if use_sext_l {
                         builder
@@ -196,9 +199,15 @@ impl LlvmBackend {
                     l
                 };
                 let r = if r.get_type().get_bit_width() < rv_width {
-                    builder
-                        .build_int_z_extend(r, rv_type, "zext_r")
-                        .map_err(|e| crate::error::factory::llvm_build_failed("zext", &e))?
+                    if use_sext_r {
+                        builder
+                            .build_int_s_extend(r, rv_type, "sext_r")
+                            .map_err(|e| crate::error::factory::llvm_build_failed("sext", &e))?
+                    } else {
+                        builder
+                            .build_int_z_extend(r, rv_type, "zext_r")
+                            .map_err(|e| crate::error::factory::llvm_build_failed("zext", &e))?
+                    }
                 } else if r.get_type().get_bit_width() > rv_width {
                     builder
                         .build_int_truncate(r, rv_type, "trunc_r")
@@ -207,12 +216,16 @@ impl LlvmBackend {
                     r
                 };
 
-                // One unsigned operand makes division, remainder and ordering
-                // unsigned, as in Cranelift (`codegen/instr/core.rs`). An
-                // operand of unknown type counts as signed.
+                // One unsigned operand makes ordering unsigned; division and
+                // remainder are unsigned only when either side is `u64` or both
+                // sides are unsigned (narrow u8/u16/u32 beside signed widen by
+                // value to signed 64-bit, matching Cranelift and interpreter).
                 let is_unsigned = |ty| matches!(ty, Some(TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64));
                 let is_signed = |ty| matches!(ty, Some(TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64));
                 let either_unsigned = is_unsigned(lhs_type) || is_unsigned(rhs_type);
+                let unsigned_div_mod = lhs_type == Some(TypeId::U64)
+                    || rhs_type == Some(TypeId::U64)
+                    || (is_unsigned(lhs_type) && is_unsigned(rhs_type));
                 // A negative signed operand is below every unsigned value and
                 // equal to none, so a mixed comparison has a fixed answer then.
                 let fix_mixed_sign = |cmp: inkwell::values::IntValue<'static>| -> Result<inkwell::values::IntValue<'static>, CompileError> {
@@ -245,7 +258,7 @@ impl LlvmBackend {
                     BinOp::Mul => builder
                         .build_int_mul(l, r, "mul")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_int_mul", &e))?,
-                    BinOp::Div if either_unsigned => builder
+                    BinOp::Div if unsigned_div_mod => builder
                         .build_int_unsigned_div(l, r, "udiv")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_int_unsigned_div", &e))?,
                     BinOp::Div => builder
@@ -414,7 +427,7 @@ impl LlvmBackend {
                         };
                         self.scalar_bool_from_i1(cmp, builder)?
                     }
-                    BinOp::Mod if either_unsigned => builder
+                    BinOp::Mod if unsigned_div_mod => builder
                         .build_int_unsigned_rem(l, r, "umod")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_int_unsigned_rem", &e))?,
                     BinOp::Mod => builder
@@ -477,19 +490,30 @@ impl LlvmBackend {
                     | BinOp::BitXor
                     | BinOp::ShiftLeft
                     | BinOp::ShiftRight
-                    | BinOp::Compose => match lhs_type {
-                        Some(TypeId::I8) => self.normalize_integer_width(result, 8, true, builder)?,
-                        Some(TypeId::I16) => self.normalize_integer_width(result, 16, true, builder)?,
-                        Some(TypeId::I32) | Some(TypeId::CHAR) => {
-                            self.normalize_integer_width(result, 32, true, builder)?
+                    | BinOp::Compose => {
+                        let mixed_narrow_signed_div = matches!(op, BinOp::Div | BinOp::Mod)
+                            && ((matches!(lhs_type, Some(TypeId::U8 | TypeId::U16 | TypeId::U32))
+                                && is_signed(rhs_type))
+                                || (matches!(lhs_type, Some(TypeId::I8 | TypeId::I16 | TypeId::I32))
+                                    && matches!(rhs_type, Some(TypeId::U8 | TypeId::U16 | TypeId::U32))));
+                        if mixed_narrow_signed_div {
+                            result
+                        } else {
+                            match lhs_type {
+                                Some(TypeId::I8) => self.normalize_integer_width(result, 8, true, builder)?,
+                                Some(TypeId::I16) => self.normalize_integer_width(result, 16, true, builder)?,
+                                Some(TypeId::I32) | Some(TypeId::CHAR) => {
+                                    self.normalize_integer_width(result, 32, true, builder)?
+                                }
+                                // HIR types `u8 << n` and `u16 << n` as i64.
+                                Some(TypeId::U8 | TypeId::U16) if matches!(op, BinOp::ShiftLeft) => result,
+                                Some(TypeId::U8) => self.normalize_integer_width(result, 8, false, builder)?,
+                                Some(TypeId::U16) => self.normalize_integer_width(result, 16, false, builder)?,
+                                Some(TypeId::U32) => self.normalize_integer_width(result, 32, false, builder)?,
+                                _ => result,
+                            }
                         }
-                        // HIR types `u8 << n` and `u16 << n` as i64.
-                        Some(TypeId::U8 | TypeId::U16) if matches!(op, BinOp::ShiftLeft) => result,
-                        Some(TypeId::U8) => self.normalize_integer_width(result, 8, false, builder)?,
-                        Some(TypeId::U16) => self.normalize_integer_width(result, 16, false, builder)?,
-                        Some(TypeId::U32) => self.normalize_integer_width(result, 32, false, builder)?,
-                        _ => result,
-                    },
+                    }
                     _ => result,
                 };
                 Ok(result.into())

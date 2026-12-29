@@ -24,6 +24,7 @@ use compiler.mir._MirLoweringExpr.expr_call_return_v1.*
 use compiler.mir._MirLoweringExpr.expr_index_return_match_v1.*
 use compiler.mir._MirLoweringExpr.expr_casts_and_units_v1.*
 use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
+use compiler.mir._MirLoweringExpr.switch_option_handles_v1.*
 
 # Named in the refusals of a key that meets erased generic code.
 val TUPLE_KEY_NAME_V1: text = "(tuple)"
@@ -144,6 +145,53 @@ impl MirLowering:
         self.mark_runtime_value_local(key.id)
         self.fresh_tuple_keys = self.fresh_tuple_keys.push(key)
         Some(key)
+
+    me box_tuple_for_any_expr_v1(local: LocalId, expression: HirExpr) -> LocalId:
+        self.box_tuple_for_any_v1(local, hir_expr_is_tuple_literal_v1(expression))
+
+    me box_tuple_for_any_v1(local: LocalId, literal: bool = false) -> LocalId:
+        """Box a native tuple into a runtime tuple (`rt_tuple_new`) when it
+        crosses into dynamic `any` (e.g. `expect((1, "a")).to_equal((1, "a"))`).
+        Leaves non-tuples, Option/TraitObject MIR tuples, and already-runtime
+        values untouched. Never called for typed generic `T` parameters so
+        native tuple layout is preserved across generic identity calls."""
+        if self.nil_locals.contains(local.id) or self.is_runtime_value_local(local.id):
+            return local
+        val declared = self.find_local_hir_type(local.id)
+        val arity = self.tuple_dict_key_fields_v1(declared, self.local_mir_type_of(local), literal).len()
+        if arity == 0:
+            return local
+        val span = Span.empty()
+        val unknown = HirType(kind: HirTypeKind.Unit, span: span)
+        val symbol = self.symbols.define("__tuple_any", SymbolKind.Variable, None, span, Visibility.Private, false, None)
+        self.bind_local(symbol.id, local)
+        val source = HirExpr(kind: HirExprKind.Var(symbol), has_type_: false, type_: unknown, span: span)
+        var words: [LocalId] = []
+        for i in 0..arity:
+            val position = HirExpr(kind: HirExprKind.IntLit(i, None), has_type_: false, type_: unknown, span: span)
+            val member = self.lower_expr(HirExpr(kind: HirExprKind.Index(source, position), has_type_: false, type_: unknown, span: span))
+            if val tuple_type = declared:
+                match tuple_type.kind:
+                    case HirTypeKind.Tuple(items):
+                        if i < items.len() and self.find_local_hir_type(member.id).is_none():
+                            self.remember_local_hir_type(member.id, items[i], 0, 0)
+                    case _: ()
+            var boxed_m = self.scalar_option_word_v1(member, false)
+            boxed_m = self.box_unit_for_any_v1(boxed_m)
+            boxed_m = self.box_tuple_for_any_v1(boxed_m, false)
+            boxed_m = self.box_runtime_generic_argument_v1(boxed_m)
+            words.push(boxed_m)
+        var b = self.builder
+        val count = b.emit_const_int(arity)
+        val rt_tup = b.emit_call_value(tuple_key_runtime_v1("rt_tuple_new", 1, MirType.i64()), [mir_operand_copy(count)], MirType.i64())
+        val set_fn = tuple_key_runtime_v1("rt_tuple_set", 3, MirType(kind: MirTypeKind.I8))
+        for i in 0..arity:
+            val position = b.emit_const_int(i)
+            b.emit_call(set_fn, [mir_operand_copy(rt_tup), mir_operand_copy(position), mir_operand_copy(words[i])], MirType(kind: MirTypeKind.I8))
+        self.builder = b
+        self.mark_runtime_value_local(rt_tup.id)
+        self.remember_local_hir_type(rt_tup.id, HirType(kind: HirTypeKind.Any, span: span), 0, 0)
+        rt_tup
 
     me tuple_key_member_by_address_v1(type_: HirType, inside: bool, seen: [text]) -> text:
         """What in a member of this type the runtime compares by address, "" when
