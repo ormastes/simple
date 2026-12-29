@@ -1,0 +1,288 @@
+"""Lane S7 regression specs for HTTP server/proxy/H2/WS hardening and upstream fixes.
+
+Covers:
+- proxy.spl: header colon preservation, whitespace-in-name rejection, tunnel CRLF & hop-by-hop stripping,
+  request hop-by-hop stripping, strict upgrade byte validation, dechunk trailing CRLF, unknown-length cap
+- connection.spl: response Connection: close, non-chunked Transfer-Encoding drop, CRLF/NUL sanitization
+- send_queue.spl: took() over-advance rejection, FileRest.next_piece() when left <= 0
+- h2_connection.spl: flow-control violation GOAWAY/RST, RST_STREAM 0 GOAWAY, response pseudo/CRLF strip
+- h2_async_dispatch.spl: duplicate job_id refusal in RunningAsyncJobs.start
+- ws_endpoint.spl: closed send_ping no-op, oversized >125 pong refusal
+- io_runtime.spl: file_hash_sha256_or_shell safe against shell metacharacters
+- null_block_driver.spl: attach DeviceId validation and handle validation on suspend/resume/ioctl
+- nvfs_operation_lease_owner_v1.spl: atomic close_quarantine count increment
+- pure_database.spl: multi-param UPDATE SET ?, ? WHERE id = ? binding order
+"""
+
+use std.spec
+use std.http_server.types.{HttpRequestData, HttpResponseData, default_response_data}
+use std.http_server.proxy.{
+    async_proxy_parse_header_request,
+    async_proxy_serialize_request,
+    async_proxy_serialize_request_headers,
+    async_proxy_serialize_tunnel_request,
+    async_proxy_tunnel_upgrade_response_valid_bytes,
+    async_proxy_dechunk_body,
+    async_proxy_connection_with_limits,
+    async_proxy_prepare_client_chunk
+}
+use std.http_server.connection.{Connection}
+use std.http_server.send_queue.{FileRest, SendQueue}
+use std.http_server.h2_connection.{H2Connection, H2HeldAnswers}
+use std.http_server.h2_stream.{H2Stream}
+use std.http_server.h2_async_dispatch.{RunningAsyncJobs}
+use std.http.h2.h2_frame.{H2Frame, H2DataFrame, H2RstStreamFrame, H2_FLAG_END_HEADERS}
+use std.http_server.ws_endpoint.{WsOutbox, WsPeer}
+use std.nogc_sync_mut.io_runtime.{file_hash_sha256_or_shell, file_exists}
+use std.driver.null_block_driver.{
+    null_block_attach, null_block_suspend, null_block_resume, null_block_ioctl
+}
+use std.driver.types.{DeviceId, DriverClass, DriverHandle, IoctlCmd, PowerState}
+use std.driver.error.{DriverError}
+use std.fs_driver.nvfs_device_identity_owner_v1.{
+    NvfsDeviceRegionIdentityV1, nvfs_device_identity_reserve_v1,
+    nvfs_device_identity_activate_v1, nvfs_device_identity_mark_terminal_v1,
+    nvfs_device_identity_evict_terminal_v1
+}
+use std.fs_driver.nvfs_operation_lease_owner_v1.{
+    nvfs_operation_owner_register_v1, nvfs_operation_begin_close_v1,
+    nvfs_operation_close_quarantine_v1, nvfs_operation_quarantined_count_v1
+}
+use std.database.pure_sql.{PureDatabase}
+use std.database.sql.types.{DbValue}
+
+fn _s7_req(method: text, path: text, headers: [(text, text)]) -> HttpRequestData:
+    HttpRequestData(
+        method: method,
+        path: path,
+        query: "",
+        version: "HTTP/1.1",
+        headers: headers,
+        body: "",
+        params: {},
+        peer_addr: "127.0.0.1"
+    )
+
+fn _s7_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < s.byte_len():
+        out.push(s.byte_at(i))
+        i = i + 1
+    out
+
+fn _s7_find_header(headers: [(text, text)], key: text) -> text:
+    for h in headers:
+        if h.0 == key:
+            return h.1
+    ""
+
+describe "Lane S7 hardening":
+    it "preserves colons in proxy header values and rejects smuggling syntax":
+        val ok_res = async_proxy_parse_header_request(
+            "GET /a HTTP/1.1\r\nHost: example.com:8080\r\nOrigin: https://example.com\r\n\r\n",
+            "127.0.0.1"
+        )
+        expect(ok_res.ok).to_equal(true)
+        expect(_s7_find_header(ok_res.request.headers, "Host")).to_equal("example.com:8080")
+        expect(_s7_find_header(ok_res.request.headers, "Origin")).to_equal("https://example.com")
+
+        val bad_ws = async_proxy_parse_header_request(
+            "GET /a HTTP/1.1\r\nHost : example.com\r\n\r\n",
+            "127.0.0.1"
+        )
+        expect(bad_ws.ok).to_equal(false)
+
+        val bad_line = async_proxy_parse_header_request(
+            "GET /a extra HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "127.0.0.1"
+        )
+        expect(bad_line.ok).to_equal(false)
+
+    it "strips custom hop-by-hop headers on outbound proxy and tunnel requests":
+        val req = _s7_req("GET", "/api", [
+            ("Connection", "keep-alive, X-Secret-Hop"),
+            ("X-Secret-Hop", "drop-me"),
+            ("X-Public", "keep-me")
+        ])
+        val w1 = async_proxy_serialize_request(req, "127.0.0.1:9000")
+        val w2 = async_proxy_serialize_request_headers(req, "127.0.0.1:9000", 0, false)
+        expect(w1.contains("X-Public: keep-me")).to_equal(true)
+        expect(w1.contains("X-Secret-Hop")).to_equal(false)
+        expect(w2.contains("X-Public: keep-me")).to_equal(true)
+        expect(w2.contains("X-Secret-Hop")).to_equal(false)
+
+        val up_req = _s7_req("GET", "/ws", [
+            ("Connection", "Upgrade, X-Hop"),
+            ("Upgrade", "websocket"),
+            ("X-Hop", "drop-me"),
+            ("X-Ok", "yes"),
+            ("X-Bad", "a\r\nEvil: 1")
+        ])
+        val tw = async_proxy_serialize_tunnel_request(up_req, "127.0.0.1:9000")
+        expect(tw.contains("Upgrade: websocket")).to_equal(true)
+        expect(tw.contains("X-Ok: yes")).to_equal(true)
+        expect(tw.contains("X-Hop")).to_equal(false)
+        expect(tw.contains("Evil:")).to_equal(false)
+
+        val bad_tunnel = _s7_req("GET\r\nEvil: 1", "/ws", [])
+        expect(async_proxy_serialize_tunnel_request(bad_tunnel, "127.0.0.1:9000")).to_equal("")
+
+    it "tightens proxy byte upgrade check, dechunk CRLF, and unknown-length cap":
+        val fake_1010 = _s7_bytes("HTTP/1.1 1010 Nope\r\nUpgrade: websocket\r\nConnection: Upgrade")
+        expect(async_proxy_tunnel_upgrade_response_valid_bytes(fake_1010, fake_1010.len())).to_equal(false)
+
+        val ctrl = _s7_bytes("HTTP/1.1 101 Switching Protocols\r\nUpgrade: web\x01socket\r\nConnection: Upgrade")
+        expect(async_proxy_tunnel_upgrade_response_valid_bytes(ctrl, ctrl.len())).to_equal(false)
+
+        val good = _s7_bytes("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade")
+        expect(async_proxy_tunnel_upgrade_response_valid_bytes(good, good.len())).to_equal(true)
+
+        expect(async_proxy_dechunk_body("5\r\nhello\r\n0\r\n")).to_be_nil()
+        expect(async_proxy_dechunk_body("5\r\nhello\r\n0\r\n\r\n")).to_equal(Some("hello"))
+
+        var conn = async_proxy_connection_with_limits(1, "127.0.0.1:9000", "", 0, 1024, 16, 1000, 5000)
+        conn = async_proxy_prepare_client_chunk(conn, "HTTP/1.1 200 OK\r\n\r\n1234567890", 1)
+        expect(conn.response_header_valid).to_equal(true)
+        conn = async_proxy_prepare_client_chunk(conn, "1234567890", 2)
+        expect(conn.response_header_valid).to_equal(false)
+
+    it "honors response Connection: close, drops non-chunked TE, and strips CRLF in Connection":
+        var conn = Connection.new(1, "127.0.0.1", 0)
+        val raw = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        val _ = conn.on_data_received(raw, 1)
+        var resp = default_response_data(200, "OK", "hi")
+        resp.headers = [
+            ("Connection", "close"),
+            ("Transfer-Encoding", "chunked"),
+            ("X-Good", "ok")
+        ]
+        conn.set_response(resp, 60)
+        val wire = conn.get_response_bytes()
+        expect(conn.force_close).to_equal(true)
+        expect(conn.keepalive).to_equal(false)
+        expect(wire.contains("Connection: close\r\n")).to_equal(true)
+        expect(wire.contains("Transfer-Encoding")).to_equal(false)
+        expect(wire.contains("X-Good: ok\r\n")).to_equal(true)
+
+        var conn2 = Connection.new(2, "127.0.0.1", 0)
+        val _ = conn2.on_data_received(raw, 1)
+        var bad = default_response_data(200, "OK\r\nX-Reason-Evil: 1", "hi")
+        bad.headers = [("X-Bad", "a\r\nInjected: 1"), ("X-Safe", "yes")]
+        conn2.set_response(bad, 60)
+        val wire2 = conn2.get_response_bytes()
+        expect(wire2.contains("Injected:")).to_equal(false)
+        expect(wire2.contains("X-Reason-Evil")).to_equal(false)
+
+    it "guards SendQueue.took over-advance and empty FileRest.next_piece":
+        var q = SendQueue.of([1u8, 2u8, 3u8], 10)
+        expect(q.took(4, 11)).to_equal(false)
+        expect(q.sent).to_equal(0)
+        expect(q.took(2, 12)).to_equal(true)
+        expect(q.sent).to_equal(2)
+        var empty_file = FileRest.none()
+        expect(empty_file.next_piece()).to_be_nil()
+
+    it "enforces H2 flow-control limits, RST_STREAM 0, and response header hygiene":
+        var conn = H2Connection.new(1, "127.0.0.1", 0)
+        conn.last_stream_id = 1
+        var s = H2Stream.new(1, 65535)
+        conn.streams[1] = s
+        conn.recv_window = 2
+        conn.handle_data(H2DataFrame(stream_id: 1, flags: 0, data: [1u8, 2u8, 3u8]))
+        expect(conn.goaway_sent).to_equal(true)
+
+        var conn2 = H2Connection.new(2, "127.0.0.1", 0)
+        conn2.handle_rst_stream(H2RstStreamFrame(stream_id: 0, error_code: 0))
+        expect(conn2.goaway_sent).to_equal(true)
+
+        var conn3 = H2Connection.new(3, "127.0.0.1", 0)
+        conn3.streams[1] = H2Stream.new(1, 65535)
+        var resp = default_response_data(200, "OK", "")
+        resp.headers = [(":evil", "1"), ("x-bad", "a\r\nb"), ("x-ok", "yes")]
+        conn3.queue_h2_response(1, resp)
+        val out = conn3.take_pending_writes()
+        var out_text = ""
+        for b in out:
+            if b >= 32u8 and b < 127u8:
+                out_text = out_text + "{b.to_char()}"
+        expect(out_text.contains("x-ok")).to_equal(true)
+        expect(out_text.contains(":evil")).to_equal(false)
+        expect(out_text.contains("x-bad")).to_equal(false)
+
+    it "rejects duplicate job ids in RunningAsyncJobs.start":
+        var jobs = RunningAsyncJobs.none([])
+        val req = _s7_req("GET", "/", [])
+        expect(jobs.start(42, req)).to_equal(true)
+        expect(jobs.start(42, req)).to_equal(false)
+        jobs.end(42)
+        expect(jobs.start(42, req)).to_equal(true)
+
+    it "ignores send_ping when closed and oversized ping payloads in WsPeer":
+        val held = H2HeldAnswers.none([])
+        val outbox = WsOutbox(held: held, ready: [], last_id: 1)
+        var peer = WsPeer(
+            id: 1, peer_addr: "127.0.0.1", fd: 9, outbox: outbox,
+            waiting: [], waiting_bytes: 0, in_socket: 0, received: 0,
+            is_ready: false, closing: true, gone: false
+        )
+        peer.send_ping()
+        expect(peer.waiting.len()).to_equal(0)
+        var open_peer = WsPeer(
+            id: 2, peer_addr: "127.0.0.1", fd: 10, outbox: outbox,
+            waiting: [], waiting_bytes: 0, in_socket: 0, received: 0,
+            is_ready: false, closing: false, gone: false
+        )
+        var big: [u8] = []
+        var i: i64 = 0
+        while i < 126:
+            big.push(65u8)
+            i = i + 1
+        open_peer.answer_ping(big)
+        expect(open_peer.waiting.len()).to_equal(0)
+
+    it "does not invoke a shell from file_hash_sha256_or_shell":
+        val marker = "/tmp/simple_s7_hash_inj_marker"
+        val hostile = "/nonexistent'$(touch " + marker + ")'"
+        val digest = file_hash_sha256_or_shell(hostile)
+        expect(digest).to_equal("")
+        expect(file_exists(marker)).to_equal(false)
+
+    it "validates DeviceId and DriverHandle in null_block_driver":
+        val bad_dev = DeviceId(value: 7, dclass: DriverClass.Block)
+        expect(null_block_attach(bad_dev).unwrap_err()).to_equal(DriverError.NoDevice)
+        val bad_h = DriverHandle(value: 99)
+        expect(null_block_suspend(bad_h, PowerState.Suspend).unwrap_err()).to_equal(DriverError.BadArg)
+        expect(null_block_resume(bad_h).unwrap_err()).to_equal(DriverError.BadArg)
+        expect(null_block_ioctl(bad_h, IoctlCmd(code: 1, arg: 0)).unwrap_err()).to_equal(DriverError.BadArg)
+
+    it "atomically increments quarantined_count in nvfs_operation_close_quarantine_v1":
+        val region = NvfsDeviceRegionIdentityV1(device_owner_id: 87001u64, base_block: 0, block_count: 64)
+        val resv = nvfs_device_identity_reserve_v1(region).unwrap()
+        val binding = nvfs_device_identity_activate_v1(resv, 97001).unwrap()
+        expect(nvfs_operation_owner_register_v1(binding, binding.outer_instance_id(), 97001, region).unwrap()).to_be(true)
+        val fence = nvfs_operation_begin_close_v1(binding, binding.outer_instance_id(), 97001, region).unwrap()
+        val before = nvfs_operation_quarantined_count_v1()
+        expect(nvfs_operation_close_quarantine_v1(fence).unwrap()).to_be(true)
+        expect(nvfs_operation_quarantined_count_v1()).to_equal(before + 1)
+        expect(nvfs_device_identity_mark_terminal_v1(binding).unwrap()).to_be(true)
+        expect(nvfs_device_identity_evict_terminal_v1(binding).unwrap()).to_be(true)
+
+    it "binds multi-param UPDATE SET and WHERE placeholders in occurrence order":
+        var db = PureDatabase.memory().unwrap()
+        expect(db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, flags INTEGER, label TEXT)", []).is_ok()).to_equal(true)
+        expect(db.exec("INSERT INTO items (id, flags, label) VALUES (?, ?, ?)", [DbValue.Integer(value: 1), DbValue.Integer(value: 0), DbValue.Text(value: "old1")]).is_ok()).to_equal(true)
+        expect(db.exec("INSERT INTO items (id, flags, label) VALUES (?, ?, ?)", [DbValue.Integer(value: 9), DbValue.Integer(value: 0), DbValue.Text(value: "old9")]).is_ok()).to_equal(true)
+        val updated = db.exec(
+            "UPDATE items SET flags = ?, label = ? WHERE id = ?",
+            [DbValue.Integer(value: 9), DbValue.Text(value: "new1"), DbValue.Integer(value: 1)]
+        ).unwrap()
+        expect(updated).to_equal(1)
+        val r1 = db.query("SELECT flags, label FROM items WHERE id = ?", [DbValue.Integer(value: 1)]).unwrap()
+        expect(r1.len()).to_equal(1)
+        expect(r1[0].values[0]).to_equal(DbValue.Integer(value: 9))
+        expect(r1[0].values[1]).to_equal(DbValue.Text(value: "new1"))
+        val r9 = db.query("SELECT flags, label FROM items WHERE id = ?", [DbValue.Integer(value: 9)]).unwrap()
+        expect(r9.len()).to_equal(1)
+        expect(r9[0].values[0]).to_equal(DbValue.Integer(value: 0))
+        expect(r9[0].values[1]).to_equal(DbValue.Text(value: "old9"))

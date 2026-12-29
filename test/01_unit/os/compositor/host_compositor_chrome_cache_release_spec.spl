@@ -1,0 +1,77 @@
+# @jit_spec_entry
+# @cover src/os/compositor/host_compositor_core.spl 2%
+# @tag: unit, gui, compositor, rss
+"""Replacing or clearing HostCompositor._chrome_cache_pixels releases the prior buffer.
+
+On every chrome-cache miss in `render_frame()`, `resize()`, or teardown via
+`release_gui_content_engines()`, `HostCompositor` replaces its private full-frame
+chrome cache buffer. Under the seed JIT with `SIMPLE_MEM_HARDEN=1` and
+`SIMPLE_ARRAY_FREE_QUARANTINE=1`, replacing the buffer must release the previous
+backing `[u32]` without leaking ~2 MB per miss, without double-freeing, and
+without corrupting subsequent cache-hit blits.
+"""
+
+use std.spec.{describe, it, expect}
+use common.ui.builder.{build_tree, column, label}
+use common.ui.widget.{UITree}
+use common.window_protocol.geometry.{Size}
+use os.compositor.host_compositor_entry.{HostCompositor}
+use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val CACHE_W: i32 = 640
+val CACHE_H: i32 = 400
+val MISS_FRAMES: i64 = 12
+
+fn simple_tree(caption: text) -> UITree:
+    build_tree(column("root", [label("caption", caption)]))
+
+describe "HostCompositor chrome cache buffer release":
+    it "releases prior _chrome_cache_pixels on cache miss, resize, and teardown":
+        val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+        var comp = HostCompositor.new_headless(Size.wh(CACHE_W, CACHE_H))
+        comp.apply_bridge_request(
+            1, 10, COMP_CREATE_WINDOW.to_i64(), 0, "Title 0", 40, 40, 320, 220,
+            "", 99, "wm.gui")
+        expect(comp.attach_window_gui_tree(1, simple_tree("init"))).to_equal(true)
+        # Warm initial allocations (chrome cache + GUI content engine).
+        comp.render_frame()
+        expect(comp.update_window_title(1, "Title warm")).to_equal(true)
+        comp.render_frame()
+
+        val before = heap_array_capacity_bytes()
+        var n: i64 = 0
+        while n < MISS_FRAMES:
+            # Changing the window title alters the chrome cache key, forcing
+            # _chrome_cache_pixels replacement on every frame.
+            expect(comp.update_window_title(1, "Title {n}")).to_equal(true)
+            comp.render_frame()
+            n = n + 1
+        val after = heap_array_capacity_bytes()
+
+        # Exercise a cache-hit frame reading _chrome_cache_pixels after replacements.
+        expect(comp.attach_window_gui_tree(1, simple_tree("hit"))).to_equal(true)
+        comp.render_frame()
+
+        # Exercise resize (clears old cache) and subsequent render (rebuilds cache).
+        comp.resize(CACHE_W + 64, CACHE_H + 32)
+        comp.render_frame()
+
+        # Exercise idempotent teardown (must not double-free _chrome_cache_pixels).
+        comp.release_gui_content_engines()
+        comp.release_gui_content_engines()
+
+        # Render again after teardown to verify clean recovery.
+        comp.dirty.add_full_screen(CACHE_W + 64, CACHE_H + 32)
+        comp.render_frame()
+        comp.release_gui_content_engines()
+
+        if is_jit:
+            # One 640x400 [u32] chrome buffer is 2,000 KB of JIT array capacity.
+            # Leaking it on each cache miss would grow by >= 2,000 KB/frame.
+            val cache_kb = (CACHE_W.to_i64() * CACHE_H.to_i64() * 8) / 1024
+            val grown_kb_per_miss = (after - before) / 1024 / MISS_FRAMES
+            print "[chrome-cache-release] cache_kb={cache_kb} grown_kb_per_miss={grown_kb_per_miss}"
+            expect(grown_kb_per_miss < cache_kb / 2).to_equal(true)

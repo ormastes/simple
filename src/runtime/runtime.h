@@ -569,6 +569,12 @@ int8_t rt_rc_retain(int64_t value);
 int8_t rt_rc_release(int64_t value);
 int64_t rt_rc_count(int64_t value);
 int64_t rt_heap_graph_bytes(int64_t value);
+/* Dedicated pointer-keyed side-table RC for boxed numeric leaves
+ * (RtCoreFloat, RtCoreWideInt, RtCoreUInt). Isolated from rt_core_rc_table
+ * and SIMPLE_NATIVE_TEXT_RC; immediate TAG_INT values return 0 lock-free. */
+int64_t rt_num_box_rc_share_fresh(int64_t value);
+int64_t rt_num_box_rc_retain(int64_t value);
+int64_t rt_num_box_rc_release(int64_t value);
 /* Build session heap (BSM T1, doc/05_design/compiler/memory/
  * build_session_memory_model_v1.md §4). One live session per thread; begin
  * returns its id (0 on failure / while a module scope is active), end frees

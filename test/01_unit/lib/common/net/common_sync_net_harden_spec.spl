@@ -1,0 +1,243 @@
+# Unit spec covering Lane S10 hardening and performance fixes across
+# std.common.net and std.nogc_sync_mut.net.
+# @tag: unit, lib, common, nogc_sync_mut, net
+
+use std.spec.{describe, it, expect}
+use std.common.net.byte_cursor.{ByteWriter}
+use std.common.net.h2_idle_frames.{H2IdleFrames}
+use std.common.net.host_name.{host_name_parse, host_identity_parse}
+use std.common.net.peer_address.{peer_host, peer_ip_bytes, peer_is_loopback, addr_port_split}
+use std.common.net.http_core.{
+    content_length_from_text,
+    chunked_body_end_scan,
+    decode_chunked_bounded,
+    request_path_form,
+    request_path_refusal,
+    is_safe_static_path,
+    http_authority_valid,
+    header_field_line_decision
+}
+use std.common.net.cert_chain_policy.{CertRole, cert_chain_check}
+use std.cert.x509_typed.{X509Cert}
+use std.nogc_sync_mut.net.stun.{stun_decode_xor_mapped_address}
+use std.nogc_sync_mut.net.telnet.{telnet_disconnected, telnet_process_iac, telnet_connect}
+
+fn _der(tag: i64, parts: [[u8]]) -> [u8]:
+    var size = 0
+    for part in parts:
+        size = size + part.len()
+    var out: [u8] = [tag.to_u8()]
+    if size > 255:
+        out.push(0x82u8)
+        out.push((size / 256).to_u8())
+    elif size > 127:
+        out.push(0x81u8)
+    out.push((size % 256).to_u8())
+    for part in parts:
+        for b in part:
+            out.push(b)
+    out
+
+fn _ascii(s: text) -> [u8]:
+    var out: [u8] = []
+    for i in 0..s.byte_len():
+        out.push((s.byte_at(i) as i64).to_u8())
+    out
+
+fn _key_bytes(fill: i64) -> [u8]:
+    var out: [u8] = []
+    for i in 0..32:
+        out.push(fill.to_u8())
+    out
+
+fn _name(cn: text) -> [u8]:
+    _der(0x30, [_der(0x31, [_der(0x30, [[6u8, 3u8, 0x55u8, 4u8, 3u8], _der(0x0C, [_ascii(cn)])])])])
+
+fn _ext(last: i64, critical: bool, content: [u8]) -> [u8]:
+    val oid: [u8] = [6u8, 3u8, 0x55u8, 0x1Du8, last.to_u8()]
+    if critical:
+        return _der(0x30, [oid, [1u8, 1u8, 0xFFu8], _der(4, [content])])
+    _der(0x30, [oid, _der(4, [content])])
+
+fn _cert(issuer: text, subject: text, key: i64, signer: i64, exts: [[u8]]) -> [u8]:
+    val alg: [u8] = [0x30u8, 5u8, 6u8, 3u8, 0x2Bu8, 0x65u8, 0x70u8]
+    val validity = _der(0x30, [_der(0x18, [_ascii("20240101000000Z")]), _der(0x18, [_ascii("20400101000000Z")])])
+    val pubkey = _der(0x30, [alg, _der(3, [[0u8], _key_bytes(key)])])
+    val signed = _der(0x30, [[0xA0u8, 3u8, 2u8, 1u8, 2u8], [2u8, 1u8, 5u8], alg, _name(issuer), validity, _name(subject), pubkey, _der(0xA3, [_der(0x30, exts)])])
+    _der(0x30, [signed, alg, _der(3, [[0u8], _key_bytes(signer)])])
+
+fn _same_key(child: X509Cert, issuer: X509Cert) -> Result<bool, text>:
+    Ok(child.sig_value[0] == issuer.spki_key[0])
+
+describe "ByteWriter.write_be bounds":
+    it "zero-pads widths above 8 without shift overflow and rejects widths above 64":
+        var w = ByteWriter.new()
+        w.write_be(0x1234u64, 10u64)
+        val b = w.to_bytes()
+        expect(b.len()).to_equal(10)
+        expect(b[0]).to_equal(0u8)
+        expect(b[7]).to_equal(0u8)
+        expect(b[8]).to_equal(0x12u8)
+        expect(b[9]).to_equal(0x34u8)
+
+        var w2 = ByteWriter.new()
+        w2.write_be(1u64, 0xFFFFFFFFFFFFFFFFu64)
+        expect(w2.to_bytes().len()).to_equal(0)
+
+describe "H2IdleFrames overflow and clamp bounds":
+    it "handles negative-to-positive clock jump without overflow":
+        var tracker = H2IdleFrames.of(2, -100)
+        tracker.count(-99)
+        tracker.count(-98)
+        expect(tracker.frames).to_equal(2)
+        tracker.count(9223372036854775800)
+        expect(tracker.frames).to_equal(1)
+
+    it "saturates frame count and clamps take_back at zero":
+        var tracker = H2IdleFrames.of(2, 0)
+        tracker.take_back()
+        tracker.take_back()
+        expect(tracker.frames).to_equal(0)
+        tracker.frames = 9223372036854775807
+        tracker.count(1)
+        expect(tracker.frames).to_equal(9223372036854775807)
+        expect(tracker.too_many()).to_equal(true)
+
+    it "ignores non-positive sent counts and saturates byte counters":
+        var tracker = H2IdleFrames.of(2, 0)
+        tracker.sent(100)
+        tracker.sent(-50)
+        expect(tracker.connection_bytes).to_equal(100)
+        expect(tracker.stream_bytes).to_equal(100)
+        tracker.sent(9223372036854775807)
+        expect(tracker.connection_bytes).to_equal(9223372036854775807)
+        expect(tracker.stream_bytes).to_equal(9223372036854775807)
+
+describe "host_name and host_identity strict parsing":
+    it "rejects leading zeros in IPv4 and embedded IPv4 literals":
+        expect(host_identity_parse("01.2.3.4").is_err()).to_equal(true)
+        expect(host_identity_parse("127.0.0.01").is_err()).to_equal(true)
+        expect(host_identity_parse("::ffff:01.2.3.4").is_err()).to_equal(true)
+        expect(host_identity_parse("::ffff:192.0.2.1").is_ok()).to_equal(true)
+
+    it "rejects brackets, zone suffixes, triple colons, and control chars":
+        expect(host_identity_parse("[::1]").is_err()).to_equal(true)
+        expect(host_identity_parse("fe80::1%eth0").is_err()).to_equal(true)
+        expect(host_identity_parse("2001:::1").is_err()).to_equal(true)
+        expect(host_identity_parse("2001:12345::1").is_err()).to_equal(true)
+        expect(host_name_parse("a\x01.com").is_err()).to_equal(true)
+        expect(host_name_parse("a\x7f.com").is_err()).to_equal(true)
+
+    it "rejects non-ASCII Kelvin sign before lowercasing":
+        expect(host_name_parse("\u{212A}.com").is_err()).to_equal(true)
+
+describe "peer_address hardening":
+    it "does not mis-strip malformed bracket/colon strings":
+        expect(peer_host("foo]:bar")).to_equal("foo]:bar")
+        expect(peer_host("[::1]:80:90")).to_equal("[::1]:80:90")
+
+    it "rejects bracketed IPv4 and invalid zone identifiers":
+        expect(peer_ip_bytes("[127.0.0.1]").len()).to_equal(0)
+        expect(peer_is_loopback("[127.0.0.1]")).to_equal(false)
+        expect(peer_ip_bytes("127.0.0.1%eth0:80").len()).to_equal(0)
+        expect(peer_is_loopback("127.0.0.1%eth0:80")).to_equal(false)
+        expect(peer_ip_bytes("[fe80::1%]:80").len()).to_equal(0)
+        expect(peer_ip_bytes("[fe80::1%a b]:80").len()).to_equal(0)
+        expect(peer_ip_bytes("[fe80::1%eth0]:80").len()).to_equal(16)
+
+    it "rejects leading zeros in addr_port_split port while keeping port 0":
+        expect(addr_port_split("1.2.3.4:080").is_err()).to_equal(true)
+        expect(addr_port_split("1.2.3.4:00").is_err()).to_equal(true)
+        expect(addr_port_split("0.0.0.0:0").is_ok()).to_equal(true)
+
+describe "http_core hardening and linear-time helpers":
+    it "rejects CR/LF/NUL in content_length_from_text before trimming":
+        expect(content_length_from_text("5\r\n")).to_equal(-1)
+        expect(content_length_from_text("5\n")).to_equal(-1)
+        expect(content_length_from_text("5\0")).to_equal(-1)
+
+    it "scans and decodes UTF-8 chunked bodies by byte offset":
+        val wire = "2\r\n\u{00E9}\r\n0\r\n\r\n"
+        expect(chunked_body_end_scan(wire)).to_equal(wire.byte_len())
+        val decoded = decode_chunked_bounded(wire, 16)
+        expect(decoded.0).to_equal("")
+        expect(decoded.1).to_equal("\u{00E9}")
+
+    it "decodes many small chunks without truncation or quadratic blowup":
+        var parts: [text] = []
+        var i = 0
+        while i < 500:
+            parts.push("1\r\na\r\n")
+            i = i + 1
+        parts.push("0\r\n\r\n")
+        val decoded = decode_chunked_bounded(parts.join(""), 1024)
+        expect(decoded.0).to_equal("")
+        expect(decoded.1.byte_len()).to_equal(500)
+
+    it "normalizes many percent escapes cleanly":
+        var parts: [text] = []
+        var i = 0
+        while i < 200:
+            parts.push("/%7e%2f")
+            i = i + 1
+        val normalized = request_path_form(parts.join(""))
+        expect(normalized.byte_len()).to_equal(200 * 5)
+
+    it "rejects control bytes and encoded traversal in path checks":
+        expect(request_path_refusal("/a\rb")).to_start_with("400")
+        expect(request_path_refusal("/a\nb")).to_start_with("400")
+        expect(request_path_refusal("/a\x7fb")).to_start_with("400")
+        expect(is_safe_static_path("/static/%2e%2e/secret")).to_equal(false)
+        expect(is_safe_static_path("/static/..%2fetc")).to_equal(false)
+        expect(is_safe_static_path("//etc/passwd")).to_equal(false)
+        expect(is_safe_static_path("/a\rb")).to_equal(false)
+
+    it "rejects malformed IPv6 authorities and non-ASCII header names":
+        expect(http_authority_valid("[1::2::3]")).to_equal(false)
+        expect(http_authority_valid("[12345678::]")).to_equal(false)
+        expect(http_authority_valid("[::999.999.999.999]")).to_equal(false)
+        expect(http_authority_valid("[::01.2.3.4]")).to_equal(false)
+        expect(http_authority_valid("[2001:db8::1]:8080")).to_equal(true)
+        val hdr = header_field_line_decision("\u{00E9}:val")
+        expect(hdr.0).to_start_with("400")
+
+describe "cert_chain_policy duplicate extension rejection":
+    it "rejects duplicate basicConstraints, keyUsage, extKeyUsage, and subjectAltName":
+        val ca = _ext(19, true, [0x30u8, 3u8, 1u8, 1u8, 0xFFu8])
+        val usage_ds = _ext(15, true, [3u8, 2u8, 0u8, 0x80u8])
+        val eku_srv = _ext(37, false, _der(0x30, [[6u8, 8u8, 0x2Bu8, 6u8, 1u8, 5u8, 5u8, 7u8, 3u8, 1u8]]))
+        val san = _ext(17, false, _der(0x30, [_der(0x82, [_ascii("a.example")])]))
+        val anchor = _cert("root", "root", 1, 1, [ca])
+        val dup_bc = _cert("root", "peer", 2, 1, [ca, ca, san])
+        val dup_ku = _cert("root", "peer", 2, 1, [usage_ds, usage_ds, san])
+        val dup_eku = _cert("root", "peer", 2, 1, [eku_srv, eku_srv, san])
+        val dup_san = _cert("root", "peer", 2, 1, [san, san])
+        expect(cert_chain_check([dup_bc], [anchor], CertRole.Server(host: "a.example"), 1893456000, _same_key).is_err()).to_equal(true)
+        expect(cert_chain_check([dup_ku], [anchor], CertRole.Server(host: "a.example"), 1893456000, _same_key).is_err()).to_equal(true)
+        expect(cert_chain_check([dup_eku], [anchor], CertRole.Server(host: "a.example"), 1893456000, _same_key).is_err()).to_equal(true)
+        expect(cert_chain_check([dup_san], [anchor], CertRole.Server(host: "a.example"), 1893456000, _same_key).is_err()).to_equal(true)
+
+describe "STUN unknown family rejection":
+    it "returns an empty address for unknown XOR-MAPPED-ADDRESS families":
+        val v: [u8] = [0u8, 0x99u8, 0x12u8, 0x34u8, 1u8, 2u8, 3u8, 4u8]
+        val txn: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+        val decoded = stun_decode_xor_mapped_address(v, txn)
+        expect(decoded.family).to_equal(0)
+        expect(decoded.ip_bytes.len()).to_equal(0)
+
+describe "telnet hardening":
+    it "does not terminate sub-negotiation on escaped IAC IAC SE":
+        val conn = telnet_disconnected()
+        # A, IAC SB 24 IAC IAC SE B IAC SE C -> should yield [A, C]
+        val raw: [u8] = [65u8, 255u8, 250u8, 24u8, 255u8, 255u8, 240u8, 66u8, 255u8, 240u8, 67u8]
+        val clean = telnet_process_iac(conn, raw)
+        expect(clean.len()).to_equal(2)
+        expect(clean[0]).to_equal(65u8)
+        expect(clean[1]).to_equal(67u8)
+
+    it "rejects invalid host and port in telnet_connect before opening a socket":
+        expect(telnet_connect("", 23, 100).is_err()).to_equal(true)
+        expect(telnet_connect("bad host", 23, 100).is_err()).to_equal(true)
+        expect(telnet_connect("127.0.0.1\r\n", 23, 100).is_err()).to_equal(true)
+        expect(telnet_connect("127.0.0.1", 0, 100).is_err()).to_equal(true)
+        expect(telnet_connect("127.0.0.1", 65536, 100).is_err()).to_equal(true)

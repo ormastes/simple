@@ -25,6 +25,16 @@ pub val SVC_EXIT_CONFIG: i64 = 3
 val DRAIN_MS: i64 = 30000
 val STOP_SIGNALS: [i64] = [2, 15]     # SIGINT, SIGTERM
 
+fn _prog_has_ctrl(value: text) -> bool:
+    var i = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i) & 255
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
 # Set between two batches of the pump, never inside one.
 var _svc_stop_signal_seen: bool = false
 
@@ -54,7 +64,8 @@ pub fn svc_help_asked(args: [text]) -> bool:
 
 pub fn svc_options(spec: CliSpec, args: [text]) -> Result<ParsedArgs, text>:
     """The options after the command, args[1]. Err for everything `spec` does not have."""
-    val given = parse_cli_args(spec, args[2:args.len()])
+    val rest = if args.len() > 2: args[2:args.len()] else: []
+    val given = parse_cli_args(spec, rest)
     if given.errors.len() > 0:
         return Err(given.errors[0])
     if given.positional_values.len() > 0:
@@ -80,6 +91,8 @@ pub fn svc_start_refused(usual_port: i64, stop_file: text) -> Result<(), text>:
     """Why this process must not serve. Ask it before any file is read: root
     would read, and the audit log create, files that the later user cannot."""
     _root_refused(usual_port)?
+    if _prog_has_ctrl(stop_file):
+        return Err("the stop file path contains control character")
     if stop_file != "" and file_exists(stop_file):
         return Err("the stop file {stop_file} is already there: remove it, then start again")
     Ok(())
@@ -88,6 +101,10 @@ pub fn svc_folders_refused(config: SvcConfig) -> Result<(), text>:
     """Err when the folder of the state or of the audit log is a link. New files
     in it could not be synced, so the first start would fail and the next not."""
     for folder in [config.state_dir, dirname(config.audit_path)]:
+        if folder == "":
+            continue
+        if _prog_has_ctrl(folder):
+            return Err("{folder} contains control character")
         # Without a slash at the end, which would follow the link.
         val named = "{dirname(folder)}/{basename(folder)}"
         if dir_exists(named) and not dir_is_real_no_follow(named):
@@ -106,6 +123,11 @@ pub fn svc_program_lifecycle(service: text, limits: SvcLimits) -> ServerLifecycl
 pub fn svc_program_run(pump: ServicePump, listen: [text], stop_file: text, ready: fn(i64) -> Result<(), text>) -> Result<(), text>:
     """Serve until SIGTERM, SIGINT or the stop file ("" for none), then drain."""
     val service = pump.core.service_id
+    if _prog_has_ctrl(stop_file):
+        return Err("the stop file path contains control character")
+    for addr in listen:
+        if addr.trim() == "" or _prog_has_ctrl(addr):
+            return Err("invalid listen address")
     _svc_stop_signal_seen = false
     for number in STOP_SIGNALS:
         if not signal_handler_install(number, _on_stop_signal):

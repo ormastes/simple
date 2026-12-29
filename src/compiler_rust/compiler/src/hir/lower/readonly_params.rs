@@ -74,6 +74,7 @@ pub(crate) fn is_runtime_release_callee(callee: &str) -> bool {
             | "rt_string_free"
             | "rt_free"
             | "rt_rc_release_value"
+            | "rt_num_box_rc_release"
     )
 }
 

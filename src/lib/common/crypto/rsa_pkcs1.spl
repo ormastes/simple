@@ -170,13 +170,8 @@ fn _p_divmod_i64(a: [i64], n: i64) -> [i64]:
         quot[idx] = cur / n
         rem = cur % n
         idx = idx - 1
-    var result: [i64] = []
-    var j: i64 = 0
-    while j < len:
-        result.push(quot[j])
-        j = j + 1
-    result.push(rem)
-    result
+    quot.push(rem)
+    quot
 
 fn _p_bit_length(a: [i64]) -> i64:
     val na = _p_normalize(a)
@@ -249,7 +244,7 @@ fn _p_mod_exp_slow(base: [i64], exp: [i64], modulus: [i64]) -> [i64]:
     powers.push(_p_zero())               # slot 0 (unused)
     powers.push(_p_mod(base, modulus))   # slot 1 = base^1
     var pi: i64 = 2
-    while pi <= 16:
+    while pi <= 15:
         powers.push(_p_mod(_p_mul(powers[pi - 1], powers[1]), modulus))
         pi = pi + 1
     var result = _p_one()
@@ -515,7 +510,7 @@ fn _p_crt_modexp(c: [i64], p: [i64], q: [i64], dp: [i64], dq: [i64], qinv: [i64]
 
 # Returns [tag, start, length, next_pos] or [] on malformed/truncated DER.
 fn _rsa_der_read_tlv(data: [u8], pos: u64) -> [i64]:
-    if pos + 2 > data.len():
+    if pos >= data.len() or data.len() - pos < 2:
         return []
     val tag = data[pos].to_i64()
     val len_b = data[pos + 1].to_i64()
@@ -528,7 +523,7 @@ fn _rsa_der_read_tlv(data: [u8], pos: u64) -> [i64]:
         val num_len_bytes = len_b - 128
         if num_len_bytes == 0 or num_len_bytes > 4:
             return []
-        if pos + 2 + num_len_bytes.to_u64() > data.len():
+        if num_len_bytes.to_u64() > data.len() - pos - 2:
             return []
         if data[pos + 2].to_i64() == 0:
             return []
@@ -539,14 +534,14 @@ fn _rsa_der_read_tlv(data: [u8], pos: u64) -> [i64]:
         if length < 128:
             return []
         start = (pos + 2).to_i64() + num_len_bytes
-    val next_pos = start + length
-    if next_pos < start or next_pos > data.len().to_i64():
+    if start > data.len().to_i64() or length > data.len().to_i64() - start:
         return []
+    val next_pos = start + length
     [tag, start, length, next_pos]
 
 # Reads a strictly encoded positive non-zero DER INTEGER (strips 0x00 sign byte).
 fn _rsa_der_pos_int_bytes(data: [u8], start: u64, length: u64) -> [u8]:
-    if length == 0:
+    if length == 0 or start > data.len() or length > data.len() - start:
         return []
     val b0 = data[start].to_i64()
     if (b0 & 0x80) != 0:
@@ -651,15 +646,23 @@ fn _rsa_decrypt_pkcs1_der(ciphertext: [u8], der: [u8]) -> [u8]:
         return []
     val n_bi = _bytes_to_bigint(n_bytes)
     val c_bi = _bytes_to_bigint(ciphertext)
-    if _p_is_zero(n_bi) or _p_compare(c_bi, n_bi) >= 0:
+    if _p_is_zero(n_bi) or (n_bi[0] & 1) == 0 or _p_compare(c_bi, n_bi) >= 0:
         return []
     val p_bi = _bytes_to_bigint(p_bytes)
     val q_bi = _bytes_to_bigint(q_bytes)
+    if _p_compare(p_bi, _p_one()) <= 0 or _p_compare(q_bi, _p_one()) <= 0:
+        return []
+    if (p_bi[0] & 1) == 0 or (q_bi[0] & 1) == 0:
+        return []
     if _p_compare(_p_mul(p_bi, q_bi), n_bi) != 0:
         return []
     val dp_bi = _bytes_to_bigint(dp_bytes)
     val dq_bi = _bytes_to_bigint(dq_bytes)
     val qinv_bi = _bytes_to_bigint(qinv_bytes)
+    if _p_compare(dp_bi, p_bi) >= 0 or _p_compare(dq_bi, q_bi) >= 0 or _p_compare(qinv_bi, p_bi) >= 0:
+        return []
+    if _p_compare(_p_mod(_p_mul(qinv_bi, q_bi), p_bi), _p_one()) != 0:
+        return []
     val em = _p_crt_modexp(c_bi, p_bi, q_bi, dp_bi, dq_bi, qinv_bi, n_bytes.len())
     _pkcs1_v15_unpad_type2(em)
 
@@ -846,6 +849,10 @@ fn _rsa_extract_pem_der_bytes(key_bytes: [u8]) -> [u8]:
                         q3 = v
             qlen = qlen + 1
         if qlen == 4:
+            if pad_count == 2 and (q1 & 15) != 0:
+                return []
+            if pad_count == 1 and (q2 & 3) != 0:
+                return []
             val b0 = ((q0 << 2) | (q1 >> 4)) & 255
             out.push(b0.to_u8())
             if pad_count < 2:
@@ -856,7 +863,7 @@ fn _rsa_extract_pem_der_bytes(key_bytes: [u8]) -> [u8]:
                 out.push(b2.to_u8())
             qlen = 0
             pad_count = 0
-    if qlen != 0:
+    if qlen != 0 or out.len() == 0:
         return []
     out
 
@@ -896,7 +903,7 @@ fn _pkcs1_random_nonzero(count: u64) -> [u8]:
 
 fn _pkcs1_v15_pad_type2(plaintext: [u8], key_len: u64) -> [u8]:
     val t_len = plaintext.len()
-    if key_len < t_len + 11:
+    if key_len < 11 or t_len > key_len - 11:
         return []
     val pad_len = key_len - t_len - 3
     val ps = _pkcs1_random_nonzero(pad_len)
@@ -921,9 +928,11 @@ fn _sha256_digest_info_prefix() -> [u8]:
     ]
 
 fn _emsa_pkcs1_v15_sha256(digest: [u8], key_bytes: u64) -> [u8]:
+    if digest.len() != 32:
+        return []
     val prefix = _sha256_digest_info_prefix()
     val t_len: u64 = prefix.len() + digest.len()
-    if key_bytes < t_len + 11:
+    if key_bytes < 11 or t_len > key_bytes - 11:
         return []
     var out: [u8] = [0x00u8, 0x01]
     val pad_len = key_bytes - t_len - 3
@@ -953,6 +962,12 @@ fn rsa_pkcs1_raw_modexp(base_bytes: [u8], exp_bytes: [u8], mod_bytes: [u8]) -> [
 # PS is random nonzero (CSPRNG); returns [] if entropy is unavailable.
 fn rsa_pkcs1_public_encrypt(n_bytes: [u8], e_bytes: [u8], plaintext: [u8]) -> [u8]:
     val key_len = n_bytes.len()
+    if key_len < 11 or e_bytes.len() == 0:
+        return []
+    val n_bi = _bytes_to_bigint(n_bytes)
+    val e_bi = _bytes_to_bigint(e_bytes)
+    if _p_compare(n_bi, _p_one()) <= 0 or (n_bi[0] & 1) == 0 or _p_is_zero(e_bi) or _p_compare(e_bi, n_bi) >= 0:
+        return []
     val em = _pkcs1_v15_pad_type2(plaintext, key_len)
     if em.len() == 0:
         return []
@@ -967,7 +982,7 @@ pub fn rsa_pkcs1_private_decrypt(n_bytes: [u8], d_bytes: [u8], ciphertext: [u8])
     val n_bi = _bytes_to_bigint(n_bytes)
     val d_bi = _bytes_to_bigint(d_bytes)
     val c_bi = _bytes_to_bigint(ciphertext)
-    if _p_is_zero(n_bi) or _p_is_zero(d_bi) or _p_compare(c_bi, n_bi) >= 0:
+    if _p_compare(n_bi, _p_one()) <= 0 or (n_bi[0] & 1) == 0 or _p_is_zero(d_bi) or _p_compare(d_bi, n_bi) >= 0 or _p_compare(c_bi, n_bi) >= 0:
         return []
     val em = _bigint_to_bytes(_p_mod_exp(c_bi, d_bi, n_bi), key_len)
     _pkcs1_v15_unpad_type2(em)
@@ -1005,10 +1020,14 @@ pub fn rsa_pkcs1_decrypt_key_bytes(ciphertext: [u8], key_bytes: [u8]) -> [u8]:
 # n_bytes, e_bytes: raw bigint bytes (leading zero stripped from DER INTEGER).
 fn rsa_pkcs1_verify_sha256(n_bytes: [u8], e_bytes: [u8], msg: [u8], sig: [u8]) -> bool:
     val key_len = n_bytes.len()
-    if sig.len() != key_len:
+    if key_len == 0 or e_bytes.len() == 0 or sig.len() != key_len:
+        return false
+    val n_bi = _bytes_to_bigint(n_bytes)
+    val e_bi = _bytes_to_bigint(e_bytes)
+    if _p_compare(n_bi, _p_one()) <= 0 or (n_bi[0] & 1) == 0 or _p_is_zero(e_bi) or _p_compare(e_bi, n_bi) >= 0:
         return false
     # RFC 8017, 5.2.2 step 1: a signature is smaller than the modulus.
-    if _p_compare(_bytes_to_bigint(sig), _bytes_to_bigint(n_bytes)) >= 0:
+    if _p_compare(_bytes_to_bigint(sig), n_bi) >= 0:
         return false
     val em_prime = rsa_pkcs1_raw_modexp(sig, e_bytes, n_bytes)
     val digest = sha256_bytes(msg)

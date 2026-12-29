@@ -1,0 +1,212 @@
+# Hardening regressions for sqlite_format, pure_sql, and database/sql.
+
+use std.spec.*
+use std.nogc_sync_mut.database.sqlite_format.pager.{SqlitePager}
+use std.nogc_sync_mut.database.sqlite_format.cell.{
+    read_overflow_chain, parse_table_leaf_cell, local_payload_len, page_kind
+}
+use std.nogc_sync_mut.database.sqlite_format.btree.{table_btree_scan}
+use std.nogc_sync_mut.database.sqlite_format.record.{sqlite_record_decode, sqlite_record_encode}
+use std.nogc_sync_mut.database.sqlite_format.schema.{parse_create_table_columns}
+use std.nogc_sync_mut.database.sqlite_format.wimage.{sqlite_format_create_image, SqliteTableData}
+use std.nogc_sync_mut.database.sqlite_format.types.{SqliteError, SQLITE_ENCODING_UTF8}
+use std.nogc_sync_mut.database.sql.types.{DbValue, DbRow}
+use std.nogc_sync_mut.database.sql.escape.{is_dangerous_sql}
+use std.nogc_sync_mut.database.sql.query_builder.{sql_raw_safe, compile_expr, SqlExpr, SqlOp}
+use std.nogc_sync_mut.database.sql.retry.{RetryPolicy, calculate_delay}
+use std.nogc_sync_mut.database.sql.health.{DbMetrics}
+use std.nogc_sync_mut.database.sql.pool.{SqlitePool, SqlitePoolConfig}
+use std.nogc_sync_mut.database.sql.connection.{Database}
+use std.nogc_sync_mut.database.sql.migration.{Migration, MigrationRunner}
+use std.database.pure_sql.{PureDatabase}
+use nogc_sync_mut.database.pure_sql._PureDatabase.row_value_helpers.{
+    _deserialize_row_v2, _pdb_v3_row_encoding_is_canonical, _serialize_row_v2, _is_numeric_text
+}
+use nogc_sync_mut.database.pure_sql._PureDatabase.bitmap_filter.{_bitmap_and}
+
+fn make_zero_bytes(n: i64) -> [u8]:
+    var buf: [u8] = []
+    var i: i64 = 0
+    while i < n:
+        buf.push(0u8)
+        i = i + 1
+    buf
+
+describe "sqlite_format hardening":
+    it "rejects overflowing spans in pager.check_span":
+        val pager = SqlitePager.open(make_zero_bytes(512), 512, 1, 0)
+        expect(pager.check_span(10, 9223372036854775807).is_err()).to_equal(true)
+        expect(pager.check_span(512, 0).is_ok()).to_equal(true)
+        expect(pager.check_span(513, 0).is_err()).to_equal(true)
+
+    it "rejects invalid page_size and truncated snapshot in pager":
+        val bad_pager = SqlitePager.open(make_zero_bytes(16), 0, 1, 0)
+        expect(bad_pager.page_offset(1).is_err()).to_equal(true)
+        val short_pager = SqlitePager.open(make_zero_bytes(100), 512, 1, 0)
+        expect(short_pager.get_page(1).is_err()).to_equal(true)
+
+    it "rejects negative and impossible overflow requests":
+        val pager = SqlitePager.open(make_zero_bytes(512), 512, 1, 0)
+        expect(read_overflow_chain(pager, 1, -5).is_err()).to_equal(true)
+        expect(read_overflow_chain(pager, 1, 9223372036854775807).is_err()).to_equal(true)
+
+    it "rejects negative local_payload_len and usable <= 35":
+        expect(local_payload_len(-1, 4096, false)).to_equal(-1)
+        expect(local_payload_len(10, 35, false)).to_equal(-1)
+
+    it "rejects page_kind with out-of-bounds offset":
+        expect(page_kind(make_zero_bytes(4), 10, 1).is_err()).to_equal(true)
+        expect(page_kind(make_zero_bytes(4), -1, 1).is_err()).to_equal(true)
+
+    it "rejects negative 9-byte varint payload_len in parse_table_leaf_cell":
+        var page = make_zero_bytes(512)
+        # 9-byte SQLite varint with all 0xFF bits -> 0xFFFFFFFFFFFFFFFF (negative i64)
+        var i: i64 = 0
+        while i < 9:
+            page[10 + i] = 0xFFu8
+            i = i + 1
+        page[19] = 1u8
+        val pager = SqlitePager.open(page, 512, 1, 0)
+        expect(parse_table_leaf_cell(pager, page, 10).is_err()).to_equal(true)
+
+    it "rejects b-tree diamond DAG revisits":
+        # Page 1 interior (base=100) with 2 pointers both to leaf page 2.
+        var img = make_zero_bytes(1024)
+        img[100] = 0x05u8
+        img[103] = 0x00u8
+        img[104] = 0x01u8 # 1 cell + rightmost
+        img[108] = 0x00u8
+        img[109] = 0x00u8
+        img[110] = 0x00u8
+        img[111] = 0x02u8 # rightmost = page 2
+        img[112] = 0x01u8
+        img[113] = 0xF0u8 # cell ptr = 0x01F0 = 496
+        img[496] = 0x00u8
+        img[497] = 0x00u8
+        img[498] = 0x00u8
+        img[499] = 0x02u8 # child = page 2
+        img[500] = 0x01u8 # key = 1
+        # Page 2: empty table leaf
+        img[512] = 0x0Du8
+        val pager = SqlitePager.open(img, 512, 2, 0)
+        expect(table_btree_scan(pager, 1).is_err()).to_equal(true)
+
+    it "rejects unsupported text encoding in sqlite_record_decode":
+        val enc = sqlite_record_encode([DbValue.Text(value: "hi")])
+        match sqlite_record_decode(enc, 99):
+            Err(SqliteError.UnsupportedFeature(what: _)):
+                expect(true).to_equal(true)
+            _:
+                expect(false).to_equal(true)
+        expect(sqlite_record_decode(enc, SQLITE_ENCODING_UTF8).is_ok()).to_equal(true)
+
+    it "handles doubled quotes and comments in CREATE TABLE parsing":
+        val sql = "CREATE TABLE t (a TEXT DEFAULT 'it''s)', b INT /* ) */)"
+        match parse_create_table_columns(sql):
+            Ok(cols):
+                expect(cols.len()).to_equal(2)
+                expect(cols[0]).to_equal("a")
+                expect(cols[1]).to_equal("b")
+            Err(e):
+                expect(e.message()).to_equal("")
+
+    it "rejects duplicate columns and duplicate tables in wimage":
+        val dup_col = sqlite_format_create_image(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT, X INT);",
+            [SqliteTableData(name: "t", columns: ["id", "x", "X"], rows: [])]
+        )
+        expect(dup_col.is_err()).to_equal(true)
+        val dup_tbl = sqlite_format_create_image(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY); CREATE TABLE T (id INTEGER PRIMARY KEY);",
+            [
+                SqliteTableData(name: "t", columns: ["id"], rows: []),
+                SqliteTableData(name: "T", columns: ["id"], rows: [])
+            ]
+        )
+        expect(dup_tbl.is_err()).to_equal(true)
+
+    it "sorts unsorted rows deterministically via merge sort in wimage":
+        var rows: [DbRow] = []
+        var k: i64 = 40
+        while k >= 1:
+            rows.push(DbRow(columns: ["id", "v"], values: [DbValue.Integer(value: k), DbValue.Text(value: "r{k}")]))
+            k = k - 1
+        val res = sqlite_format_create_image(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT);",
+            [SqliteTableData(name: "items", columns: ["id", "v"], rows: rows)]
+        )
+        expect(res.is_ok()).to_equal(true)
+
+describe "database/sql hardening":
+    it "detects whitespace-obfuscated and NUL-byte dangerous SQL":
+        expect(is_dangerous_sql("DROP\tTABLE users")).to_equal(true)
+        expect(is_dangerous_sql("DROP\nTABLE users")).to_equal(true)
+        expect(is_dangerous_sql("EXEC\rxp_cmdshell")).to_equal(true)
+        expect(is_dangerous_sql("status = 'a'\0; DROP TABLE x")).to_equal(true)
+        expect(sql_raw_safe("DROP\tTABLE users").is_err()).to_equal(true)
+        expect(sql_raw_safe("ORDER BY\ncreated_at").is_ok()).to_equal(true)
+
+    it "compiles SqlOp.IsNull and IsNotNull without dangling placeholders":
+        val c1 = compile_expr(SqlExpr.Compare(field: "deleted_at", op: SqlOp.IsNull, value: DbValue.Null))
+        expect(c1.sql).to_equal("\"deleted_at\" IS NULL")
+        expect(c1.params.len()).to_equal(0)
+        val c2 = compile_expr(SqlExpr.Compare(field: "email", op: SqlOp.IsNotNull, value: DbValue.Null))
+        expect(c2.sql).to_equal("\"email\" IS NOT NULL")
+        expect(c2.params.len()).to_equal(0)
+
+    it "caps calculate_delay without overflow or negative delays":
+        val policy = RetryPolicy(max_retries: 100, base_delay_ms: 100, max_delay_ms: 5000, backoff_factor: 2)
+        expect(calculate_delay(policy, 0)).to_equal(100)
+        expect(calculate_delay(policy, 1)).to_equal(200)
+        expect(calculate_delay(policy, 62)).to_equal(5000)
+        expect(calculate_delay(policy, 1000000)).to_equal(5000)
+        expect(calculate_delay(policy, -3)).to_equal(100)
+        val zero_policy = RetryPolicy(max_retries: 3, base_delay_ms: -10, max_delay_ms: 5000, backoff_factor: 2)
+        expect(calculate_delay(zero_policy, 2)).to_equal(0)
+
+    it "clamps negative query duration in DbMetrics":
+        var m = DbMetrics.new(100)
+        m.record_query(-50)
+        expect(m.avg_query_ms).to_equal(0)
+        expect(m.slow_query_count).to_equal(0)
+
+    it "rejects negative max_readers in SqlitePool.open":
+        val cfg = SqlitePoolConfig(max_readers: -1, idle_timeout_ms: 1000, acquire_timeout_ms: 1000)
+        expect(SqlitePool.open(":memory:", cfg).is_err()).to_equal(true)
+
+    it "returns None safely from DbRow.get when values shorter than columns":
+        val row = DbRow(columns: ["a", "b"], values: [DbValue.Integer(value: 1)])
+        expect(row.get("a").is_some()).to_equal(true)
+        expect(row.get("b").is_none()).to_equal(true)
+
+    it "returns 0 immediately from MigrationRunner.rollback when count <= 0":
+        val db = Database.memory().unwrap()
+        var runner = MigrationRunner.new(db)
+        expect(runner.rollback(0).unwrap()).to_equal(0)
+        expect(runner.rollback(-5).unwrap()).to_equal(0)
+        val _ = db.close()
+
+describe "pure_sql hardening":
+    it "rejects negative payload lengths in v2/v3 row decoding instead of looping":
+        expect(_deserialize_row_v2("T-1:x").is_none()).to_equal(true)
+        expect(_pdb_v3_row_encoding_is_canonical("T-1:x")).to_equal(false)
+        val encoded = _serialize_row_v2([DbValue.Text(value: "ok"), DbValue.Integer(value: 42)])
+        expect(_pdb_v3_row_encoding_is_canonical(encoded)).to_equal(true)
+        expect(_deserialize_row_v2(encoded).is_some()).to_equal(true)
+
+    it "validates numeric text safely with UTF-8 input":
+        expect(_is_numeric_text("12345")).to_equal(true)
+        expect(_is_numeric_text("-99")).to_equal(true)
+        expect(_is_numeric_text("-")).to_equal(false)
+        expect(_is_numeric_text("12é")).to_equal(false)
+
+    it "guards shorter rhs in _bitmap_and":
+        val res = _bitmap_and([0xFFu32, 0x0Fu32], [0x0Au32])
+        expect(res.len()).to_equal(1)
+        expect(res[0]).to_equal(0x0Au32)
+
+    it "handles substr with i64 min length without overflow":
+        val db = PureDatabase.memory_deferred().unwrap()
+        val rows = db.query("SELECT substr('abcdef', 2, -9223372036854775808) AS s", []).unwrap()
+        expect(rows.len()).to_equal(1)
+        expect(rows[0].values[0].to_text()).to_equal("")

@@ -152,6 +152,17 @@ there. `src/app/office/` here is a frozen copy.
 - Findings: `doc/08_tracking/bug/office_desktop_compiler_findings_2026-12-28.md`.
 - std mail gaps: `doc/08_tracking/bug/std_smtp_helpers_incomplete_2026-12-28.md`.
 
+## Phone app (Android, iOS)
+
+- Lives in `ormastes/simple-ide`: engine `src/office/pocket`, shell
+  `platform/mobile/tauri`, descriptor `packages/simple-office/mobile.sdn`.
+- Release build: `spm app pack --release` runs the shell's `scripts/package.shs`
+  (`src/app/package/mobile_cli.spl`, `_package_shell_project`).
+- Update notice: `src/office/pocket/store_update.spl` links SPM's coordinator;
+  `build-engine.shs` stages those four files from this repository, so a change
+  to `src/app/spm/updates/{types,policy,state_store,coordinator}.spl` or
+  `src/app/spm/durable_text.spl` must keep that build working.
+
 ## Affected layers
 
 - [test_runner layer expert](../../layer_expert/test_runner/skill.md) — carries

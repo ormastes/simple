@@ -2,6 +2,14 @@
 
 use std.http_server.handler.{HandlerRegistry}
 use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig}
+use std.gc_async_mut.http_server.ssr_renderer_owner.{
+    SSR_RENDER_MAX_BODY_BYTES,
+    SSR_RENDER_MAX_PIXELS,
+    SSR_RENDER_MAX_QUEUE_DEPTH,
+    SSR_RENDER_MAX_VIEWPORT_HEIGHT,
+    SSR_RENDER_MAX_VIEWPORT_WIDTH,
+    ssr_render_backend_known
+}
 use std.gc_async_mut.gpu.browser_engine.simple_web_ssr_renderer.{
     simple_web_ssr_render_html_to_pixels
 }
@@ -41,18 +49,31 @@ fn _ssr_response(status: i64, reason: text, content_type: text,
         chunked: false
     )
 
+fn _ssr_config_valid(config: SsrAsyncConfig) -> bool:
+    val w = config.width.to_i64()
+    val h = config.height.to_i64()
+    if w <= 0 or w > SSR_RENDER_MAX_VIEWPORT_WIDTH:
+        return false
+    if h <= 0 or h > SSR_RENDER_MAX_VIEWPORT_HEIGHT:
+        return false
+    if w > SSR_RENDER_MAX_PIXELS / h:
+        return false
+    if config.max_html_bytes <= 0 or config.max_html_bytes > SSR_RENDER_MAX_BODY_BYTES:
+        return false
+    ssr_render_backend_known(config.engine2d_backend)
+
 fn _render_ssr_request_unlocked(request: HttpRequestData,
                                 config: SsrAsyncConfig) -> HttpResponseData:
     if request.method != "POST":
         return _ssr_response(405, "Method Not Allowed", "text/plain", "SSR requires POST")
+    if not _ssr_config_valid(config):
+        return _ssr_response(500, "Internal Server Error", "text/plain", "SSR config is invalid")
     if not request.body_is_text():
         return _ssr_response(400, "Bad Request", "text/plain", "SSR HTML body is not UTF-8")
     if request.body.len() == 0:
         return _ssr_response(400, "Bad Request", "text/plain", "SSR HTML body is empty")
-    if config.max_html_bytes <= 0 or request.body_byte_len() > config.max_html_bytes:
+    if request.body_byte_len() > config.max_html_bytes:
         return _ssr_response(413, "Payload Too Large", "text/plain", "SSR HTML body exceeds configured limit")
-    if config.width <= 0 or config.height <= 0:
-        return _ssr_response(500, "Internal Server Error", "text/plain", "SSR viewport is invalid")
 
     val pixels = simple_web_ssr_render_html_to_pixels(
         request.body, config.width, config.height, config.engine2d_backend
@@ -98,10 +119,15 @@ fn _submit_ssr_job(job_id: i64, completion_channel_id: i64,
     under job_id, and signal the scalar job_id on the completion channel.
     Only scalars cross the channel (the compiled channel ABI is word-sized);
     the consumer collects the response with take_ssr_job_response(job_id)."""
-    if completion_channel_id < 0 or _ssr_completed_index(job_id) >= 0:
+    if job_id <= 0 or completion_channel_id < 0 or _ssr_completed_index(job_id) >= 0:
+        return false
+    if SSR_COMPLETED_IDS.len() >= SSR_RENDER_MAX_QUEUE_DEPTH:
+        return false
+    val response = render_ssr_request(request, SSR_CONFIG)
+    if _ssr_completed_index(job_id) >= 0 or SSR_COMPLETED_IDS.len() >= SSR_RENDER_MAX_QUEUE_DEPTH:
         return false
     SSR_COMPLETED_IDS.push(job_id)
-    SSR_COMPLETED_RESPONSES.push(render_ssr_request(request, SSR_CONFIG))
+    SSR_COMPLETED_RESPONSES.push(response)
     if not channel_from_id(completion_channel_id).try_send(job_id):
         _ssr_completed_drop(SSR_COMPLETED_IDS.len() - 1)
         return false
@@ -109,6 +135,8 @@ fn _submit_ssr_job(job_id: i64, completion_channel_id: i64,
 
 fn take_ssr_job_response(job_id: i64) -> HttpResponseData?:
     """Claim (once) the response a completion signal announced for job_id."""
+    if job_id <= 0:
+        return None
     val index = _ssr_completed_index(job_id)
     if index < 0:
         return None
@@ -120,7 +148,7 @@ fn register_ssr_async_handler(mut registry: HandlerRegistry,
                               name: text,
                               config: SsrAsyncConfig) -> bool:
     """Register SSR as an async submitter, plus the synchronous dispatch fallback."""
-    if name == "" or config.width <= 0 or config.height <= 0 or config.max_html_bytes <= 0:
+    if name == "" or not _ssr_config_valid(config):
         return false
     SSR_CONFIG = config
     registry.register_async(name, _submit_ssr_job)

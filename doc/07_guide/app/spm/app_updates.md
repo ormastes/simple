@@ -82,3 +82,12 @@ Deleting the directory is safe; it only forgets results and choices.
 - `check-startup-syscall-budget.shs` proves "not before readiness" with strace
   on Linux only. Its REPL row fails where the runtime loads `use lazy` imports
   from source at startup; a native REPL opens no module file.
+
+## Store-installed mobile apps
+
+A phone app links `coordinator.spl` (with `policy`, `state_store`, `types`) into
+its engine and supplies its own `UpdateProvider`; the platform code only reports
+facts and starts the store's flow. Reference: `src/office/pocket/store_update.spl`
+in `ormastes/simple-ide`. Google Play names a build number, not a version, so
+build `N` is compared as `N.0.0`. The iOS App Store offers no query, so an iOS
+app has no evidence and shows nothing.

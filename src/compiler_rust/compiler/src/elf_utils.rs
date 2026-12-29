@@ -534,6 +534,9 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_rc_retain" => value::rt_rc_retain as *const () as usize,
         "rt_rc_release" => value::rt_rc_release as *const () as usize,
         "rt_rc_count" => value::rt_rc_count as *const () as usize,
+        "rt_num_box_rc_share_fresh" => value::rt_num_box_rc_share_fresh as *const () as usize,
+        "rt_num_box_rc_retain" => value::rt_num_box_rc_retain as *const () as usize,
+        "rt_num_box_rc_release" => value::rt_num_box_rc_release as *const () as usize,
         "rt_heap_graph_bytes" => value::rt_heap_graph_bytes as *const () as usize,
         // Diagnostic heap counters. Registered here as well as in
         // codegen::runtime_sffi so a JIT-hosted call resolves to the real

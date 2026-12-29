@@ -18,7 +18,7 @@ use compiler.backend.llvm_capability.{find_archive_portable, find_nm_portable, f
 use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
 use compiler.backend.runtime_compiler.{compile_runtime_objects, cleanup_runtime_objects, find_c_compiler, hosted_c_compiler_plan, _get_temp_dir, _obj_ext, _is_windows, _is_mingw, _is_msvc_cc}
 use compiler.backend.linker.linker_wrapper.{link_to_native, NativeLinkConfig, hosted_native_link_arch_supported, hosted_native_link_unsupported_arch_error}
-use compiler.backend.stage4_symbol_closure.{stage4_compiler_backfill_archive_file, stage4_compiler_backfill_object_format, stage4_derive_compiler_backfill_manifest, stage4_compiler_backfill_localization_symbols, stage4_validate_compiler_backfill_symbol_envelope, stage4_compiler_backfill_symbol_table_fingerprint, stage4_validate_compiler_backfill_provider_disjoint, stage4_expand_argv_provider_roots, stage4_projection_localization_symbols, stage4_validate_projection_symbol_contract, stage4_runtime_native_archive_file, stage4_runtime_native_object_format, stage4_runtime_native_localization_symbols, stage4_validate_runtime_native_core_symbol_contract, stage4_runtime_legacy_compat_archive_file, stage4_runtime_legacy_compat_object_format, stage4_runtime_legacy_compat_localization_symbols, stage4_validate_runtime_legacy_compat_symbol_contract, stage4_contracts_provider_archive_file, stage4_contracts_provider_object_format, stage4_validate_contracts_provider_symbol_contract, stage4_process_provider_archive_file, stage4_process_provider_object_format, stage4_validate_process_provider_symbol_contract, stage4_dynload_provider_archive_file, stage4_dynload_provider_object_format, stage4_font_provider_archive_file, stage4_font_provider_object_format, stage4_memtrack_provider_archive_file, stage4_memtrack_provider_object_format, stage4_time_provider_archive_file, stage4_time_provider_object_format, stage4_fork_provider_archive_file, stage4_fork_provider_object_format, stage4_windows_c_object_uses_msvc_abi, stage4_runtime_provider_object_matches, stage4_forbidden_archive_sections, stage4_requested_from_nm_output, stage4_pure_entry_requests_v1, stage4_resolve_requested_archive_owners, stage4_link_profile_fingerprint_input, stage4_validate_candidate_archive_inputs_for_platform, stage4_validate_dynload_provider_symbol_contract, stage4_validate_font_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract, stage4_validate_time_provider_symbol_contract, stage4_validate_fork_provider_symbol_contract}
+use compiler.backend.stage4_symbol_closure.{stage4_compiler_backfill_archive_file, stage4_compiler_backfill_object_format, stage4_compiler_backfill_object_format_for, stage4_provider_symbol, stage4_derive_compiler_backfill_manifest, stage4_compiler_backfill_localization_symbols, stage4_validate_compiler_backfill_symbol_envelope, stage4_compiler_backfill_symbol_table_fingerprint, stage4_validate_compiler_backfill_provider_disjoint, stage4_expand_argv_provider_roots, stage4_projection_localization_symbols, stage4_validate_projection_symbol_contract, stage4_runtime_native_archive_file, stage4_runtime_native_object_format, stage4_runtime_native_localization_symbols, stage4_validate_runtime_native_core_symbol_contract, stage4_runtime_legacy_compat_archive_file, stage4_runtime_legacy_compat_object_format, stage4_runtime_legacy_compat_localization_symbols, stage4_validate_runtime_legacy_compat_symbol_contract, stage4_contracts_provider_archive_file, stage4_contracts_provider_object_format, stage4_validate_contracts_provider_symbol_contract, stage4_process_provider_archive_file, stage4_process_provider_object_format, stage4_validate_process_provider_symbol_contract, stage4_dynload_provider_archive_file, stage4_dynload_provider_object_format, stage4_font_provider_archive_file, stage4_font_provider_object_format, stage4_memtrack_provider_archive_file, stage4_memtrack_provider_object_format, stage4_time_provider_archive_file, stage4_time_provider_object_format, stage4_fork_provider_archive_file, stage4_fork_provider_object_format, stage4_windows_c_object_uses_msvc_abi, stage4_runtime_provider_object_matches, stage4_forbidden_archive_sections, stage4_requested_from_nm_output, stage4_pure_entry_requests_v1, stage4_resolve_requested_archive_owners, stage4_link_profile_fingerprint_input, stage4_validate_candidate_archive_inputs_for_platform, stage4_validate_dynload_provider_symbol_contract, stage4_validate_font_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract, stage4_validate_time_provider_symbol_contract, stage4_validate_fork_provider_symbol_contract}
 use std.nogc_async_mut.io.env_ops.{host_arch, host_os}
 use std.common.crypto.sha256.{sha256_u8_hex}
 use compiler.common.assurance.policy.{strictness_for_profile_name}
@@ -327,13 +327,278 @@ fn llvm_stage4_projection_failure(stage_dir: text, message: text) -> Result<(tex
         return Err(message + "; Stage4 projection cleanup also failed")
     Err(message)
 
-fn llvm_stage4_project_selected_archives(candidate_labels: [text], candidate_paths: [text], selected_indices: [i64], requested_symbols: [text], target_os_name: text, hosted_cc: text, pid: i64, output_path: text) -> Result<(text, text), text>:
+fn llvm_stage4_path_leaf_lower(path: text) -> text:
+    val parts = path.replace("\\", "/").split("/")
+    parts[parts.len() - 1].lower()
+
+fn llvm_stage4_gnu_tool_ver_ok(path: text, expected_prefix: text, require_pe_x64: bool) -> bool:
+    if not file_exists(path):
+        return false
+    val (ver_out, _, ver_code) = process_run(path, ["--version"])
+    if ver_code != 0:
+        return false
+    val lines = ver_out.replace("\r", "").split("\n")
+    if lines.len() == 0:
+        return false
+    val first = lines[0].trim()
+    if first.contains("llvm") or first.contains("LLVM") or first.contains("lld") or first.contains("LLD"):
+        return false
+    if not first.starts_with(expected_prefix):
+        return false
+    if require_pe_x64:
+        val (help_out, _, help_code) = process_run(path, ["--help"])
+        if help_code != 0 or not help_out.lower().contains("pe-x86-64"):
+            return false
+    true
+
+fn llvm_stage4_find_gnu_coff_tool(env_key: text, expected_prefix: text, candidates: [text]) -> Result<text, text>:
+    val cur_os = host_os()
+    val cur_arch = host_arch()
+    val require_pe_x64 = cur_os == "windows" and (cur_arch == "x86_64" or cur_arch == "amd64")
+    val configured = (env_get(env_key) ?? "").trim()
+    if configured != "":
+        if not llvm_stage4_gnu_tool_ver_ok(configured, expected_prefix, require_pe_x64):
+            return Err("Stage4 Windows COFF selected-archive projection requires " + expected_prefix + " at " + env_key + "='" + configured + "'")
+        return Ok(configured)
+    val path_raw = env_get("PATH") ?? ""
+    val sep = if cur_os == "windows": ";" else: ":"
+    val exts: [text] = if cur_os == "windows": [".exe", ""] else: [""]
+    for name in candidates:
+        for raw_dir in path_raw.split(sep):
+            val dir = raw_dir.trim().replace("\"", "")
+            if dir == "":
+                continue
+            val norm_dir = dir.replace("\\", "/")
+            val base = if norm_dir.ends_with("/") and norm_dir != "/": norm_dir.substring(0, norm_dir.byte_len() - 1) else: norm_dir
+            for ext in exts:
+                val candidate = base + "/" + name + ext
+                if llvm_stage4_gnu_tool_ver_ok(candidate, expected_prefix, require_pe_x64):
+                    return Ok(candidate)
+    Err("Stage4 Windows COFF selected-archive projection requires " + expected_prefix + " (with pe-x86-64 target support) on PATH or via " + env_key + " (lld has no COFF -r and llvm-objcopy does not support COFF localization)")
+
+fn llvm_stage4_is_dll_member(member: text) -> bool:
+    val lower = member.lower()
+    lower.ends_with(".dll")
+
+fn llvm_stage4_strip_coff_import_members(archiver: text, src_archive: text, dst_archive: text) -> Result<(), text>:
+    if not file_copy(src_archive, dst_archive):
+        return Err("Stage4 Windows COFF archive staging copy failed for '" + src_archive + "'")
+    val (list_out, list_err, list_code) = process_run(archiver, ["t", dst_archive])
+    if list_code != 0:
+        return Err("Stage4 Windows COFF archive member list failed for '" + src_archive + "': " + list_err.trim())
+    var dll_members: [text] = []
+    for raw_line in list_out.replace("\r", "").split("\n"):
+        val member = raw_line.trim()
+        if member != "" and llvm_stage4_is_dll_member(member):
+            dll_members = dll_members.push(member)
+    if dll_members.len() == 0:
+        return Ok(())
+    var cleared_readonly = false
+    for member in dll_members:
+        val (_, del_err, del_code) = process_run(archiver, ["d", dst_archive, member])
+        if del_code != 0:
+            if not cleared_readonly and host_os() == "windows":
+                val (_, _, attrib_code) = process_run("attrib", ["-R", dst_archive.replace("/", "\\")])
+                cleared_readonly = true
+                if attrib_code == 0:
+                    val (_, retry_err, retry_code) = process_run(archiver, ["d", dst_archive, member])
+                    if retry_code == 0:
+                        continue
+                    return Err("Stage4 Windows COFF import-member strip failed for '" + member + "': " + retry_err.trim())
+            return Err("Stage4 Windows COFF import-member strip failed for '" + member + "': " + del_err.trim())
+    val (_, idx_err, idx_code) = process_run(archiver, ["s", dst_archive])
+    if idx_code != 0:
+        return Err("Stage4 Windows COFF archive re-index failed after stripping import members: " + idx_err.trim())
+    val (verify_out, verify_err, verify_code) = process_run(archiver, ["t", dst_archive])
+    if verify_code != 0:
+        return Err("Stage4 Windows COFF archive verification failed after stripping import members: " + verify_err.trim())
+    for raw_line in verify_out.replace("\r", "").split("\n"):
+        val member = raw_line.trim()
+        if member != "" and llvm_stage4_is_dll_member(member):
+            return Err("Stage4 Windows COFF archive retained import-library member '" + member + "'")
+    Ok(())
+
+fn llvm_stage4_forbidden_coff_projection_sections(section_headers: text) -> [text]:
+    var found = stage4_forbidden_archive_sections(section_headers)
+    if section_headers.contains(".idata$"):
+        found = found.push(".idata$")
+    found
+
+fn llvm_stage4_coff_raw_keep_symbols(nm_output: text, object_format: text, requested_symbols: [text]) -> Result<[text], text>:
+    match stage4_projection_localization_symbols(nm_output, object_format, requested_symbols):
+        case Ok(_): ()
+        case Err(err): return Err(err)
+    val expanded_requested = stage4_expand_argv_provider_roots(requested_symbols)
+    var expected: Dict<text, bool> = {}
+    for symbol in expanded_requested:
+        expected[symbol] = true
+    var keep_seen: Dict<text, bool> = {}
+    var keep_raw: [text] = []
+    for line in nm_output.replace("\r", "").split("\n"):
+        var parts: [text] = []
+        for tok in line.split(" "):
+            if tok != "":
+                for sub in tok.split("\t"):
+                    if sub != "":
+                        parts = parts.push(sub)
+        if parts.len() != 2 and parts.len() != 3:
+            continue
+        val type_index = if parts.len() == 3: 1 else: 0
+        val type_code = parts[type_index]
+        if type_code.len() != 1 or type_code == "U" or type_code == "w" or type_code == "v":
+            continue
+        val raw_symbol = parts[parts.len() - 1]
+        if raw_symbol == "@feat.00":
+            continue
+        val canonical = stage4_provider_symbol(raw_symbol, object_format)
+        if expected.has(canonical) and not keep_seen.has(raw_symbol):
+            keep_seen[raw_symbol] = true
+            keep_raw = keep_raw.push(raw_symbol)
+    if keep_raw.len() == 0:
+        return Err("Stage4 Windows COFF selected-archive keep-global list is empty")
+    Ok(keep_raw)
+
+fn llvm_stage4_quote_ld_rsp_path(path: text) -> text:
+    "\"" + path.replace("\\", "/") + "\""
+
+fn llvm_stage4_project_selected_archives_coff(selected_paths: [text], requested_symbols: [text], msvc_objects: bool, pid: i64, output_path: text) -> Result<(text, text), text>:
+    val nm = find_nm_portable()
+    val section_reader = find_objdump_portable()
+    val archiver = find_archive_portable()
+    if nm == "" or section_reader == "" or archiver == "":
+        return Err("Stage4 Windows COFF selected-archive projection requires nm, section-reader, and archive tools")
+    val ar_leaf = llvm_stage4_path_leaf_lower(archiver)
+    if ar_leaf == "lib.exe" or ar_leaf == "lib":
+        return Err("Stage4 Windows COFF selected-archive projection requires llvm-ar or ar (MSVC lib.exe does not support archive member deletion/indexing)")
+    val gnu_ld = match llvm_stage4_find_gnu_coff_tool("SIMPLE_GNU_LD", "GNU ld", ["x86_64-w64-mingw32-ld", "ld.bfd", "ld"]):
+        case Ok(path): path
+        case Err(err): return Err(err)
+    val gnu_objcopy = match llvm_stage4_find_gnu_coff_tool("SIMPLE_GNU_OBJCOPY", "GNU objcopy", ["x86_64-w64-mingw32-objcopy", "objcopy"]):
+        case Ok(path): path
+        case Err(err): return Err(err)
+    val object_format = match stage4_compiler_backfill_object_format_for("windows", msvc_objects):
+        case Ok(format): format
+        case Err(err): return Err(err)
+    val capsule_file = if msvc_objects: "simple_stage4_selected.lib" else: "libsimple_stage4_selected.a"
+    val staged_ext = if msvc_objects: ".lib" else: ".a"
+    val path_tag = sha256_u8_hex(output_path.bytes()).substring(0, 16)
+    val stage_dir = "{_get_temp_dir()}/simple_stage4_selected_projection_{pid}_{path_tag}"
+    val ld_rsp_path = stage_dir + "/stage4_selected_ld.rsp"
+    val closure_object = stage_dir + "/stage4_selected_closure.o"
+    val localized_object = stage_dir + "/stage4_selected_local.o"
+    val keep_path = stage_dir + "/stage4_selected_keep.syms"
+    val capsule_path = stage_dir + "/" + capsule_file
+    if dir_exists(stage_dir):
+        if not dir_remove_all(stage_dir):
+            return Err("Stage4 selected-archive projection stale transaction cleanup failed")
+    if not dir_create_all(stage_dir):
+        return llvm_stage4_projection_failure(stage_dir, "Stage4 selected-archive projection directory creation failed")
+
+    var staged_archives: [text] = []
+    var i = 0
+    while i < selected_paths.len():
+        val staged_path = stage_dir + "/selected_input_{i}" + staged_ext
+        match llvm_stage4_strip_coff_import_members(archiver, selected_paths[i], staged_path):
+            case Ok(()): ()
+            case Err(err): return llvm_stage4_projection_failure(stage_dir, err)
+        staged_archives = staged_archives.push(staged_path)
+        i = i + 1
+
+    # Intentionally omit --gc-sections: GNU binutils ld -r --gc-sections
+    # corrupts COFF COMDAT/associative sections (rejected by ld.lld/lld-link
+    # with "should not refer to special section 0"). Keeping .rdata*/.text*/
+    # .data* unique avoids GNU BFD 2.47 rejecting MSVC Rust COMDAT aux entries
+    # in objcopy/objdump. Final lld-link/ld.lld dead-strips at Stage 4 link time.
+    val closure_root_symbols = stage4_expand_argv_provider_roots(requested_symbols)
+    var rsp_lines: [text] = ["-r", "--unique=.rdata*", "--unique=.text*", "--unique=.data*"]
+    for symbol in closure_root_symbols:
+        rsp_lines = rsp_lines.push("-u")
+        rsp_lines = rsp_lines.push(symbol)
+    rsp_lines = rsp_lines.push("--start-group")
+    for path in staged_archives:
+        rsp_lines = rsp_lines.push(llvm_stage4_quote_ld_rsp_path(path))
+    rsp_lines = rsp_lines.push("--end-group")
+    rsp_lines = rsp_lines.push("-o")
+    rsp_lines = rsp_lines.push(llvm_stage4_quote_ld_rsp_path(closure_object))
+    if not file_write(ld_rsp_path, rsp_lines.join("\n") + "\n"):
+        return llvm_stage4_projection_failure(stage_dir, "Stage4 Windows COFF closure response-file write failed")
+    val (_, closure_err, closure_code) = process_run_bounded(gnu_ld, ["@" + ld_rsp_path], 0, 67108864)
+    if closure_code != 0:
+        return llvm_stage4_projection_failure(stage_dir, "Stage4 selected-archive closure link failed: " + closure_err.trim())
+
+    val (closure_nm_out, closure_nm_err, closure_nm_code) = process_run(nm, ["-g", "-p", closure_object])
+    if closure_nm_code != 0:
+        return llvm_stage4_projection_failure(stage_dir, "Stage4 selected-archive closure scan failed: " + closure_nm_err.trim())
+    val keep_symbols = match llvm_stage4_coff_raw_keep_symbols(closure_nm_out, object_format, requested_symbols):
+        case Ok(symbols): symbols
+        case Err(err): return llvm_stage4_projection_failure(stage_dir, err)
+    if not file_write(keep_path, keep_symbols.join("\n") + "\n"):
+        return llvm_stage4_projection_failure(stage_dir, "Stage4 selected-archive keep-global-list write failed")
+
+    # Intentionally omit --remove-section on COFF: GNU objcopy removing
+    # sections corrupts clang's .llvm_addrsig symbol indices (rejected by
+    # lld-link). Candidate archives are already forbidden-section-clean and
+    # *.dll import members were stripped above; fail-closed below if any
+    # forbidden or .idata$ section appears.
+    val objcopy_args: [text] = [
+        "--keep-global-symbols=" + keep_path,
+        closure_object, localized_object
+    ]
+    val (_, objcopy_err, objcopy_code) = process_run(gnu_objcopy, objcopy_args)
+    if objcopy_code != 0:
+        return llvm_stage4_projection_failure(stage_dir, "Stage4 selected-archive localization failed: " + objcopy_err.trim())
+    val (localized_nm_out, localized_nm_err, localized_nm_code) = process_run(nm, ["-g", "-p", localized_object])
+    if localized_nm_code != 0:
+        return llvm_stage4_projection_failure(stage_dir, "Stage4 selected-archive localized scan failed: " + localized_nm_err.trim())
+    match stage4_validate_projection_symbol_contract(localized_nm_out, object_format, requested_symbols):
+        case Ok(()): ()
+        case Err(err): return llvm_stage4_projection_failure(stage_dir, err)
+    val localized_fingerprint = match stage4_compiler_backfill_symbol_table_fingerprint(localized_nm_out):
+        case Ok(fingerprint): fingerprint
+        case Err(err): return llvm_stage4_projection_failure(stage_dir, err)
+    val (section_out, section_err, section_code) = process_run(section_reader, ["-h", localized_object])
+    if section_code != 0 or section_err.trim() != "" or section_out.trim() == "":
+        return llvm_stage4_projection_failure(stage_dir, "Stage4 selected-archive section scan was not clean: " + section_err.trim())
+    val forbidden_sections = llvm_stage4_forbidden_coff_projection_sections(section_out)
+    if forbidden_sections.len() != 0:
+        return llvm_stage4_projection_failure(stage_dir, "Stage4 selected-archive projection retained constructor/destructor/import sections: " + forbidden_sections.join(", "))
+
+    val (_, archive_err, archive_code) = process_run(archiver, ["rcsD", capsule_path, localized_object])
+    if archive_code != 0:
+        return llvm_stage4_projection_failure(stage_dir, "Stage4 selected-archive capsule creation failed: " + archive_err.trim())
+    val (members_out, members_err, members_code) = process_run(archiver, ["t", capsule_path])
+    if members_code != 0 or members_out.replace("\r", "").trim() != "stage4_selected_local.o":
+        return llvm_stage4_projection_failure(stage_dir, "Stage4 selected-archive capsule must contain exactly 'stage4_selected_local.o': " + members_err.trim())
+    val (cap_sec_out, cap_sec_err, cap_sec_code) = process_run(section_reader, ["-h", capsule_path])
+    if cap_sec_code != 0 or cap_sec_err.trim() != "" or cap_sec_out.trim() == "":
+        return llvm_stage4_projection_failure(stage_dir, "Stage4 selected-archive capsule section scan was not clean: " + cap_sec_err.trim())
+    val cap_forbidden = llvm_stage4_forbidden_coff_projection_sections(cap_sec_out)
+    if cap_forbidden.len() != 0:
+        return llvm_stage4_projection_failure(stage_dir, "Stage4 selected-archive capsule retained constructor/destructor/import sections: " + cap_forbidden.join(", "))
+    val scans = match llvm_stage4_candidate_archive_inventory(["stage4_selected"], [capsule_path]):
+        case Ok(outputs): outputs
+        case Err(err): return llvm_stage4_projection_failure(stage_dir, err)
+    match stage4_validate_projection_symbol_contract(scans[0], object_format, requested_symbols):
+        case Ok(()): ()
+        case Err(err): return llvm_stage4_projection_failure(stage_dir, err)
+    val capsule_fingerprint = match stage4_compiler_backfill_symbol_table_fingerprint(scans[0]):
+        case Ok(fingerprint): fingerprint
+        case Err(err): return llvm_stage4_projection_failure(stage_dir, err)
+    if capsule_fingerprint != localized_fingerprint:
+        return llvm_stage4_projection_failure(stage_dir, "Stage4 selected-archive capsule changed the localized symbol table")
+    var temp_files: [text] = [ld_rsp_path, closure_object, localized_object, keep_path]
+    for path in staged_archives:
+        temp_files = temp_files.push(path)
+    for path in temp_files:
+        if not remove_file_if_exists(path):
+            return llvm_stage4_projection_failure(stage_dir, "Stage4 selected-archive temporary cleanup failed")
+    Ok((capsule_path, stage_dir))
+
+fn llvm_stage4_project_selected_archives(candidate_labels: [text], candidate_paths: [text], selected_indices: [i64], requested_symbols: [text], target_os_name: text, hosted_cc: text, pid: i64, output_path: text, msvc_objects: bool = false) -> Result<(text, text), text>:
     """Partial-link selected exact archives and export only the original requested roots."""
-    if target_os_name == "windows":
-        return Err("Stage4 selected-archive projection has no COFF path (needs a non -r COFF projection)")
-    if target_os_name != "linux" and target_os_name != "macos":
-        return Err("Stage4 selected-archive projection requires native Linux or macOS")
-    match stage4_validate_candidate_archive_inputs_for_platform(candidate_labels, candidate_paths, false):
+    if target_os_name != "linux" and target_os_name != "macos" and target_os_name != "windows":
+        return Err("Stage4 selected-archive projection requires native Linux, macOS, or Windows")
+    match stage4_validate_candidate_archive_inputs_for_platform(candidate_labels, candidate_paths, target_os_name == "windows"):
         case Err(err): return Err(err)
         case Ok(()): ()
     if selected_indices.len() == 0:
@@ -353,6 +618,9 @@ fn llvm_stage4_project_selected_archives(candidate_labels: [text], candidate_pat
         previous_index = index
         selected_paths = selected_paths.push(candidate_paths[index])
 
+    if target_os_name == "windows":
+        return llvm_stage4_project_selected_archives_coff(selected_paths, requested_symbols, msvc_objects, pid, output_path)
+
     val nm = find_nm_portable()
     val objcopy = find_objcopy_portable()
     val section_reader = find_objdump_portable()
@@ -362,7 +630,8 @@ fn llvm_stage4_project_selected_archives(candidate_labels: [text], candidate_pat
     val object_format = match stage4_compiler_backfill_object_format(target_os_name):
         case Ok(format): format
         case Err(err): return Err(err)
-    val stage_dir = "{_get_temp_dir()}/simple_stage4_selected_projection_{pid}_{output_path.hash()}"
+    val path_tag = sha256_u8_hex(output_path.bytes()).substring(0, 16)
+    val stage_dir = "{_get_temp_dir()}/simple_stage4_selected_projection_{pid}_{path_tag}"
     val closure_object = stage_dir + "/stage4_selected_closure.o"
     val localized_object = stage_dir + "/stage4_selected_local.o"
     val localize_path = stage_dir + "/stage4_selected_localize.syms"

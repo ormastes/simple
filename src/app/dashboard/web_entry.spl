@@ -7,7 +7,7 @@ use std.cli.cli_parser.{
     cli_spec, cli_spec_option, cli_spec_flag,
     parse_cli_args, parsed_option, parsed_flag
 }
-use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async}
 use app.ui.detect.{has_tauri_shell}
 use app.web_dashboard.server.{DashboardServer}
 
@@ -23,11 +23,9 @@ fn main() -> i64:
 
     match cmd:
         case "serve":
-            run_serve(sub_args)
-            return 0
+            return run_serve(sub_args)
         case "gui":
-            run_gui(sub_args)
-            return 0
+            return run_gui(sub_args)
         case "help":
             print_web_help()
             return 0
@@ -50,34 +48,60 @@ fn strip_script_path(args: [text]) -> [text]:
         return args.slice(1, args.len())
     args
 
-fn run_serve(args: [text]):
+fn _parse_valid_port(raw: text) -> i64:
+    val trimmed = raw.trim()
+    val n = trimmed.byte_len()
+    if n == 0 or n > 5:
+        return -1
+    var acc: i64 = 0
+    var i = 0
+    while i < n:
+        val b = trimmed.byte_at(i).to_i64()
+        if b < 48 or b > 57:
+            return -1
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    if acc < 1 or acc > 65535:
+        return -1
+    acc
+
+fn run_serve(args: [text]) -> i64:
     val spec = cli_spec()
     val spec2 = cli_spec_option(spec, "port", "p", "Server port", default: "3000", choices: [])
     val parsed = parse_cli_args(spec2, args)
-    val port = parsed_option(parsed, "port").to_int() ?? 3000
+    val port = _parse_valid_port(parsed_option(parsed, "port"))
+    if port < 0:
+        print "Invalid port (expected 1..65535)"
+        return 1
 
     print "Starting dashboard server on http://localhost:{port}"
     print "Press Ctrl+C to stop"
 
     val server = DashboardServer.new(port)
     server.start()
+    return 0
 
-fn run_gui(args: [text]):
+fn run_gui(args: [text]) -> i64:
     val spec = cli_spec()
     val spec2 = cli_spec_option(spec, "port", "p", "Server port", default: "3000", choices: [])
     val spec3 = cli_spec_flag(spec2, "browser", "b", "Open in browser instead of desktop window")
     val parsed = parse_cli_args(spec3, args)
-    val port = parsed_option(parsed, "port").to_int() ?? 3000
+    val port = _parse_valid_port(parsed_option(parsed, "port"))
+    if port < 0:
+        print "Invalid port (expected 1..65535)"
+        return 1
     val use_browser = parsed_flag(parsed, "browser")
+    val url = "http://localhost:{port}"
 
-    print "Starting Dashboard GUI on http://localhost:{port}"
+    print "Starting Dashboard GUI on {url}"
     if not use_browser and has_tauri_shell():
-        shell("tools/tauri-shell/src-tauri/target/release/simple-tauri-shell --url http://localhost:{port} &")
+        val _ = process_spawn_async("tools/tauri-shell/src-tauri/target/release/simple-tauri-shell", ["--url", url])
     else:
-        shell("(sleep 1 && open http://localhost:{port}) &")
+        val _ = process_spawn_async("open", [url])
 
     val server = DashboardServer.new(port)
     server.start()
+    return 0
 
 fn print_web_help():
     print "Simple Dashboard Web Entry"

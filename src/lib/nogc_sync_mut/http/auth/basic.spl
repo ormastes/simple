@@ -32,9 +32,26 @@ fn _char_at(t: text, i: i64) -> text:
 fn _b64_char(idx: i64) -> text:
     _char_at(_b64_alphabet(), idx)
 
+fn _has_basic_ctl(bytes: [u8]) -> bool:
+    var i = 0
+    while i < bytes.len():
+        val b = bytes[i] as i64
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _has_colon(bytes: [u8]) -> bool:
+    var i = 0
+    while i < bytes.len():
+        if (bytes[i] as i64) == 0x3a:
+            return true
+        i = i + 1
+    false
+
 # Encode raw bytes to Base64 text (RFC 4648, with '=' padding)
 fn _encode_base64_bytes(bytes: [u8]) -> text:
-    var result = ""
+    var parts: [text] = []
     val len = bytes.len()
     var i = 0
     while i < len:
@@ -52,23 +69,23 @@ fn _encode_base64_bytes(bytes: [u8]) -> text:
 
         val idx1 = (b1 >> 2) & 0x3f
         val idx2 = ((b1 & 0x03) << 4) | ((b2 >> 4) & 0x0f)
-        result = result + _b64_char(idx1)
-        result = result + _b64_char(idx2)
+        parts.push(_b64_char(idx1))
+        parts.push(_b64_char(idx2))
 
         if has_b2:
             val idx3 = ((b2 & 0x0f) << 2) | ((b3 >> 6) & 0x03)
-            result = result + _b64_char(idx3)
+            parts.push(_b64_char(idx3))
         else:
-            result = result + "="
+            parts.push("=")
 
         if has_b3:
             val idx4 = b3 & 0x3f
-            result = result + _b64_char(idx4)
+            parts.push(_b64_char(idx4))
         else:
-            result = result + "="
+            parts.push("=")
 
         i = i + 3
-    result
+    parts.join("")
 
 # =============================================================================
 # Internal: Base64 decode text to byte list
@@ -108,13 +125,25 @@ fn _decode_base64_bytes(encoded: text) -> [u8]?:
         val byte1 = ((v1 << 2) | (v2 >> 4)) & 0xff
         result.push(byte1.to_u8())
 
-        if c3 != "=":
+        val is_last = (i + 4 == len)
+        if c3 == "=":
+            # Padding is only valid in the final quantum and must be "==".
+            if not is_last or c4 != "=":
+                return None
+            if (v2 & 0x0f) != 0:
+                return None
+        else:
             val v3 = _b64_val(c3)
             if v3 < 0:
                 return None
             val byte2 = ((v2 << 4) | (v3 >> 2)) & 0xff
             result.push(byte2.to_u8())
-            if c4 != "=":
+            if c4 == "=":
+                if not is_last:
+                    return None
+                if (v3 & 0x03) != 0:
+                    return None
+            else:
                 val v4 = _b64_val(c4)
                 if v4 < 0:
                     return None
@@ -133,6 +162,12 @@ fn _decode_base64_bytes(encoded: text) -> [u8]?:
 # Returns the full Authorization header value as a byte list.
 # reason: positional http auth basic API
 fn http_basic_encode(user: [u8], password: [u8]) -> [u8]:
+    # RFC 7617 §2: user-id must not contain ':' and credentials must not carry CTLs or exceed bounds.
+    val max_part_len = 8192
+    if user.len() > max_part_len or password.len() > max_part_len:
+        return []
+    if _has_colon(user) or _has_basic_ctl(user) or _has_basic_ctl(password):
+        return []
     # Build user:password byte list
     var creds: [u8] = []
     var i = 0
@@ -155,16 +190,21 @@ fn http_basic_encode(user: [u8], password: [u8]) -> [u8]:
 # Returns tuple (user_bytes: [u8], password_bytes: [u8]) on success, or nil on failure.
 # reason: positional http auth basic API
 fn http_basic_parse(authorization_header: [u8]) -> tuple?:
+    val max_header_len = 16384
+    if authorization_header.len() > max_header_len or _has_basic_ctl(authorization_header):
+        return None
     val header_text = crypto_bytes_to_text(authorization_header)
     if not header_text.starts_with("Basic "):
         return None
 
     val encoded = header_text.substring(6, header_text.byte_len())
     val maybe_decoded = _decode_base64_bytes(encoded)
-    if maybe_decoded == nil:
+    if maybe_decoded.is_none():
         return None
     # `??`, not the nil-checked optional: the JIT reads its length as 0.
     val decoded = maybe_decoded ?? []
+    if _has_basic_ctl(decoded):
+        return None
 
     # Find ':' separator (first occurrence)
     var colon_pos = -1
@@ -175,7 +215,7 @@ fn http_basic_parse(authorization_header: [u8]) -> tuple?:
             return _split_at(decoded, colon_pos)
         i = i + 1
     # No colon found
-    nil
+    None
 
 # Internal: split byte list at position pos, return (left, right) as tuple
 fn _split_at(bytes: [u8], pos: i64) -> tuple:
@@ -198,5 +238,7 @@ fn _split_at(bytes: [u8], pos: i64) -> tuple:
 fn http_basic_ct_verify(user: [u8], password: [u8], expected_user: [u8], expected_pw: [u8]) -> bool:
     val user_ok = constant_time_compare_bytes(user, expected_user)
     val pw_ok = constant_time_compare_bytes(password, expected_pw)
-    # Combine without short-circuit: both branches always execute
-    user_ok and pw_ok
+    # Combine without short-circuit branch using already-imported constant-time barrier.
+    val u_diff = if user_ok: 0.to_u8() else: 1.to_u8()
+    val p_diff = if pw_ok: 0.to_u8() else: 1.to_u8()
+    constant_time_compare_bytes([u_diff | p_diff], [0.to_u8()])

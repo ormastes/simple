@@ -1,0 +1,268 @@
+"""
+## Purpose and audience
+Purpose: Focused unit tests for net_service hardening & perf fixes (Lane S9):
+bounded tables, overflow-safe arithmetic, fail-closed validation, CRLF/control-char
+rejection, secret/host zeroing, TLS param & buffer caps, and leading-zero IPv4 rejection.
+"""
+# @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
+
+use std.spec.*
+use std.io_runtime.{file_delete, file_exists, file_write_bytes, getpid}
+use std.nogc_async_mut.net_service.audit.{svc_audit_escape, svc_audit_open}
+use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle}
+use std.nogc_async_mut.net_service.client.{NetClient, NetErrorKind, NetSecurity, NetTarget, net_client_limits_default}
+use std.nogc_async_mut.net_service.client_resolve.{
+    NetAnswer, net_hosts_lookup, net_ipv4_number, net_is_ipv4, net_name_servers, net_name_valid, net_read_answer
+}
+use std.nogc_async_mut.net_service.config.{svc_config_load_with, svc_config_parse}
+use std.nogc_async_mut.net_service.kept_bytes.{KeptBytes}
+use std.nogc_async_mut.net_service.kept_table.{KeptTable}
+use std.nogc_async_mut.net_service.limits.{svc_limits_default, svc_limits_error, svc_limits_memory_bytes}
+use std.nogc_async_mut.net_service.password_pool.{
+    PASSWORD_FRAME_BYTES, PasswordPoolCore, password_frame_read, password_worker_count
+}
+use std.nogc_async_mut.cli.cli_parser.{cli_spec, cli_spec_option}
+use std.nogc_async_mut.net_service.program.{svc_folders_refused, svc_options, svc_start_refused}
+use std.nogc_async_mut.net_service.pump_core.{PumpCore}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcSession}
+
+val MAX_I64: i64 = 9223372036854775807
+
+fn _secret() -> [u8]:
+    "0123456789abcdef0123456789abcdef".bytes()
+
+fn _all_zero(bytes: [u8]) -> bool:
+    for b in bytes:
+        if b != 0u8:
+            return false
+    true
+
+fn _quiet_session(_slot: i64) -> SvcSession:
+    SvcSession(
+        on_open: \_peer, _now: [],
+        on_bytes: \_data, _now: [],
+        on_sent: \_bytes, _queued, _now: [],
+        on_deadline: \_why, _now: [],
+        on_child: \_event, _now: [],
+        on_password: \_job, _answer, _now: [],
+        on_close: \_reason, _now: (),
+        pending_frame_bytes: \: 0
+    )
+
+fn _repeat_char(ch: text, count: i64) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < count:
+        parts.push(ch)
+        i = i + 1
+    parts.join("")
+
+fn _answer_tag(answer: NetAnswer) -> text:
+    match answer:
+        case NetAnswer.Ignore: "ignore"
+        case _: "other"
+
+fn _net_error_kind_tag(kind: NetErrorKind) -> text:
+    match kind:
+        case NetErrorKind.Tls: "tls"
+        case NetErrorKind.Invalid: "invalid"
+        case _: "other"
+
+describe "net_service hardening (Lane S9)":
+    it "escapes CRLF/control chars and truncates long audit fields":
+        expect(svc_audit_open("/tmp/bad\npath.log", true).is_err()).to_equal(true)
+        expect(svc_audit_open("/tmp/bad\rpath.log", true).is_err()).to_equal(true)
+        expect(svc_audit_escape("ok\r\nforged=1")).to_equal("ok%0D%0Aforged%3D1")
+        val long = _repeat_char("a", 300)
+        val escaped = svc_audit_escape(long)
+        expect(escaped.byte_len()).to_equal(259)
+        expect(escaped.ends_with("...")).to_equal(true)
+
+    it "clamps AuthThrottle parameters, prevents overflow, and rejects corrupt/oversized state":
+        var zero_cap = AuthThrottle.with_rows(0, 0, 0, _secret(), 0)
+        expect(zero_cap.capacity).to_equal(1)
+        expect(zero_cap.max_failures).to_equal(1)
+        expect(zero_cap.window_ms).to_equal(1)
+        expect(zero_cap.lock_ms).to_equal(1)
+        zero_cap.record("10.0.0.1", "alice", false, MAX_I64 - 10)
+        expect(zero_cap.delay_ms("10.0.0.1", "alice", MAX_I64 - 10)).to_equal(-1)
+
+        var huge = AuthThrottle.with_rows(3, 60000, MAX_I64, _secret(), 8)
+        huge.record("10.0.0.2", "bob", false, 1000)
+        huge.record("10.0.0.2", "bob", false, 1001)
+        expect(huge.delay_ms("10.0.0.2", "bob", 1001)).to_be_greater_than(0)
+
+        # High-bit-set corrupt timestamp fails closed in import_bytes
+        var dump = huge.export_bytes(2000)
+        var at = dump.len() - 1
+        while dump[at].to_i64() == 0:
+            at = at - 1
+        val row_start = at - (at - huge.header_bytes()) % huge.row_bytes()
+        dump[row_start + 32 + 7] = 255u8
+        var restored = AuthThrottle.with_rows(3, 60000, 300000, _secret(), 8)
+        expect(restored.import_bytes(dump, 2000)).to_equal(-1)
+
+        # Oversized file in load() fails closed and renames to .damaged
+        val path = "/tmp/auth_throttle_oversize_{getpid()}.state"
+        var big = huge.export_bytes(2000)
+        var extra = 0
+        while extra < 32:
+            big.push(65u8)
+            extra = extra + 1
+        expect(file_write_bytes(path, big)).to_equal(true)
+        var loader = AuthThrottle.with_rows(3, 60000, 300000, _secret(), 8)
+        expect(loader.load(path, 2000)).to_equal(-1)
+        expect(file_exists(path + ".damaged")).to_equal(true)
+        file_delete(path + ".damaged")
+
+    it "validates PasswordPool frame bounds, wipes host on release, and avoids overflow":
+        expect(password_worker_count(4, 0, 8)).to_equal(1)
+        var core = PasswordPoolCore.new(-2, -3, -5)
+        expect(core.workers.len()).to_equal(0)
+        expect(core.waiting.len()).to_equal(0)
+        expect(core.deadline_ms).to_equal(1)
+
+        var bad_frame: [u8] = []
+        while bad_frame.len() < PASSWORD_FRAME_BYTES:
+            bad_frame.push(0u8)
+        # length = 600, verifier_length = 513 (exceeds 512)
+        bad_frame[2] = 2u8
+        bad_frame[3] = 88u8
+        bad_frame[12] = 2u8
+        bad_frame[13] = 1u8
+        expect(password_frame_read(bad_frame).is_none()).to_equal(true)
+
+        # length = 1550, verifier_length = 0, password_len = 1536 (exceeds 1024)
+        bad_frame[2] = 6u8
+        bad_frame[3] = 14u8
+        bad_frame[12] = 0u8
+        bad_frame[13] = 0u8
+        expect(password_frame_read(bad_frame).is_none()).to_equal(true)
+
+        # Host bytes are wiped when a waiting request is dropped
+        var pool = PasswordPoolCore.new(1, 2, 5000)
+        pool.worker_started(0)
+        val h1 = "10.0.0.1".bytes()
+        val h2 = "10.0.0.2".bytes()
+        pool.submit(1, 1, h1, h1.len(), "v", "pw1".bytes())
+        pool.next_to_send(MAX_I64 - 10)
+        pool.submit(2, 1, h2, h2.len(), "v", "pw2".bytes())
+        pool.connection_ended(2)
+        for req in pool.waiting:
+            expect(_all_zero(req.host)).to_equal(true)
+            expect(req.host_len).to_equal(0)
+
+    it "guards KeptBytes window overflow and KeptTable size overflow":
+        val neg = KeptBytes.with_size(-10)
+        expect(neg.buf.len()).to_equal(0)
+        expect(neg.limit).to_equal(0)
+        var kb = KeptBytes.with_size(16)
+        kb.open(10, 10)
+        expect(kb.failed).to_equal(true)
+        kb.open(1, MAX_I64)
+        expect(kb.failed).to_equal(true)
+        kb.open(-1, 4)
+        expect(kb.failed).to_equal(true)
+
+        val short_kb = KeptBytes.over([0u8, 0u8])
+        short_kb.take_tag(0, 0)
+        expect(short_kb.failed).to_equal(true)
+        expect(short_kb.newer).to_equal(false)
+
+        expect(KeptTable.size_bytes(MAX_I64, 1, 1)).to_equal(-1)
+
+    it "prevents memory calculation overflow in SvcLimits":
+        var lim = svc_limits_default()
+        lim.max_send_queue_bytes = MAX_I64
+        expect(svc_limits_error(lim)).to_contain("overflows")
+        expect(svc_limits_memory_bytes(lim)).to_equal(MAX_I64)
+        lim.max_send_queue_bytes = 65536
+        lim.max_connections = MAX_I64
+        expect(svc_limits_error(lim)).to_contain("overflows")
+        expect(svc_limits_memory_bytes(lim)).to_equal(MAX_I64)
+        lim.max_connections = 0
+        expect(svc_limits_memory_bytes(lim)).to_equal(0)
+
+    it "rejects control characters and invalid listen entries in SvcConfig and program":
+        expect(svc_config_parse("listen: [\"  \"]\n", []).is_err()).to_equal(true)
+        expect(svc_config_parse("listen: [\"127.0.0.1:80\\n\"]\n", []).is_err()).to_equal(true)
+        expect(svc_config_parse("listen: [\"127.0.0.1:80\"]\naudit:\n  path: \"/tmp/a\\nb.log\"\n", []).is_err()).to_equal(true)
+        expect(svc_config_load_with("/tmp/a\nb.sdn", [], svc_limits_default()).is_err()).to_equal(true)
+        expect(svc_options(cli_spec_option(cli_spec(), "config", "", "", "/etc/s", []), ["prog"]).is_ok()).to_equal(true)
+        expect(svc_start_refused(21, "/tmp/bad\nstop").is_err()).to_equal(true)
+        val cfg = svc_config_parse("listen: [\"127.0.0.1:0\"]\n", []).unwrap()
+        expect(svc_folders_refused(cfg).is_ok()).to_equal(true)
+
+    it "rejects leading-zero IPv4, control-char hostnames, oversized DNS answers, and caps hosts/nameservers":
+        expect(net_is_ipv4("010.0.0.1")).to_equal(false)
+        expect(net_is_ipv4("127.0.0.01")).to_equal(false)
+        expect(net_ipv4_number("01.0.0.1")).to_equal(-1)
+        expect(net_is_ipv4("0.0.0.0")).to_equal(true)
+        expect(net_name_valid("bad\nhost.example")).to_equal(false)
+        expect(net_name_valid(_repeat_char("a", 254))).to_equal(false)
+        expect(net_hosts_lookup("10.0.0.1\thost\r\n", "host")).to_equal(["10.0.0.1"])
+        expect(net_hosts_lookup("10.0.0.1 host\n", "host\n")).to_equal([])
+
+        var ns_lines: [text] = []
+        var i = 0
+        while i < 24:
+            ns_lines.push("nameserver 10.0.0.{i}\r")
+            i = i + 1
+        expect(net_name_servers(ns_lines.join("\n")).len()).to_equal(16)
+
+        val oversized: [u8] = [0u8; 4097]
+        expect(_answer_tag(net_read_answer(oversized, 1, "a.example"))).to_equal("ignore")
+        expect(_answer_tag(net_read_answer([1u8, 2u8], -1, "a.example"))).to_equal("ignore")
+
+    it "validates TLS client params and adopt_descriptor port length in NetClient":
+        var client = NetClient.standalone(net_client_limits_default())
+        val bad_sni = NetTarget(
+            host: "127.0.0.1",
+            port: 443,
+            security: NetSecurity.Tls(server_name: "evil\n.example", trust_path: "", alpn: []),
+            timeout_ms: 1000
+        )
+        match client.begin_connect(bad_sni):
+            case Err(e): expect(_net_error_kind_tag(e.kind)).to_equal("tls")
+            case Ok(_): fail("expected TLS error for bad SNI")
+
+        val bad_alpn = NetTarget(
+            host: "127.0.0.1",
+            port: 443,
+            security: NetSecurity.Tls(server_name: "example.com", trust_path: "", alpn: [""]),
+            timeout_ms: 1000
+        )
+        match client.begin_connect(bad_alpn):
+            case Err(e): expect(_net_error_kind_tag(e.kind)).to_equal("tls")
+            case Ok(_): fail("expected TLS error for empty ALPN")
+
+        val bad_trust = NetTarget(
+            host: "127.0.0.1",
+            port: 443,
+            security: NetSecurity.Tls(server_name: "example.com", trust_path: "/tmp/c\na.pem", alpn: []),
+            timeout_ms: 1000
+        )
+        match client.begin_connect(bad_trust):
+            case Err(e): expect(_net_error_kind_tag(e.kind)).to_equal("tls")
+            case Ok(_): fail("expected TLS error for control char in trust_path")
+
+        match client.adopt_descriptor(10, "127.0.0.1:000080"):
+            case Err(e): expect(_net_error_kind_tag(e.kind)).to_equal("invalid")
+            case Ok(_): fail("expected Invalid error for overlong port")
+        client.shutdown()
+
+    it "caps PumpConn metadata lengths and avoids overflow on PumpCore timers":
+        var lim = svc_limits_default()
+        lim.max_auth_attempts = MAX_I64
+        lim.preauth_deadline_ms = MAX_I64
+        var core = PumpCore.new("svc", lim, _quiet_session)
+        val cid = core.accepted(1, 0, 0, "127.0.0.1:1234", "127.0.0.1:80", MAX_I64 - 10)
+        expect(cid).to_be_greater_than(0)
+        val slot = core.find(cid)
+        core.conns[slot].set_principal(_repeat_char("u", 400))
+        core.conns[slot].set_reason(_repeat_char("r", 700))
+        expect(core.conns[slot].principal.len()).to_equal(256)
+        expect(core.conns[slot].reason.len()).to_equal(512)
+        core.apply(cid, [SvcAction.LoginDelay(60000)], MAX_I64 - 5)
+        expect(core.conns[slot].login_extra_ms).to_equal(60000)
+        expect(core.next_deadline()).to_equal(MAX_I64)
