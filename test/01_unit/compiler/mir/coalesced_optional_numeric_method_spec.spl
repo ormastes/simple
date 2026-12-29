@@ -1,0 +1,204 @@
+"""Regression spec for native_method_on_coalesced_optional_unresolved_2026-12-25.
+
+Verifies that MIR lowering preserves scalar HIR provenance across `??` and
+proves numeric kinds for `NullCoalesce` expressions so builtin numeric methods
+like `.abs()`, `.min()`, `.max()` resolve directly instead of failing with
+`unresolved method call`, while chained optional coalesce (`q ?? p`) stays an
+Option handle.
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_serialization.{serialize_mir_module}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lower_coalesce_mir(source: text) -> (i64, text, text):
+    val filename = "coalesced_optional_numeric_method.spl"
+    val parsed = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hir_owner = HirLowering.with_filename(filename)
+    val hir = hir_owner.lower_module(parsed)
+    var mir_owner = MirLowering.new(hir.symbols)
+    val mir = mir_owner.lower_module(hir)
+    var err_text = ""
+    for e in hir_owner.errors:
+        err_text = err_text + "HIR:" + e.message + "\n"
+    for e in mir_owner.errors:
+        err_text = err_text + "MIR:" + e.message + "\n"
+    (hir_owner.errors.len() + mir_owner.errors.len(), err_text, serialize_mir_module(mir))
+
+describe "Coalesced optional numeric method MIR lowering":
+    it "lowers (q ?? 0).abs() for i64? parameter":
+        val (errors, err_text, mir) = lower_coalesce_mir(
+            "fn probe(q: i64?) -> i64:\n" +
+            "    (q ?? 0).abs()\n")
+        expect(errors).to_equal(0)
+        expect(err_text.contains("unresolved method call")).to_equal(false)
+        expect(mir).to_contain("abs_pick")
+
+    it "lowers ((q ?? 0) + 1).abs() for i64? parameter":
+        val (errors, err_text, mir) = lower_coalesce_mir(
+            "fn probe(q: i64?) -> i64:\n" +
+            "    ((q ?? 0) + 1).abs()\n")
+        expect(errors).to_equal(0)
+        expect(err_text.contains("unresolved method call")).to_equal(false)
+        expect(mir).to_contain("abs_pick")
+
+    it "lowers (q ?? 0).min(5) for i64? parameter":
+        val (errors, err_text, mir) = lower_coalesce_mir(
+            "fn probe(q: i64?) -> i64:\n" +
+            "    (q ?? 0).min(5)\n")
+        expect(errors).to_equal(0)
+        expect(err_text.contains("unresolved method call")).to_equal(false)
+        expect(mir).to_contain("min_pick")
+
+    it "lowers (f ?? -2.5).abs() for f64? parameter":
+        val (errors, err_text, mir) = lower_coalesce_mir(
+            "fn probe(f: f64?) -> f64:\n" +
+            "    (f ?? -2.5).abs()\n")
+        expect(errors).to_equal(0)
+        expect(err_text.contains("unresolved method call")).to_equal(false)
+        expect(mir).to_contain("rt_math_abs")
+
+    it "lowers (u ?? 0u64).max(8) and ((u ?? 0) + 1u64).max(8) for u64? parameter":
+        val (errors, err_text, mir) = lower_coalesce_mir(
+            "fn probe(u: u64?) -> u64:\n" +
+            "    (u ?? 0u64).max(8)\n")
+        expect(errors).to_equal(0)
+        expect(err_text.contains("unresolved method call")).to_equal(false)
+        expect(mir).to_contain("max_pick")
+
+        val (err2, err2_text, mir2) = lower_coalesce_mir(
+            "fn probe(u: u64?) -> u64:\n" +
+            "    ((u ?? 0) + 1u64).max(8)\n")
+        expect(err2).to_equal(0)
+        expect(err2_text.contains("unresolved method call")).to_equal(false)
+        expect(mir2).to_contain("max_pick")
+
+    it "keeps q ?? p as Option while allowing (q ?? p).unwrap_or(0) and (q ?? p ?? 0).abs()":
+        val (err_unwrap, err_unwrap_text, _) = lower_coalesce_mir(
+            "fn probe(q: i64?, p: i64?) -> i64:\n" +
+            "    (q ?? p).unwrap_or(0)\n")
+        expect(err_unwrap).to_equal(0)
+        expect(err_unwrap_text.contains("unresolved method call")).to_equal(false)
+
+        val (err_chain, err_chain_text, mir_chain) = lower_coalesce_mir(
+            "fn probe(q: i64?, p: i64?) -> i64:\n" +
+            "    (q ?? p ?? 0).abs()\n")
+        expect(err_chain).to_equal(0)
+        expect(err_chain_text.contains("unresolved method call")).to_equal(false)
+        expect(mir_chain).to_contain("abs_pick")
+
+        val (err_chain_add, err_chain_add_text, mir_chain_add) = lower_coalesce_mir(
+            "fn probe(q: i64?, p: i64?) -> i64:\n" +
+            "    ((q ?? p ?? 0) + 1).abs()\n")
+        expect(err_chain_add).to_equal(0)
+        expect(err_chain_add_text.contains("unresolved method call")).to_equal(false)
+        expect(mir_chain_add).to_contain("abs_pick")
+
+        val (err_opt_abs, err_opt_abs_text, _) = lower_coalesce_mir(
+            "fn probe(q: i64?, p: i64?) -> i64:\n" +
+            "    (q ?? p).abs()\n")
+        expect(err_opt_abs).to_be_greater_than(0)
+        expect(err_opt_abs_text).to_contain("unresolved method call")
+
+    it "widens f32? ?? d (f64) to F64 while keeping f32? ?? 0.0 and f32? ?? y (f32) as F32":
+        val (err_d, err_d_text, mir_d) = lower_coalesce_mir(
+            "fn probe(x: f32?, d: f64) -> f64:\n" +
+            "    (x ?? d).abs()\n")
+        expect(err_d).to_equal(0)
+        expect(err_d_text.contains("unresolved method call")).to_equal(false)
+        val merge_d = mir_d.split("\"label\":\"null_coalesce_merge\"")[1]
+        expect(merge_d).to_contain("rt_math_abs")
+        expect(merge_d).not_to_contain("F32")
+
+        val (err_ann, err_ann_text, mir_ann) = lower_coalesce_mir(
+            "fn probe(x: f32?, d: f64) -> f64:\n" +
+            "    val w: f64 = x ?? d\n" +
+            "    w.abs()\n")
+        expect(err_ann).to_equal(0)
+        expect(err_ann_text.contains("unresolved method call")).to_equal(false)
+        val merge_ann = mir_ann.split("\"label\":\"null_coalesce_merge\"")[1]
+        expect(merge_ann).to_contain("rt_math_abs")
+        expect(merge_ann).not_to_contain("F32")
+
+        # Decision 13: a plain float literal beside f32? stays f32.
+        val (err_lit, err_lit_text, mir_lit) = lower_coalesce_mir(
+            "fn probe(x: f32?) -> f32:\n" +
+            "    (x ?? 0.0).abs()\n")
+        expect(err_lit).to_equal(0)
+        expect(err_lit_text.contains("unresolved method call")).to_equal(false)
+        val merge_lit = mir_lit.split("\"label\":\"null_coalesce_merge\"")[1]
+        expect(merge_lit).to_contain("rt_math_abs")
+        expect(merge_lit).to_contain("F32")
+
+        val (err_f32, err_f32_text, mir_f32) = lower_coalesce_mir(
+            "fn probe(x: f32?, y: f32) -> f32:\n" +
+            "    (x ?? y).abs()\n")
+        expect(err_f32).to_equal(0)
+        expect(err_f32_text.contains("unresolved method call")).to_equal(false)
+        val merge_f32 = mir_f32.split("\"label\":\"null_coalesce_merge\"")[1]
+        expect(merge_f32).to_contain("rt_math_abs")
+        expect(merge_f32).to_contain("F32")
+
+    it "handles narrow integer optionals (u8?, i32?) cleanly":
+        val (err_u8, err_u8_text, mir_u8) = lower_coalesce_mir(
+            "fn probe(x: u8?) -> u8:\n" +
+            "    (x ?? 0u8).max(8)\n")
+        expect(err_u8).to_equal(0)
+        expect(err_u8_text.contains("unresolved method call")).to_equal(false)
+        expect(mir_u8).to_contain("max_pick")
+
+        val (err_i32, err_i32_text, mir_i32) = lower_coalesce_mir(
+            "fn probe(x: i32?) -> i32:\n" +
+            "    (x ?? 0).abs()\n")
+        expect(err_i32).to_equal(0)
+        expect(err_i32_text.contains("unresolved method call")).to_equal(false)
+        expect(mir_i32).to_contain("abs_pick")
+
+    it "fails closed on Any?, nested i64??, text?, and signed/unsigned fallback mismatches":
+        val (err_any, err_any_text, _) = lower_coalesce_mir(
+            "fn probe(a: Any?) -> i64:\n" +
+            "    (a ?? 0).abs()\n")
+        expect(err_any).to_be_greater_than(0)
+        expect(err_any_text).to_contain("unresolved method call")
+
+        val (err_nested, err_nested_text, _) = lower_coalesce_mir(
+            "fn probe(o: i64??) -> i64:\n" +
+            "    (o ?? 0).abs()\n")
+        expect(err_nested).to_be_greater_than(0)
+        expect(err_nested_text).to_contain("unresolved method call")
+
+        val (err_text_len, err_text_len_text, mir_text_len) = lower_coalesce_mir(
+            "fn probe(t: text?) -> i64:\n" +
+            "    (t ?? \"\").len()\n")
+        expect(err_text_len).to_equal(0)
+        expect(err_text_len_text.contains("unresolved method call")).to_equal(false)
+        expect(mir_text_len.contains("rt_string_char_count") or mir_text_len.contains("rt_string_len")).to_equal(true)
+
+        val (err_text_abs, err_text_abs_text, _) = lower_coalesce_mir(
+            "fn probe(t: text?) -> i64:\n" +
+            "    (t ?? \"\").abs()\n")
+        expect(err_text_abs).to_be_greater_than(0)
+        expect(err_text_abs_text).to_contain("unresolved method call")
+
+        val (err_iu, err_iu_text, _) = lower_coalesce_mir(
+            "fn probe(i: i64?) -> i64:\n" +
+            "    (i ?? 0u64).abs()\n")
+        expect(err_iu).to_be_greater_than(0)
+        expect(err_iu_text).to_contain("unresolved method call")
+
+        val (err_us, err_us_text, _) = lower_coalesce_mir(
+            "fn probe(u: u64?, s: i64) -> u64:\n" +
+            "    (u ?? s).max(8)\n")
+        expect(err_us).to_be_greater_than(0)
+        expect(err_us_text).to_contain("unresolved method call")
+
+        val (err_uneg, err_uneg_text, _) = lower_coalesce_mir(
+            "fn probe(u: u64?) -> u64:\n" +
+            "    (u ?? -5).max(8)\n")
+        expect(err_uneg).to_be_greater_than(0)
+        expect(err_uneg_text).to_contain("unresolved method call")
