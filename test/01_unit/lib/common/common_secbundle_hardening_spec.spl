@@ -1,0 +1,154 @@
+# Purpose and audience: regression guards for security, protocol, and parser hardening across the common bundle.
+# @req REQ-SSPEC-UNIT
+
+use std.spec.*
+use std.common.aes.cipher.{aes_encrypt_block, aes_decrypt_block}
+use std.common.aes.key_expansion.{expand_key, rcon_lookup}
+use std.common.aes.modes.{aes_ctr_encrypt}
+use std.common.aes.padding.{pkcs7_unpad}
+use std.common.aes.utilities.{xor_byte, gmul, blocks_equal, generate_iv_from_seed}
+use std.bcrypt.types.{u32_shr, u32_shl, u32_rol, extract_byte}
+use std.bcrypt.utilities.{is_bcrypt_hash, estimate_hash_time}
+use std.common.cbor.decode.{cbor_is_canonical_int, cbor_head_is_shortest}
+use std.common.cbor.encode.{cbor_encode_tagged}
+use std.common.container_policy.attempt_dir_plan_v1.{container_attempt_dir_plan_v1}
+use std.common.database.bug_tokens.{BugTokenCount, BugTokenReading, bug_token_total}
+use std.common.net.byte_cursor.{ByteWriter}
+use std.common.net.peer_address.{peer_ip_bytes, peer_is_loopback}
+use std.common.net.http_core.{decode_chunked_bounded, chunked_body_end_scan, header_field_injects, is_safe_static_path, check_request_line, HttpLimits}
+use std.common.io.window_event.{window_generation_handle, WindowEventLoop, WINDOW_STATUS_INVALID_ARGUMENT}
+use std.common.css.length.{parse_length_px, LengthContext}
+use std.common.css.media_query.{evaluate_media_query, media_environment_screen}
+use std.common.parser.parser.{parse, parse_expr}
+use std.common.saml.spec_coverage.{discover_spec_coverage}
+use std.common.saml.parser.{split_attributes}
+
+fn _len_ctx() -> LengthContext:
+    LengthContext(
+        font_size_px: 16.0,
+        root_font_size_px: 16.0,
+        viewport_width_px: 1024.0,
+        viewport_height_px: 768.0,
+        percent_basis_px: 100.0,
+        percent_resolvable: true
+    )
+
+fn _http_limits() -> HttpLimits:
+    HttpLimits(
+        max_request_line_bytes: 1024,
+        max_header_count: 32,
+        max_header_size_bytes: 1024,
+        max_body_bytes: 1024,
+        idle_timeout_seconds: 10,
+        max_requests_per_connection: 10
+    )
+
+describe "common secbundle hardening guards":
+
+    it "aes rejects invalid key/block/iv lengths and masks negative byte inputs":
+        expect(aes_encrypt_block([0, 1], [0, 1, 2]).len()).to_equal(0)
+        expect(aes_decrypt_block([0, 1], [0, 1, 2]).len()).to_equal(0)
+        expect(expand_key([1, 2, 3], 0).len()).to_equal(0)
+        expect(expand_key([1, 2, 3], 16).len()).to_equal(0)
+        expect(rcon_lookup(-1)).to_equal(0)
+        expect(rcon_lookup(999)).to_equal(0)
+        expect(aes_ctr_encrypt([1, 2, 3], [0, 1, 2], [0, 1]).len()).to_equal(0)
+        expect(xor_byte(-1, 0xFF)).to_equal(0)
+        expect(gmul(-1, 2)).to_equal(gmul(255, 2))
+        expect(blocks_equal([1, 2, 3], [1, 2, 3])).to_equal(1)
+        expect(blocks_equal([1, 2, 3], [1, 2, 4])).to_equal(0)
+        expect(pkcs7_unpad([1, 2, 3, 2], 4)).to_be_nil()
+        val neg_iv = generate_iv_from_seed(-7)
+        expect(neg_iv.len()).to_equal(16)
+        expect(neg_iv[0] >= 0 and neg_iv[0] <= 255).to_equal(true)
+
+    it "bcrypt guards shifts, rotates, hash validation, and time estimate bounds":
+        expect(u32_shr(-1, 1)).to_equal(0x7FFFFFFF)
+        expect(u32_shr(1, -1)).to_equal(0)
+        expect(u32_shl(1, 32)).to_equal(0)
+        expect(u32_rol(0x12345678, 0)).to_equal(0x12345678)
+        expect(u32_rol(0x12345678, 32)).to_equal(0x12345678)
+        expect(extract_byte(0x11223344, 4)).to_equal(0)
+        expect(extract_byte(0x11223344, -1)).to_equal(0)
+        expect(is_bcrypt_hash("$2b$99$!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")).to_equal(false)
+        expect(is_bcrypt_hash("$2b$10$.....................................................")).to_equal(true)
+        expect(estimate_hash_time(-1000000) >= 0).to_equal(true)
+        expect(estimate_hash_time(1000000) > 0).to_equal(true)
+
+    it "cbor checks canonical int value/sign, non-shortest simple values, and negative tags":
+        expect(cbor_is_canonical_int(5, [0x06])).to_equal(false)
+        expect(cbor_is_canonical_int(-1, [0x00])).to_equal(false)
+        expect(cbor_is_canonical_int(5, [0x05])).to_equal(true)
+        expect(cbor_head_is_shortest([0xF8, 0x14], 0)).to_equal(false)
+        expect(cbor_head_is_shortest([0xF8, 0x20], 0)).to_equal(true)
+        expect(cbor_encode_tagged(-1, [0x01]).len()).to_equal(0)
+
+    it "container_policy rejects backslash traversal in state roots":
+        val res = container_attempt_dir_plan_v1("C:\\foo\\..\\bar", "work-a1")
+        expect(res.is_err()).to_equal(true)
+
+    it "bug_tokens rejects negative counts even after Unavailable":
+        val res = bug_token_total([
+            BugTokenReading.Unavailable,
+            BugTokenReading.Count(BugTokenCount(value: -5))
+        ])
+        expect(res.is_err()).to_equal(true)
+
+    it "net guards ByteWriter.write_be, peer_ip_bytes ports, chunked framing, headers, and static paths":
+        var w = ByteWriter(buf: [])
+        w.write_be(1u64, 9u64)
+        expect(w.to_bytes().len()).to_equal(0)
+        expect(peer_ip_bytes("127.0.0.1:notaport").len()).to_equal(0)
+        expect(peer_is_loopback("127.0.0.1:8080")).to_equal(true)
+        expect(decode_chunked_bounded("\r5\r\nhello\r\n0\r\n\r\n", 64).0 != "").to_equal(true)
+        expect(decode_chunked_bounded("0\r\n", 64).0 != "").to_equal(true)
+        expect(chunked_body_end_scan("\r5\r\nhello\r\n0\r\n\r\n")).to_equal(-2)
+        expect(decode_chunked_bounded("5\r\nhello\r\n0\r\n\r\n", 64).1).to_equal("hello")
+        expect(header_field_injects("X-A: evil", "ok")).to_equal(true)
+        expect(header_field_injects("X-Ok", "bad\x0bval")).to_equal(true)
+        expect(header_field_injects("X-Ok", "good")).to_equal(false)
+        expect(is_safe_static_path("/%2e/secret")).to_equal(false)
+        expect(is_safe_static_path("/foo%5cbar")).to_equal(false)
+        expect(check_request_line("GET / HTTP/1.1 EXTRA", _http_limits()).is_some()).to_equal(true)
+
+    it "window_event bounds handle packing and rejects empty/oversize text":
+        expect(window_generation_handle(4294967295, 1)).to_equal(0)
+        expect(window_generation_handle(0, 2147483647)).to_equal(0)
+        var loop = WindowEventLoop.create(4, 4)
+        var big = "a"
+        var k = 0
+        while k < 17:
+            big = big + big
+            k = k + 1
+        expect(loop.enqueue_text(1, 1, 1, big)).to_equal(WINDOW_STATUS_INVALID_ARGUMENT)
+
+    it "css rejects non-finite lengths and malformed media query values":
+        val ctx = _len_ctx()
+        val big_num = "1" + "0".repeat(309) + "px"
+        expect(parse_length_px(big_num, ctx).ok).to_equal(false)
+        val env = media_environment_screen(800.0, 600.0)
+        expect(evaluate_media_query("(color: 8) junk (foo)", env)).to_be_nil()
+        expect(evaluate_media_query("(min-aspect-ratio: abc/1)", env)).to_be_nil()
+        expect(evaluate_media_query("(color: abc)", env)).to_be_nil()
+
+    it "parser bounds recursion depth and rejects out-of-range negative radix literals":
+        var deep = ""
+        var i = 0
+        while i < 200:
+            deep = deep + "("
+            i = i + 1
+        deep = deep + "1"
+        i = 0
+        while i < 200:
+            deep = deep + ")"
+            i = i + 1
+        expect(parse_expr(deep).is_err()).to_equal(true)
+        expect(parse_expr("-0x8000000000000001").is_err()).to_equal(true)
+        expect(parse_expr("-0x8000000000000000").is_ok()).to_equal(true)
+
+    it "saml guards attribute quotes and UTF-8 spec coverage lengths":
+        val attrs = split_attributes("foo: text @description(\"a(b\") @sensitive(pii)")
+        expect(attrs.len()).to_equal(3)
+        expect(attrs[2]).to_equal("sensitive(pii)")
+        val cov = discover_spec_coverage(["my_fn"], ["a_spec.spl"], ["it \"t — unicode\":\n    my_fn()\n"])
+        expect(cov.len()).to_equal(1)

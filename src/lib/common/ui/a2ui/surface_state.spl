@@ -81,7 +81,12 @@ fn _is_path_ancestor_or_eq(ancestor: text, target: text) -> bool:
         return true
     t.starts_with(a + "/")
 
-fn _collect_value_paths(v: A2uiValue, out: [text]) -> [text]:
+val _A2UI_MAX_DATA_ENTRIES: i64 = 4096
+val _A2UI_MAX_VALUE_DEPTH: i64 = 64
+
+fn _collect_value_paths(v: A2uiValue, out: [text], depth: i64) -> [text]:
+    if depth > _A2UI_MAX_VALUE_DEPTH:
+        return out
     var acc = out
     match v:
         case A2uiValue.Path(p):
@@ -89,12 +94,12 @@ fn _collect_value_paths(v: A2uiValue, out: [text]) -> [text]:
         case A2uiValue.Array(items):
             var i = 0
             while i < items.len():
-                acc = _collect_value_paths(items[i], acc)
+                acc = _collect_value_paths(items[i], acc, depth + 1)
                 i = i + 1
         case A2uiValue.Object(entries):
             var i = 0
             while i < entries.len():
-                acc = _collect_value_paths(entries[i].value, acc)
+                acc = _collect_value_paths(entries[i].value, acc, depth + 1)
                 i = i + 1
         case _:
             ()
@@ -108,12 +113,12 @@ fn _rebuild_deps(components: [A2uiComponentDef]) -> [A2uiBindingDep]:
         var paths: [text] = []
         var pi = 0
         while pi < c.props.len():
-            paths = _collect_value_paths(c.props[pi].value, paths)
+            paths = _collect_value_paths(c.props[pi].value, paths, 0)
             pi = pi + 1
         if c.action.has_action:
             var ai = 0
             while ai < c.action.context.len():
-                paths = _collect_value_paths(c.action.context[ai].value, paths)
+                paths = _collect_value_paths(c.action.context[ai].value, paths, 0)
                 ai = ai + 1
         var di = 0
         while di < paths.len():
@@ -286,6 +291,8 @@ pub class A2uiSurfaceRegistry:
                     case A2uiArgPresence.Omitted:
                         () # Explicit deletion of path subtree.
                     case A2uiArgPresence.Present(v):
+                        if kept.len() >= _A2UI_MAX_DATA_ENTRIES:
+                            return Err("data_model_limit_exceeded:" + surface_id)
                         kept.push(A2uiDataEntry(path: norm, value: v))
                 s.data_model = kept
                 if s.accepted_ops.len() < s.max_history_ops:
@@ -533,7 +540,8 @@ pub fn a2ui_surface_to_ui_tree(surface: A2uiSurfaceState) -> Result<UITree, text
     Ok(UITree.new(root))
 
 fn _html_esc(s: text) -> text:
-    s.replace("&", "&amp;")
+    s.replace("\0", "")
+        .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
         .replace("\"", "&quot;")
@@ -574,16 +582,16 @@ fn _html_flex_style(surface: A2uiSurfaceState, comp: A2uiComponentDef) -> text:
     " style=\"" + rules + "\""
 
 fn _render_children_html(surface: A2uiSurfaceState, comp: A2uiComponentDef, depth: i64) -> Result<text, text>:
-    var out = ""
+    var parts: [text] = []
     if comp.child != "":
         val ch = _render_component_html(surface, comp.child, depth + 1)?
-        out = out + ch
+        parts.push(ch)
     var i = 0
     while i < comp.children.len():
         val ch = _render_component_html(surface, comp.children[i], depth + 1)?
-        out = out + ch
+        parts.push(ch)
         i = i + 1
-    Ok(out)
+    Ok(parts.join(""))
 
 fn _render_component_html(surface: A2uiSurfaceState, comp_id: text, depth: i64) -> Result<text, text>:
     if depth > 64:
@@ -675,20 +683,38 @@ pub fn a2ui_surface_to_html_fragment(surf: A2uiSurfaceState) -> text:
 # Standard Wire JSON Encoder (v1.0) & Bounded JSON Admission
 # ============================================================================
 
+fn _json_hex_nibble(n: i64) -> text:
+    val v = n & 15
+    val digits = "0123456789abcdef"
+    digits.substring(v, v + 1)
+
 fn _json_esc(s: text) -> text:
-    var out = "\""
-    var i = 0
+    var parts: [text] = ["\""]
+    var i: i64 = 0
+    var run: i64 = 0
     val n = s.byte_len()
     while i < n:
         val b = s.byte_at(i)
-        if b == 34: out = out + "\\\""
-        elif b == 92: out = out + "\\\\"
-        elif b == 10: out = out + "\\n"
-        elif b == 13: out = out + "\\r"
-        elif b == 9: out = out + "\\t"
-        else: out = out + s.substring(i, i + 1)
+        if b == 34 or b == 92 or b == 10 or b == 13 or b == 9 or b == 8 or b == 12 or b < 32 or b == 127:
+            if i > run:
+                parts.push(s.substring(run, i))
+            if b == 34: parts.push("\\\"")
+            elif b == 92: parts.push("\\\\")
+            elif b == 10: parts.push("\\n")
+            elif b == 13: parts.push("\\r")
+            elif b == 9: parts.push("\\t")
+            elif b == 8: parts.push("\\b")
+            elif b == 12: parts.push("\\f")
+            else:
+                val hi = _json_hex_nibble(b >> 4)
+                val lo = _json_hex_nibble(b & 15)
+                parts.push("\\u00" + hi + lo)
+            run = i + 1
         i = i + 1
-    out + "\""
+    if run < n:
+        parts.push(s.substring(run, n))
+    parts.push("\"")
+    parts.join("")
 
 fn _json_val(v: A2uiValue) -> text:
     match v:

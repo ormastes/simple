@@ -34,21 +34,18 @@ pub struct LayerMatrixV1:
 
 fn _resolve_module_layer(
     module_name: text,
-    module_layer_map: Dict<text, text>,
-    sorted_keys: [text]
+    module_layer_map: Dict<text, text>
 ) -> text?:
     if module_layer_map.contains_key(module_name):
         return Some(module_layer_map[module_name])
-    var best_len = -1
-    var best_layer = ""
-    for prefix in sorted_keys:
-        if module_name.starts_with(prefix + "."):
-            val plen = prefix.byte_len()
-            if plen > best_len:
-                best_len = plen
-                best_layer = module_layer_map[prefix]
-    if best_len >= 0:
-        return Some(best_layer)
+    var candidate = module_name
+    while true:
+        val dot = candidate.rfind(".")
+        if dot < 0:
+            break
+        candidate = candidate.substring(0, dot)
+        if module_layer_map.contains_key(candidate):
+            return Some(module_layer_map[candidate])
     None
 
 fn _entry_before(left: LayerMatrixEntryV1, right: LayerMatrixEntryV1) -> bool:
@@ -101,9 +98,12 @@ fn _dfs_cycles(
     adj: Dict<text, [text]>,
     node_idx: Dict<text, i64>,
     path: [text],
-    limit: i64
+    limit: i64,
+    max_depth: i64
 ) -> [[text]]:
     var found: [[text]] = []
+    if path.len() > max_depth:
+        return found
     val cur_name = nodes[cur_idx]
     if not adj.contains_key(cur_name):
         return found
@@ -118,12 +118,12 @@ fn _dfs_cycles(
                     cycle.push(p)
                 cycle.push(nodes[start_idx])
                 found.push(cycle)
-        elif next_idx > start_idx and not path.contains(next_name):
+        elif next_idx > start_idx and path.len() < max_depth and not path.contains(next_name):
             var next_path: [text] = []
             for p in path:
                 next_path.push(p)
             next_path.push(next_name)
-            val sub = _dfs_cycles(start_idx, next_idx, nodes, adj, node_idx, next_path, limit - found.len())
+            val sub = _dfs_cycles(start_idx, next_idx, nodes, adj, node_idx, next_path, limit - found.len(), max_depth)
             for c in sub:
                 found.push(c)
                 if found.len() >= limit:
@@ -132,20 +132,26 @@ fn _dfs_cycles(
 
 fn _detect_layer_cycles(entries: [LayerMatrixEntryV1]) -> [[text]]:
     var raw_nodes: [text] = []
+    var node_set: Dict<text, bool> = {}
     var adj_raw: Dict<text, [text]> = {}
+    var adj_seen: Dict<text, bool> = {}
     for entry in entries:
         if entry.from_layer == entry.to_layer:
             continue
-        if not raw_nodes.contains(entry.from_layer):
+        if not node_set.contains_key(entry.from_layer):
+            node_set[entry.from_layer] = true
             raw_nodes.push(entry.from_layer)
-        if not raw_nodes.contains(entry.to_layer):
+        if not node_set.contains_key(entry.to_layer):
+            node_set[entry.to_layer] = true
             raw_nodes.push(entry.to_layer)
-        var nbrs: [text] = []
-        if adj_raw.contains_key(entry.from_layer):
-            nbrs = adj_raw[entry.from_layer]
-        if not nbrs.contains(entry.to_layer):
+        val edge_key = "{entry.from_layer.len()}:{entry.from_layer}|{entry.to_layer}"
+        if not adj_seen.contains_key(edge_key):
+            adj_seen[edge_key] = true
+            var nbrs: [text] = []
+            if adj_raw.contains_key(entry.from_layer):
+                nbrs = adj_raw[entry.from_layer]
             nbrs.push(entry.to_layer)
-        adj_raw[entry.from_layer] = nbrs
+            adj_raw[entry.from_layer] = nbrs
 
     val nodes = trace_sorted_ids(raw_nodes)
     var node_idx: Dict<text, i64> = {}
@@ -162,10 +168,11 @@ fn _detect_layer_cycles(entries: [LayerMatrixEntryV1]) -> [[text]]:
             adj[node] = []
 
     val max_cycles = 256
+    val max_depth = 64
     var cycles: [[text]] = []
     var start_idx = 0
     while start_idx < nodes.len() and cycles.len() < max_cycles:
-        val found = _dfs_cycles(start_idx, start_idx, nodes, adj, node_idx, [nodes[start_idx]], max_cycles - cycles.len())
+        val found = _dfs_cycles(start_idx, start_idx, nodes, adj, node_idx, [nodes[start_idx]], max_cycles - cycles.len(), max_depth)
         for c in found:
             cycles.push(c)
         start_idx = start_idx + 1
@@ -185,7 +192,6 @@ pub fn layer_matrix_build_v1(
             ordered_layers.push(layer)
             idx = idx + 1
 
-    val sorted_map_keys = trace_sorted_ids(module_layer_map.keys())
     val normalized_facts = code_relation_facts_normalize(facts)
 
     var counts: Dict<text, i64> = {}
@@ -197,8 +203,8 @@ pub fn layer_matrix_build_v1(
     for fact in normalized_facts:
         if fact.source_module == fact.target_module:
             continue
-        val src_opt = _resolve_module_layer(fact.source_module, module_layer_map, sorted_map_keys)
-        val dst_opt = _resolve_module_layer(fact.target_module, module_layer_map, sorted_map_keys)
+        val src_opt = _resolve_module_layer(fact.source_module, module_layer_map)
+        val dst_opt = _resolve_module_layer(fact.target_module, module_layer_map)
         match src_opt:
             case Some(from_layer):
                 match dst_opt:
@@ -268,7 +274,7 @@ pub fn layer_matrix_entry_for(
     None
 
 fn _sdn_esc(v: text) -> text:
-    v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")
+    v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", " ").replace("\n", " ")
 
 pub fn layer_matrix_to_sdn(matrix: LayerMatrixV1) -> text:
     var quoted_layers: [text] = []
@@ -276,24 +282,26 @@ pub fn layer_matrix_to_sdn(matrix: LayerMatrixV1) -> text:
         quoted_layers.push("\"{_sdn_esc(layer)}\"")
     val layers_arr = "[" + quoted_layers.join(", ") + "]"
 
-    var out = "layer_matrix:\n"
-    out = out + "  schema: \"simple.layer-matrix/v1\"\n"
-    out = out + "  layers: {layers_arr}\n"
-    out = out + "  entry_count: {matrix.entries.len()}\n"
-    out = out + "  violation_count: {matrix.violations.len()}\n"
-    out = out + "  cycle_count: {matrix.cycles.len()}\n"
-    out = out + "entries |from_layer, to_layer, from_rank, to_rank, edge_count, is_violation|\n"
+    var lines: [text] = [
+        "layer_matrix:",
+        "  schema: \"simple.layer-matrix/v1\"",
+        "  layers: {layers_arr}",
+        "  entry_count: {matrix.entries.len()}",
+        "  violation_count: {matrix.violations.len()}",
+        "  cycle_count: {matrix.cycles.len()}",
+        "entries |from_layer, to_layer, from_rank, to_rank, edge_count, is_violation|"
+    ]
     for e in matrix.entries:
         val viol_s = if e.is_violation: "true" else: "false"
-        out = out + "  \"{_sdn_esc(e.from_layer)}\", \"{_sdn_esc(e.to_layer)}\", {e.from_rank}, {e.to_rank}, {e.edge_count}, {viol_s}\n"
-    out = out + "violations |from_layer, to_layer, from_rank, to_rank, source_module, target_module, relation_kind, symbol, line|\n"
+        lines.push("  \"{_sdn_esc(e.from_layer)}\", \"{_sdn_esc(e.to_layer)}\", {e.from_rank}, {e.to_rank}, {e.edge_count}, {viol_s}")
+    lines.push("violations |from_layer, to_layer, from_rank, to_rank, source_module, target_module, relation_kind, symbol, line|")
     for v in matrix.violations:
         val kind_s = code_relation_kind_name(v.relation_kind)
-        out = out + "  \"{_sdn_esc(v.from_layer)}\", \"{_sdn_esc(v.to_layer)}\", {v.from_rank}, {v.to_rank}, \"{_sdn_esc(v.source_module)}\", \"{_sdn_esc(v.target_module)}\", \"{_sdn_esc(kind_s)}\", \"{_sdn_esc(v.symbol)}\", {v.line}\n"
-    out = out + "cycles |cycle|\n"
+        lines.push("  \"{_sdn_esc(v.from_layer)}\", \"{_sdn_esc(v.to_layer)}\", {v.from_rank}, {v.to_rank}, \"{_sdn_esc(v.source_module)}\", \"{_sdn_esc(v.target_module)}\", \"{_sdn_esc(kind_s)}\", \"{_sdn_esc(v.symbol)}\", {v.line}")
+    lines.push("cycles |cycle|")
     for c in matrix.cycles:
-        out = out + "  \"{_sdn_esc(c.join(" -> "))}\"\n"
-    out
+        lines.push("  \"{_sdn_esc(c.join(" -> "))}\"")
+    lines.join("\n") + "\n"
 
 export LayerMatrixEntryV1, LayerViolationV1, LayerMatrixV1
 export layer_matrix_build_v1, layer_matrix_entry_for, layer_matrix_to_sdn

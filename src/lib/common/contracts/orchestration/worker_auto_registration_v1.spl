@@ -116,8 +116,12 @@ fn _worker_ascii_alnum_v1(code: i64) -> bool:
 fn _worker_safe_text_v1(value: text, max_len: i64) -> bool:
     if value.byte_len() > max_len:
         return false
-    if value.contains("\0") or value.contains("\n") or value.contains("\r") or value.contains("\t"):
-        return false
+    var i = 0
+    while i < value.byte_len():
+        val c = value.byte_at(i) as i64
+        if c < 32 or c == 127:
+            return false
+        i = i + 1
     value.trim() == value
 
 fn _worker_safe_token_v1(value: text, min_len: i64, max_len: i64) -> bool:
@@ -246,6 +250,19 @@ fn _worker_req_str_list_v1(fields: Dict<text, SdnValue>, key: text,
             Ok(out)
         case _: Err(err_prefix + "-list-required:" + key)
 
+fn _worker_text_gt_v1(a: text, b: text) -> bool:
+    val na = a.byte_len()
+    val nb = b.byte_len()
+    val min_n = if na < nb: na else: nb
+    var i = 0
+    while i < min_n:
+        val ba = a.byte_at(i) as i64
+        val bb = b.byte_at(i) as i64
+        if ba != bb:
+            return ba > bb
+        i = i + 1
+    na > nb
+
 fn _worker_sort_texts_v1(items: [text]) -> [text]:
     var out: [text] = []
     for item in items:
@@ -254,7 +271,7 @@ fn _worker_sort_texts_v1(items: [text]) -> [text]:
     while i < out.len():
         val cur = out[i]
         var j = i - 1
-        while j >= 0 and out[j] > cur:
+        while j >= 0 and _worker_text_gt_v1(out[j], cur):
             out[j + 1] = out[j]
             j = j - 1
         out[j + 1] = cur
@@ -371,8 +388,9 @@ pub fn worker_enrollment_grant_finalize_v1(grant: WorkerEnrollmentGrantV1) -> Re
     for p in _worker_sort_texts_v1(grant.authorized_principals):
         if not builder_identifier_valid_v1(p):
             return Err("worker-grant-principal-invalid")
-        if not unique_principals.contains(p):
-            unique_principals.push(p)
+        if unique_principals.contains(p):
+            return Err("worker-grant-principal-duplicate")
+        unique_principals.push(p)
     val base = WorkerEnrollmentGrantV1(
         grant_id: grant.grant_id,
         worker_id: grant.worker_id,
@@ -431,7 +449,7 @@ pub fn worker_enrollment_grant_decode_v1(source: text) -> Result<WorkerEnrollmen
         grant_digest: raw_digest
     )
     val finalized = worker_enrollment_grant_finalize_v1(raw)?
-    if raw_digest != "" and raw_digest != finalized.grant_digest:
+    if raw_digest == "" or raw_digest != finalized.grant_digest:
         return Err("worker-grant-digest-mismatch")
     Ok(finalized)
 
@@ -516,7 +534,7 @@ pub fn worker_channel_ack_decode_v1(source: text) -> Result<WorkerChannelAckV1, 
         "controllerId", "controllerGeneration", "sessionNonce",
         "heartbeatIntervalMs", "staleAfterMs", "placementLeaseMs"]
     _worker_check_keys_v1(fields, keys, keys, "worker-channel-ack", 1, "worker-ack")?
-    Ok(WorkerChannelAckV1(
+    val ack = WorkerChannelAckV1(
         ok: _worker_req_bool_v1(fields, "ok", "worker-ack")?,
         status: _worker_req_str_v1(fields, "status", "worker-ack")?,
         code: _worker_req_str_v1(fields, "code", "worker-ack")?,
@@ -527,7 +545,18 @@ pub fn worker_channel_ack_decode_v1(source: text) -> Result<WorkerChannelAckV1, 
         heartbeat_interval_ms: _worker_req_int_v1(fields, "heartbeatIntervalMs", "worker-ack")?,
         stale_after_ms: _worker_req_int_v1(fields, "staleAfterMs", "worker-ack")?,
         placement_lease_ms: _worker_req_int_v1(fields, "placementLeaseMs", "worker-ack")?
-    ))
+    )
+    if not _worker_safe_text_v1(ack.status, 64) or not _worker_safe_text_v1(ack.code, 64):
+        return Err("worker-ack-status-invalid")
+    if not builder_identifier_valid_v1(ack.worker_id) or not builder_identifier_valid_v1(ack.controller_id):
+        return Err("worker-ack-identity-invalid")
+    if ack.controller_generation <= 0:
+        return Err("worker-ack-generation-invalid")
+    if not worker_nonce_valid_v1(ack.session_nonce):
+        return Err("worker-ack-nonce-invalid")
+    if ack.heartbeat_interval_ms <= 0 or ack.stale_after_ms < ack.heartbeat_interval_ms or ack.placement_lease_ms < ack.stale_after_ms:
+        return Err("worker-ack-timers-invalid")
+    Ok(ack)
 
 # reason: Validation returns Result<bool, text> matching server_record_validate_v1.
 @allow(primitive_api)
@@ -542,7 +571,10 @@ pub fn worker_heartbeat_validate_v1(hb: WorkerHeartbeatV1) -> Result<bool, text>
         return Err("worker-heartbeat-generation-invalid")
     if hb.seq <= 0:
         return Err("worker-heartbeat-seq-invalid")
-    if hb.active_launches < 0 or hb.cpu_reserved_millis < 0 or hb.mem_reserved_mib < 0 or hb.free_slots < 0:
+    if hb.active_launches < 0 or hb.active_launches > 1024 or
+            hb.cpu_reserved_millis < 0 or hb.cpu_reserved_millis > 1024000 or
+            hb.mem_reserved_mib < 0 or hb.mem_reserved_mib > 16777216 or
+            hb.free_slots < 0 or hb.free_slots > 1024:
         return Err("worker-heartbeat-usage-invalid")
     Ok(true)
 
@@ -621,6 +653,7 @@ pub fn worker_roster_reply_decode_v1(source: text) -> Result<WorkerRosterReplyV1
     val entry_keys = ["workerId", "state", "osName", "arch", "cpuCapacityMillis",
         "memCapacityMib", "runtimeClass", "gpuSummary", "freeSlots", "maxSlots",
         "lastSeenAgeMs", "leaseVerified", "reason"]
+    var seen_workers: Dict<text, bool> = {}
     var entries: [WorkerRosterEntryV1] = []
     for item in raw_entries:
         val ef = match item:
@@ -628,14 +661,14 @@ pub fn worker_roster_reply_decode_v1(source: text) -> Result<WorkerRosterReplyV1
             case _: return Err("worker-roster-entry-object-required")
         for k in ef.keys():
             if not entry_keys.contains(k):
-                return Err("worker-roster-entry-unknown-field:" + k)
+                return Err("worker-roster-entry-unknown-field")
         for k in entry_keys:
             if not ef.contains_key(k):
                 return Err("worker-roster-entry-missing-field:" + k)
         val state = _worker_req_str_v1(ef, "state", "worker-roster")?
         if not worker_roster_state_valid_v1(state):
             return Err("worker-roster-entry-state-invalid")
-        entries.push(WorkerRosterEntryV1(
+        val entry = WorkerRosterEntryV1(
             worker_id: _worker_req_str_v1(ef, "workerId", "worker-roster")?,
             state: state,
             os_name: _worker_req_str_v1(ef, "osName", "worker-roster")?,
@@ -649,13 +682,31 @@ pub fn worker_roster_reply_decode_v1(source: text) -> Result<WorkerRosterReplyV1
             last_seen_age_ms: _worker_req_int_v1(ef, "lastSeenAgeMs", "worker-roster")?,
             lease_verified: _worker_req_bool_v1(ef, "leaseVerified", "worker-roster")?,
             reason: _worker_req_str_v1(ef, "reason", "worker-roster")?
-        ))
-    Ok(WorkerRosterReplyV1(
+        )
+        if not builder_identifier_valid_v1(entry.worker_id) or not builder_identifier_valid_v1(entry.os_name) or
+                not builder_identifier_valid_v1(entry.arch) or not builder_identifier_valid_v1(entry.runtime_class):
+            return Err("worker-roster-entry-identity-invalid")
+        if seen_workers.contains_key(entry.worker_id):
+            return Err("worker-roster-entry-duplicate")
+        seen_workers[entry.worker_id] = true
+        if entry.cpu_capacity_millis < 0 or entry.cpu_capacity_millis > 1024000 or
+                entry.mem_capacity_mib < 0 or entry.mem_capacity_mib > 16777216 or
+                entry.max_slots < 0 or entry.max_slots > 1024 or
+                entry.free_slots < 0 or entry.free_slots > entry.max_slots or
+                entry.last_seen_age_ms < 0:
+            return Err("worker-roster-entry-bounds-invalid")
+        if not _worker_safe_text_v1(entry.gpu_summary, 256) or not _worker_safe_text_v1(entry.reason, 256):
+            return Err("worker-roster-entry-text-invalid")
+        entries.push(entry)
+    val reply = WorkerRosterReplyV1(
         controller_id: _worker_req_str_v1(fields, "controllerId", "worker-roster")?,
         controller_generation: _worker_req_int_v1(fields, "controllerGeneration", "worker-roster")?,
         principal: _worker_req_str_v1(fields, "principal", "worker-roster")?,
         entries: entries
-    ))
+    )
+    if not builder_identifier_valid_v1(reply.controller_id) or not builder_identifier_valid_v1(reply.principal) or reply.controller_generation <= 0:
+        return Err("worker-roster-identity-invalid")
+    Ok(reply)
 
 # Deterministic jittered exponential backoff clamped strictly into [1000, 60000] ms.
 # reason: Pure timing calculation over integer attempt count and deterministic jitter seed.
@@ -671,7 +722,8 @@ pub fn worker_reconnect_backoff_ms_v1(attempt: i64, jitter_seed: i64) -> i64:
             break
         step = step + 1
     # Bounded +/-20% jitter derived deterministically from jitter_seed.
-    val raw_mod = if jitter_seed < 0: (0 - jitter_seed) % 41 else: jitter_seed % 41
+    val rem = jitter_seed % 41
+    val raw_mod = if rem < 0: 0 - rem else: rem
     val pct = raw_mod - 20
     val jittered = delay + (delay * pct) / 100
     if jittered < WORKER_RECONNECT_MIN_MS_V1:
@@ -689,13 +741,13 @@ pub fn worker_outbound_ssh_argv_v1(host: text, port: i64, user: text,
     server_host_validate_v1(host)?
     if port < 1 or port > 65535:
         return Err("worker-ssh-port-invalid")
-    if user == "" or user.starts_with("-") or not _worker_safe_token_v1(user, 1, 64):
+    if user == "" or user.starts_with("-") or user == "." or user.contains("..") or not _worker_safe_token_v1(user, 1, 64):
         return Err("worker-ssh-user-invalid")
     if not _worker_safe_abs_path_v1(identity_path):
         return Err("worker-ssh-identity-path-invalid")
     if not _worker_safe_abs_path_v1(known_hosts_path):
         return Err("worker-ssh-known-hosts-path-invalid")
-    if not _worker_safe_token_v1(host_key_alias, 1, 128):
+    if host_key_alias.starts_with("-") or host_key_alias == "." or host_key_alias.contains("..") or not _worker_safe_token_v1(host_key_alias, 1, 128):
         return Err("worker-ssh-host-key-alias-invalid")
     if not _worker_safe_abs_path_v1(remote_executable):
         return Err("worker-ssh-remote-executable-invalid")

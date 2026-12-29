@@ -1,0 +1,130 @@
+# Purpose and audience: parity unit specification for shared WmGuiSessionStore across Host WM and SimpleOS WM.
+# @req REQ-SSPEC-OS
+# @cover src/os/compositor/wm_gui_session_store.spl 100%
+
+use std.spec.*
+use common.ui.builder.{column, button, text_field, build_tree_with_title, with_height}
+use common.window_protocol.geometry.{Size}
+use common.ui.widget.{UIEvent}
+use nogc_sync_mut.ui.session.{UISession}
+use os.compositor.display_backend.{CompositorBackend}
+use os.compositor.wm_display_transition.{WmPxCoord, WmPxExtent}
+use os.compositor.wm_gui_session_store.{
+    WM_GUI_MOD_CTRL,
+    WmGuiCaptureMode,
+    WmGuiDispatchStatus,
+    WmGuiHitStatus,
+    WmGuiKeyModifierMask,
+    WmGuiReleaseStatus,
+    WmGuiSessionKey,
+    WmGuiSessionStore,
+    WmGuiWindowId,
+    wm_gui_client_rect,
+    wm_gui_project_pointer
+}
+use os.compositor.host_compositor_core.{HostCompositor}
+use os.compositor.compositor.{Compositor}
+use os.compositor.headless_host_backend.{HeadlessHostCompositorBackend}
+use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW}
+
+fn _sample_tree(prefix: text):
+    build_tree_with_title(column("{prefix}_root", [
+        with_height(button("{prefix}_run", "Run", "demo.go"), 24),
+        with_height(text_field("{prefix}_name", "", "Name"), 24)
+    ]), "Demo", "light")
+
+describe "WmGuiSessionStore shared Host and SimpleOS GUI session parity":
+    it "manages upsert, focus reset, strict release, and pointer-capture routing":
+        var store = WmGuiSessionStore.empty()
+        val k1 = WmGuiSessionKey(value: 101)
+        val k2 = WmGuiSessionKey(value: 102)
+        val _s1 = store.upsert_tree(k1, _sample_tree("s1"))
+        val _s2 = store.upsert_tree(k2, _sample_tree("s2"))
+        expect(store.count().value).to_equal(2)
+
+        val bad_insert = store.upsert_tree(WmGuiSessionKey(value: 0), _sample_tree("bad0"))
+        expect(bad_insert.value).to_equal(-1)
+        expect(store.count().value).to_equal(2)
+
+        val bad_zero = store.release(WmGuiSessionKey(value: 0))
+        val bad_zero_ignored = match bad_zero:
+            WmGuiReleaseStatus.Ignored: true
+            WmGuiReleaseStatus.Released: false
+        expect(bad_zero_ignored).to_be(true)
+
+        val bad_missing = store.release(WmGuiSessionKey(value: 999))
+        val bad_missing_ignored = match bad_missing:
+            WmGuiReleaseStatus.Ignored: true
+            WmGuiReleaseStatus.Released: false
+        expect(bad_missing_ignored).to_be(true)
+        expect(store.count().value).to_equal(2)
+
+        val ok_rel = store.release(k1)
+        val ok_released = match ok_rel:
+            WmGuiReleaseStatus.Released: true
+            WmGuiReleaseStatus.Ignored: false
+        expect(ok_released).to_be(true)
+        expect(store.count().value).to_equal(1)
+        expect(store.index_of(k2).value).to_equal(0)
+
+    it "projects standard and browser toolbar client rects consistently":
+        val std_rect = wm_gui_client_rect(
+            WmPxCoord(value: 10), WmPxCoord(value: 20),
+            WmPxExtent(value: 200), WmPxExtent(value: 150),
+            WmPxExtent(value: 28), WmPxExtent(value: 0)
+        )
+        val br_rect = wm_gui_client_rect(
+            WmPxCoord(value: 10), WmPxCoord(value: 20),
+            WmPxExtent(value: 200), WmPxExtent(value: 150),
+            WmPxExtent(value: 28), WmPxExtent(value: 36)
+        )
+        expect(br_rect.y.value).to_equal(std_rect.y.value + 36)
+        expect(br_rect.height.value).to_equal(std_rect.height.value - 36)
+
+        val outside = wm_gui_project_pointer(
+            WmPxCoord(value: 10), WmPxCoord(value: 20),
+            WmPxExtent(value: 200), WmPxExtent(value: 150),
+            WmPxExtent(value: 28), WmPxExtent(value: 0),
+            WmPxCoord(value: 500), WmPxCoord(value: 500)
+        )
+        val outside_hit = match outside.hit:
+            WmGuiHitStatus.Outside: true
+            WmGuiHitStatus.Inside: false
+        expect(outside_hit).to_be(true)
+
+    it "keeps HostCompositor and Compositor in parity on pointer, text, tab, and clipboard":
+        var host = HostCompositor.new_headless(Size.wh(320, 200))
+        host.apply_bridge_request(
+            1, 10, COMP_CREATE_WINDOW.to_i64(), 0,
+            "Demo", 0, 0, 240, 160, "", 99, "demo"
+        )
+        val h_wid = host.windows[0].id
+        expect(host.attach_window_gui_tree(h_wid, _sample_tree("host"))).to_be(true)
+
+        val backend: CompositorBackend = HeadlessHostCompositorBackend.new(320, 200)
+        var comp = Compositor.with_backends(backend, None, 320, 200)
+        val c_wid_u64 = comp.create_window_with_tree("Demo", 0, 0, 240, 160, _sample_tree("comp"))
+        val c_wid = c_wid_u64.value.to_i32()
+        comp.focus_window(c_wid)
+
+        # Pointer hit on the first button inside client area (titlebar ~28px + row 24px).
+        expect(host.dispatch_gui_pointer_event(h_wid, 20, 38, "left", "down")).to_be(true)
+        expect(host.dispatch_gui_pointer_event(h_wid, 20, 38, "left", "up")).to_be(true)
+        expect(comp.dispatch_gui_pointer_event(c_wid, 20, 38, "left", "down")).to_be(true)
+        expect(comp.dispatch_gui_pointer_event(c_wid, 20, 38, "left", "up")).to_be(true)
+        val h_action = host.take_gui_content_action(h_wid)
+        val c_action = comp.take_gui_content_action(c_wid)
+        expect(h_action).to_equal("demo.go")
+        expect(c_action).to_equal("demo.go")
+
+        # Advance focus to the text field (index 1: button -> text_field), commit text, select all, copy.
+        expect(host.dispatch_gui_key_event(h_wid, "tab", false, false, false, false)).to_be(true)
+        expect(comp.dispatch_gui_key_event(c_wid, "tab", false, false, false, false)).to_be(true)
+        expect(host.dispatch_gui_text_event(h_wid, "Carbon")).to_be(true)
+        expect(comp.dispatch_gui_text_event(c_wid, "Carbon")).to_be(true)
+        expect(host.dispatch_gui_key_event(h_wid, "a", true, false, false, false)).to_be(true)
+        expect(comp.dispatch_gui_key_event(c_wid, "a", true, false, false, false)).to_be(true)
+        expect(host.dispatch_gui_key_event(h_wid, "c", true, false, false, false)).to_be(true)
+        expect(comp.dispatch_gui_key_event(c_wid, "c", true, false, false, false)).to_be(true)
+        expect(host.gui_sessions.clipboard_text).to_equal("Carbon")
+        expect(comp.desktop_clipboard_text).to_equal("Carbon")

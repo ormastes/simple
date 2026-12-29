@@ -126,7 +126,7 @@ fn body_decision(headers: [(text, text)], max_body: i32, allow_chunked: bool) ->
             seen_content_length = true
             val parsed_len = content_length_from_text(h.1)
             if parsed_len < 0:
-                return ("400 Invalid Content-Length: {h.1}", 0, false)
+                return ("400 Invalid Content-Length", 0, false)
             if parsed_len > max_body:
                 return ("413 Content-Length too large: {parsed_len}", 0, false)
             content_length = parsed_len
@@ -144,7 +144,7 @@ fn body_decision(headers: [(text, text)], max_body: i32, allow_chunked: bool) ->
             if coding == "":
                 return ("400 Empty Transfer-Encoding header", 0, false)
             if coding != "chunked":
-                return ("501 Unsupported Transfer-Encoding: {h.1}", 0, false)
+                return ("501 Unsupported Transfer-Encoding", 0, false)
             if not allow_chunked:
                 return ("501 Transfer-Encoding: chunked is not supported", 0, false)
             chunked = true
@@ -298,22 +298,33 @@ fn chunked_body_end_scan(buffer: text) -> i64:
         if size_end < 0:
             # chunk-size line not fully received yet
             return -1
-        var size_line = buffer.slice(pos, size_end)
+        val raw_size_line = buffer.slice(pos, size_end)
+        if _has_ctl_byte(raw_size_line, true):
+            return -2
+        var size_line = raw_size_line
         val semi = _byte_pos(size_line, 59)
         if semi >= 0:
             size_line = size_line.slice(0, semi)
-        val chunk_size = hex_chunk_size(size_line.trim())
+        if _has_ctl_byte(size_line, false):
+            return -2
+        val chunk_size = hex_chunk_size(size_line)
         if chunk_size < 0:
             return -2
         if chunk_size == 0:
             # last-chunk: skip optional trailer section, ends at an empty line
             var p = size_end + 2
+            var trailer_count: i64 = 0
             while true:
                 val line_end = _crlf_from(buffer, p)
                 if line_end < 0:
                     return -1
                 if line_end == p:
                     return line_end + 2
+                trailer_count = trailer_count + 1
+                if trailer_count > 100 or (line_end - p) > 8192:
+                    return -2
+                if _has_ctl_byte(buffer.slice(p, line_end), true):
+                    return -2
                 p = line_end + 2
         val data_start = size_end + 2
         if chunk_size > buf_len - data_start:
@@ -335,22 +346,44 @@ fn decode_chunked_bounded(encoded: text, max_body: i32) -> (text, text):
     val max_body_i64: i64 = max_body.to_i64()
     var pos: i64 = 0
     var total_bytes: i64 = 0
+    var chunk_count: i64 = 0
     var body_parts: [text] = []
     while true:
         val nl = _crlf_from(encoded, pos)
         if nl < 0:
             return ("400 Malformed chunked body: missing size line", "")
-        var size_line = encoded.slice(pos, nl)
+        val raw_size_line = encoded.slice(pos, nl)
+        if _has_ctl_byte(raw_size_line, true):
+            return ("400 Malformed chunked body: control byte in size line", "")
+        var size_line = raw_size_line
         # Strip any chunk extension (";name=value")
         val semi = _byte_pos(size_line, 59)
         if semi >= 0:
             size_line = size_line.slice(0, semi)
-        val size = hex_chunk_size(size_line.trim())
+        if _has_ctl_byte(size_line, false):
+            return ("400 Malformed chunked body: control byte in chunk size", "")
+        val size = hex_chunk_size(size_line)
         if size < 0:
             return ("400 Malformed chunked body: bad chunk size", "")
         val data_start = nl + 2
         if size == 0:
-            return ("", body_parts.join(""))
+            var p = data_start
+            var trailer_count: i64 = 0
+            while true:
+                val line_end = _crlf_from(encoded, p)
+                if line_end < 0:
+                    return ("400 Malformed chunked body: missing trailer terminator", "")
+                if line_end == p:
+                    return ("", body_parts.join(""))
+                trailer_count = trailer_count + 1
+                if trailer_count > 100 or (line_end - p) > 8192:
+                    return ("400 Malformed chunked body: trailer limit exceeded", "")
+                if _has_ctl_byte(encoded.slice(p, line_end), true):
+                    return ("400 Malformed chunked body: control byte in trailer", "")
+                p = line_end + 2
+        chunk_count = chunk_count + 1
+        if chunk_count > 65536:
+            return ("400 Malformed chunked body: too many chunks", "")
         val size_i64: i64 = size.to_i64()
         # Refuse an oversize chunk before materialising it (no transient overshoot).
         if max_body_i64 < 0 or size_i64 > max_body_i64 - total_bytes:
@@ -561,8 +594,10 @@ fn check_request_line(line: text, limits: HttpLimits) -> HttpParseError?:
     val line_bytes = line.byte_len()
     if line_bytes > limits.max_request_line_bytes:
         return Some(HttpParseError.RequestLineTooLong(line_bytes, limits.max_request_line_bytes))
+    if _has_ctl_byte(line, false):
+        return Some(HttpParseError.MalformedRequestLine(line))
     val parts = line.split(" ")
-    if parts.len() < 3:
+    if parts.len() != 3 or parts[0] == "" or parts[1] == "" or parts[2] == "":
         return Some(HttpParseError.MalformedRequestLine(line))
     None
 
@@ -570,7 +605,7 @@ fn check_header_count(count: Count, limits: HttpLimits) -> HttpParseError?:
     # Fail closed: a negative count or a negative (sentinel) limit admits nothing.
     if count.value < 0 or limits.max_header_count < 0 or count.value > limits.max_header_count:
         return Some(HttpParseError.TooManyHeaders(count.value, limits.max_header_count))
-    nil
+    None
 
 fn check_header_size(name: text, value: text, limits: HttpLimits) -> HttpParseError?:
     val total = name.byte_len() + value.byte_len() + 2
@@ -582,7 +617,7 @@ fn check_body_size(size: ByteSize, limits: HttpLimits) -> HttpParseError?:
     # Fail closed: a negative size or a negative (sentinel) limit admits nothing.
     if size.value < 0 or limits.max_body_bytes < 0 or size.value > limits.max_body_bytes:
         return Some(HttpParseError.BodyTooLarge(size.value, limits.max_body_bytes))
-    nil
+    None
 
 # ============================================================================
 # Static-path security (canonical home; formerly tier-copied as
@@ -596,9 +631,10 @@ fn is_safe_static_path(path: text) -> bool:
         return false
     if _has_ctl_byte(path, false):
         return false
-    if contains_traversal(path):
+    val decoded = _decode_traversal_escapes(path.to_lower())
+    if contains_traversal(path) or contains_traversal(decoded):
         return false
-    if contains_backslash(path):
+    if contains_backslash(path) or contains_backslash(decoded):
         return false
     if not path_is_safe(path):
         return false
@@ -726,8 +762,7 @@ fn response_body_framing_decision(method: text, status: i64, chunked: bool) -> R
 # header_field_injects: CR, LF or NUL in a response header would end the field
 # early and let its value write further headers or a second response.
 fn header_field_injects(name: text, value: text) -> bool:
-    (name.contains("\r") or name.contains("\n") or name.contains("\0") or
-        value.contains("\r") or value.contains("\n") or value.contains("\0"))
+    (not header_field_name_is_token(name)) or _has_ctl_byte(value, true)
 
 fn _all_digits(s: text) -> bool:
     val n = s.len()

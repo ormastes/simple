@@ -106,7 +106,7 @@ if [ "$MODE" != "selftest" ] && [ ! -d "$ROOT" ]; then
   exit 2
 fi
 
-CORE_FORBIDDEN_RE='(os[.]kernel[.]|os[.]drivers[.]framebuffer[.]|os[.]userlib[.]syscall_raw|(^|[^A-Za-z0-9_])(port_inb|port_outb|serial_println|g_vfs_read_file_text|g_vfs_write_file_text|ipc_queue_changes|detect_os|rt_env_get|rt_process_run)([^A-Za-z0-9_]|$)|boot_monotonic_|gui_renderer|GuiRenderer|window_winit|rt_winit_|hosted_backend_|@when[(]os=|backend_vulkan|backend_metal|backend_cuda|backend_directx|sffi_vulkan|sffi_metal|gpu_ffi)'
+CORE_FORBIDDEN_RE='(os[.]kernel[.]|os[.]drivers[.]framebuffer[.]|os[.]userlib[.]syscall_raw|os[.]services[.]vfs[.](vfs_boot_state|vfs_init|vfs_write_ops|vfs_boot_init|vfs_boot_core)|(^|[^A-Za-z0-9_])(port_inb|port_outb|serial_println|vfs_get_manager|g_vfs_read_file_text|g_vfs_write_file_text|ipc_queue_changes|detect_os|rt_env_get|rt_process_run)([^A-Za-z0-9_]|$)|boot_monotonic_|gui_renderer|GuiRenderer|window_winit|rt_winit_|hosted_backend_|@when[(]os=|backend_vulkan|backend_metal|backend_cuda|backend_directx|sffi_vulkan|sffi_metal|gpu_ffi)'
 L2_FORBIDDEN_RE='(backend_vulkan|backend_metal|sffi_vulkan|sffi_metal)'
 LAUNCHER_FORBIDDEN_RE='(os[.]kernel[.]|os[.]services[.]vfs[.]|os[.]userlib[.]syscall_raw|os[.]userlib[.]process|process_ops|(^|[^A-Za-z0-9_])(rt_file_exists|rt_x86_kernel_start|serial_println|GuiRenderer|rt_env_get|rt_process_run)([^A-Za-z0-9_]|$)|rt_winit_|@when[(]os=)'
 
@@ -137,7 +137,7 @@ strip_and_scan() {
       # Strip trailing inline comment outside quotes (best-effort)
       sub(/[ \t]+#.*$/, "", line)
       if (line ~ pat) {
-        if (line ~ /^[ \t]*(use|export[ \t]+use|extern[ \t]+fn|@when\()/ || line ~ /(^|[^A-Za-z0-9_])(port_inb|port_outb|serial_println|detect_os|rt_env_get|rt_process_run|g_vfs_read_file_text|g_vfs_write_file_text|ipc_queue_changes)([^A-Za-z0-9_]|$)/ || line ~ /boot_monotonic_|rt_winit_|GuiRenderer/) {
+        if (line ~ /^[ \t]*(use|export[ \t]+use|extern[ \t]+fn|@when\()/ || line ~ /(^|[^A-Za-z0-9_])(port_inb|port_outb|serial_println|vfs_get_manager|detect_os|rt_env_get|rt_process_run|g_vfs_read_file_text|g_vfs_write_file_text|ipc_queue_changes)([^A-Za-z0-9_]|$)/ || line ~ /boot_monotonic_|rt_winit_|GuiRenderer/) {
           print rel ":" NR ": FORBIDDEN_WM_LEAK: " t
           bad = 1
         }
@@ -393,11 +393,16 @@ run_guard() {
     src/os/compositor/wm_theme_bootstrap.spl \
     src/os/compositor/wm_display_transition.spl \
     src/os/compositor/wm_external_content_slot.spl \
+    src/os/compositor/wm_gui_session_store.spl \
     src/os/desktop/shell.spl \
+    src/os/desktop/shell_sosix_provider.spl \
+    src/os/desktop/shell_ui_builders.spl \
+    src/os/desktop/shell_types.spl \
     src/os/desktop/_DesktopShell/shell_input_methods.spl \
     src/os/desktop/_DesktopShell/shell_runtime_methods.spl \
     src/os/desktop/_DesktopShell/shell_workspace_methods.spl \
     src/os/desktop/wm_main.spl \
+    src/os/sosix/wm_shell_runtime_v1.spl \
     src/os/sosix/share.spl \
     src/os/sosix/queue_notify.spl \
     src/lib/nogc_async_mut/wm/sosix_wm_session.spl
@@ -458,9 +463,16 @@ run_guard() {
   if ! check_required_import "$_root/src/os/sosix/process_launch_runtime_v1.spl" "src/os/sosix/process_launch_runtime_v1.spl" "os[.]sosix[.]process_launch_provider_v1" "MISSING_SOSIX_PROVIDER_MEDIATION"; then
     _fail=1
   fi
+  if ! check_required_import "$_root/src/os/desktop/shell_sosix_provider.spl" "src/os/desktop/shell_sosix_provider.spl" "os[.]sosix[.]wm_shell_runtime_v1" "MISSING_SOSIX_SHELL_RUNTIME_MEDIATION"; then
+    _fail=1
+  fi
+  if ! check_required_import "$_root/src/os/compositor/compositor.spl" "src/os/compositor/compositor.spl" "os[.]compositor[.]wm_gui_session_store" "UNDELEGATED_COMPOSITOR_GUI_SESSION_STORE"; then
+    _fail=1
+  fi
 
   for _backend_cap in \
     "src/os/sosix/simpleos_process_launch_backend.spl|120|SIMPLEOS_LAUNCH_BACKEND_TOO_LONG" \
+    "src/os/sosix/simpleos_shell_runtime_backend.spl|120|SIMPLEOS_SHELL_BACKEND_TOO_LONG" \
     "src/os/sosix/host/host_process_launch_adapter.spl|150|HOST_LAUNCH_ADAPTER_TOO_LONG"
   do
     _b_rel=${_backend_cap%%|*}
@@ -505,6 +517,24 @@ run_guard() {
       echo "src/os/compositor/host_compositor_core.spl: UNDELEGATED_HOST_CONTENT_THEME_GATE (must delegate to os.compositor.wm_external_content_slot)"
       _fail=1
     fi
+    if ! grep -q 'use[[:space:]]\{1,\}os[.]compositor[.]wm_gui_session_store' "$_root/src/os/compositor/host_compositor_core.spl"; then
+      echo "src/os/compositor/host_compositor_core.spl: UNDELEGATED_HOST_GUI_SESSION_STORE (must delegate to os.compositor.wm_gui_session_store)"
+      _fail=1
+    fi
+    if grep -q '^[[:space:]]\{1,\}gui_content_trees:' "$_root/src/os/compositor/host_compositor_core.spl"; then
+      echo "src/os/compositor/host_compositor_core.spl: DUPLICATE_GUI_SESSION_REGISTRY (must delegate to wm_gui_session_store.spl)"
+      _fail=1
+    fi
+  fi
+  if grep -q '^[[:space:]]\{1,\}gui_content_trees:' "$_root/src/os/compositor/compositor.spl"; then
+    echo "src/os/compositor/compositor.spl: DUPLICATE_GUI_SESSION_REGISTRY (must delegate to wm_gui_session_store.spl)"
+    _fail=1
+  fi
+  if [ -f "$_root/src/os/compositor/host_gui_event_router.spl" ]; then
+    if ! grep -q 'use[[:space:]]\{1,\}os[.]compositor[.]wm_gui_session_store' "$_root/src/os/compositor/host_gui_event_router.spl"; then
+      echo "src/os/compositor/host_gui_event_router.spl: UNDELEGATED_HOST_GUI_EVENT_ROUTER (must delegate to os.compositor.wm_gui_session_store)"
+      _fail=1
+    fi
   fi
 
   if [ "$_checked" -eq 0 ]; then
@@ -522,18 +552,24 @@ run_guard() {
 make_valid_fixture() {
   _dir=$1
   mkdir -p "$_dir/src/os/compositor" "$_dir/src/os/desktop/_DesktopShell" "$_dir/src/os/sosix/host" "$_dir/src/os/services/launcher" "$_dir/src/lib/nogc_async_mut/wm" "$_dir/src/app/liquid_showcase"
-  printf 'use os.compositor.ps2_port_provider.{ps2_port_provider_read_byte}\n' > "$_dir/src/os/compositor/compositor.spl"
+  printf 'use os.compositor.ps2_port_provider.{ps2_port_provider_read_byte}\nuse os.compositor.wm_gui_session_store.{WmGuiSessionStore}\n' > "$_dir/src/os/compositor/compositor.spl"
   printf 'class HeadlessHostCompositorBackend:\n    w: i32\n' > "$_dir/src/os/compositor/headless_host_backend.spl"
   printf 'pub struct WmPlatformVariation:\n    outer_frame: WmOuterFrameMode\n    initial_2d_backend_hint: text\n    initial_theme_id: text\n    initial_scale_milli: WmScaleMilli\n' > "$_dir/src/os/compositor/wm_platform_variation.spl"
   printf 'pub fn wm_theme_default_id() -> text:\n    "liquid_light"\n' > "$_dir/src/os/compositor/wm_theme_bootstrap.spl"
   printf 'use os.compositor.wm_platform_variation.{WmScaleMilli}\n' > "$_dir/src/os/compositor/wm_display_transition.spl"
   printf 'use os.compositor.wm_display_transition.{WmPxExtent}\n' > "$_dir/src/os/compositor/wm_external_content_slot.spl"
+  printf 'use os.compositor.wm_display_transition.{WmPxCoord, WmPxExtent}\n' > "$_dir/src/os/compositor/wm_gui_session_store.spl"
   printf 'use os.desktop.shell_sosix_provider.{wm_shell_log_info}\n' > "$_dir/src/os/desktop/shell.spl"
+  printf 'use os.sosix.wm_shell_runtime_v1.{sosix_wm_shell_log_info_v1}\n' > "$_dir/src/os/desktop/shell_sosix_provider.spl"
+  printf 'use os.desktop.shell_sosix_provider.{wm_shell_log_info}\n' > "$_dir/src/os/desktop/shell_ui_builders.spl"
+  printf 'use os.desktop.shell_sosix_provider.{wm_shell_vfs_read_text}\n' > "$_dir/src/os/desktop/shell_types.spl"
   printf 'use os.desktop.shell.*\n' > "$_dir/src/os/desktop/_DesktopShell/shell_input_methods.spl"
   printf 'use os.desktop.shell.*\n' > "$_dir/src/os/desktop/_DesktopShell/shell_runtime_methods.spl"
   printf 'use os.desktop.shell.*\n' > "$_dir/src/os/desktop/_DesktopShell/shell_workspace_methods.spl"
   printf 'use os.compositor.compositor.{Compositor}\npub fn wm_unified_boot() -> text:\n    "ok"\n' > "$_dir/src/os/desktop/wm_main.spl"
   printf 'use os.services.launcher.launcher.{launcher_init}\n' > "$_dir/src/os/desktop/wm_app_launch_coordinator.spl"
+  printf 'use os.sosix.core.capability_ref.{SosixCapabilityRef}\n' > "$_dir/src/os/sosix/wm_shell_runtime_v1.spl"
+  printf 'use os.sosix.wm_shell_runtime_v1.{sosix_wm_shell_runtime_register_backend_v1}\n' > "$_dir/src/os/sosix/simpleos_shell_runtime_backend.spl"
   printf 'use os.sosix.share_notify_provider.{sosix_notify_create}\n' > "$_dir/src/os/sosix/share.spl"
   printf 'use os.sosix.share_notify_provider.{sosix_notify_wait}\n' > "$_dir/src/os/sosix/queue_notify.spl"
   printf 'use os.sosix.process_launch_provider_v1.{sosix_process_launch_plan_v1}\n' > "$_dir/src/os/sosix/process_launch_runtime_v1.spl"
@@ -553,7 +589,8 @@ make_valid_fixture() {
   printf 'use std.gc_async_mut.gpu.engine2d.web_facade.{VulkanFrameReceipt}\n' > "$_dir/src/os/compositor/compositor_engine2d.spl"
   printf 'use std.gc_async_mut.gpu.engine2d.web_facade.{VulkanFrameReceipt}\n' > "$_dir/src/os/compositor/compositor_gpu_surface_owner.spl"
   printf 'use os.desktop.wm_main.{wm_unified_boot}\n' > "$_dir/src/app/liquid_showcase/wm_desktop_live.spl"
-  printf 'use os.compositor.wm_display_transition.{wm_host_request_display_mode}\nuse os.compositor.wm_external_content_slot.{wm_external_content_theme_admitted}\n' > "$_dir/src/os/compositor/host_compositor_core.spl"
+  printf 'use os.compositor.wm_display_transition.{wm_host_request_display_mode}\nuse os.compositor.wm_external_content_slot.{wm_external_content_theme_admitted}\nuse os.compositor.wm_gui_session_store.{WmGuiSessionStore}\n' > "$_dir/src/os/compositor/host_compositor_core.spl"
+  printf 'use os.compositor.wm_gui_session_store.{wm_gui_project_pointer}\n' > "$_dir/src/os/compositor/host_gui_event_router.spl"
 }
 
 run_selftest() {
@@ -693,11 +730,46 @@ run_selftest() {
   # 20. Undelegated display transition in host_compositor_core.spl -> FAIL (1)
   _f20="$_tmp/undelegated_host_transition"
   make_valid_fixture "$_f20"
-  printf 'use os.compositor.wm_external_content_slot.{wm_external_content_theme_admitted}\n' > "$_f20/src/os/compositor/host_compositor_core.spl"
+  printf 'use os.compositor.wm_external_content_slot.{wm_external_content_theme_admitted}\nuse os.compositor.wm_gui_session_store.{WmGuiSessionStore}\n' > "$_f20/src/os/compositor/host_compositor_core.spl"
   _rc=0; run_guard "$_f20" 0 >/dev/null 2>&1 || _rc=$?
   [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: undelegated host display transition expected 1, got $_rc"; return 1; }
 
-  echo "PASS — selftest (20/20 fixtures)"
+  # 21. vfs_boot_state leak in shell_input_methods.spl -> FAIL (1)
+  _f21="$_tmp/vfs_boot_leak"
+  make_valid_fixture "$_f21"
+  printf 'use os.services.vfs.vfs_boot_state.{vfs_get_manager}\n' > "$_f21/src/os/desktop/_DesktopShell/shell_input_methods.spl"
+  _rc=0; run_guard "$_f21" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: vfs_boot_state leak expected 1, got $_rc"; return 1; }
+
+  # 22. klog_api leak in shell_sosix_provider.spl -> FAIL (1)
+  _f22="$_tmp/shell_provider_klog_leak"
+  make_valid_fixture "$_f22"
+  printf 'use os.sosix.wm_shell_runtime_v1.{sosix_wm_shell_log_info_v1}\nuse os.kernel.log.klog_api.{log_info}\n' > "$_f22/src/os/desktop/shell_sosix_provider.spl"
+  _rc=0; run_guard "$_f22" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: shell_sosix_provider klog leak expected 1, got $_rc"; return 1; }
+
+  # 23. Missing wm_shell_runtime_v1 mediation in shell_sosix_provider.spl -> FAIL (1)
+  _f23="$_tmp/shell_provider_no_sosix"
+  make_valid_fixture "$_f23"
+  printf 'pub fn dummy() -> i64:\n    0\n' > "$_f23/src/os/desktop/shell_sosix_provider.spl"
+  _rc=0; run_guard "$_f23" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: missing SOSIX shell runtime mediation expected 1, got $_rc"; return 1; }
+
+  # 24. Duplicated gui_content_trees field in host_compositor_core.spl -> FAIL (1)
+  _f24="$_tmp/dup_gui_trees"
+  make_valid_fixture "$_f24"
+  printf 'use os.compositor.wm_display_transition.{wm_host_request_display_mode}\nuse os.compositor.wm_external_content_slot.{wm_external_content_theme_admitted}\nuse os.compositor.wm_gui_session_store.{WmGuiSessionStore}\n    gui_content_trees: [UITree]\n' > "$_f24/src/os/compositor/host_compositor_core.spl"
+  _rc=0; run_guard "$_f24" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: duplicate gui_content_trees expected 1, got $_rc"; return 1; }
+
+  # 25. Oversized simpleos_shell_runtime_backend.spl (> 120 code lines) -> FAIL (1)
+  _f25="$_tmp/long_shell_backend"
+  make_valid_fixture "$_f25"
+  awk 'BEGIN { for (i = 1; i <= 125; i++) print "val s" i " = " i }' > "$_f25/src/os/sosix/simpleos_shell_runtime_backend.spl"
+  _rc=0; run_guard "$_f25" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: simpleos shell backend >120 lines expected 1, got $_rc"; return 1; }
+
+  echo "PASS — selftest (25/25 fixtures)"
   return 0
 }
 

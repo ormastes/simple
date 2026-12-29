@@ -98,6 +98,27 @@ fn _jir_inline_remap_inst(inst: JirInst, reg_map: [i64]) -> JirInst:
         return JirInst(op: inst.op, dst: new_dst, a: reg_map[inst.a], b: reg_map[inst.b], imm: reg_map[inst.imm], args: [])
     JirInst(op: inst.op, dst: new_dst, a: reg_map[inst.a], b: reg_map[inst.b], imm: inst.imm, args: [])
 
+fn _jir_inline_reg_ok(reg: i64, reg_count: i64) -> bool:
+    reg >= 0 and reg < reg_count
+
+fn _jir_inline_inst_regs_ok(inst: JirInst, reg_count: i64) -> bool:
+    if inst.dst >= 0 and inst.dst >= reg_count:
+        return false
+    if inst.op == JIR_OP_CALL or inst.op == JIR_OP_HOST_CALL:
+        for arg in inst.args:
+            if not _jir_inline_reg_ok(arg, reg_count):
+                return false
+        return true
+    if _jir_inline_is_const(inst.op):
+        return true
+    if _jir_inline_is_unary(inst.op):
+        return _jir_inline_reg_ok(inst.a, reg_count)
+    if inst.op == JIR_OP_SELECT:
+        return (_jir_inline_reg_ok(inst.a, reg_count) and
+            _jir_inline_reg_ok(inst.b, reg_count) and
+            _jir_inline_reg_ok(inst.imm, reg_count))
+    _jir_inline_reg_ok(inst.a, reg_count) and _jir_inline_reg_ok(inst.b, reg_count)
+
 fn _jir_inline_eligible_block(
     orig_module: JirModule,
     imports: [JirImport],
@@ -123,9 +144,14 @@ fn _jir_inline_eligible_block(
     val body_blk = callee.blocks[body_bid]
     if body_blk.insts.len() > JIR_INLINE_MAX_INSTS:
         return -1
+    val reg_count = sig.params.len() + callee.locals.len()
     for inst in body_blk.insts:
         if not _jir_inline_inst_is_safe(inst, imports):
             return -1
+        if not _jir_inline_inst_regs_ok(inst, reg_count):
+            return -1
+    if body_blk.term.code == 1 and not _jir_inline_reg_ok(body_blk.term.reg, reg_count):
+        return -1
     body_bid
 
 class _JirInlineContext:

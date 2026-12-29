@@ -355,7 +355,7 @@ fn _descriptor_error(d: PixelFormatDescriptor, width: i64) -> text:
         return "unsupported color space " + d.color_space
     if width <= 0:
         return "non-positive width"
-    if d.stride_bytes % 4 != 0 or d.stride_bytes < width * 4:
+    if d.stride_bytes < 0 or d.stride_bytes % 4 != 0 or d.stride_bytes / 4 < width:
         return "stride " + d.stride_bytes.to_string() + " is not a 4-byte multiple covering width " + width.to_string()
     ""
 
@@ -392,8 +392,15 @@ fn argb_u32_to_straight_rgba8(words: [u32], width: i64, height: i64, d: PixelFor
         return Err("argb conversion requires format argb-u32, got " + d.format)
     if height <= 0:
         return Err("non-positive height")
+    if width > 134217728 / height:
+        return Err("argb buffer dimensions exceed maximum pixel limit")
     val row_words = d.stride_bytes / 4
-    if words.len() < row_words * (height - 1) + width:
+    if row_words < width:
+        return Err("argb stride narrower than width")
+    val tail_rows = height - 1
+    if tail_rows > 0 and row_words > (words.len() - width) / tail_rows:
+        return Err("argb buffer too short: " + words.len().to_string() + " words")
+    if words.len() < width:
         return Err("argb buffer too short: " + words.len().to_string() + " words")
     val premul = d.alpha_mode == PIXEL_ALPHA_PREMULTIPLIED
     var out: [u8] = [0u8; width * height * 4]
@@ -423,7 +430,11 @@ fn byte_pixels_to_straight_rgba8(bytes: [u8], width: i64, height: i64, d: PixelF
         return Err("byte conversion requires rgba8 or bgra8, got " + d.format)
     if height <= 0:
         return Err("non-positive height")
-    if bytes.len() < d.stride_bytes * (height - 1) + width * 4:
+    if width > 134217728 / height:
+        return Err("pixel buffer dimensions exceed maximum pixel limit")
+    val row_bytes = width * 4
+    val tail_rows = height - 1
+    if bytes.len() < row_bytes or (tail_rows > 0 and d.stride_bytes > (bytes.len() - row_bytes) / tail_rows):
         return Err("pixel buffer too short: " + bytes.len().to_string() + " bytes")
     val premul = d.alpha_mode == PIXEL_ALPHA_PREMULTIPLIED
     val bgra = d.format == PIXEL_FORMAT_BGRA8
@@ -485,6 +496,8 @@ fn _canonical_output_core(case_id: text, backend: text, width: i64, height: i64,
         return Err("canonical output: case_id or backend is empty")
     if width <= 0 or height <= 0:
         return Err("canonical output: non-positive size")
+    if width > 134217728 / height:
+        return Err("canonical output: dimensions exceed maximum pixel limit")
     if rgba.len() != width * height * 4:
         return Err("canonical output: expected " + (width * height * 4).to_string() + " bytes, got " + rgba.len().to_string())
     if stable_bytes_checksum(rgba) != checksum:

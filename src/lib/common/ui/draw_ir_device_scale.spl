@@ -88,10 +88,33 @@ fn _dir_parse_int(value: text) -> i64:
         parsed = 0 - parsed
     parsed
 
+fn _dir_sat_add_i32(a: i32, b: i32) -> i32:
+    val sum = (a as i64) + (b as i64)
+    if sum < _DIR_SCALE_I32_MIN:
+        return _DIR_SCALE_I32_MIN as i32
+    if sum > _DIR_SCALE_I32_MAX:
+        return _DIR_SCALE_I32_MAX as i32
+    sum as i32
+
 fn _dir_scale_int_text(value: text, k: i32) -> text:
     if not _dir_is_int(value):
         return value
-    val scaled: i64 = _dir_parse_int(value) * (k as i64)
+    val parsed = _dir_parse_int(value)
+    val k64 = k as i64
+    if k64 > 0:
+        val max_abs = 9223372036854775807 / k64
+        if parsed > max_abs:
+            return "9223372036854775807"
+        if parsed < 0 - max_abs:
+            return "-9223372036854775807"
+    elif k64 < 0:
+        val abs_k = 0 - k64
+        val max_abs = 9223372036854775807 / abs_k
+        if parsed > max_abs:
+            return "-9223372036854775807"
+        if parsed < 0 - max_abs:
+            return "9223372036854775807"
+    val scaled: i64 = parsed * k64
     "{scaled}"
 
 # Scale the first `limit` integer tokens of a mixed value such as the legacy
@@ -99,7 +122,7 @@ fn _dir_scale_int_text(value: text, k: i32) -> text:
 # packed color) are not lengths.
 fn _dir_scale_leading_ints(value: text, limit: i32, k: i32) -> text:
     val cs = value.chars()
-    var out = ""
+    var out_parts: [text] = []
     var seen = 0
     var index: i64 = 0
     while index < cs.len():
@@ -109,34 +132,30 @@ fn _dir_scale_leading_ints(value: text, limit: i32, k: i32) -> text:
             val next: i64 = cs[index + 1].char_code_at(0)
             starts = next >= 48 and next <= 57
         if starts and seen < limit:
-            var token = ""
+            var tok_parts: [text] = []
             if first == 45:
-                token = "-"
+                tok_parts.push("-")
                 index = index + 1
             while index < cs.len():
                 val ch: i64 = cs[index].char_code_at(0)
                 if ch < 48 or ch > 57:
                     break
-                token = token + cs[index]
+                tok_parts.push(cs[index])
                 index = index + 1
-            out = out + _dir_scale_int_text(token, k)
+            out_parts.push(_dir_scale_int_text(tok_parts.join(""), k))
             seen = seen + 1
         else:
-            out = out + cs[index]
+            out_parts.push(cs[index])
             index = index + 1
-    out
+    out_parts.join("")
 
 fn _dir_scale_int_csv(value: text, k: i32) -> text:
     if value == "":
         return value
-    var out = ""
-    var first = true
+    var parts: [text] = []
     for part in value.split(","):
-        if not first:
-            out = out + ","
-        out = out + _dir_scale_int_text(part, k)
-        first = false
-    out
+        parts.push(_dir_scale_int_text(part, k))
+    parts.join(",")
 
 # Single-integer CSS px lengths that Engine2D (or the paint metadata it is
 # derived from) reads.
@@ -376,12 +395,14 @@ fn _dir_device_ints(style: [DrawIrStyleProp], key: text) -> [i32]:
 # The last advance moves no glyph, so it absorbs the difference; the width
 # never shrinks, so the clip band keeps the tail's ink. Returns the new width.
 fn _dir_anchor_device_advances(advances: [i32], width: i32) -> ([i32], i32):
+    val n = advances.len()
+    if n == 0:
+        return (advances, width)
     var sum: i64 = 0
     for advance in advances:
         sum = sum + (advance as i64)
     val target: i64 = if sum > (width as i64): sum else: width as i64
     var out = advances
-    val n = out.len()
     out[n - 1] = ((out[n - 1] as i64) + target - sum) as i32
     (out, target as i32)
 
@@ -421,7 +442,7 @@ fn _dir_is_device_prop(key: text) -> bool:
 fn _dir_grow_rect(rect: DrawIrRect, extra_width: i32, extra_height: i32) -> DrawIrRect:
     if not rect.present:
         return rect
-    DrawIrRect(present: true, x: rect.x, y: rect.y, width: rect.width + extra_width, height: rect.height + extra_height)
+    DrawIrRect(present: true, x: rect.x, y: rect.y, width: _dir_sat_add_i32(rect.width, extra_width), height: _dir_sat_add_i32(rect.height, extra_height))
 
 fn _dir_without_device_props(style: [DrawIrStyleProp]) -> [DrawIrStyleProp]:
     var out: [DrawIrStyleProp] = []
