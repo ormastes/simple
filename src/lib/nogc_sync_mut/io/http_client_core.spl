@@ -62,6 +62,10 @@ fn win_https_response_from_runtime_v1(response: i64) -> (i64, text, text, [u8], 
 # @allow(primitive_api) reason: This WinHTTP boundary preserves the native status code, millisecond timeout and byte cap.
 pub fn win_https_get_bounded_raw_v1(url: text, address: text, headers: [text],
         timeout_ms: i64, max_body: i64) -> (i64, text, text, [u8], text):
+    if timeout_ms < 0:
+        return (-1, "", "", [], "HTTP timeout cannot be negative")
+    if max_body < 0:
+        return (-1, "", "", [], "HTTP max body cannot be negative")
     val response = unsafe(capabilities: [ffi]):
         rt_win_https_get_bounded_v1(url, address, headers, timeout_ms, max_body)
     win_https_response_from_runtime_v1(response)
@@ -83,11 +87,32 @@ fn _http_v2_text_request(method: text, url: text, headers: [text], body: text,
         case Ok(decoded): (response.0, decoded, "")
         case Err(error): (-1, "", error)
 
+fn _http_contains_ctl(s: text) -> bool:
+    s.contains("\r") or s.contains("\n") or s.contains("\0")
+
+fn _http_header_key_valid(key: text) -> bool:
+    key != "" and not key.contains(":") and not key.contains(" ") and
+        not key.contains("\t") and not _http_contains_ctl(key)
+
+fn _http_split_header_lines(headers_text: text) -> Result<[text], text>:
+    var headers: [text] = []
+    if headers_text == "":
+        return Ok(headers)
+    for raw_line in headers_text.split("\n"):
+        var line = raw_line
+        if line.ends_with("\r"):
+            line = line.substring(0, line.byte_len() - 1)
+        if _http_contains_ctl(line):
+            return Err("HTTP header contains invalid control character")
+        if line != "":
+            headers.push(line)
+    Ok(headers)
+
 fn http_request_raw(method: text, url: text, headers_text: text, body: text) -> (i64, text, text):
     """Perform an HTTP request with newline-delimited headers and return the raw runtime tuple."""
-    var headers: [text] = []
-    if headers_text != "":
-        headers = headers_text.split("\n")
+    val headers = match _http_split_header_lines(headers_text):
+        case Ok(h): h
+        case Err(msg): return (-1, "", msg)
     _http_v2_text_request(method, url, headers, body, 0)
 
 # Cross-engine timeout classification. The self-hosted runtime reports a
@@ -123,9 +148,9 @@ fn http_request_v2_raw(method: text, url: text, headers: [text], body: [u8],
 pub fn http_request_raw_timeout(method: text, url: text, headers_text: text, body: text,
                             timeout_ms: i64) -> (i64, text, text):
     """Text request with an explicit millisecond deadline; zero is unbounded."""
-    var headers: [text] = []
-    if headers_text != "":
-        headers = headers_text.split("\n")
+    val headers = match _http_split_header_lines(headers_text):
+        case Ok(h): h
+        case Err(msg): return (-1, "", msg)
     _http_v2_text_request(method, url, headers, body, timeout_ms)
 
 fn http_get(url: text) -> HttpResponse:
@@ -241,11 +266,20 @@ fn http_is_server_error(response: HttpResponse) -> bool:
 # implementation; http_sffi wraps them (http_client_set_header,
 # http_client_request, http_upload).
 
+val HTTP_MAX_CLIENT_HEADERS: i64 = 256
 var _hc_header_client: [i64] = []
 var _hc_header_line: [text] = []
 
 fn rt_http_client_set_header(client: i64, key: text, value: text) -> bool:
-    if client <= 0 or key == "" or key.contains(":") or key.contains("\n") or value.contains("\n"):
+    if client <= 0 or not _http_header_key_valid(key) or _http_contains_ctl(value):
+        return false
+    var count: i64 = 0
+    var i = 0
+    while i < _hc_header_client.len():
+        if _hc_header_client[i] == client:
+            count = count + 1
+        i = i + 1
+    if count >= HTTP_MAX_CLIENT_HEADERS:
         return false
     _hc_header_client.push(client)
     _hc_header_line.push("{key}: {value}")
@@ -274,13 +308,34 @@ fn http_client_forget_headers(client: i64) -> ():
     _hc_header_client = clients
     _hc_header_line = lines
 
+fn _http_mime_param_valid(value: text) -> bool:
+    value != "" and not _http_contains_ctl(value) and not value.contains("\"")
+
+fn _http_select_upload_boundary(content: text) -> text:
+    val base = "----SimpleUploadBoundary7d1f"
+    if not content.contains("--{base}"):
+        return base
+    var attempt: i64 = 1
+    while attempt <= 32:
+        val candidate = "{base}_{attempt}"
+        if not content.contains("--{candidate}"):
+            return candidate
+        attempt = attempt + 1
+    ""
+
 fn rt_http_upload(url: text, file_path: text, field_name: text) -> (i64, text, text):
+    if not _http_mime_param_valid(field_name):
+        return (0, "", "invalid upload field name")
     if not file_exists(file_path):
         return (0, "", "upload file not found: {file_path}")
     val parts = file_path.replace("\\", "/").split("/")
     val filename = parts[parts.len() - 1]
-    val boundary = "----SimpleUploadBoundary7d1f"
+    if not _http_mime_param_valid(filename):
+        return (0, "", "invalid upload filename")
     val content = file_read_text(file_path)
+    val boundary = _http_select_upload_boundary(content)
+    if boundary == "":
+        return (0, "", "could not select unique multipart boundary")
     val body = "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n--{boundary}--\r\n"
     http_request_raw("POST", url, "Content-Type: multipart/form-data; boundary={boundary}", body)
 
