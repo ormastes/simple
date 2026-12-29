@@ -1,0 +1,450 @@
+#![allow(primitive_api)]
+# reason: MCP/Code Mode wire-protocol V1 contracts expose JSON bool flags and integer byte/call limits directly.
+# Common Code Mode Contracts (V1)
+#
+# Runtime-neutral, versioned data structures shared across all Simple MCP
+# servers, CLI commands, LSP/editor services, and plugin hosts.
+#
+# Design principles:
+#   - Zero rt_* externs and zero higher-layer runtime imports (common layer).
+#   - All symbols prefixed cm_ / CodeMode* / Tool* to avoid collisions with
+#     app-local JSON helpers in src/app/mcp/main_lazy_json.spl.
+#   - Read-only first: mutating and destructive operations stay gated by policy
+#     and require explicit authorization in ToolInvokeContextV1.
+
+pub val CODE_MODE_SCHEMA_VERSION_V1 = "simple.code_mode/v1"
+pub val CODE_MODE_PLUGIN_TOOL_SCHEMA_V1 = "simple.code_mode.plugin_tool/v1"
+pub val CODE_MODE_MCP_PROFILE_NAME = "code-mode"
+
+pub val CODE_MODE_DEFAULT_TIMEOUT_MS: i64 = 15000
+pub val CODE_MODE_DEFAULT_MAX_RESULT_BYTES: i64 = 65536
+pub val CODE_MODE_DEFAULT_MAX_SOURCE_BYTES: i64 = 32768
+pub val CODE_MODE_DEFAULT_MAX_CALLS: i64 = 32
+pub val CODE_MODE_DEFAULT_MAX_OUTPUT_BYTES: i64 = 65536
+
+pub enum ToolEffectClass:
+    ReadOnly
+    Mutating
+    Destructive
+    NetworkRead
+    NetworkWrite
+    Unknown
+
+pub enum ToolApprovalClass:
+    AutoReadOnly
+    ExplicitApproval
+    SingleUseGrant
+    Denied
+
+pub enum ToolPlacement:
+    InProcess
+    SubprocessCli
+    EditorHost
+    WorkerIsolate
+    ExternalMcp
+    PluginHost
+
+pub enum ToolBindingKind:
+    McpTool
+    CliSubcommand
+    PluginTool
+    EditorCommand
+    ExternalMcp
+
+pub enum ToolResultErrorClass:
+    Ok
+    AbsentOutput
+    ValidationError
+    PolicyDenied
+    ApprovalRequired
+    ToolFailure
+    ProtocolFailure
+    Cancelled
+    UnknownCompletion
+    StaleCatalog
+    BudgetExceeded
+
+pub struct ToolParamV1:
+    name: text
+    json_type: text
+    description: text
+    required: bool
+    nullable: bool
+    enum_values: [text]
+    items_type: text
+
+pub struct ToolDescriptorV1:
+    provider_instance_id: text
+    operation_id: text
+    tool_name: text
+    namespace_alias: text
+    simple_fn_name: text
+    summary: text
+    tags: [text]
+    params: [ToolParamV1]
+    input_schema_json: text
+    output_schema_json: text
+    effect: ToolEffectClass
+    approval: ToolApprovalClass
+    placement: ToolPlacement
+    required_grants: [text]
+    timeout_ms: i64
+    max_result_bytes: i64
+    binding_kind: ToolBindingKind
+    binding_ref: text
+    read_only: bool
+    destructive: bool
+    idempotent: bool
+    open_world: bool
+
+pub struct ToolAliasCollisionV1:
+    namespace_alias: text
+    simple_fn_name: text
+    operation_ids: [text]
+
+pub struct ToolCatalogSnapshotV1:
+    schema_version: text
+    schema_generation: i64
+    provider_generation: text
+    policy_epoch: text
+    revision: text
+    workspace_handle: text
+    descriptors: [ToolDescriptorV1]
+    alias_collisions: [ToolAliasCollisionV1]
+
+pub struct ToolInvokeContextV1:
+    correlation_id: text
+    principal_id: text
+    workspace_handle: text
+    catalog_revision: text
+    granted_scopes: [text]
+    allow_mutating: bool
+    deadline_ms: i64
+    cancelled: bool
+
+pub struct ToolInvokeRequestV1:
+    tool_id: text
+    arguments_json: text
+    context: ToolInvokeContextV1
+
+pub struct ToolResultV1:
+    ok: bool
+    structured_json: text
+    text_content: text
+    artifact_ref: text
+    error_class: ToolResultErrorClass
+    error_message: text
+    truncated: bool
+    byte_count: i64
+
+pub struct ToolCallReceiptV1:
+    run_id: text
+    call_index: i64
+    tool_id: text
+    provider_instance_id: text
+    catalog_revision: text
+    status: text
+    error_class: ToolResultErrorClass
+    result_bytes: i64
+    truncated: bool
+
+pub struct CodeModeRunLimitsV1:
+    max_source_bytes: i64
+    max_calls: i64
+    max_output_bytes: i64
+    timeout_ms: i64
+
+pub struct CodeModeRunReceiptV1:
+    run_id: text
+    catalog_revision: text
+    workspace_handle: text
+    status: text
+    error_class: ToolResultErrorClass
+    error_message: text
+    engine: text
+    worker_placement: text
+    calls: [ToolCallReceiptV1]
+    output_json: text
+    output_text: text
+    truncated: bool
+
+# --- Enum serialization helpers ---
+
+pub fn cm_effect_name(effect: ToolEffectClass) -> text:
+    match effect:
+        case ToolEffectClass.ReadOnly: "read_only"
+        case ToolEffectClass.Mutating: "mutating"
+        case ToolEffectClass.Destructive: "destructive"
+        case ToolEffectClass.NetworkRead: "network_read"
+        case ToolEffectClass.NetworkWrite: "network_write"
+        case ToolEffectClass.Unknown: "unknown"
+
+pub fn cm_effect_parse(raw: text) -> ToolEffectClass:
+    val s = raw.trim().to_lower()
+    if s == "read_only" or s == "readonly" or s == "read":
+        return ToolEffectClass.ReadOnly
+    if s == "mutating" or s == "write":
+        return ToolEffectClass.Mutating
+    if s == "destructive" or s == "delete":
+        return ToolEffectClass.Destructive
+    if s == "network_read":
+        return ToolEffectClass.NetworkRead
+    if s == "network_write":
+        return ToolEffectClass.NetworkWrite
+    ToolEffectClass.Unknown
+
+pub fn cm_effect_is_read_only(effect: ToolEffectClass) -> bool:
+    match effect:
+        case ToolEffectClass.ReadOnly: true
+        case ToolEffectClass.NetworkRead: true
+        case _: false
+
+pub fn cm_approval_name(approval: ToolApprovalClass) -> text:
+    match approval:
+        case ToolApprovalClass.AutoReadOnly: "auto_read_only"
+        case ToolApprovalClass.ExplicitApproval: "explicit_approval"
+        case ToolApprovalClass.SingleUseGrant: "single_use_grant"
+        case ToolApprovalClass.Denied: "denied"
+
+pub fn cm_approval_parse(raw: text) -> ToolApprovalClass:
+    val s = raw.trim().to_lower()
+    if s == "auto_read_only" or s == "auto":
+        return ToolApprovalClass.AutoReadOnly
+    if s == "explicit_approval" or s == "explicit":
+        return ToolApprovalClass.ExplicitApproval
+    if s == "single_use_grant" or s == "single_use":
+        return ToolApprovalClass.SingleUseGrant
+    ToolApprovalClass.Denied
+
+pub fn cm_placement_name(placement: ToolPlacement) -> text:
+    match placement:
+        case ToolPlacement.InProcess: "in_process"
+        case ToolPlacement.SubprocessCli: "subprocess_cli"
+        case ToolPlacement.EditorHost: "editor_host"
+        case ToolPlacement.WorkerIsolate: "worker_isolate"
+        case ToolPlacement.ExternalMcp: "external_mcp"
+        case ToolPlacement.PluginHost: "plugin_host"
+
+pub fn cm_placement_parse(raw: text) -> ToolPlacement:
+    val s = raw.trim().to_lower()
+    if s == "in_process" or s == "builtin":
+        return ToolPlacement.InProcess
+    if s == "subprocess_cli" or s == "cli":
+        return ToolPlacement.SubprocessCli
+    if s == "editor_host" or s == "editor":
+        return ToolPlacement.EditorHost
+    if s == "worker_isolate" or s == "worker":
+        return ToolPlacement.WorkerIsolate
+    if s == "external_mcp" or s == "mcp":
+        return ToolPlacement.ExternalMcp
+    ToolPlacement.PluginHost
+
+pub fn cm_binding_kind_name(kind: ToolBindingKind) -> text:
+    match kind:
+        case ToolBindingKind.McpTool: "mcp_tool"
+        case ToolBindingKind.CliSubcommand: "cli_subcommand"
+        case ToolBindingKind.PluginTool: "plugin_tool"
+        case ToolBindingKind.EditorCommand: "editor_command"
+        case ToolBindingKind.ExternalMcp: "external_mcp"
+
+pub fn cm_error_class_name(err_class: ToolResultErrorClass) -> text:
+    match err_class:
+        case ToolResultErrorClass.Ok: "ok"
+        case ToolResultErrorClass.AbsentOutput: "absent_output"
+        case ToolResultErrorClass.ValidationError: "validation_error"
+        case ToolResultErrorClass.PolicyDenied: "policy_denied"
+        case ToolResultErrorClass.ApprovalRequired: "approval_required"
+        case ToolResultErrorClass.ToolFailure: "tool_failure"
+        case ToolResultErrorClass.ProtocolFailure: "protocol_failure"
+        case ToolResultErrorClass.Cancelled: "cancelled"
+        case ToolResultErrorClass.UnknownCompletion: "unknown_completion"
+        case ToolResultErrorClass.StaleCatalog: "stale_catalog"
+        case ToolResultErrorClass.BudgetExceeded: "budget_exceeded"
+
+# --- Identifier normalization ---
+
+pub fn cm_sanitize_ident(raw: text) -> text:
+    var out: [text] = []
+    val n = raw.byte_len()
+    var i = 0
+    while i < n:
+        val b = raw.byte_at(i)
+        val is_lower = b >= 97 and b <= 122
+        val is_upper = b >= 65 and b <= 90
+        val is_digit = b >= 48 and b <= 57
+        if is_lower or is_digit or b == 95:
+            out.push(raw.substring(i, i + 1))
+        elif is_upper:
+            out.push(raw.substring(i, i + 1).to_lower())
+        else:
+            out.push("_")
+        i = i + 1
+    var joined = out.join("")
+    while joined.contains("__"):
+        joined = joined.replace("__", "_")
+    while joined.starts_with("_") and joined.byte_len() > 1:
+        joined = joined.substring(1)
+    while joined.ends_with("_") and joined.byte_len() > 1:
+        joined = joined.substring(0, joined.byte_len() - 1)
+    if joined == "":
+        return "tool"
+    val first = joined.byte_at(0)
+    if first >= 48 and first <= 57:
+        return "t_" + joined
+    joined
+
+# --- Default constructors ---
+
+pub fn cm_default_limits() -> CodeModeRunLimitsV1:
+    CodeModeRunLimitsV1(
+        max_source_bytes: CODE_MODE_DEFAULT_MAX_SOURCE_BYTES,
+        max_calls: CODE_MODE_DEFAULT_MAX_CALLS,
+        max_output_bytes: CODE_MODE_DEFAULT_MAX_OUTPUT_BYTES,
+        timeout_ms: CODE_MODE_DEFAULT_TIMEOUT_MS
+    )
+
+pub fn cm_clamp_limits(requested: CodeModeRunLimitsV1, ceiling: CodeModeRunLimitsV1) -> CodeModeRunLimitsV1:
+    val src_cap = if requested.max_source_bytes > 0 and requested.max_source_bytes < ceiling.max_source_bytes: requested.max_source_bytes else: ceiling.max_source_bytes
+    val call_cap = if requested.max_calls > 0 and requested.max_calls < ceiling.max_calls: requested.max_calls else: ceiling.max_calls
+    val out_cap = if requested.max_output_bytes > 0 and requested.max_output_bytes < ceiling.max_output_bytes: requested.max_output_bytes else: ceiling.max_output_bytes
+    val time_cap = if requested.timeout_ms > 0 and requested.timeout_ms < ceiling.timeout_ms: requested.timeout_ms else: ceiling.timeout_ms
+    CodeModeRunLimitsV1(
+        max_source_bytes: src_cap,
+        max_calls: call_cap,
+        max_output_bytes: out_cap,
+        timeout_ms: time_cap
+    )
+
+pub fn cm_default_context(workspace_handle: text, catalog_revision: text) -> ToolInvokeContextV1:
+    ToolInvokeContextV1(
+        correlation_id: "cm-req-1",
+        principal_id: "local",
+        workspace_handle: workspace_handle,
+        catalog_revision: catalog_revision,
+        granted_scopes: ["workspace_read"],
+        allow_mutating: false,
+        deadline_ms: CODE_MODE_DEFAULT_TIMEOUT_MS,
+        cancelled: false
+    )
+
+pub fn cm_param(name: text, json_type: text, description: text, required: bool) -> ToolParamV1:
+    ToolParamV1(
+        name: name,
+        json_type: json_type,
+        description: description,
+        required: required,
+        nullable: false,
+        enum_values: [],
+        items_type: ""
+    )
+
+pub fn cm_tool_descriptor_from_mcp(
+    provider_id: text,
+    namespace_alias: text,
+    tool_name: text,
+    summary: text,
+    input_schema_json: text,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+    tags: [text]
+) -> ToolDescriptorV1:
+    val ns = cm_sanitize_ident(namespace_alias)
+    val fn_name = cm_sanitize_ident(tool_name)
+    val op_id = provider_id + ":" + tool_name
+    val effect = if destructive:
+        ToolEffectClass.Destructive
+    elif read_only:
+        ToolEffectClass.ReadOnly
+    else:
+        ToolEffectClass.Mutating
+    val approval = if read_only and not destructive:
+        ToolApprovalClass.AutoReadOnly
+    elif destructive:
+        ToolApprovalClass.SingleUseGrant
+    else:
+        ToolApprovalClass.ExplicitApproval
+    val schema = if input_schema_json == "": "{\"type\":\"object\",\"properties\":{},\"required\":[]}" else: input_schema_json
+    ToolDescriptorV1(
+        provider_instance_id: provider_id,
+        operation_id: op_id,
+        tool_name: tool_name,
+        namespace_alias: ns,
+        simple_fn_name: fn_name,
+        summary: summary,
+        tags: tags,
+        params: [],
+        input_schema_json: schema,
+        output_schema_json: "",
+        effect: effect,
+        approval: approval,
+        placement: ToolPlacement.InProcess,
+        required_grants: [],
+        timeout_ms: CODE_MODE_DEFAULT_TIMEOUT_MS,
+        max_result_bytes: CODE_MODE_DEFAULT_MAX_RESULT_BYTES,
+        binding_kind: ToolBindingKind.McpTool,
+        binding_ref: tool_name,
+        read_only: read_only,
+        destructive: destructive,
+        idempotent: idempotent,
+        open_world: open_world
+    )
+
+pub fn cm_tool_result_ok(text_content: text, structured_json: text, max_bytes: i64) -> ToolResultV1:
+    val raw_len = text_content.byte_len()
+    val cap = if max_bytes > 0: max_bytes else: CODE_MODE_DEFAULT_MAX_RESULT_BYTES
+    if raw_len > cap:
+        val clipped = text_content.substring(0, cap)
+        return ToolResultV1(
+            ok: true,
+            structured_json: structured_json,
+            text_content: clipped,
+            artifact_ref: "",
+            error_class: ToolResultErrorClass.Ok,
+            error_message: "",
+            truncated: true,
+            byte_count: raw_len
+        )
+    ToolResultV1(
+        ok: true,
+        structured_json: structured_json,
+        text_content: text_content,
+        artifact_ref: "",
+        error_class: ToolResultErrorClass.Ok,
+        error_message: "",
+        truncated: false,
+        byte_count: raw_len
+    )
+
+pub fn cm_tool_result_err(err_class: ToolResultErrorClass, message: text) -> ToolResultV1:
+    ToolResultV1(
+        ok: false,
+        structured_json: "",
+        text_content: "",
+        artifact_ref: "",
+        error_class: err_class,
+        error_message: message,
+        truncated: false,
+        byte_count: message.byte_len()
+    )
+
+export CODE_MODE_SCHEMA_VERSION_V1
+export CODE_MODE_PLUGIN_TOOL_SCHEMA_V1
+export CODE_MODE_MCP_PROFILE_NAME
+export CODE_MODE_DEFAULT_TIMEOUT_MS
+export CODE_MODE_DEFAULT_MAX_RESULT_BYTES
+export CODE_MODE_DEFAULT_MAX_SOURCE_BYTES
+export CODE_MODE_DEFAULT_MAX_CALLS
+export CODE_MODE_DEFAULT_MAX_OUTPUT_BYTES
+export ToolEffectClass, ToolApprovalClass, ToolPlacement, ToolBindingKind, ToolResultErrorClass
+export ToolParamV1, ToolDescriptorV1, ToolAliasCollisionV1, ToolCatalogSnapshotV1
+export ToolInvokeContextV1, ToolInvokeRequestV1, ToolResultV1, ToolCallReceiptV1
+export CodeModeRunLimitsV1, CodeModeRunReceiptV1
+export cm_effect_name, cm_effect_parse, cm_effect_is_read_only
+export cm_approval_name, cm_approval_parse
+export cm_placement_name, cm_placement_parse
+export cm_binding_kind_name, cm_error_class_name
+export cm_sanitize_ident
+export cm_default_limits, cm_clamp_limits, cm_default_context, cm_param
+export cm_tool_descriptor_from_mcp, cm_tool_result_ok, cm_tool_result_err

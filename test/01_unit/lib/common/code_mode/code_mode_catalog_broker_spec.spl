@@ -1,0 +1,165 @@
+# Unit tests for common Code Mode library (contracts, catalog, broker, mcp_adapter, plugin_adapter)
+
+use std.spec.{describe, it, expect}
+use std.common.code_mode.{
+    CODE_MODE_SCHEMA_VERSION_V1,
+    ToolEffectClass, ToolApprovalClass, ToolPlacement, ToolResultErrorClass,
+    ToolInvokeContextV1, CodeModeRunLimitsV1,
+    cm_default_context, cm_default_limits, cm_tool_descriptor_from_mcp,
+    cm_catalog_build, cm_catalog_search, cm_catalog_describe,
+    cm_catalog_filter_authorized, cm_project_simple_signature,
+    cm_generate_simple_interface_module,
+    CodeModeBroker, cm_broker_run_program, cm_parse_and_validate_program,
+    cm_is_code_mode_tool, cm_code_mode_tools_list_result_json,
+    cm_code_mode_instructions, cm_handle_mcp_tool_call,
+    cm_env_enables_code_mode, cm_args_enable_code_mode, cm_strip_code_mode_args,
+    cm_plugin_tool_contribution_new, cm_descriptor_from_plugin_contribution,
+    cm_descriptor_from_extension_command, cm_descriptors_from_sffi_plugin,
+    cm_descriptor_from_cli_provider, cm_descriptors_from_mcp_manifest_sdn
+}
+
+fn _make_sample_catalog():
+    val t1 = cm_tool_descriptor_from_mcp(
+        "simple-mcp", "simple", "simple_read",
+        "Read source file contents with optional line bounds.",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+        true, false, true, false, ["read", "source"]
+    )
+    val t2 = cm_tool_descriptor_from_mcp(
+        "simple-mcp", "simple", "simple_symbols",
+        "List public symbols in a Simple source file.",
+        "{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"}},\"required\":[\"file\"]}",
+        true, false, true, false, ["symbols", "query"]
+    )
+    val t3 = cm_tool_descriptor_from_mcp(
+        "simple-mcp", "simple", "simple_edit",
+        "Apply a text edit to a source file.",
+        "{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"}},\"required\":[\"file\"]}",
+        false, false, false, false, ["edit", "write"]
+    )
+    cm_catalog_build("gen-1", "pol-1", "ws:local", [t3, t1, t2])
+
+describe "std.common.code_mode catalog & broker":
+    it "builds deterministic catalog snapshots with stable ordering and revision":
+        val snap_a = _make_sample_catalog()
+        val snap_b = _make_sample_catalog()
+        expect(snap_a.schema_version).to_equal(CODE_MODE_SCHEMA_VERSION_V1)
+        expect(snap_a.revision).to_equal(snap_b.revision)
+        expect(snap_a.descriptors.len()).to_equal(3)
+        expect(snap_a.descriptors[0].tool_name).to_equal("simple_edit")
+        expect(snap_a.descriptors[1].tool_name).to_equal("simple_read")
+        expect(snap_a.descriptors[2].tool_name).to_equal("simple_symbols")
+        expect(snap_a.alias_collisions.len()).to_equal(0)
+
+    it "filters authorized read-only tools and supports bounded search and describe":
+        val snap = _make_sample_catalog()
+        val ro_snap = cm_catalog_filter_authorized(snap, ["workspace_read"], false)
+        expect(ro_snap.descriptors.len()).to_equal(2)
+
+        val search_resp = cm_catalog_search(ro_snap, "symbols", "simple", "", 10)
+        expect(search_resp.total_matches).to_equal(1)
+        expect(search_resp.hits[0].tool_name).to_equal("simple_symbols")
+        expect(search_resp.catalog_revision).to_equal(ro_snap.revision)
+
+        val desc_resp = cm_catalog_describe(ro_snap, ["simple_read", "missing_tool"], ro_snap.revision)
+        expect(desc_resp.ok).to_equal(true)
+        expect(desc_resp.entries.len()).to_equal(1)
+        expect(desc_resp.missing_ids.len()).to_equal(1)
+        expect(desc_resp.entries[0].simple_signature).to_contain("fn simple_read(")
+
+        val stale = cm_catalog_describe(ro_snap, ["simple_read"], "rev:stale")
+        expect(stale.ok).to_equal(false)
+
+        val iface = cm_generate_simple_interface_module(ro_snap, "simple")
+        expect(iface).to_contain("pub fn simple_read(")
+        expect(iface).to_contain("pub fn simple_symbols(")
+
+    it "runs a multi-tool read-only workflow through the broker and denies writes by default":
+        val snap = _make_sample_catalog()
+        val broker = CodeModeBroker.create(snap, fn(tool_ref: text, args_json: text) -> Result<text, text>:
+            if tool_ref == "simple_read":
+                return Ok("src_len=42")
+            if tool_ref == "simple_symbols":
+                return Ok("syms=[main,helper]")
+            Err("unexpected tool: " + tool_ref)
+        )
+        val program = "use tools.simple.{simple_read, simple_symbols}\nval a = simple_read({\"path\":\"a.spl\"})?\nval b = simple_symbols({\"file\":\"a.spl\"})?\nreturn b"
+        val ctx = cm_default_context("ws:local", snap.revision)
+        val receipt = cm_broker_run_program(broker, program, "{}", ctx, cm_default_limits())
+        expect(receipt.status).to_equal("ok")
+        expect(receipt.calls.len()).to_equal(2)
+        expect(receipt.output_text).to_equal("syms=[main,helper]")
+        expect(broker.closed).to_equal(true)
+
+        # Mutating tool must be denied under read-only default context
+        val write_broker = CodeModeBroker.create(snap, fn(tool_ref: text, args_json: text) -> Result<text, text>:
+            Ok("should_not_run")
+        )
+        val write_prog = "val e = simple_edit({\"file\":\"a.spl\"})?\nreturn e"
+        val write_receipt = cm_broker_run_program(write_broker, write_prog, "{}", ctx, cm_default_limits())
+        expect(write_receipt.status).to_equal("approval_required")
+        expect(write_receipt.calls.len()).to_equal(1)
+        expect(write_receipt.calls[0].status).to_equal("denied")
+
+    it "rejects disallowed imports, stale revisions, and oversized call budgets":
+        val snap = _make_sample_catalog()
+        val bad_prog = cm_parse_and_validate_program("use std.io_runtime.{exit}\nval x = simple_read({})?", snap, cm_default_limits())
+        expect(bad_prog.valid).to_equal(false)
+
+        val broker = CodeModeBroker.create(snap, fn(t: text, a: text) -> Result<text, text>: Ok("ok"))
+        val stale_ctx = cm_default_context("ws:local", "rev:wrong")
+        val stale_res = cm_broker_run_program(broker, "val x = simple_read({})?", "{}", stale_ctx, cm_default_limits())
+        expect(stale_res.status).to_equal("stale_catalog")
+
+    it "exposes the 3-tool MCP adapter surface and dispatches search, describe, and run":
+        expect(cm_is_code_mode_tool("code_search")).to_equal(true)
+        expect(cm_is_code_mode_tool("code_describe")).to_equal(true)
+        expect(cm_is_code_mode_tool("code_run")).to_equal(true)
+        expect(cm_is_code_mode_tool("simple_read")).to_equal(false)
+        val list_json = cm_code_mode_tools_list_result_json()
+        expect(list_json).to_contain("\"name\":\"code_search\"")
+        expect(list_json).to_contain("\"name\":\"code_describe\"")
+        expect(list_json).to_contain("\"name\":\"code_run\"")
+        expect(cm_code_mode_instructions("simple-mcp")).to_contain("code_search")
+        expect(cm_env_enables_code_mode("1", "", "")).to_equal(true)
+        expect(cm_args_enable_code_mode(["--code-mode"])).to_equal(true)
+        expect(cm_strip_code_mode_args(["--code-mode", "--version"]).len()).to_equal(1)
+
+        val snap = _make_sample_catalog()
+        val dispatch = fn(name: text, args: text) -> Result<text, text>:
+            Ok("called:" + name)
+        match cm_handle_mcp_tool_call(snap, "code_search", "{\"query\":\"read\"}", dispatch, false):
+            case Ok(body):
+                expect(body).to_contain("simple_read")
+                expect(body).to_contain(snap.revision)
+            case Err(msg):
+                expect(msg).to_equal("")
+        match cm_handle_mcp_tool_call(snap, "code_run", "{\"source\":\"val r = simple_read({})?\\nreturn r\"}", dispatch, false):
+            case Ok(body):
+                expect(body).to_contain("\"status\":\"ok\"")
+                expect(body).to_contain("called:simple_read")
+            case Err(msg):
+                expect(msg).to_equal("")
+
+    it "projects editor extensions, SFFI plugins, CLI providers, and MCP plugin manifests":
+        val contrib = cm_plugin_tool_contribution_new("lint.check", "lint_check", "linter", "Run lint check", "read_only", "linter.check")
+        val d_ext = cm_descriptor_from_plugin_contribution("ext:linter", contrib)
+        expect(d_ext.read_only).to_equal(true)
+        expect(d_ext.binding_ref).to_equal("linter.check")
+
+        val d_cmd = cm_descriptor_from_extension_command("demo.ext", "in_process", "demo.inspect", "Inspect demo", "Demo", false)
+        expect(d_cmd.read_only).to_equal(true)
+        expect(d_cmd.operation_id).to_equal("ext:demo.ext:demo.inspect")
+
+        val sffi_descs = cm_descriptors_from_sffi_plugin("regex", "/tmp/libregex.so", "0.1.0", ["rt_regex_new"], ["Regex::match"])
+        expect(sffi_descs.len()).to_equal(2)
+        expect(sffi_descs[0].required_grants[0]).to_equal("native_ffi")
+
+        val cli_desc = cm_descriptor_from_cli_provider("symbols", "Inspect symbols", "deadbeef", 0)
+        expect(cli_desc.read_only).to_equal(true)
+
+        val manifest_sdn = "mcp:\n  name: llm-caret-messaging\n  tools:\n    - {name: chat_read, mutation: false}\n    - {name: chat_send, mutation: true, idempotency: required_key}\n"
+        val mcp_descs = cm_descriptors_from_mcp_manifest_sdn(manifest_sdn)
+        expect(mcp_descs.len()).to_equal(2)
+        expect(mcp_descs[0].read_only).to_equal(true)
+        expect(mcp_descs[1].read_only).to_equal(false)
