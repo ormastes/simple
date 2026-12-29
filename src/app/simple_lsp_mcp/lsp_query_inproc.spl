@@ -46,21 +46,19 @@ fn lsp_query_inproc_supported_v1(subcmd: text) -> bool:
         subcmd == "completions" or subcmd == "type-at" or subcmd == "signature-help" or
         subcmd == "incoming-calls" or subcmd == "outgoing-calls"
 
-# True when the position sits on a dotted member access (`recv.member`,
-# `self.field`, chained hops). The engine cores below take only a bare symbol
-# name — receiver resolution lives in the one-shot child's resolver, so a
-# member access must decline to the bounded child route instead of degrading
-# into a repo-wide "not found".
-fn lsp_query_inproc_is_member_access_v1(file: text, line_num: i64, col: i64) -> bool:
-    val content = file_read_text(file) ?? ""
+fn _lsp_is_member_access_in_content(content: text, line_num: i64, col: i64) -> bool:
     val lines = content.split("\n")
     if line_num < 1 or line_num > lines.len():
         return false
     val line = lines[line_num - 1]
+    val line_n = line.byte_len()
     # Walk left from the cursor over identifier bytes, then check the
     # separator. Identifier chars and '.' are ASCII, so a byte walk cannot
-    # split a multi-byte character.
+    # split a multi-byte character. Clamp to the end of the line so oversized
+    # columns cannot read out of bounds.
     var i = col - 2
+    if i >= line_n:
+        i = line_n - 1
     while i > 0:
         val b = line.byte_at(i)
         val is_ident = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or
@@ -70,6 +68,15 @@ fn lsp_query_inproc_is_member_access_v1(file: text, line_num: i64, col: i64) -> 
             continue
         return b == 46
     false
+
+# True when the position sits on a dotted member access (`recv.member`,
+# `self.field`, chained hops). The engine cores below take only a bare symbol
+# name — receiver resolution lives in the one-shot child's resolver, so a
+# member access must decline to the bounded child route instead of degrading
+# into a repo-wide "not found".
+fn lsp_query_inproc_is_member_access_v1(file: text, line_num: i64, col: i64) -> bool:
+    val content = file_read_text(file) ?? ""
+    _lsp_is_member_access_in_content(content, line_num, col)
 
 export lsp_query_inproc_is_member_access_v1
 
@@ -85,10 +92,13 @@ fn lsp_query_inproc_dispatch_v1(
 ) -> LspQueryInprocResultV1:
     if not lsp_query_inproc_supported_v1(subcmd):
         return _declined("subcommand_not_supported")
+    if line_num < 1 or col < 1:
+        return _declined("invalid_position")
     val safe_file = sanitize_path(file)
     if safe_file == "":
         return _declined("path_rejected")
-    if not lsp_query_inproc_readable_v1(safe_file):
+    val content = file_read_text(safe_file) ?? ""
+    if content == "":
         return _declined("file_not_readable")
 
     val symbol = lsp_query_symbol_at_v1(safe_file, line_num, col)
@@ -97,7 +107,7 @@ fn lsp_query_inproc_dispatch_v1(
     val clean_sym = sanitize_symbol(symbol)
     if clean_sym == "":
         return _declined("symbol_rejected")
-    if lsp_query_inproc_is_member_access_v1(safe_file, line_num, col):
+    if _lsp_is_member_access_in_content(content, line_num, col):
         return _declined("member_access_deferred_to_child")
 
     if subcmd == "definition":
@@ -109,16 +119,14 @@ fn lsp_query_inproc_dispatch_v1(
     if subcmd == "hover":
         val (lines, code) = engine_hover_lines(safe_file, line_num, clean_sym)
         if code == 0:
-            val source = file_read_text(safe_file) ?? ""
-            if source != "":
-                val extra = lsp_unit_effect_hover_lines(source, line_num, clean_sym)
-                if extra.len() > 0:
-                    var merged: [text] = []
-                    for line in lines:
-                        merged.push(line)
-                    for eline in extra:
-                        merged.push(eline)
-                    return _answer(merged, code)
+            val extra = lsp_unit_effect_hover_lines(content, line_num, clean_sym)
+            if extra.len() > 0:
+                var merged: [text] = []
+                for line in lines:
+                    merged.push(line)
+                for eline in extra:
+                    merged.push(eline)
+                return _answer(merged, code)
         return _answer(lines, code)
     if subcmd == "completions":
         val (lines, code) = engine_completions_lines(safe_file, 0, clean_sym)
