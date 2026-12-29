@@ -9,6 +9,9 @@ use common.ui.render_opt.paint_chunk_rasterizer.PaintChunkRects
 
 const CHUNK_OPAQUE_UNKNOWN: u32 = 0
 const CHUNK_OPAQUE_EXACT_RECT: u32 = 1
+const _OCC_MAX_CHUNKS: i64 = 65536
+const _OCC_MAX_RECTS: i64 = 65536
+const _OCC_I64_MAX: i64 = 9223372036854775807
 
 class ChunkVisibility:
     present: [u32]
@@ -52,9 +55,13 @@ class ChunkOcclusionWorkspace:
         var safe_chunks = chunk_capacity
         if safe_chunks < 0:
             safe_chunks = 0
+        if safe_chunks > _OCC_MAX_CHUNKS:
+            safe_chunks = _OCC_MAX_CHUNKS
         var safe_rects = rect_capacity
         if safe_rects < 1:
             safe_rects = 1
+        if safe_rects > _OCC_MAX_RECTS:
+            safe_rects = _OCC_MAX_RECTS
         val surface_capacity = safe_chunks * 2 + 1
         ChunkOcclusionWorkspace(
             rect_a: [0; (safe_rects * 4).to_i32()],
@@ -92,20 +99,27 @@ fn _occ_emit(dst: [i64], count: i64, capacity: i64,
     _occ_put(dst, count, x, y, w, h)
     count + 1
 
+fn _chunk_occ_add_sat(a: i64, b: i64) -> i64:
+    if b > 0 and a > _OCC_I64_MAX - b:
+        return _OCC_I64_MAX
+    if b < 0 and a < (-_OCC_I64_MAX - 1) - b:
+        return -_OCC_I64_MAX
+    a + b
+
 # Subtract `cut` from every rectangle in src. The result is exact, disjoint,
 # and never widened. -1 means capacity exhaustion.
 fn _occ_subtract(src: [i64], src_count: i64, dst: [i64], capacity: i64,
                  cx: i64, cy: i64, cw: i64, ch: i64) -> i64:
-    val cx1 = cx + cw
-    val cy1 = cy + ch
+    val cx1 = _chunk_occ_add_sat(cx, cw)
+    val cy1 = _chunk_occ_add_sat(cy, ch)
     var out_count: i64 = 0
     var i: i64 = 0
     while i < src_count:
         val o = i * 4
         val x0 = src[o]
         val y0 = src[o + 1]
-        val x1 = x0 + src[o + 2]
-        val y1 = y0 + src[o + 3]
+        val x1 = _chunk_occ_add_sat(x0, src[o + 2])
+        val y1 = _chunk_occ_add_sat(y0, src[o + 3])
         var ix0 = if x0 > cx: x0 else: cx
         var iy0 = if y0 > cy: y0 else: cy
         var ix1 = if x1 < cx1: x1 else: cx1
@@ -127,10 +141,16 @@ fn _occ_subtract(src: [i64], src_count: i64, dst: [i64], capacity: i64,
 
 fn _occ_clipped_rect(rects: PaintChunkRects, index: i64,
                      viewport_w: i64, viewport_h: i64) -> (i64, i64, i64, i64):
+    if viewport_w <= 0 or viewport_h <= 0:
+        return (0, 0, 0, 0)
     var x0 = rects.rect_x[index]
     var y0 = rects.rect_y[index]
-    var x1 = x0 + rects.rect_w[index]
-    var y1 = y0 + rects.rect_h[index]
+    val rw = rects.rect_w[index]
+    val rh = rects.rect_h[index]
+    if rw <= 0 or rh <= 0:
+        return (0, 0, 0, 0)
+    var x1 = _chunk_occ_add_sat(x0, rw)
+    var y1 = _chunk_occ_add_sat(y0, rh)
     if x0 < 0:
         x0 = 0
     if y0 < 0:

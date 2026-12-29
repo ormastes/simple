@@ -36,11 +36,25 @@ pub struct AndroidSafeViewport:
     min_touch_dp: i64
     ime_active: bool
 
+val _ANDROID_INSETS_I64_MAX: i64 = 9223372036854775807
+val _ANDROID_INSETS_MAX_MUL_1000: i64 = 9223372036854775
+
 fn _max_i64(a: i64, b: i64) -> i64:
     if a >= b: a else: b
 
 fn _clamp_nonneg(v: i64) -> i64:
     if v > 0: v else: 0
+
+fn _safe_mul_div_1000(v: i64, denom: i64) -> i64:
+    if v <= 0:
+        return 0
+    val safe_denom = if denom > 0: denom else: ANDROID_MIN_SCALE_PERMILLE
+    if v > _ANDROID_INSETS_MAX_MUL_1000:
+        val q = v / safe_denom
+        if q > _ANDROID_INSETS_MAX_MUL_1000:
+            return _ANDROID_INSETS_I64_MAX
+        return q * 1000
+    (v * 1000) / safe_denom
 
 # ============================================================================
 # DPI & Form Factor Helpers
@@ -51,7 +65,7 @@ pub fn density_to_scale_permille(density_dpi: i64) -> i64:
     At 420 dpi: (420 * 1000) / 160 = 2625 (2.625x)."""
     if density_dpi <= 0:
         return ANDROID_MIN_SCALE_PERMILLE
-    val scaled = (density_dpi * 1000) / ANDROID_MDPI_DPI
+    val scaled = _safe_mul_div_1000(density_dpi, ANDROID_MDPI_DPI)
     if scaled < ANDROID_MIN_SCALE_PERMILLE:
         return ANDROID_MIN_SCALE_PERMILLE
     scaled
@@ -59,18 +73,24 @@ pub fn density_to_scale_permille(density_dpi: i64) -> i64:
 pub fn density_to_integer_device_scale(density_dpi: i64) -> i64:
     """Convert Android density_dpi to integer device scale k >= 1 for DrawIR device scaling."""
     val permille = density_to_scale_permille(density_dpi)
+    if permille > _ANDROID_INSETS_I64_MAX - 500:
+        return permille / 1000
     val rounded = (permille + 500) / 1000
     if rounded < 1: 1 else: rounded
 
 pub fn physical_to_logical_permille(physical_px: i64, scale_permille: i64) -> i64:
     """Convert physical pixels to logical dp using exact permille ratio (e.g. 1200 px at 2625 -> 457 dp)."""
     val safe_scale = if scale_permille > 0: scale_permille else: ANDROID_MIN_SCALE_PERMILLE
-    _clamp_nonneg((physical_px * 1000) / safe_scale)
+    _clamp_nonneg(_safe_mul_div_1000(physical_px, safe_scale))
 
 pub fn logical_to_physical_edge_permille(logical_dp: i64, scale_permille: i64, max_physical_px: i64) -> i64:
     """Project a logical edge to physical pixels, clamping the trailing edge to max_physical_px."""
+    if logical_dp <= 0:
+        return 0
     val safe_scale = if scale_permille > 0: scale_permille else: ANDROID_MIN_SCALE_PERMILLE
-    val projected = _clamp_nonneg((logical_dp * safe_scale + 500) / 1000)
+    var projected: i64 = _ANDROID_INSETS_I64_MAX
+    if logical_dp <= (_ANDROID_INSETS_I64_MAX - 500) / safe_scale:
+        projected = _clamp_nonneg((logical_dp * safe_scale + 500) / 1000)
     if max_physical_px > 0 and projected > max_physical_px:
         return max_physical_px
     projected
@@ -78,7 +98,9 @@ pub fn logical_to_physical_edge_permille(logical_dp: i64, scale_permille: i64, m
 pub fn physical_hit_to_logical_permille(phys_x: i64, phys_y: i64, scale_permille: i64) -> (i64, i64):
     """Inverse transform from physical pointer coordinates to logical dp using the same permille ratio."""
     val safe_scale = if scale_permille > 0: scale_permille else: ANDROID_MIN_SCALE_PERMILLE
-    ((phys_x * 1000) / safe_scale, (phys_y * 1000) / safe_scale)
+    val lx = if phys_x < 0: -_safe_mul_div_1000(-phys_x, safe_scale) else: _safe_mul_div_1000(phys_x, safe_scale)
+    val ly = if phys_y < 0: -_safe_mul_div_1000(-phys_y, safe_scale) else: _safe_mul_div_1000(phys_y, safe_scale)
+    (lx, ly)
 
 pub fn union_window_insets(a: AndroidWindowInsets, b: AndroidWindowInsets) -> AndroidWindowInsets:
     """Compute the union (component-wise maximum) of overlapping permanent safe-area exclusions."""
@@ -105,8 +127,12 @@ pub fn compute_safe_viewport(metrics: AndroidDisplayMetrics, insets: AndroidWind
     val right_inset = _clamp_nonneg(insets.right)
     val top_inset = _clamp_nonneg(_max_i64(insets.top, insets.cutout_top))
     val bottom_inset = _clamp_nonneg(_max_i64(insets.bottom, insets.ime_bottom))
-    val width = _clamp_nonneg(metrics.width_px - left_inset - right_inset)
-    val height = _clamp_nonneg(metrics.height_px - top_inset - bottom_inset)
+    val w0 = _clamp_nonneg(metrics.width_px)
+    val w1 = if left_inset >= w0: 0 else: w0 - left_inset
+    val width = if right_inset >= w1: 0 else: w1 - right_inset
+    val h0 = _clamp_nonneg(metrics.height_px)
+    val h1 = if top_inset >= h0: 0 else: h0 - top_inset
+    val height = if bottom_inset >= h1: 0 else: h1 - bottom_inset
     val scale_permille = density_to_scale_permille(metrics.density_dpi)
     val device_scale_int = density_to_integer_device_scale(metrics.density_dpi)
     val min_touch_dp = ANDROID_MIN_TOUCH_DP

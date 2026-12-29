@@ -63,20 +63,48 @@ fn pop_stack(indents: [i64], keys: [text], target_indent: i64) -> ([i64], [text]
             break
     return (ind, ks)
 
-fn _ui_sdn_join_path(parts: [text]) -> text:
-    var result = ""
-    var first = true
-    var i = 0
-    val count = tlist_len(parts)
-    while i < count:
-        val p = parts[i]
+val _UI_SDN_MAX_DEPTH: i64 = 64
+val _UI_SDN_MAX_ENTRIES: i64 = 16384
+
+fn _sdn_html_escape(s: text) -> text:
+    s.replace("\0", "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
+
+fn _sdn_sanitize_css_token(s: text) -> text:
+    var parts: [text] = []
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if ((b >= 48u8 and b <= 57u8) or
+            (b >= 65u8 and b <= 90u8) or
+            (b >= 97u8 and b <= 122u8) or
+            b == 45u8 or b == 95u8):
+            parts.push(s.slice(i, i + 1))
         i = i + 1
-        if first:
-            result = p
-            first = false
-        else:
-            result = result + "." + p
-    return result
+    parts.join("")
+
+fn _sdn_sanitize_css_value(s: text) -> text:
+    var parts: [text] = []
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if ((b >= 48u8 and b <= 57u8) or
+            (b >= 65u8 and b <= 90u8) or
+            (b >= 97u8 and b <= 122u8) or
+            b == 45u8 or b == 95u8 or b == 46u8 or
+            b == 37u8 or b == 32u8):
+            parts.push(s.slice(i, i + 1))
+        i = i + 1
+    parts.join("")
+
+fn _ui_sdn_join_path(parts: [text]) -> text:
+    parts.join(".")
 
 fn make_full_path(keys: [text], key: text) -> text:
     val klen = tlist_len(keys)
@@ -97,8 +125,9 @@ fn count_indent(line: text) -> i64:
     return indent
 
 fn parse_to_flat(source: text) -> [FlatEntry]:
-    # Normalize Windows CRLF and old Mac CR line endings to Unix LF
-    var normalized = source.replace("\r\n", "\n")
+    # Normalize Windows CRLF/CR line endings and strip NUL bytes
+    var normalized = source.replace("\0", "")
+    normalized = normalized.replace("\r\n", "\n")
     normalized = normalized.replace("\r", "\n")
     val lines = s_split(normalized, "\n")
     var result: [FlatEntry] = []
@@ -134,9 +163,12 @@ fn parse_to_flat(source: text) -> [FlatEntry]:
         val full_path = make_full_path(path_keys, key)
 
         if after == "" or after == "|":
-            path_indents.push(indent)
-            path_keys.push(key)
+            if ilist_len(path_indents) < _UI_SDN_MAX_DEPTH:
+                path_indents.push(indent)
+                path_keys.push(key)
         else:
+            if result.len() >= _UI_SDN_MAX_ENTRIES:
+                break
             var val_text = after
             val vl = s_len(val_text)
             if vl >= 2:
@@ -210,6 +242,8 @@ fn expand_template_value(entries: [FlatEntry], tpl: text) -> text:
     return result
 
 fn render_node_html(entries: [FlatEntry], path: text, depth: i64) -> text:
+    if depth > _UI_SDN_MAX_DEPTH:
+        return ""
     val wtype = flat_get(entries, "{path}.type")
     val wid = flat_get(entries, "{path}.id")
     val content = flat_get(entries, "{path}.content")
@@ -238,77 +272,98 @@ fn render_node_html(entries: [FlatEntry], path: text, depth: i64) -> text:
     val headers = flat_get(entries, "{path}.headers")
     val selected_idx = flat_get(entries, "{path}.selected_index")
 
+    val e_wid = _sdn_html_escape(wid)
+    val e_content = _sdn_html_escape(content)
+    val e_title = _sdn_html_escape(title)
+    val e_label = _sdn_html_escape(label)
+    val e_value = _sdn_html_escape(value)
+    val e_left = _sdn_html_escape(left_text)
+    val e_right = _sdn_html_escape(right_text)
+    val e_placeholder = _sdn_html_escape(placeholder)
+    val e_error_msg = _sdn_html_escape(error_msg)
+    val e_max_height = _sdn_sanitize_css_value(max_height)
+    val e_rows = _sdn_sanitize_css_value(rows)
+    val e_alt = _sdn_html_escape(alt)
+    val e_target = _sdn_html_escape(target)
+    val e_action = _sdn_html_escape(action)
+    val e_headers = _sdn_html_escape(headers)
+    val e_selected_idx = _sdn_html_escape(selected_idx)
+    val e_flex = _sdn_sanitize_css_value(flex)
+    val e_width = _sdn_sanitize_css_value(width)
+    val e_wtype = _sdn_sanitize_css_token(wtype)
+
     var inner = ""
     var extra_attrs = ""
 
     # Render based on type
     if wtype == "text":
         if content != "":
-            inner = "<p>{content}</p>"
+            inner = "<p>{e_content}</p>"
         elif label != "":
-            inner = "<span>{label}</span>"
+            inner = "<span>{e_label}</span>"
     elif wtype == "button":
-        val btn_label = if label != "": label else: "Button"
+        val btn_label = if label != "": e_label else: "Button"
         val dis_attr = if disabled == "true": " disabled" else: ""
-        inner = "<button class=\"button\" data-action=\"{action}\"{dis_attr}>{btn_label}</button>"
+        inner = "<button class=\"button\" data-action=\"{e_action}\"{dis_attr}>{btn_label}</button>"
     elif wtype == "checkbox":
         val chk = if checked == "true": "checked" else: ""
         val dis_attr = if disabled == "true": " disabled" else: ""
-        inner = "<label class=\"checkbox\"><input type=\"checkbox\" {chk}{dis_attr}/> {label}</label>"
+        inner = "<label class=\"checkbox\"><input type=\"checkbox\" {chk}{dis_attr}/> {e_label}</label>"
     elif wtype == "input":
         val dis_attr = if disabled == "true": " disabled" else: ""
         val ro_attr = if readonly_val == "true": " readonly" else: ""
         val req_mark = if required_val == "true": "<span class=\"required\">*</span>" else: ""
-        val err_div = if error_msg != "": "<div class=\"error-message\">{error_msg}</div>" else: ""
-        inner = "{req_mark}<input class=\"input\" type=\"text\" placeholder=\"{placeholder}\"{dis_attr}{ro_attr}/>{err_div}"
+        val err_div = if error_msg != "": "<div class=\"error-message\">{e_error_msg}</div>" else: ""
+        inner = "{req_mark}<input class=\"input\" type=\"text\" placeholder=\"{e_placeholder}\"{dis_attr}{ro_attr}/>{err_div}"
     elif wtype == "textfield":
         val dis_attr = if disabled == "true": " disabled" else: ""
         val ro_attr = if readonly_val == "true": " readonly" else: ""
-        inner = "<input class=\"textfield\" type=\"text\" value=\"{value}\" placeholder=\"{placeholder}\"{dis_attr}{ro_attr}/>"
+        inner = "<input class=\"textfield\" type=\"text\" value=\"{e_value}\" placeholder=\"{e_placeholder}\"{dis_attr}{ro_attr}/>"
     elif wtype == "textarea":
-        val r = if rows != "": rows else: "4"
-        inner = "<textarea class=\"textarea\" rows=\"{r}\" placeholder=\"{placeholder}\">{value}</textarea>"
+        val r = if e_rows != "": e_rows else: "4"
+        inner = "<textarea class=\"textarea\" rows=\"{r}\" placeholder=\"{e_placeholder}\">{e_value}</textarea>"
     elif wtype == "dropdown":
         inner = "<select class=\"dropdown\"></select>"
     elif wtype == "progress":
-        val pct = if value != "": value else: "0"
+        val raw_pct = _sdn_sanitize_css_value(value)
+        val pct = if raw_pct != "": raw_pct else: "0"
         inner = "<div class=\"progress\"><div class=\"progress-bar\" style=\"width:{pct}%\">{pct}%</div></div>"
     elif wtype == "list":
         inner = "<ul class=\"list\"></ul>"
         if selected_idx != "":
-            extra_attrs = " data-selected=\"{selected_idx}\""
+            extra_attrs = " data-selected=\"{e_selected_idx}\""
     elif wtype == "table":
-        val hdr = if headers != "": "<thead><tr><th>{headers}</th></tr></thead>" else: ""
+        val hdr = if headers != "": "<thead><tr><th>{e_headers}</th></tr></thead>" else: ""
         inner = "<table class=\"table\">{hdr}<tbody></tbody></table>"
     elif wtype == "tree":
         inner = "<div class=\"tree\"></div>"
     elif wtype == "treenode":
         val exp_cls = if expanded == "true": "expanded" else: "collapsed"
-        val node_label = if label != "": label else: wid
+        val node_label = if label != "": e_label else: e_wid
         inner = "<div class=\"treenode {exp_cls}\"><span class=\"tree-marker\"></span>{node_label}</div>"
     elif wtype == "tabs":
         inner = "<div class=\"tabs\"></div>"
     elif wtype == "statusbar":
-        inner = "<div class=\"statusbar\"><span>{left_text}</span><span>{right_text}</span></div>"
+        inner = "<div class=\"statusbar\"><span>{e_left}</span><span>{e_right}</span></div>"
     elif wtype == "menubar":
         inner = "<nav class=\"menubar\"></nav>"
     elif wtype == "image":
-        inner = "<div class=\"image\" title=\"{alt}\">[IMG: {alt}]</div>"
+        inner = "<div class=\"image\" title=\"{e_alt}\">[IMG: {e_alt}]</div>"
     elif wtype == "divider":
         inner = "<hr class=\"divider\"/>"
     elif wtype == "tooltip":
-        inner = "<div class=\"tooltip\" data-target=\"{target}\">{content}</div>"
+        inner = "<div class=\"tooltip\" data-target=\"{e_target}\">{e_content}</div>"
     elif wtype == "dialog":
         inner = "<div class=\"dialog-overlay\"><div class=\"dialog\">"
         if title != "":
-            inner = inner + "<div class=\"dialog-title\">{title}</div>"
+            inner = inner + "<div class=\"dialog-title\">{e_title}</div>"
     elif wtype == "scroll":
-        val mh = if max_height != "": max_height else: "10"
+        val mh = if e_max_height != "": e_max_height else: "10"
         extra_attrs = " data-max-height=\"{mh}\""
 
     # Add title for panels
     if title != "" and wtype != "dialog":
-        inner = "<h3>{title}</h3>" + inner
+        inner = "<h3>{e_title}</h3>" + inner
 
     # Render children
     val child_keys = flat_child_keys(entries, "{path}.children")
@@ -331,8 +386,8 @@ fn render_node_html(entries: [FlatEntry], path: text, depth: i64) -> text:
 
     # CSS class: always include widget type
     var css_class = "widget"
-    if wtype != "":
-        css_class = "widget {wtype}"
+    if e_wtype != "":
+        css_class = "widget {e_wtype}"
     if wtype == "vbox" or wtype == "":
         css_class = "widget vbox"
     elif wtype == "hbox":
@@ -342,21 +397,22 @@ fn render_node_html(entries: [FlatEntry], path: text, depth: i64) -> text:
 
     # Style
     var style = ""
-    if flex != "":
-        style = "flex:{flex};"
-    if width != "":
-        style = style + "width:{width}ch;"
-    if wtype == "scroll" and max_height != "":
-        style = style + "max-height:{max_height}em;overflow:auto;"
+    if e_flex != "":
+        style = "flex:{e_flex};"
+    if e_width != "":
+        style = style + "width:{e_width}ch;"
+    if wtype == "scroll" and e_max_height != "":
+        style = style + "max-height:{e_max_height}em;overflow:auto;"
 
-    val id_attr = if wid != "": " id=\"{wid}\"" else: ""
+    val id_attr = if wid != "": " id=\"{e_wid}\"" else: ""
     val style_attr = if style != "": " style=\"{style}\"" else: ""
 
     return "<div class=\"{css_class}\"{id_attr}{style_attr}{extra_attrs}>{inner}</div>\n"
 
 fn build_html_page(title: text, theme: text, body_html: text) -> text:
-    val display_title = if title != "": title else: "Simple UI"
-    val theme_class = if theme != "": theme else: "dark"
+    val display_title = if title != "": _sdn_html_escape(title) else: "Simple UI"
+    val clean_theme = _sdn_sanitize_css_token(theme)
+    val theme_class = if clean_theme != "": clean_theme else: "dark"
     return "<html><head><title>{display_title}</title><style>" + get_css(theme_class) + "</style></head><body class=\"{theme_class}\"><div id=\"app\">" + body_html + "</div></body></html>"
 
 fn get_css(theme: text) -> text:

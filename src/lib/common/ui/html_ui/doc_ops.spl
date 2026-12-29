@@ -105,25 +105,41 @@ fn list_elements(html_text: text) -> [text]:
                             line = line + " id=" + id_val
                         if cls_val.len() > 0:
                             line = line + " class=" + cls_val
-                        lines = lines + [line]
+                        lines.push(line)
                     pos = _after_open_tag(html_text, fragment, gt)
     lines
+
+fn _is_valid_tag_name(tag: text) -> bool:
+    val n = tag.byte_len()
+    if n == 0 or n > 64:
+        return false
+    if not _is_ascii_alpha_byte(tag.byte_at(0)):
+        return false
+    var i: i64 = 1
+    while i < n:
+        val b = tag.byte_at(i)
+        if not (_is_ascii_alpha_byte(b) or (b >= 48u8 and b <= 57u8) or b == 45u8):
+            return false
+        i = i + 1
+    true
 
 # Append a child element inside the first occurrence of parent_tag (or <body>
 # if parent_tag is not found). Returns the modified HTML as text.
 fn add_element(html_text: text, parent_tag: text, new_tag: text, id: text, inner_text: text) -> text:
-    val target = if parent_tag.len() == 0: "body" else: parent_tag
-    # Build the new element string (no brace interpolation risk — pure concat)
+    val target = if parent_tag.byte_len() == 0: "body" else: parent_tag
+    if not _is_valid_tag_name(new_tag) or not _is_valid_tag_name(target):
+        return html_text
+    # Build the new element string with escaped attribute and text content
     var new_elem = "<" + new_tag
-    if id.len() > 0:
-        new_elem = new_elem + " id=" + "\"" + id + "\""
-    new_elem = new_elem + ">" + inner_text + "</" + new_tag + ">"
+    if id.byte_len() > 0:
+        new_elem = new_elem + " id=" + "\"" + html_escape_core(id) + "\""
+    new_elem = new_elem + ">" + html_escape_core(inner_text) + "</" + new_tag + ">"
     # Find opening tag of target
     val open_tag = "<" + target
-    val pos = _index_of_str(html_text, open_tag, 0)
+    val pos = _index_of_tag_prefix(html_text, open_tag, 0)
     if pos < 0:
         # Not found — fall back to body, or just append
-        val body_pos = _index_of_str(html_text, "<body", 0)
+        val body_pos = _index_of_tag_prefix(html_text, "<body", 0)
         if body_pos < 0:
             return html_text + "\n" + new_elem
         else:
@@ -146,10 +162,27 @@ fn hydrate(html_text: text, root_id: text, event_name: text, action: text) -> te
 # Internal helpers
 # ---------------------------------------------------------------------------
 
+fn _index_of_tag_prefix(html: text, prefix: text, start_pos: i64) -> i64:
+    val hlen = html.byte_len()
+    val plen = prefix.byte_len()
+    var from = if start_pos < 0: 0 else: start_pos
+    while from <= hlen - plen:
+        val pos = _index_of_str(html, prefix, from)
+        if pos < 0:
+            return -1
+        val next = pos + plen
+        if next >= hlen:
+            return pos
+        val b = html.byte_at(next)
+        if _is_html_space_byte(b) or b == 47u8 or b == 62u8:
+            return pos
+        from = pos + 1
+    -1
+
 # Find closing tag </tag> and inject content before it.
 fn _inject_before_close(html: text, tag: text, content: text) -> text:
     val close_tag = "</" + tag
-    val pos = _index_of_str(html, close_tag, 0)
+    val pos = _index_of_tag_prefix(html, close_tag, 0)
     if pos < 0:
         html + "\n" + content
     else:
@@ -495,7 +528,7 @@ fn _decode_html_attr(value: text) -> text:
 val _ASCII_LOWER = "abcdefghijklmnopqrstuvwxyz"
 
 fn _to_lower(s: text) -> text:
-    var out = ""
+    var parts: [text] = []
     val bs = s.bytes()
     val n = bs.len()
     var i = 0
@@ -504,14 +537,14 @@ fn _to_lower(s: text) -> text:
         val code = bs[i] as i64
         if code >= 65 and code <= 90:
             if i > run:
-                out = out + s[run:i]
+                parts.push(s[run:i])
             val j = code - 65
-            out = out + _ASCII_LOWER[j:j + 1]
+            parts.push(_ASCII_LOWER[j:j + 1])
             run = i + 1
         i = i + 1
     if run < n:
-        out = out + s[run:n]
-    out
+        parts.push(s[run:n])
+    parts.join("")
 
 # Find an ASCII char in UTF-8 text starting at a byte offset.
 fn _find_char(s: text, c: text, pos: i64) -> i64:
@@ -519,7 +552,7 @@ fn _find_char(s: text, c: text, pos: i64) -> i64:
         return -1
     val wanted = c.byte_at(0)
     val n = s.byte_len()
-    var i = pos
+    var i = if pos < 0: 0 else: pos
     while i < n:
         if s.byte_at(i) == wanted:
             return i
@@ -530,9 +563,12 @@ fn _find_char(s: text, c: text, pos: i64) -> i64:
 fn _index_of_str(haystack: text, needle: text, start_pos: i64) -> i64:
     val hlen = haystack.byte_len()
     val nlen = needle.byte_len()
+    val from = if start_pos < 0: 0 else: start_pos
     if nlen == 0:
-        return start_pos
-    var i = start_pos
+        return if from <= hlen: from else: -1
+    if nlen > hlen or from > hlen - nlen:
+        return -1
+    var i = from
     while i <= hlen - nlen:
         var j = 0
         while j < nlen and haystack.byte_at(i + j) == needle.byte_at(j):
@@ -551,9 +587,12 @@ fn _ascii_lower_byte(b: u8) -> u8:
 fn _index_of_ascii_case_insensitive(haystack: text, needle: text, start_pos: i64) -> i64:
     val hlen = haystack.byte_len()
     val nlen = needle.byte_len()
+    val from = if start_pos < 0: 0 else: start_pos
     if nlen == 0:
-        return start_pos
-    var i = start_pos
+        return if from <= hlen: from else: -1
+    if nlen > hlen or from > hlen - nlen:
+        return -1
+    var i = from
     while i <= hlen - nlen:
         var j = 0
         while j < nlen and _ascii_lower_byte(haystack.byte_at(i + j)) == _ascii_lower_byte(needle.byte_at(j)):
