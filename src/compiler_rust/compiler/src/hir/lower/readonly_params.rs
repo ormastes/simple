@@ -70,6 +70,7 @@ pub(crate) fn is_runtime_release_callee(callee: &str) -> bool {
         callee,
         "rt_array_free"
             | "rt_array_free_deep"
+            | "rt_array_free_deep_numbers"
             | "rt_dict_free"
             | "rt_string_free"
             | "rt_free"

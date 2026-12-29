@@ -89,14 +89,31 @@ impl HeapFloat {
 }
 
 pub(crate) fn is_fresh_releasable_float(ptr: *mut HeapHeader) -> bool {
-    let addr = ptr as usize;
-    heap_registry_shard(addr).set.lock().is_ok_and(|registry| {
-        registry.contains(&addr) && unsafe { HeapFloat::allows_fresh_release(&*ptr) }
-    })
+    is_fresh_releasable_boxed_number(ptr, HeapObjectType::Float)
 }
 
 pub(crate) fn unregister_fresh_float(ptr: *mut HeapHeader) -> bool {
-    unregister_heap_ptr_if(ptr, HeapFloat::allows_fresh_release)
+    unregister_fresh_boxed_number(ptr, HeapObjectType::Float)
+}
+
+pub(crate) fn is_fresh_releasable_boxed_number(ptr: *mut HeapHeader, expected: HeapObjectType) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    let addr = ptr as usize;
+    heap_registry_shard(addr).set.lock().is_ok_and(|registry| {
+        registry.contains(&addr)
+            && unsafe {
+                let h = &*ptr;
+                h.object_type == expected && (h.reserved & HeapFloat::FRESH_RELEASE_ALLOWED) != 0
+            }
+    })
+}
+
+pub(crate) fn unregister_fresh_boxed_number(ptr: *mut HeapHeader, expected: HeapObjectType) -> bool {
+    unregister_heap_ptr_if(ptr, |h| {
+        h.object_type == expected && (h.reserved & HeapFloat::FRESH_RELEASE_ALLOWED) != 0
+    })
 }
 
 /// Heap-boxed u64. This is a leaf object, like `HeapFloat`.

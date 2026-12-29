@@ -8,7 +8,7 @@ use simple_runtime::value::RuntimeValue;
 
 // Import actual SFFI functions from runtime
 use simple_runtime::value::{
-    rt_array_clear, rt_array_extend_i64, rt_array_free, rt_array_free_deep, rt_array_get, rt_array_len, rt_array_new,
+    rt_array_clear, rt_array_extend_i64, rt_array_free, rt_array_free_deep, rt_array_free_deep_numbers, rt_array_get, rt_array_len, rt_array_new,
     rt_array_pop, rt_array_push, rt_array_reserve, rt_array_set, rt_bytes_u32_le_at, rt_bytes_u64_le_at, rt_bytes_u8_set,
     rt_typed_bytes_u8_push, rt_typed_words_u32_at, rt_typed_words_u32_push, rt_typed_words_u32_set,
     rt_typed_words_u32_unchecked, rt_typed_words_u64_at, rt_typed_words_u64_unchecked,
@@ -812,6 +812,19 @@ pub fn rt_array_free_deep_fn(args: &[Value]) -> Result<Value, CompileError> {
     };
     match value.clone().deref_pointer() {
         Value::Int(raw) => Ok(Value::Int(rt_array_free_deep(RuntimeValue::from_raw(raw as u64)))),
+        _ => Ok(Value::Int(0)),
+    }
+}
+
+pub fn rt_array_free_deep_numbers_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let Some(value) = args.first() else {
+        return Err(CompileError::semantic_with_context(
+            "rt_array_free_deep_numbers expects 1 argument".to_string(),
+            ErrorContext::new().with_code(codes::ARGUMENT_COUNT_MISMATCH),
+        ));
+    };
+    match value.clone().deref_pointer() {
+        Value::Int(raw) => Ok(Value::Int(rt_array_free_deep_numbers(RuntimeValue::from_raw(raw as u64)))),
         _ => Ok(Value::Int(0)),
     }
 }
