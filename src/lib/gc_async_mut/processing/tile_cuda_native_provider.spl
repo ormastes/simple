@@ -41,32 +41,51 @@ pub fn tile_cuda_native_host_triple() -> text:
     if os == "windows": return arch + "-pc-windows-gnu"
     ""
 
+fn _is_safe_descriptor_triple(host_triple: text) -> bool:
+    host_triple != "" and not host_triple.contains("\0") and not host_triple.contains("/") and
+        not host_triple.contains("\\") and not host_triple.contains("..")
+
 pub fn tile_cuda_native_descriptor_path(host_triple: text) -> text:
+    if not _is_safe_descriptor_triple(host_triple):
+        return ""
     if host_triple == "x86_64-unknown-linux-gnu":
         return "config/providers/tile_cuda_native_ptx.sdn"
     "config/providers/tile_cuda_native_ptx." + host_triple + ".sdn"
 
 pub fn tile_cuda_native_parse_descriptor(source: text) -> Result<BackendProviderDescriptor, text>:
     """Fail closed: any missing or mistyped field is an error."""
-    val parsed = parse(source)
-    if parsed.is_err(): return Err(parsed.unwrap_err())
-    val v = parsed.unwrap()
-    val schema = v.get("schema")
-    if not schema.? or schema.unwrap().as_str() != Some("provider_descriptor_v1"):
+    val v = match parse(source):
+        case Ok(value): value
+        case Err(err): return Err(err)
+    val schema_ok = match v.get("schema"):
+        case Some(sv): sv.as_str() == Some("provider_descriptor_v1")
+        case None: false
+    if not schema_ok:
         return Err("unknown schema")
-    val group = v.get("group")
-    val triple = v.get("host_triple")
-    val abi = v.get("abi_version")
-    val caps = v.get("capabilities")
-    if not group.is_some() or not triple.is_some() or not abi.is_some() or not caps.is_some():
-        return Err("missing field")
-    val g = group.unwrap().as_str()
-    val t = triple.unwrap().as_str()
-    val a = abi.unwrap().as_i64()
-    val arr = caps.unwrap().as_array()
-    if not g.is_some() or not t.is_some() or not a.is_some() or not arr.is_some():
-        return Err("mistyped field")
-    val items: [SdnValue] = arr.unwrap()
+    val group = match v.get("group"):
+        case Some(gv): gv
+        case None: return Err("missing field")
+    val triple = match v.get("host_triple"):
+        case Some(tv): tv
+        case None: return Err("missing field")
+    val abi = match v.get("abi_version"):
+        case Some(av): av
+        case None: return Err("missing field")
+    val caps = match v.get("capabilities"):
+        case Some(cv): cv
+        case None: return Err("missing field")
+    val g = match group.as_str():
+        case Some(s): s
+        case None: return Err("mistyped field")
+    val t = match triple.as_str():
+        case Some(s): s
+        case None: return Err("mistyped field")
+    val a = match abi.as_i64():
+        case Some(n): n
+        case None: return Err("mistyped field")
+    val items: [SdnValue] = match caps.as_array():
+        case Some(arr): arr
+        case None: return Err("mistyped field")
     var out: [text] = []
     var i = 0
     while i < items.len():
@@ -78,16 +97,15 @@ pub fn tile_cuda_native_parse_descriptor(source: text) -> Result<BackendProvider
             return Err("mistyped capability")
         i = i + 1
     Ok(BackendProviderDescriptor(
-        group: g.unwrap(), abi_version: a.unwrap(),
-        host_triple: t.unwrap(), capabilities: out
+        group: g, abi_version: a,
+        host_triple: t, capabilities: out
     ))
 
 pub fn tile_cuda_native_admit_descriptor(source: text, host_triple: text,
         required_caps: [text]) -> Result<BackendProviderDescriptor, text>:
-    val parsed = tile_cuda_native_parse_descriptor(source)
-    if parsed.is_err():
-        return Err(_tile_cuda_native_refuse("provider-invalid", parsed.unwrap_err()))
-    val d = parsed.unwrap()
+    val d = match tile_cuda_native_parse_descriptor(source):
+        case Ok(value): value
+        case Err(err): return Err(_tile_cuda_native_refuse("provider-invalid", err))
     if d.group != TILE_CUDA_NATIVE_PROVIDER_GROUP:
         return Err(_tile_cuda_native_refuse("provider-not-selected", "descriptor group " + d.group))
     val refusal = admit_backend_provider_abi(d, PROCESSING_PROVIDER_ABI_VERSION, host_triple, required_caps)
@@ -104,7 +122,7 @@ pub fn tile_cuda_native_admit_source(source: text, host_triple: text, required_c
 pub fn tile_cuda_native_admit() -> text:
     val triple = tile_cuda_native_host_triple()
     val path = tile_cuda_native_descriptor_path(triple)
-    if triple == "" or not file_exists(path):
+    if triple == "" or path == "" or not file_exists(path):
         return _tile_cuda_native_refuse("provider-missing", path)
     tile_cuda_native_admit_source(file_read(path), triple, TILE_CUDA_NATIVE_REQUIRED_CAPS)
 
@@ -161,7 +179,7 @@ class TileCudaNativeProviderGate:
                     tile_cuda_native_admit_descriptor(src, triple, TILE_CUDA_NATIVE_REQUIRED_CAPS)
                 case None:
                     val path = tile_cuda_native_descriptor_path(triple)
-                    if triple == "" or not file_exists(path):
+                    if triple == "" or path == "" or not file_exists(path):
                         Err(_tile_cuda_native_refuse("provider-missing", path))
                     else:
                         tile_cuda_native_admit_descriptor(
