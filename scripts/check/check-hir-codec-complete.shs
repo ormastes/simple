@@ -22,10 +22,35 @@ set -u
 
 ROOT="${ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
 SIMPLE_BIN="${SIMPLE_BIN:-$ROOT/bin/simple}"
+GEN_DIR_REL="src/compiler/20.hir/generated"
 GEN_REL="src/compiler/20.hir/generated/hir_codec.spl"
 TMP="${TMPDIR:-/tmp}/hir-codec-complete-$$"
 mkdir -p "$TMP"
 trap 'rm -rf "$TMP"' EXIT
+
+# compare_codec_dir <gen_dir> <repo_gen_dir>; returns 0 iff exact set of hir_codec*.spl matches byte-for-byte
+compare_codec_dir() {
+    _gdir="$1"; _rdir="$2"
+    ( cd "$_gdir" && ls -1 hir_codec*.spl | LC_ALL=C sort ) > "$TMP/want.list"
+    ( cd "$_rdir" && ls -1 hir_codec*.spl | LC_ALL=C sort ) > "$TMP/got.list"
+    if [ ! -s "$TMP/want.list" ]; then
+        echo "no hir_codec*.spl files generated"
+        return 1
+    fi
+    if ! cmp -s "$TMP/want.list" "$TMP/got.list"; then
+        echo "codec file set mismatch:"
+        diff -u "$TMP/got.list" "$TMP/want.list" | head -40
+        return 1
+    fi
+    while IFS= read -r _f; do
+        if ! cmp -s "$_gdir/$_f" "$_rdir/$_f"; then
+            echo "codec file mismatch: $_f"
+            diff -u "$_rdir/$_f" "$_gdir/$_f" | head -40
+            return 1
+        fi
+    done < "$TMP/want.list"
+    return 0
+}
 
 # generate <repo_root> <out_dir> <log>; echoes the declaration count or "" on failure
 generate() {
@@ -55,8 +80,8 @@ selftest() {
     if [ -z "$_n" ] || [ "$_n" -le 0 ]; then
         echo "selftest: clean fixture failed to generate"; sed -n '1,20p' "$_fx/gen.log"; return 1
     fi
-    if ! cmp -s "$_fx/out/hir_codec.spl" "$ROOT/$GEN_REL"; then
-        echo "selftest: clean fixture generated different bytes from $GEN_REL"; return 1
+    if ! compare_codec_dir "$_fx/out" "$ROOT/$GEN_DIR_REL"; then
+        echo "selftest: clean fixture generated different bytes from $GEN_DIR_REL/hir_codec*.spl"; return 1
     fi
     # Fixture 2: an unclassifiable field type must FAIL generation, loudly.
     _bad="$TMP/selftest-bad"
@@ -103,9 +128,8 @@ if [ "$N" -le 0 ]; then
     echo "ERROR — nothing was checked (0 declarations covered)"
     exit 2
 fi
-if ! cmp -s "$TMP/gen/hir_codec.spl" "$ROOT/$GEN_REL"; then
-    diff -u "$ROOT/$GEN_REL" "$TMP/gen/hir_codec.spl" | head -40
-    echo "FAIL — $N declaration(s) covered, but $GEN_REL is STALE; regenerate: bin/simple run src/app/compiler_schema/main.spl codec"
+if ! compare_codec_dir "$TMP/gen" "$ROOT/$GEN_DIR_REL"; then
+    echo "FAIL — $N declaration(s) covered, but $GEN_DIR_REL/hir_codec*.spl is STALE; regenerate: bin/simple run src/app/compiler_schema/main.spl codec"
     exit 1
 fi
 echo "PASS — $N declaration(s) covered, generated codec fresh"

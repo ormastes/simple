@@ -1,0 +1,100 @@
+# Reproducer spec for seed_native_build_drops_out_of_range_write_remove_insert_2026-12-24
+#
+# Verifies that Rust seed native builds (`compile --native`) trap with exit code 1
+# and `array index out of bounds` for out-of-range write (`xs[3] = 9`, `xs[-4] = 9`),
+# remove (`xs.remove(3)`, `xs.remove(-1)`), and insert (`xs.insert(4, 9)`, `xs.insert(-1, 7)`)
+# on a 3-element array instead of silently dropping the mutation and exiting 0.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, file_delete, file_exists, dir_create_all, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+fn compile_and_run_oob(seed_bin: text, name: text, src: text) -> (i64, text, text):
+    val work_dir = "build/_lane6_oob_repro"
+    dir_create_all(work_dir)
+    val src_path = work_dir + "/" + name + ".spl"
+    val bin_path = work_dir + "/" + name
+    file_write(src_path, src)
+    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    val prev_exec = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    env_set("SIMPLE_EXECUTION_MODE", "")
+    val (c_out, c_err, c_code) = process_run_bounded(seed_bin, [
+        "compile", src_path, "-o", bin_path, "--native"
+    ], 120000, 131072)
+    env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+    env_set("SIMPLE_EXECUTION_MODE", prev_exec)
+    if c_code != 0:
+        file_delete(src_path)
+        return (c_code, c_out, c_err)
+    val (r_out, r_err, r_code) = process_run_bounded(bin_path, [], 30000, 65536)
+    file_delete(bin_path)
+    file_delete(src_path)
+    (r_code, r_out, r_err)
+
+describe "Seed native-build out-of-range write, remove, and insert reproducer":
+    it "wires hosted AOT mutation OOB traps in Cranelift codegen":
+        val calls_rs = file_read("src/compiler_rust/compiler/src/codegen/instr/calls.rs")
+        val backend_rs = file_read("src/compiler_rust/compiler/src/codegen/common_backend.rs")
+        expect(calls_rs).to_contain("fn reports_index_mutation_oob")
+        expect(calls_rs).to_contain("fn guard_array_index_before_call")
+        expect(backend_rs).to_contain("\"rt_array_remove\"")
+        expect(backend_rs).to_contain("\"rt_array_insert\"")
+        expect(backend_rs).to_contain("\"rt_collection_remove\"")
+
+    it "traps on xs[3] = 9, xs.remove(3), and xs.insert(4, 9) when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+
+            val (w_rc, _w_out, w_err) = compile_and_run_oob(
+                seed_bin,
+                "write_oob",
+                "fn main() -> i64:\n    var xs = [1, 2, 3]\n    xs[3] = 9\n    0\n"
+            )
+            expect(w_rc).to_equal(1)
+            expect(w_err).to_contain("array index out of bounds: index is 3 but length is 3")
+
+            val (wn_rc, _wn_out, wn_err) = compile_and_run_oob(
+                seed_bin,
+                "write_neg_oob",
+                "fn main() -> i64:\n    var xs = [1, 2, 3]\n    xs[-4] = 9\n    0\n"
+            )
+            expect(wn_rc).to_equal(1)
+            expect(wn_err).to_contain("array index out of bounds: index is -4 but length is 3")
+
+            val (r_rc, _r_out, r_err) = compile_and_run_oob(
+                seed_bin,
+                "remove_oob",
+                "fn main() -> i64:\n    var xs = [1, 2, 3]\n    val _r = xs.remove(3)\n    0\n"
+            )
+            expect(r_rc).to_equal(1)
+            expect(r_err).to_contain("array index out of bounds: index is 3 but length is 3")
+
+            val (rn_rc, _rn_out, rn_err) = compile_and_run_oob(
+                seed_bin,
+                "remove_neg_oob",
+                "fn main() -> i64:\n    var xs = [1, 2, 3]\n    val _r = xs.remove(-1)\n    0\n"
+            )
+            expect(rn_rc).to_equal(1)
+            expect(rn_err).to_contain("array index out of bounds: index is -1 but length is 3")
+
+            val (i_rc, _i_out, i_err) = compile_and_run_oob(
+                seed_bin,
+                "insert_oob",
+                "fn main() -> i64:\n    var xs = [1, 2, 3]\n    xs.insert(4, 9)\n    0\n"
+            )
+            expect(i_rc).to_equal(1)
+            expect(i_err).to_contain("array index out of bounds: index is 4 but length is 3")
+
+            val (in_rc, _in_out, in_err) = compile_and_run_oob(
+                seed_bin,
+                "insert_neg_oob",
+                "fn main() -> i64:\n    var xs = [1, 2, 3]\n    xs.insert(-1, 7)\n    0\n"
+            )
+            expect(in_rc).to_equal(1)
+            expect(in_err).to_contain("array index out of bounds: index is -1 but length is 3")
+        else:
+            val tests_rs = file_read("src/compiler_rust/compiler/src/codegen/codegen_instr_tests/calls.rs")
+            expect(tests_rs).to_contain("fn codegen_aot_array_write_remove_insert_report_oob_except_set_and_baremetal()")

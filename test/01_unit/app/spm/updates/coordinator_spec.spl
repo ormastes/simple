@@ -1,0 +1,262 @@
+"""
+Whole update sessions against real state files and a fake installation owner.
+Each `_ctx` is one process start of the same app; time and session are injected.
+"""
+# @cover src/app/spm/updates/coordinator.spl
+# @cover src/app/spm/updates/state_store.spl
+
+use std.spec.{describe, it, expect}
+use app.spm.durable_text.{durable_write_text}
+use app.spm.updates.coordinator.{
+    UpdateContext, apply_update, open_update, present_cached_offer, read_update_status,
+    run_update_check, skip_offer, snooze_offer
+}
+use app.spm.updates.settings.{apply_update_setting, default_update_settings}
+use app.spm.updates.state_store.{
+    acquire_check_lease, claim_notice, installation_dir, notice_claim_prefix, read_check_record,
+    read_notice_claims, release_check_lease
+}
+use app.spm.updates.types.{
+    CheckLimits, InstalledIdentity, NetworkState, OwnerAction, ProviderObservation, SessionClock,
+    UpdateProvider, US_PER_DAY, US_PER_HOUR, US_PER_SECOND
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, secure_temp_dir}
+
+val T0: i64 = 1000000 * 1000000
+
+struct FakeProvider:
+    missing: text
+    version: text
+    channel: text
+    network: bool
+    next: ProviderObservation
+
+impl UpdateProvider for FakeProvider:
+    fn owner() -> text: "fake"
+    fn needs_network() -> bool: self.network
+    fn installed() -> Result<InstalledIdentity, text>:
+        if self.missing != "":
+            return Err(self.missing)
+        Ok(InstalledIdentity(pkg_id: "demo", owner: "fake", build: "{self.version}@g", version: self.version,
+            channel: self.channel, install_root: "/apps/demo"))
+    fn observe(identity: InstalledIdentity, limits: CheckLimits) -> ProviderObservation: self.next
+    fn action(identity: InstalledIdentity, version: text) -> Result<OwnerAction, text>:
+        Ok(OwnerAction(summary: "install {version}", command: "fake-install"))
+    # This owner accepts the request and installs nothing (a refused or
+    # cancelled flow), so verification must notice.
+    fn apply(identity: InstalledIdentity, version: text) -> Result<InstalledIdentity, text>: self.installed()
+
+fn _offers(version: text) -> FakeProvider:
+    FakeProvider(missing: "", version: "1.0.0", channel: "stable", network: false,
+        next: ProviderObservation.Release("demo@{version}", version, 90 * 86400))
+
+fn _observing(next: ProviderObservation) -> FakeProvider:
+    FakeProvider(missing: "", version: "1.0.0", channel: "stable", network: true, next: next)
+
+# Session `id` started at T0+start and asks one second later.
+fn _ctx(root: text, id: text, start: i64) -> UpdateContext:
+    UpdateContext(state_root: root, settings: default_update_settings(),
+        clock: SessionClock(session_id: id, session_start_us: T0 + start, boot_id: "boot1",
+            boot_start_us: T0 - US_PER_DAY, now_us: T0 + start + US_PER_SECOND),
+        network: NetworkState(offline: false, metered: false), opted_out: false)
+
+fn _root() -> text:
+    secure_temp_dir("/tmp", "spm-updates-").unwrap()
+
+# "SHOW" or the reason for silence.
+fn _present(ctx: UpdateContext, p: FakeProvider) -> text:
+    val o = present_cached_offer(ctx, p, \message: message.contains("simple spm app updates open demo"))
+    if o.shown: "SHOW" else: o.reason
+
+# Check whose observation became durable at T0+done.
+fn _check(ctx: UpdateContext, p: FakeProvider, explicit: bool, done: i64) -> text:
+    run_update_check(ctx, p, explicit, \: T0 + done).reason
+
+fn _dir(root: text) -> text:
+    installation_dir(root, _offers("1.1.0").installed().unwrap())
+
+describe "update sessions":
+    it "lets A discover and B show, once":
+        val root = _root()
+        val p = _offers("1.1.0")
+        expect(_present(_ctx(root, "A", 0), p)).to_equal("no-check")
+        expect(_check(_ctx(root, "A", 0), p, false, 2 * US_PER_SECOND)).to_equal("offer 1.1.0")
+        # Same process resumed much later is still session A.
+        expect(_present(_ctx(root, "A", US_PER_HOUR), p)).to_equal("same-session")
+        expect(_present(_ctx(root, "B", US_PER_HOUR), p)).to_equal("SHOW")
+        expect(_present(_ctx(root, "B", US_PER_HOUR), p)).to_equal("session-already-notified")
+        expect(_present(_ctx(root, "C", 2 * US_PER_HOUR), p)).to_equal("already-notified")
+        val _ = dir_remove_all(root)
+
+    it "waits for C when A finishes after B opened":
+        val root = _root()
+        val p = _offers("1.1.0")
+        # B starts at +1 s; A's check becomes durable at +2 s.
+        expect(_check(_ctx(root, "A", 0), p, false, 2 * US_PER_SECOND)).to_equal("offer 1.1.0")
+        expect(_present(_ctx(root, "B", US_PER_SECOND), p)).to_equal("not-before-session")
+        var b = _ctx(root, "B", US_PER_SECOND)
+        b.clock.now_us = T0 + US_PER_HOUR
+        expect(_present(b, p)).to_equal("not-before-session")
+        # B can still find it by asking.
+        expect(read_update_status(b, p).unwrap().problem).to_equal("")
+        expect(_present(_ctx(root, "C", US_PER_HOUR), p)).to_equal("SHOW")
+        val _ = dir_remove_all(root)
+
+    it "keeps the first proof when a later session confirms the same release":
+        val root = _root()
+        val p = _offers("1.1.0")
+        val _ = _check(_ctx(root, "A", 0), p, false, 2 * US_PER_SECOND)
+        # B re-checks a day later while C is already open.
+        expect(_check(_ctx(root, "B", 48 * US_PER_HOUR), p, false, 48 * US_PER_HOUR + 2 * US_PER_SECOND)).to_equal("offer 1.1.0")
+        var c = _ctx(root, "C", 47 * US_PER_HOUR)
+        c.clock.now_us = T0 + 50 * US_PER_HOUR
+        expect(_present(c, p)).to_equal("SHOW")
+        val _ = dir_remove_all(root)
+
+    it "consumes a once notice when the presenter crashes after the claim":
+        val root = _root()
+        val p = _offers("1.1.0")
+        val _ = _check(_ctx(root, "A", 0), p, false, 2 * US_PER_SECOND)
+        val b = _ctx(root, "B", US_PER_HOUR)
+        val name = notice_claim_prefix("stable", "release:demo@1.1.0") + "-policy-1"
+        expect(claim_notice(_dir(root), name, "release:demo@1.1.0", "stable", b.clock)).to_be(true)
+        expect(claim_notice(_dir(root), name, "release:demo@1.1.0", "stable", _ctx(root, "C", 0).clock)).to_be(false)
+        expect(_present(_ctx(root, "C", 2 * US_PER_HOUR), p)).to_equal("already-notified")
+        expect(read_update_status(_ctx(root, "C", 2 * US_PER_HOUR), p).unwrap().problem).to_equal("")
+        val _ = dir_remove_all(root)
+
+    it "gives the claim back when presentation definitely failed":
+        val root = _root()
+        val p = _offers("1.1.0")
+        val _ = _check(_ctx(root, "A", 0), p, false, 2 * US_PER_SECOND)
+        val failed = present_cached_offer(_ctx(root, "B", US_PER_HOUR), p, \message: false)
+        expect(failed.reason).to_equal("presentation-failed")
+        expect(read_notice_claims(_dir(root)).len()).to_equal(0)
+        expect(_present(_ctx(root, "C", 2 * US_PER_HOUR), p)).to_equal("SHOW")
+        val _ = dir_remove_all(root)
+
+    it "treats a malformed or cut-off cache as no check":
+        val root = _root()
+        val p = _offers("1.1.0")
+        val _ = _check(_ctx(root, "A", 0), p, false, 2 * US_PER_SECOND)
+        for damaged in ["", "garbage", "schema: \"simple-spm-update-check/1\"\nkind: \"release\"\n", "schema: \"simple-spm-update-check/9\"\nend: \"1\"\n"]:
+            expect(durable_write_text(_dir(root) + "/check.sdn", damaged).is_ok()).to_be(true)
+            expect(read_check_record(_dir(root)).is_none()).to_be(true)
+            expect(_present(_ctx(root, "B", US_PER_HOUR), p)).to_equal("no-check")
+        expect(_check(_ctx(root, "B", US_PER_HOUR), p, false, US_PER_HOUR + 2 * US_PER_SECOND)).to_equal("offer 1.1.0")
+        val _ = dir_remove_all(root)
+
+    it "drops the offer on a channel change and after an independent update":
+        val root = _root()
+        val p = _offers("1.1.0")
+        val _ = _check(_ctx(root, "A", 0), p, false, 2 * US_PER_SECOND)
+        var moved = _offers("1.1.0")
+        moved.channel = "rc"
+        expect(_present(_ctx(root, "B", US_PER_HOUR), moved)).to_equal("channel-changed")
+        var updated = _offers("1.1.0")
+        updated.version = "1.1.0"
+        expect(_present(_ctx(root, "B", US_PER_HOUR), updated)).to_equal("already-installed")
+        val _ = dir_remove_all(root)
+
+    it "withdraws the offer when the owner no longer has it":
+        val root = _root()
+        val _ = _check(_ctx(root, "A", 0), _offers("1.1.0"), false, 2 * US_PER_SECOND)
+        val gone = _observing(ProviderObservation.Current)
+        expect(_check(_ctx(root, "A", US_PER_HOUR), gone, true, US_PER_HOUR)).to_equal("current")
+        expect(_present(_ctx(root, "B", 2 * US_PER_HOUR), gone)).to_equal("no-offer")
+        val _ = dir_remove_all(root)
+
+    it "is silent when the provider is missing, opted out, disabled or offline":
+        val root = _root()
+        var absent = _offers("1.1.0")
+        absent.missing = "update module not found"
+        expect(_present(_ctx(root, "B", 0), absent)).to_equal("provider-unavailable: update module not found")
+        expect(_check(_ctx(root, "B", 0), absent, true, 0)).to_equal("provider-unavailable: update module not found")
+        expect(read_update_status(_ctx(root, "B", 0), absent).is_err()).to_be(true)
+        var out = _ctx(root, "B", 0)
+        out.opted_out = true
+        expect(_present(out, _offers("1.1.0"))).to_equal("opted-out")
+        expect(_check(out, _offers("1.1.0"), false, 0)).to_equal("opted-out")
+        var off = _ctx(root, "B", 0)
+        off.settings = apply_update_setting(off.settings, "enabled", "false").unwrap()
+        expect(_present(off, _offers("1.1.0"))).to_equal("disabled")
+        expect(_check(off, _offers("1.1.0"), false, 0)).to_equal("disabled")
+        var offline = _ctx(root, "B", 0)
+        offline.network = NetworkState(offline: true, metered: false)
+        expect(_check(offline, _observing(ProviderObservation.Current), true, 0)).to_equal("offline")
+        # None of these touched durable state.
+        expect(file_exists(_dir(root) + "/check.sdn")).to_be(false)
+        # The opt-out does not stop an explicit check.
+        expect(_check(out, _offers("1.1.0"), true, 2 * US_PER_SECOND)).to_equal("offer 1.1.0")
+        val _ = dir_remove_all(root)
+
+    it "keeps good evidence through a failed check and backs off":
+        val root = _root()
+        val _ = _check(_ctx(root, "A", 0), _offers("1.1.0"), false, 2 * US_PER_SECOND)
+        val down = _observing(ProviderObservation.Unavailable("timeout", 3600))
+        expect(_check(_ctx(root, "B", 48 * US_PER_HOUR), down, false, 48 * US_PER_HOUR)).to_equal("unavailable: timeout")
+        expect(_check(_ctx(root, "C", 48 * US_PER_HOUR + 60 * US_PER_SECOND), down, false, 0)).to_equal("provider-throttled")
+        expect(_present(_ctx(root, "C", 49 * US_PER_HOUR), down)).to_equal("SHOW")
+        val r = read_check_record(_dir(root)).unwrap()
+        expect(r.failures).to_equal(1)
+        expect(r.last_error).to_equal("timeout")
+        val _ = dir_remove_all(root)
+
+    it "coalesces checks through an expiring lease":
+        val root = _root()
+        val p = _offers("1.1.0")
+        val a = _ctx(root, "A", 0)
+        val held = acquire_check_lease(_dir(root), a.clock)
+        expect(held.is_some()).to_be(true)
+        expect(_check(_ctx(root, "B", 10 * US_PER_SECOND), p, false, 12 * US_PER_SECOND)).to_equal("check-in-flight")
+        # A died: after the lease expires another session takes over.
+        expect(_check(_ctx(root, "C", 120 * US_PER_SECOND), p, false, 122 * US_PER_SECOND)).to_equal("offer 1.1.0")
+        val again = acquire_check_lease(_dir(root), _ctx(root, "D", 130 * US_PER_SECOND).clock)
+        expect(again.is_some()).to_be(true)
+        release_check_lease(again.unwrap())
+        # A result that arrives after its own lease expired is discarded.
+        val late = _root()
+        expect(_check(_ctx(late, "A", 0), p, false, 300 * US_PER_SECOND)).to_equal("lease-expired")
+        expect(read_check_record(_dir(late)).is_none()).to_be(true)
+        val _ = dir_remove_all(root)
+        val _b = dir_remove_all(late)
+
+    it "applies skip and remind-later to the current offer":
+        val root = _root()
+        val p = _offers("1.1.0")
+        expect(skip_offer(_ctx(root, "A", 0), p).is_err()).to_be(true)
+        val _ = _check(_ctx(root, "A", 0), p, false, 2 * US_PER_SECOND)
+        expect(snooze_offer(_ctx(root, "B", US_PER_HOUR), p).unwrap()).to_equal("snoozed for 30 day(s)")
+        expect(_present(_ctx(root, "C", US_PER_DAY), p)).to_equal("snoozed")
+        expect(_present(_ctx(root, "D", 31 * US_PER_DAY), p)).to_equal("SHOW")
+        expect(skip_offer(_ctx(root, "D", 31 * US_PER_DAY), p).unwrap()).to_equal("skipped 1.1.0")
+        expect(read_update_status(_ctx(root, "E", 32 * US_PER_DAY), p).unwrap().skipped).to_be(true)
+        val higher = _offers("1.2.0")
+        val _n = _check(_ctx(root, "E", 33 * US_PER_DAY), higher, true, 33 * US_PER_DAY + 2 * US_PER_SECOND)
+        expect(_present(_ctx(root, "F", 34 * US_PER_DAY), higher)).to_equal("SHOW")
+        val _ = dir_remove_all(root)
+
+    it "shows one generic notice when the owner names no version":
+        val root = _root()
+        val p = _observing(ProviderObservation.UnknownVersion)
+        expect(_check(_ctx(root, "A", 0), p, false, 2 * US_PER_SECOND)).to_equal("owner-managed")
+        expect(_present(_ctx(root, "B", US_PER_HOUR), p)).to_equal("SHOW")
+        expect(_present(_ctx(root, "C", 2 * US_PER_HOUR), p)).to_equal("already-notified")
+        val _ = dir_remove_all(root)
+
+    it "revalidates on open and reports an update the owner did not perform":
+        val root = _root()
+        val p = _offers("1.1.0")
+        val now = _ctx(root, "A", 0)
+        expect(open_update(now, p, \: T0 + US_PER_SECOND).unwrap().command).to_equal("fake-install")
+        expect(read_update_status(now, p).unwrap().handoff_version).to_equal("1.1.0")
+        val refused = apply_update(now, p, \: T0 + US_PER_SECOND)
+        expect(refused.is_err()).to_be(true)
+        expect(refused.unwrap_err()).to_contain("installed version is 1.0.0")
+        # After an independent update the pending handoff is over.
+        var updated = _offers("1.1.0")
+        updated.version = "1.1.0"
+        expect(read_update_status(now, updated).unwrap().handoff_version).to_equal("")
+        expect(open_update(now, _observing(ProviderObservation.Current), \: T0 + US_PER_SECOND).is_err()).to_be(true)
+        val _ = dir_remove_all(root)

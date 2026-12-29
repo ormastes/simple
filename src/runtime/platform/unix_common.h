@@ -53,7 +53,10 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE /* private on iOS */
 #include <libproc.h>
+#endif
 #include <crt_externs.h>
 #include "runtime_spawn_async_macos.h"
 #endif
@@ -765,7 +768,7 @@ SPL_RUNTIME_NATIVE_TWIN int64_t rt_process_start_identity(int64_t pid) {
     unsigned long long value = strtoull(cursor, &end, 10);
     if (errno != 0 || end == cursor || value > INT64_MAX) return 0;
     return (int64_t)value;
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !TARGET_OS_IPHONE
     struct proc_bsdinfo info;
     int bytes = proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info));
     if (bytes != sizeof(info)) return 0;

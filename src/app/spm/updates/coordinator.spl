@@ -1,0 +1,282 @@
+# reason: coordinator results expose whether something was shown and integer clocks
+#![allow(primitive_api)]
+# SPM app update coordinator: one session evaluates the cached offer first and
+# only then may start a fresh check. All state access goes through state_store,
+# all decisions through policy, all owner access through an UpdateProvider.
+
+use app.spm.updates.policy.{check_gate, evaluate_offer, offer_key, offer_problem, version_is_newer}
+use app.spm.updates.state_store.{
+    CheckLease, acquire_check_lease, claim_notice, installation_dir, notice_claim_prefix,
+    read_check_record, read_notice_claims, read_user_choice, release_check_lease, release_notice,
+    write_check_record, write_user_choice
+}
+use app.spm.updates.types.{
+    CheckRecord, InstalledIdentity, NetworkState, OfferKind, OwnerAction, ProviderObservation,
+    SessionClock, US_PER_DAY, US_PER_SECOND, UpdateProvider, UpdateSettings, owned_feed_limits
+}
+
+val DEFAULT_VALID_SECS: i64 = 1209600
+val MAX_VALID_SECS: i64 = 7776000
+val MAX_THROTTLE_SECS: i64 = 604800
+
+pub struct UpdateContext:
+    state_root: text
+    settings: UpdateSettings
+    clock: SessionClock
+    network: NetworkState
+    # SIMPLE_NO_UPDATE_NOTIFIER: stops automatic work, never a manual command.
+    opted_out: bool
+
+pub struct PresentOutcome:
+    shown: bool
+    reason: text
+
+pub struct CheckOutcome:
+    checked: bool
+    reason: text
+
+pub struct UpdateStatus:
+    identity: InstalledIdentity
+    record: Option<CheckRecord>
+    # "" when `record` is a live offer, else the reason there is none.
+    problem: text
+    skipped: bool
+    snoozed_until_us: i64
+    handoff_version: text
+
+pub fn notice_text(identity: InstalledIdentity, record: CheckRecord) -> text:
+    val open = "simple spm app updates open {identity.pkg_id}"
+    match record.kind:
+        case OfferKind.Release:
+            "Update available: {identity.pkg_id} {identity.version} -> {record.version}. Run '{open}'."
+        case _:
+            "Updates for {identity.pkg_id} are managed by {identity.owner}. Run '{open}'."
+
+# Show the cached offer if policy allows it. `emit` returns false only when the
+# notice definitely did not appear; its claim is then given back.
+pub fn present_cached_offer(ctx: UpdateContext, provider: UpdateProvider, emit: fn(text) -> bool) -> PresentOutcome:
+    if ctx.opted_out:
+        return PresentOutcome(shown: false, reason: "opted-out")
+    if not ctx.settings.enabled:
+        return PresentOutcome(shown: false, reason: "disabled")
+    val identity = match provider.installed():
+        case Ok(i): i
+        case Err(e): return PresentOutcome(shown: false, reason: "provider-unavailable: {e}")
+    val dir = installation_dir(ctx.state_root, identity)
+    val record = match read_check_record(dir):
+        case Some(r): r
+        case None: return PresentOutcome(shown: false, reason: "no-check")
+    val key = offer_key(record)
+    val decision = evaluate_offer(ctx.settings, identity, ctx.clock, record, read_user_choice(dir),
+        read_notice_claims(dir), notice_claim_prefix(identity.channel, key))
+    if not decision.show:
+        return PresentOutcome(shown: false, reason: decision.reason)
+    # The owner must still be able to carry the update out.
+    if provider.action(identity, record.version).is_err():
+        return PresentOutcome(shown: false, reason: "no-owner-action")
+    if not claim_notice(dir, decision.claim_name, key, identity.channel, ctx.clock):
+        return PresentOutcome(shown: false, reason: "claimed-elsewhere")
+    if not emit(notice_text(identity, record)):
+        release_notice(dir, decision.claim_name)
+        return PresentOutcome(shown: false, reason: "presentation-failed")
+    PresentOutcome(shown: true, reason: decision.reason)
+
+fn _new_record(ctx: UpdateContext, identity: InstalledIdentity) -> CheckRecord:
+    val now = ctx.clock.now_us
+    CheckRecord(
+        pkg_id: identity.pkg_id, owner: identity.owner, channel: identity.channel,
+        installed_build: identity.build, kind: OfferKind.NoOffer, release_id: "", version: "",
+        observed_us: now, confirmed_us: 0, valid_until_us: now, producer_session: ctx.clock.session_id,
+        boot_id: ctx.clock.boot_id, last_check_us: now, retry_after_us: 0, failures: 0, last_error: "")
+
+fn _same_identity(r: CheckRecord, i: InstalledIdentity) -> bool:
+    r.pkg_id == i.pkg_id and r.owner == i.owner and r.channel == i.channel and r.installed_build == i.build
+
+fn _clamp(value: i64, low: i64, high: i64) -> i64:
+    if value < low:
+        return low
+    if value > high:
+        return high
+    value
+
+fn _observe_and_store(
+    ctx: UpdateContext, provider: UpdateProvider, identity: InstalledIdentity, dir: text,
+    previous: Option<CheckRecord>, lease: CheckLease, wall_us: fn() -> i64
+) -> CheckOutcome:
+    var next = _new_record(ctx, identity)
+    var valid_secs = DEFAULT_VALID_SECS
+    match provider.observe(identity, owned_feed_limits()):
+        case ProviderObservation.Unavailable(reason, retry_after_secs):
+            # Keep the last good evidence; only the attempt is recorded.
+            var failed = next
+            if val old = previous:
+                if _same_identity(old, identity):
+                    failed = old
+            failed.failures = failed.failures + 1
+            failed.last_check_us = ctx.clock.now_us
+            failed.last_error = reason
+            failed.retry_after_us = if retry_after_secs > 0: ctx.clock.now_us + _clamp(retry_after_secs, 1, MAX_THROTTLE_SECS) * US_PER_SECOND else: 0
+            val _ = write_check_record(dir, failed)
+            return CheckOutcome(checked: false, reason: "unavailable: {reason}")
+        case ProviderObservation.Current: ()
+        case ProviderObservation.UnknownVersion:
+            next.kind = OfferKind.Generic
+        case ProviderObservation.Release(release_id, version, secs):
+            if not version_is_newer(version, identity.version):
+                next.kind = OfferKind.NoOffer
+            else:
+                next.kind = OfferKind.Release
+                next.release_id = release_id
+                next.version = version
+                if secs > 0:
+                    valid_secs = _clamp(secs, 1, MAX_VALID_SECS)
+    next.valid_until_us = ctx.clock.now_us + valid_secs * US_PER_SECOND
+
+    # Re-observing the same live offer keeps its first proof of order; otherwise
+    # a daily check would keep moving it past sessions that may already show it.
+    if val old = previous:
+        if next.kind != OfferKind.NoOffer and offer_key(old) == offer_key(next) and
+                offer_problem(identity, ctx.clock, old) == "" and
+                old.confirmed_us > 0 and old.confirmed_us <= ctx.clock.now_us:
+            next.observed_us = old.observed_us
+            next.confirmed_us = old.confirmed_us
+            next.producer_session = old.producer_session
+            next.boot_id = old.boot_id
+
+    if wall_us() >= lease.expires_us:
+        return CheckOutcome(checked: false, reason: "lease-expired")
+    match write_check_record(dir, next):
+        case Err(e): return CheckOutcome(checked: false, reason: "state-write-failed: {e}")
+        case Ok(_): ()
+    if next.kind != OfferKind.NoOffer and next.confirmed_us == 0:
+        # Sampled only after the observation is durable, then made durable.
+        next.confirmed_us = wall_us()
+        match write_check_record(dir, next):
+            case Err(e): return CheckOutcome(checked: false, reason: "state-write-failed: {e}")
+            case Ok(_): ()
+    CheckOutcome(checked: true, reason: match next.kind:
+        case OfferKind.NoOffer: "current"
+        case OfferKind.Release: "offer {next.version}"
+        case OfferKind.Generic: "owner-managed")
+
+# Run one check when due. `wall_us` samples the clock after the observation is
+# durable; everything else uses the injected session clock.
+pub fn run_update_check(ctx: UpdateContext, provider: UpdateProvider, explicit: bool, wall_us: fn() -> i64) -> CheckOutcome:
+    if ctx.opted_out and not explicit:
+        return CheckOutcome(checked: false, reason: "opted-out")
+    if not ctx.settings.enabled and not explicit:
+        return CheckOutcome(checked: false, reason: "disabled")
+    val identity = match provider.installed():
+        case Ok(i): i
+        case Err(e): return CheckOutcome(checked: false, reason: "provider-unavailable: {e}")
+    val dir = installation_dir(ctx.state_root, identity)
+    val gate = check_gate(ctx.settings, identity, ctx.clock, ctx.network, provider.needs_network(), explicit, read_check_record(dir))
+    if not gate.due:
+        return CheckOutcome(checked: false, reason: gate.reason)
+    val lease = match acquire_check_lease(dir, ctx.clock):
+        case Some(l): l
+        case None: return CheckOutcome(checked: false, reason: "check-in-flight")
+    # Another process may have finished between the gate and the lease.
+    val fresh = read_check_record(dir)
+    val again = check_gate(ctx.settings, identity, ctx.clock, ctx.network, provider.needs_network(), explicit, fresh)
+    val outcome = if again.due: _observe_and_store(ctx, provider, identity, dir, fresh, lease, wall_us) else: CheckOutcome(checked: false, reason: again.reason)
+    release_check_lease(lease)
+    outcome
+
+pub fn read_update_status(ctx: UpdateContext, provider: UpdateProvider) -> Result<UpdateStatus, text>:
+    val identity = provider.installed()?
+    val dir = installation_dir(ctx.state_root, identity)
+    val choice = read_user_choice(dir)
+    val record = read_check_record(dir)
+    var problem = "no-check"
+    var skipped = false
+    var snoozed: i64 = 0
+    if val r = record:
+        problem = offer_problem(identity, ctx.clock, r)
+        skipped = choice.skip_version != "" and r.kind == OfferKind.Release and
+            not version_is_newer(r.version, choice.skip_version)
+        if choice.later_offer != "" and choice.later_offer == offer_key(r) and ctx.clock.now_us < choice.later_until_us:
+            snoozed = choice.later_until_us
+    # A handoff is pending until the running build is the version handed off.
+    val pending = if choice.handoff_version != "" and version_is_newer(choice.handoff_version, identity.version): choice.handoff_version else: ""
+    Ok(UpdateStatus(identity: identity, record: record, problem: problem, skipped: skipped,
+        snoozed_until_us: snoozed, handoff_version: pending))
+
+fn _live_offer(ctx: UpdateContext, provider: UpdateProvider) -> Result<UpdateStatus, text>:
+    val status = read_update_status(ctx, provider)?
+    if status.problem != "":
+        return Err("no current offer for '{status.identity.pkg_id}' ({status.problem}); run 'simple spm app updates check'")
+    Ok(status)
+
+# Suppress exactly this release; a higher one can prompt again.
+pub fn skip_offer(ctx: UpdateContext, provider: UpdateProvider) -> Result<text, text>:
+    val status = _live_offer(ctx, provider)?
+    val dir = installation_dir(ctx.state_root, status.identity)
+    if val r = status.record:
+        if r.kind == OfferKind.Release:
+            var choice = read_user_choice(dir)
+            choice.skip_version = r.version
+            write_user_choice(dir, choice)?
+            return Ok("skipped {r.version}")
+    Err("the installation owner did not name a version to skip")
+
+# One reminder after `later_days`, even in once mode.
+pub fn snooze_offer(ctx: UpdateContext, provider: UpdateProvider) -> Result<text, text>:
+    val status = _live_offer(ctx, provider)?
+    val dir = installation_dir(ctx.state_root, status.identity)
+    if val r = status.record:
+        var choice = read_user_choice(dir)
+        choice.later_offer = offer_key(r)
+        choice.later_at_us = ctx.clock.now_us
+        choice.later_until_us = ctx.clock.now_us + ctx.settings.later_days * US_PER_DAY
+        write_user_choice(dir, choice)?
+        return Ok("snoozed for {ctx.settings.later_days} day(s)")
+    Err("no current offer")
+
+pub fn clear_choices(ctx: UpdateContext, provider: UpdateProvider) -> Result<text, text>:
+    val identity = provider.installed()?
+    val dir = installation_dir(ctx.state_root, identity)
+    var choice = read_user_choice(dir)
+    choice.skip_version = ""
+    choice.later_offer = ""
+    choice.later_at_us = 0
+    choice.later_until_us = 0
+    write_user_choice(dir, choice)?
+    Ok("cleared skip and remind-later")
+
+# User action: revalidate with the owner first, then hand off. Returns the
+# owner's own step; nothing is installed here.
+pub fn open_update(ctx: UpdateContext, provider: UpdateProvider, wall_us: fn() -> i64) -> Result<OwnerAction, text>:
+    val outcome = run_update_check(ctx, provider, true, wall_us)
+    if not outcome.checked:
+        return Err("cannot revalidate the update: {outcome.reason}")
+    # The check wrote a newer clock than ctx.now_us only in confirmed_us, so the
+    # record is read back with the same session clock.
+    val status = _live_offer(ctx, provider)?
+    if val r = status.record:
+        val action = provider.action(status.identity, r.version)?
+        val dir = installation_dir(ctx.state_root, status.identity)
+        var choice = read_user_choice(dir)
+        choice.handoff_version = r.version
+        choice.handoff_at_us = ctx.clock.now_us
+        write_user_choice(dir, choice)?
+        return Ok(action)
+    Err("no current offer")
+
+# Let the owner install the revalidated release, then verify what is installed.
+pub fn apply_update(ctx: UpdateContext, provider: UpdateProvider, wall_us: fn() -> i64) -> Result<InstalledIdentity, text>:
+    val _ = open_update(ctx, provider, wall_us)?
+    val status = _live_offer(ctx, provider)?
+    if val r = status.record:
+        if r.kind != OfferKind.Release:
+            return Err("the installation owner did not name a version; use its own update flow")
+        val claimed = provider.apply(status.identity, r.version)?
+        val after = provider.installed()?
+        if after.version != r.version or claimed.version != r.version:
+            return Err("installed version is {after.version} after installing {r.version}")
+        return Ok(after)
+    Err("no current offer")
+
+export UpdateContext, PresentOutcome, CheckOutcome, UpdateStatus
+export notice_text, present_cached_offer, run_update_check, read_update_status
+export skip_offer, snooze_offer, clear_choices, open_update, apply_update
