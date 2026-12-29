@@ -35,8 +35,30 @@ fn _extract_col1_token(line: text) -> Result<text?, text>:
         return Ok(Some(item))
     Err("malformed column-1 entry: " + cell)
 
+fn _has_control_byte(s: text) -> bool:
+    for i in 0..s.byte_len():
+        val b = s.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+    false
+
+fn _has_windows_drive_prefix(s: text) -> bool:
+    if s.byte_len() < 2:
+        return false
+    val c0 = s.byte_at(0)
+    val is_alpha = (c0 >= 65 and c0 <= 90) or (c0 >= 97 and c0 <= 122)
+    is_alpha and s.byte_at(1) == 58
+
+fn _has_parent_segment(p: text) -> bool:
+    for seg in p.split("/"):
+        if seg == "..":
+            return true
+    false
+
 fn _is_safe_rel_path(p: text) -> bool:
     if p == "" or p.starts_with("/") or p.contains("\\"):
+        return false
+    if _has_control_byte(p) or _has_windows_drive_prefix(p):
         return false
     for seg in p.split("/"):
         if seg == "" or seg == "." or seg == "..":
@@ -61,7 +83,7 @@ pub fn parse_root_manifest_entries(content: text) -> Result<[text], PolicyError>
         if in_table and line.trim().starts_with("|"):
             match _extract_col1_token(line):
                 case Ok(Some(item)):
-                    if item == "" or item == "." or item == ".." or item.contains("/") or item.contains("\\"):
+                    if item == "" or item == "." or item == ".." or item.contains("/") or item.contains("\\") or item.contains(":") or _has_control_byte(item):
                         return Err(PolicyError.PathEscape("FILE.md:" + item))
                     if seen.contains_key(item):
                         return Err(PolicyError.DuplicateEntry("FILE.md", item))
@@ -187,13 +209,15 @@ pub fn load_workspace_policy_from_root(repo_root: text) -> Result<WorkspacePolic
     ))
 
 pub fn evaluate_workspace_path(policy: WorkspacePolicy, operation: WorkspaceOperation, raw_path: text) -> PolicyDecision:
+    if _has_control_byte(raw_path):
+        return PolicyDecision.Deny(code: "WRG000", reason: "Path contains control byte: " + raw_path)
     var rel = raw_path.replace("\\", "/")
-    if rel.starts_with("./"):
+    while rel.starts_with("./"):
         rel = rel.substring(2)
+    if rel.starts_with("/") or _has_windows_drive_prefix(rel) or _has_parent_segment(rel):
+        return PolicyDecision.Deny(code: "WRG000", reason: "Path escapes workspace root: " + raw_path)
     if rel == "" or rel == "." or rel == ".git" or rel == ".jj" or rel.starts_with(".git/") or rel.starts_with(".jj/"):
         return PolicyDecision.Allow
-    if rel.starts_with("/") or rel.starts_with("../") or rel.contains("/../"):
-        return PolicyDecision.Deny(code: "WRG000", reason: "Path escapes workspace root: " + raw_path)
 
     val parts = rel.split("/")
     if parts.len() == 0:

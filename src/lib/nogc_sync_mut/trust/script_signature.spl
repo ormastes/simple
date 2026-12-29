@@ -118,6 +118,41 @@ fn ss_digits(digest_hex: text) -> [i64]:
 
 # --- key=value text parsing --------------------------------------------------
 
+fn ss_ct_eq(a: text, b: text) -> bool:
+    val n = a.byte_len()
+    if n != b.byte_len():
+        return false
+    var diff: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        diff = diff | ((a.byte_at(i) as i64) ^ (b.byte_at(i) as i64))
+        i = i + 1
+    diff == 0
+
+fn ss_has_duplicate_key(content: text, key: text) -> bool:
+    val prefix = key + "="
+    val lines = content.split("\n")
+    var count: i64 = 0
+    var i = 0
+    val n = lines.len()
+    while i < n:
+        val line = lines[i].trim()
+        if line.starts_with(prefix):
+            count = count + 1
+            if count > 1:
+                return true
+        i = i + 1
+    false
+
+fn ss_valid_path(path: text) -> bool:
+    if path == "":
+        return false
+    for i in 0..path.byte_len():
+        val b = path.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return false
+    true
+
 fn ss_kv(content: text, key: text) -> text:
     val prefix = key + "="
     val lines = content.split("\n")
@@ -147,6 +182,10 @@ fn ss_parse_leaf(s: text) -> i64:
 
 # Verify raw script bytes against .sig text and .pub text (already read).
 pub fn script_signature_verify(script_bytes: [u8], sig_text: text, pub_text: text) -> ScriptSignatureResult:
+    if ss_has_duplicate_key(sig_text, "alg") or ss_has_duplicate_key(sig_text, "key_id") or ss_has_duplicate_key(sig_text, "leaf") or ss_has_duplicate_key(sig_text, "sig") or ss_has_duplicate_key(sig_text, "auth"):
+        return ss_fail("duplicate field in signature")
+    if ss_has_duplicate_key(pub_text, "alg") or ss_has_duplicate_key(pub_text, "key_id") or ss_has_duplicate_key(pub_text, "root") or ss_has_duplicate_key(pub_text, "pub_seed"):
+        return ss_fail("duplicate field in public root")
     val alg = ss_kv(sig_text, "alg")
     if alg != SCRIPT_SIG_ALG:
         return ss_fail("unsupported alg '" + alg + "'")
@@ -201,12 +240,16 @@ pub fn script_signature_verify(script_bytes: [u8], sig_text: text, pub_text: tex
         idx = idx / 2
         level = level + 1
 
-    if node != root:
+    if not ss_ct_eq(node, root):
         return ss_fail("root mismatch")
     ss_result(true, "ok", leaf, key_id)
 
 # Convenience: verify script FILE against FILE.sig under a .pub path.
 pub fn script_signature_verify_file(script_path: text, pub_path: text) -> ScriptSignatureResult:
+    if not ss_valid_path(script_path):
+        return ss_fail("script path invalid")
+    if not ss_valid_path(pub_path):
+        return ss_fail("public root path invalid")
     if not file_exists(script_path):
         return ss_fail("script missing")
     val sig_path = script_path + ".sig"
