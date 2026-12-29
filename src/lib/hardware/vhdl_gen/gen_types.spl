@@ -91,21 +91,64 @@ fn no_lines() -> [text]:
     var l: [text] = []
     l
 
+val VG_MAX_HEX_DIGITS: i64 = 128
+val VG_MAX_PAD_WIDTH: i64 = 4096
+val VG_MAX_MEM_PREFIX_BYTES: i64 = 1024
+val VG_INVALID_MEM_PREFIX: text = "__INVALID_MEM_PREFIX__/"
+
+fn vg_is_safe_mem_prefix(prefix: text) -> bool:
+    if prefix == "":
+        return true
+    if prefix.byte_len() > VG_MAX_MEM_PREFIX_BYTES:
+        return false
+    for raw in prefix.bytes():
+        val b = raw as i64
+        if b < 32 or b == 127 or b == 34 or b == 92:
+            return false
+    val parts = prefix.split("/")
+    var i = 0
+    while i < parts.len():
+        if parts[i] == "..":
+            return false
+        i = i + 1
+    true
+
+fn vg_sanitize_mem_prefix(prefix: text) -> text:
+    if vg_is_safe_mem_prefix(prefix):
+        return prefix
+    VG_INVALID_MEM_PREFIX
+
 fn vg_hex(v: i64, ndigits: i64) -> text:
+    if ndigits <= 0:
+        return ""
+    var count = ndigits
+    if count > VG_MAX_HEX_DIGITS:
+        count = VG_MAX_HEX_DIGITS
     val digits = "0123456789ABCDEF"
-    var result = ""
-    var i = ndigits - 1
+    var parts: [text] = []
+    var i = count - 1
     while i >= 0:
-        val nibble = (v >> (i * 4)) & 0xF
-        result = result + digits[nibble].to_text()
+        if i >= 16:
+            parts = parts.push("0")
+        else:
+            val nibble = (v >> (i * 4)) & 0xF
+            parts = parts.push(digits[nibble].to_text())
         i = i - 1
-    result
+    parts.join("")
 
 fn vg_pad(s: text, n: i64) -> text:
-    var out = s
-    while out.len() < n:
-        out = out + " "
-    out
+    var target = n
+    if target > VG_MAX_PAD_WIDTH:
+        target = VG_MAX_PAD_WIDTH
+    if s.len() >= target:
+        return s
+    val needed = target - s.len()
+    var spaces: [text] = []
+    var i = 0
+    while i < needed:
+        spaces = spaces.push(" ")
+        i = i + 1
+    s + spaces.join("")
 
 fn vg_append(dst: [text], src: [text]) -> [text]:
     var out = dst
@@ -271,7 +314,8 @@ fn emit_mem_init(d: VgMemInit, prefix: text) -> [text]:
         word_head = vg_pad(word_head, 13)
         mem_head = vg_pad(mem_head, 13)
         idx_head = vg_pad(idx_head, 13)
-    l = l.push("    " + file_head + " : text open read_mode is \"" + prefix + d.file_name + "\";")
+    val safe_prefix = vg_sanitize_mem_prefix(prefix)
+    l = l.push("    " + file_head + " : text open read_mode is \"" + safe_prefix + d.file_name + "\";")
     l = l.push("    " + line_head + " : line;")
     l = l.push("    " + word_head + " : std_logic_vector(" + (d.width - 1).to_text() + " downto 0);")
     l = l.push("    " + mem_head + " : " + d.ret_ty + " := (others => x\"" + d.fill_hex + "\");" + d.fill_comment)

@@ -1,6 +1,6 @@
 # RV32 external formal bundle generation.
 
-use std.io_runtime.{file_read, file_write, shell}
+use std.nogc_sync_mut.io_runtime.{file_read, file_write, dir_create_all, process_run_bounded}
 use std.nogc_sync_mut.debug.remote.exec.capability_report.{probe_external_formal}
 use std.nogc_sync_mut.debug.remote.exec.result_channel.{ResultPacket}
 
@@ -160,22 +160,64 @@ examples/09_embedded/fpga_riscv/rtl/rv32i_core.vhd
 rv32i_core_external_formal.vhd
 """
 
+val FORMAL_MAX_PATH_BYTES: i64 = 4096
+val FORMAL_TIMEOUT_MS: i64 = 300000
+val FORMAL_MAX_OUTPUT_BYTES: i64 = 1048576
+
+fn _formal_has_ctl(s: text) -> bool:
+    for raw in s.bytes():
+        val b = raw as i64
+        if b < 32 or b == 127:
+            return true
+    false
+
+fn _formal_has_traversal(path: text) -> bool:
+    val parts = path.split("/")
+    var i = 0
+    while i < parts.len():
+        if parts[i] == "..":
+            return true
+        i = i + 1
+    false
+
+fn validate_formal_path(path: text) -> Result<text, text>:
+    if path == "":
+        return Err("RV32 external formal path must not be empty")
+    if path.byte_len() > FORMAL_MAX_PATH_BYTES:
+        return Err("RV32 external formal path exceeds maximum length")
+    if _formal_has_ctl(path):
+        return Err("RV32 external formal path contains control characters")
+    if path.contains("\\") or path.contains("\"") or path.contains("'"):
+        return Err("RV32 external formal path contains invalid characters")
+    if _formal_has_traversal(path):
+        return Err("RV32 external formal path must not contain parent traversal")
+    Ok(path)
+
+fn _formal_escape_sdn(v: text) -> text:
+    if _formal_has_ctl(v):
+        return ""
+    v.replace("\\", "\\\\").replace("\"", "\\\"")
+
 fn rv32_external_formal_manifest_text(bundle: RiscvExternalFormalBundle) -> text:
+    val harness = _formal_escape_sdn(bundle.harness_path)
+    val sby = _formal_escape_sdn(bundle.sby_path)
     "arch = \"riscv32\"\n" +
     "proof_style = \"rvfi_structural\"\n" +
     "runner = \"sby -f rv32i_core_external.sby\"\n" +
-    "harness = \"" + bundle.harness_path + "\"\n" +
-    "sby = \"" + bundle.sby_path + "\"\n"
+    "harness = \"" + harness + "\"\n" +
+    "sby = \"" + sby + "\"\n"
 
 fn generate_rv32_external_formal_bundle(root_dir: text) -> Result<RiscvExternalFormalBundle, text>:
-    val mkdir_result = shell("mkdir -p '" + root_dir + "'")
-    if mkdir_result.exit_code != 0:
-        return Err(mkdir_result.stderr)
+    val valid_root = match validate_formal_path(root_dir):
+        case Ok(p): p
+        case Err(msg): return Err(msg)
+    if not dir_create_all(valid_root):
+        return Err("failed to create RV32 external formal directory: " + valid_root)
     val bundle = RiscvExternalFormalBundle(
-        root_dir: root_dir,
-        harness_path: root_dir + "/rv32i_core_external_formal.vhd",
-        sby_path: root_dir + "/rv32i_core_external.sby",
-        manifest_path: root_dir + "/manifest.sdn"
+        root_dir: valid_root,
+        harness_path: valid_root + "/rv32i_core_external_formal.vhd",
+        sby_path: valid_root + "/rv32i_core_external.sby",
+        manifest_path: valid_root + "/manifest.sdn"
     )
     if not file_write(bundle.harness_path, rv32_external_formal_harness_text()):
         return Err("failed to write RV32 external formal harness")
@@ -186,14 +228,26 @@ fn generate_rv32_external_formal_bundle(root_dir: text) -> Result<RiscvExternalF
     Ok(bundle)
 
 fn read_generated_bundle_file(path: text) -> text:
+    val valid = validate_formal_path(path)
+    if valid.is_err():
+        return ""
     file_read(path)
 
 fn run_rv32_external_formal_packet(bundle: RiscvExternalFormalBundle) -> ResultPacket:
+    val valid_root = match validate_formal_path(bundle.root_dir):
+        case Ok(p): p
+        case Err(msg):
+            return ResultPacket.from_exit_code("riscv_external_formal", -1, msg, 0)
     val report = probe_external_formal()
     if not report.is_runnable():
         return ResultPacket.skipped("riscv_external_formal", "exit_code", report.detail, 0)
-    val result = shell("cd '" + bundle.root_dir + "' && sby -f rv32i_core_external.sby")
-    ResultPacket.from_exit_code("riscv_external_formal", result.exit_code, result.stdout + result.stderr, 0)
+    val (stdout, stderr, code) = process_run_bounded(
+        "sh",
+        ["-c", "cd -- \"$1\" && exec sby -f rv32i_core_external.sby", "_", valid_root],
+        FORMAL_TIMEOUT_MS,
+        FORMAL_MAX_OUTPUT_BYTES
+    )
+    ResultPacket.from_exit_code("riscv_external_formal", code, stdout + stderr, 0)
 
 fn run_rv32_external_formal(bundle: RiscvExternalFormalBundle) -> Result<text, text>:
     val packet = run_rv32_external_formal_packet(bundle)
