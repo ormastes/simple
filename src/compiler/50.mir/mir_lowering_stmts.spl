@@ -1726,10 +1726,25 @@ impl MirLowering:
                             val is_push_copy_single = self.push_copy_let_syms.contains(symbol_value_id) and push_chain_depth < 2
                             val listed = if self.symbol_is_reassignable(symbol_value_id): self.list_of_typed_array_v1(let_init.kind, init_local, let_type) else: None
                             val array_copy = if listed.is_some(): listed else: self.maybe_copy_array_value(init_local, effective_type, is_push_copy_single or (mir_expr_kind_may_alias_place(let_init.kind) and not initializer_is_short and not initializer_moves and not (self.local_is_runtime_array(init_local) and self.array_move_let_skips_copy(symbol_value_id, let_init)) and not self.nested_pattern_slot_let(let_init) and not is_fresh_tuple_slot))
+                            val dict_src_sym = am_var_symbol(let_init)
+                            val dict_needs_copy = array_copy == None and self.local_is_runtime_dict(init_local) and not self.option_value_locals.contains(init_local.id) and not self.nil_locals.contains(init_local.id) and (mir_expr_kind_may_alias_place(let_init.kind) or self.local_is_symbol_bound(init_local)) and not initializer_is_short and not initializer_moves and not self.nested_pattern_slot_let(let_init) and (self.symbol_is_reassignable(symbol_value_id) or (dict_src_sym >= 0 and self.symbol_is_reassignable(dict_src_sym)))
                             if val array_copy_local = array_copy:
                                 self.last_array_value_copy_local = array_copy_local.id
                                 self.m6_owned_local_array_syms[symbol_value_id] = true
                                 self.bind_local(symbol_value_id, array_copy_local)
+                            elif dict_needs_copy:
+                                val (b_dc, dict_copy_local) = mir_copy_dict_value_v1(self.builder, init_local, effective_type)
+                                self.builder = b_dc
+                                self.runtime_dict_locals[dict_copy_local.id] = true
+                                self.mark_runtime_value_local(dict_copy_local.id)
+                                if self.runtime_elem_value_type.contains(init_local.id):
+                                    self.runtime_elem_value_type[dict_copy_local.id] = self.runtime_elem_value_type[init_local.id]
+                                if self.find_local_hir_type(init_local.id).?:
+                                    self.remember_let_init_hir_metadata_v1(init_local.id, dict_copy_local.id, let_type_present, let_type_value)
+                                elif let_type_present and not mir_let_type_unsettled(let_type_value):
+                                    self.remember_local_hir_type(dict_copy_local.id, let_type_value, 0, 0)
+                                self.stamp_declared_container_flags_v1(dict_copy_local.id, effective_type)
+                                self.bind_local(symbol_value_id, dict_copy_local)
                             else:
                                 if self.local_is_runtime_array(init_local) and (is_fresh_tuple_slot or (not mir_expr_kind_may_alias_place(let_init.kind) and not self.nested_pattern_slot_let(let_init))):
                                     self.m6_owned_local_array_syms[symbol_value_id] = true
@@ -2071,12 +2086,14 @@ impl MirLowering:
                         var has_init = false
                         var init_local = LocalId(id: 0)
                         var init_is_place = false
+                        var init_src_sym: i64 = -1
                         if val init_expr = init:
                             init_local = self.lower_expr(init_expr)
                             if self.builder.current_block_has_explicit_terminator():
                                 return
                             has_init = true
                             init_is_place = mir_expr_kind_may_alias_place(init_expr.kind)
+                            init_src_sym = am_var_symbol(init_expr)
 
                         # Bitfield construction (`val inst = BitfieldType(raw)`)
                         # is a bit-identical identity pass-through: alias the
@@ -2159,8 +2176,19 @@ impl MirLowering:
                             # (this arm is dead today, see the comment above
                             # effective_type).
                             val array_copy2 = if has_init: self.maybe_copy_array_value(init_local, effective_type, init_is_place) else: None
+                            val dict_needs_copy2 = has_init and array_copy2 == None and self.local_is_runtime_dict(init_local) and not self.option_value_locals.contains(init_local.id) and not self.nil_locals.contains(init_local.id) and (init_is_place or self.local_is_symbol_bound(init_local)) and (self.symbol_is_reassignable(symbol_id) or (init_src_sym >= 0 and self.symbol_is_reassignable(init_src_sym)))
                             if val array_copy2_local = array_copy2:
                                 self.bind_local(symbol_id, array_copy2_local)
+                            elif dict_needs_copy2:
+                                val (b_dc2, dict_copy2_local) = mir_copy_dict_value_v1(self.builder, init_local, effective_type)
+                                self.builder = b_dc2
+                                self.runtime_dict_locals[dict_copy2_local.id] = true
+                                self.mark_runtime_value_local(dict_copy2_local.id)
+                                if self.runtime_elem_value_type.contains(init_local.id):
+                                    self.runtime_elem_value_type[dict_copy2_local.id] = self.runtime_elem_value_type[init_local.id]
+                                self.copy_local_hir_type_metadata(init_local.id, dict_copy2_local.id)
+                                self.stamp_declared_container_flags_v1(dict_copy2_local.id, effective_type)
+                                self.bind_local(symbol_id, dict_copy2_local)
                             else:
                                 var b = self.builder
                                 val local = b.new_local(None, effective_type, LocalKind.Var)

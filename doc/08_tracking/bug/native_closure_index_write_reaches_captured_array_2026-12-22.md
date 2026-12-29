@@ -52,3 +52,7 @@ run on a self-hosted binary.
   either: native code refuses it, and only the seed interpreter changes the array.
 - Not seen: a `me` method of a struct that another module declares. `HmInferContext._lookup_symbol_type` was such a call
   in the compiler. It only reads, so it is a `fn` now.
+
+## Repair, 2026-12-29 (capture snapshot direction)
+
+Removed the `m6_value_ownership_enabled_v1()` gate on captured reassignable array snapshotting in `snapshot_lambda_capture` (`src/compiler/50.mir/_MirLoweringExpr/calls_lambda_capture_v1.spl`), added matching captured `var` dict snapshotting and `runtime_dict_locals` propagation onto frozen capture locals, and added matching `var` array and `var` dict snapshotting in `lower_lambda_value_for_type` (`src/compiler/50.mir/_MirLoweringExpr/calls_lambda_lift_v1.spl`). Verified by `test/01_unit/compiler/mir/closure_capture_array_dict_snapshot_spec.spl` (3/3 PASS via seed interpreter, LLVM IR with M6 disabled, and `ae_run` native execution for inlined, stored, and leaving closures); awaiting rebuilt Stage-3a self-hosted compiler verification.
