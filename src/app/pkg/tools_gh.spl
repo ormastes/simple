@@ -640,17 +640,17 @@ pub fn compute_file_sha256(path: text) -> Result<text, text>:
             match _parse_certutil_sha256(cu_res.0):
                 case Ok(d): return Ok(d)
                 case Err(_): ()
-    val r1 = process_run("sha256sum", [path])
+    val r1 = process_run("sha256sum", ["--", path])
     if r1.2 == 0:
         match parse_sha256_sidecar(r1.0, ""):
             case Ok(d): return Ok(d)
             case Err(_): ()
-    val r2 = process_run("shasum", ["-a", "256", path])
+    val r2 = process_run("shasum", ["-a", "256", "--", path])
     if r2.2 == 0:
         match parse_sha256_sidecar(r2.0, ""):
             case Ok(d): return Ok(d)
             case Err(_): ()
-    val r3 = process_run("sha256", ["-q", path])
+    val r3 = process_run("sha256", ["-q", "--", path])
     if r3.2 == 0:
         val d = str_to_lower(r3.0.trim())
         if sha256_lower_hex_valid(d):
@@ -658,13 +658,19 @@ pub fn compute_file_sha256(path: text) -> Result<text, text>:
     val bytes = file_read_regular_no_follow_bounded_bytes(path, 536870912)?
     package_bytes_sha256(bytes)
 
+fn _has_windows_drive_prefix(value: text) -> bool:
+    if value.byte_len() < 2 or value.byte_at(1) != 58:
+        return false
+    val first = value.byte_at(0) as i64
+    (first >= 65 and first <= 90) or (first >= 97 and first <= 122)
+
 pub fn validate_tar_listing(listing: text) -> Result<[text], text>:
     var entries: [text] = []
     for raw in listing.split("\n"):
         val entry = raw.trim()
         if entry == "":
             continue
-        if entry.starts_with("/") or entry.starts_with("\\") or entry.contains("\\"):
+        if entry.starts_with("/") or entry.starts_with("\\") or entry.contains("\\") or _has_windows_drive_prefix(entry):
             return Err("Archive member uses disallowed absolute or backslash path: '{entry}'")
         for idx in 0..entry.byte_len():
             val b = entry.byte_at(idx) as i64
@@ -826,7 +832,8 @@ fn _first_github_release(clean_repo: text, tags: [text], github_cli: text) -> Re
     Ok([])
 
 fn _github_release_by_tag(clean_repo: text, tag: text, github_cli: text) -> Result<[GithubToolsReleaseEntry], text>:
-    val endpoint = "repos/{clean_repo}/releases/tags/{tag}"
+    val clean_tag = validate_gh_tools_tag(tag)?
+    val endpoint = "repos/{clean_repo}/releases/tags/{clean_tag}"
     val (gh_out, gh_err, gh_code) = process_run_bounded(_gh_binary(github_cli),
         ["api", "--hostname", "github.com", "--method", "GET", "--include", endpoint], 30000, 4194304)
     # `--include` prints "HTTP/2.0 <status> <reason>", the headers, an empty line and the body.
@@ -1192,7 +1199,7 @@ fn _copy_noarch_package_tree_recursive(src_dir: text, dst_dir: text, rel_prefix:
     Ok(out)
 
 fn _is_safe_noarch_rel_path(rel_path: text) -> bool:
-    if rel_path == "" or rel_path.starts_with("/") or rel_path.ends_with("/") or rel_path.contains("\\"):
+    if rel_path == "" or rel_path.starts_with("/") or rel_path.ends_with("/") or rel_path.contains("\\") or _has_windows_drive_prefix(rel_path):
         return false
     if rel_path == TOOLS_INSTALL_RECEIPT_FILE:
         return false
@@ -1365,7 +1372,7 @@ fn _publish_staged_entry(entry: CheckedStagedEntry, dst_dir: text) -> Result<Ins
     if not file_copy(entry.src_path, tmp_dst):
         return Err("Failed staging artifact '{entry_name}' into '{dst_dir}'")
     if entry.set_exec and _detect_host_os() != "windows":
-        val chmod_res = process_run("chmod", ["+x", tmp_dst])
+        val chmod_res = process_run("chmod", ["+x", "--", tmp_dst])
         if chmod_res.2 != 0:
             file_delete(tmp_dst)
             return Err("Failed setting executable mode on '{entry_name}'")
@@ -1882,9 +1889,10 @@ fn _refuse_irregular_tree(dir: text, rel_prefix: text) -> Result<(), text>:
 # Any Err is a failed install. NotPublished means only that nothing matching was found to install.
 pub fn download_and_install_split_repo_release(req: SplitRepoReleaseRequest) -> Result<SplitRepoInstallV1, text>:
     val repo = validate_gh_repo(req.repo)?
-    val clean_prefix = req.archive_prefix.trim()
-    if clean_prefix == "":
+    val raw_prefix = req.archive_prefix.trim()
+    if raw_prefix == "":
         return Err("Split-repo release install for '{repo}' requires an archive prefix")
+    val clean_prefix = validate_tool_binary_name(raw_prefix)?
     val variant = validate_tools_variant(if req.variant.trim() == "": "release" else: req.variant)?
     val platform = if req.platform.trim() == "":
         detect_host_tools_platform()?
@@ -1901,7 +1909,7 @@ pub fn download_and_install_split_repo_release(req: SplitRepoReleaseRequest) -> 
         req.package_install_dir.trim()
     else:
         default_tools_install_dir()
-    val pkg_id = if req.package_id.trim() != "": req.package_id.trim() else: clean_prefix
+    val pkg_id = if req.package_id.trim() != "": validate_tool_binary_name(req.package_id)? else: clean_prefix
     val cache_dir = if req.cache_dir.trim() == "": default_tools_cache_dir() else: req.cache_dir.trim()
     val is_win_target = platform.starts_with("windows-")
 

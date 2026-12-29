@@ -35,6 +35,7 @@ use app.pkg.tools_gh.{
     validate_gh_repo,
     validate_gh_tools_tag,
     validate_tar_listing,
+    validate_tool_binary_name,
     validate_tools_platform,
     validate_tools_variant
 }
@@ -413,6 +414,22 @@ fn _sdk_find_extracted_root(extract_dir: text) -> Result<text, text>:
                 return Ok(sub)
     Err("Extracted SDK archive does not contain SDK_INVENTORY.sdn or bin/")
 
+fn _sdk_is_safe_rel_path(rel_path: text) -> bool:
+    if rel_path == "" or rel_path.starts_with("/") or rel_path.starts_with("\\") or rel_path.contains("\\"):
+        return false
+    if rel_path.byte_len() >= 2 and rel_path.byte_at(1) == 58:
+        val first = rel_path.byte_at(0) as i64
+        if (first >= 65 and first <= 90) or (first >= 97 and first <= 122):
+            return false
+    for idx in 0..rel_path.byte_len():
+        val b = rel_path.byte_at(idx) as i64
+        if b < 32 or b == 127:
+            return false
+    for seg in rel_path.split("/"):
+        if seg == "" or seg == "." or seg == "..":
+            return false
+    true
+
 fn _sdk_verify_extracted_inventory(payload_root: text, platform: text, row: DownloadRowV1) -> Result<(), text>:
     val is_win = str_to_lower(platform).starts_with("windows-")
     val compiler_rel = if is_win: "bin/simple.exe" else: "bin/simple"
@@ -457,10 +474,14 @@ fn _sdk_verify_extracted_inventory(payload_root: text, platform: text, row: Down
     if not saw_cap_scv or _sdk_is_absent(inv_cap_scv):
         return Err("Extracted SDK_INVENTORY.sdn is missing required 'cap_scv_local' capability")
     if not inv_cap_scv.contains(":"):
+        if not _sdk_is_safe_rel_path(inv_cap_scv):
+            return Err("Extracted SDK_INVENTORY.sdn has unsafe cap_scv_local path '{inv_cap_scv}'")
         val scv_target = payload_root + "/" + inv_cap_scv
         if not file_exists(scv_target) and not dir_is_real_no_follow(scv_target):
             return Err("Extracted SDK payload is missing declared cap_scv_local path '{inv_cap_scv}'")
     if inv_cap_compiler != "" and not inv_cap_compiler.contains(":"):
+        if not _sdk_is_safe_rel_path(inv_cap_compiler):
+            return Err("Extracted SDK_INVENTORY.sdn has unsafe cap_compiler path '{inv_cap_compiler}'")
         val comp_target = payload_root + "/" + inv_cap_compiler
         if not file_is_regular_no_follow(comp_target):
             return Err("Extracted SDK payload is missing declared cap_compiler path '{inv_cap_compiler}'")
@@ -497,7 +518,8 @@ fn _sdk_fetch_verified_payload(
     scratch_dir: text
 ) -> Result<(text, text), text>:
     val expected_sha = str_to_lower(row.sha256.trim())
-    val scratch_archive = scratch_dir + "/" + row.asset_name
+    val safe_asset = validate_tool_binary_name(row.asset_name)?
+    val scratch_archive = scratch_dir + "/" + safe_asset
     var archive_url = row.asset_url
 
     if req.local_archive.trim() != "":
@@ -508,7 +530,7 @@ fn _sdk_fetch_verified_payload(
             return Err("Failed copying local SDK archive '{local_p}' into scratch dir")
         archive_url = "file://" + local_p
     else:
-        val cached_archive = cache_dir + "/" + release_tag + "/" + row.asset_name
+        val cached_archive = cache_dir + "/" + release_tag + "/" + safe_asset
         var used_cache = false
         if not req.force and file_is_regular_no_follow(cached_archive) and file_size(cached_archive) == row.byte_length:
             match compute_file_sha256(cached_archive):
@@ -517,10 +539,10 @@ fn _sdk_fetch_verified_payload(
                         used_cache = file_copy(cached_archive, scratch_archive)
                 case Err(_): ()
         if not used_cache:
-            match download_github_sdk_release_asset(repo, release_tag, row.asset_name, scratch_dir, req.github_cli):
+            match download_github_sdk_release_asset(repo, release_tag, safe_asset, scratch_dir, req.github_cli):
                 case Ok(_): ()
                 case Err(msg):
-                    return Err("Failed downloading SDK archive '{row.asset_name}': {msg}")
+                    return Err("Failed downloading SDK archive '{safe_asset}': {msg}")
 
     val actual_length = file_size(scratch_archive)
     if actual_length != row.byte_length:
@@ -551,10 +573,13 @@ fn _sdk_fetch_verified_payload(
 
 # Keep a verified scratch archive for reuse. Every later use verifies it again.
 fn _sdk_store_in_cache(scratch_dir: text, release_cache_dir: text, asset_name: text) -> bool:
+    val safe_asset = match validate_tool_binary_name(asset_name):
+        case Ok(name): name
+        case Err(_): return false
     if not dir_is_real_no_follow(release_cache_dir) and not dir_create_all(release_cache_dir):
         return false
-    val source = scratch_dir + "/" + asset_name
-    val target = release_cache_dir + "/" + asset_name
+    val source = scratch_dir + "/" + safe_asset
+    val target = release_cache_dir + "/" + safe_asset
     file_rename(source, target) or file_copy(source, target)
 
 # `--platform=all`: download and verify the SDK of every platform the manifest
