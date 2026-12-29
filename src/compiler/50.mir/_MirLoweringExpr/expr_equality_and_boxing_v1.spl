@@ -95,6 +95,43 @@ use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
 fn _sffi_enum_discriminant<T>(value: T) -> i64:
     compiler_value_discriminant<T>(value)
 
+fn concat_bare_nominal_name_v1(raw_name: text) -> text:
+    if raw_name == "":
+        return ""
+    var short = raw_name
+    val dcol = short.rfind("::")
+    if dcol >= 0 and dcol + 2 < short.byte_len():
+        short = short.substring(dcol + 2)
+    val dot = short.rfind(".")
+    if dot >= 0 and dot + 1 < short.byte_len():
+        short = short.substring(dot + 1)
+    short
+
+fn concat_mir_type_label_v1(ty: MirType) -> text:
+    match ty.kind:
+        case MirTypeKind.Struct(sym): "Struct({sym.id})"
+        case MirTypeKind.Enum(sym): "Enum({sym.id})"
+        case MirTypeKind.Result(_, _): "Result"
+        case MirTypeKind.Ptr(_, _): "Ptr"
+        case MirTypeKind.Ref(_, _): "Ref"
+        case MirTypeKind.FuncPtr(_): "FuncPtr"
+        case MirTypeKind.Opaque(name): "Opaque({name})"
+        case MirTypeKind.Union(_): "Union"
+        case MirTypeKind.Bits(w, _): "Bits({w})"
+        case MirTypeKind.Vec4f: "Vec4f"
+        case MirTypeKind.Vec8f: "Vec8f"
+        case MirTypeKind.Vec4d: "Vec4d"
+        case MirTypeKind.Vec4i: "Vec4i"
+        case MirTypeKind.Vec8i: "Vec8i"
+        case MirTypeKind.Vec16f: "Vec16f"
+        case MirTypeKind.Vec8d: "Vec8d"
+        case MirTypeKind.Vec16i: "Vec16i"
+        case MirTypeKind.ScalableVec(_, _): "ScalableVec"
+        case MirTypeKind.Promise(_): "Promise"
+        case MirTypeKind.Generator(_, _): "Generator"
+        case MirTypeKind.ActorType(_): "ActorType"
+        case _: "non-text"
+
 impl MirLowering:
     me local_enum_type_id(local: LocalId) -> i64:
         """Return the canonical declared owner id for a proven enum local."""
@@ -834,6 +871,24 @@ impl MirLowering:
                         return mir_operand_copy(any_local)
                     return mir_operand_copy(local)
                 case _: ()
+        # An untyped Result constructor local whose payload witness could not
+        # be recovered statically (e.g., conflicting Ok/Err branches or an
+        # opaque payload) still holds a tagged RuntimeEnum handle in an I64
+        # slot. Route through rt_value_to_string (never rt_raw_i64_to_string,
+        # and never mark fresh_text_temps because rt_value_to_string may return
+        # an existing string unchanged).
+        if self.untyped_result_ctor_locals.contains(local.id) or self.untyped_ok_ctor_payload_types.contains(local.id) or self.untyped_err_ctor_payload_types.contains(local.id):
+            val res_any_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_value_to_string"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b_res_any = self.builder
+            val res_any_res = b_res_any.emit_call(res_any_op, [mir_operand_copy(local)], MirType.i64())
+            self.builder = b_res_any
+            if val res_any_local = res_any_res:
+                self.mark_tagged_text_local(res_any_local.id)
+                return mir_operand_copy(res_any_local)
+            return mir_operand_copy(local)
         # Arrays and dicts: the raw handle used to fall through unchanged, and
         # rt_strcat_tagged's text view of a non-string word is empty, so
         # `"xs={xs}"` printed `xs=` natively
@@ -903,7 +958,106 @@ impl MirLowering:
                     # element splice). Return directly -- skip the scalar
                     # is_bool/is_float/... dispatch below.
                     return mir_operand_copy(self.coerce_tuple_to_raw_str(local, field_types))
-                case _: ()
+                case MirTypeKind.Unit:
+                    return mir_operand_copy(self.emit_interpolation_segment("()"))
+                case MirTypeKind.Nil:
+                    return mir_operand_copy(self.emit_interpolation_segment("nil"))
+                case MirTypeKind.Result(_, _) | MirTypeKind.Enum(_):
+                    # Tagged runtime enum/Result handle whose static renderer
+                    # did not apply (e.g. generic Result<T, E> or direct
+                    # string concat): format visibly via rt_value_to_string
+                    # rather than handing the handle through as empty text.
+                    # Never mark fresh_text_temps (rt_value_to_string may
+                    # return an existing string unchanged).
+                    self.emit_enum_name_registrations_v1(local)
+                    val enum_any_op = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str("rt_value_to_string"),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    var b_enum_any = self.builder
+                    val enum_any_res = b_enum_any.emit_call(enum_any_op, [mir_operand_copy(local)], MirType.i64())
+                    self.builder = b_enum_any
+                    if val enum_any_local = enum_any_res:
+                        self.mark_tagged_text_local(enum_any_local.id)
+                        return mir_operand_copy(enum_any_local)
+                    return mir_operand_copy(local)
+                case MirTypeKind.Struct(sym):
+                    var struct_label = self.local_nominal_interp_label(local)
+                    if struct_label == "":
+                        val sv_opt = self.struct_value_syms.get(local.id)
+                        if sv_opt != None:
+                            val sv_name = sv_opt ?? ""
+                            val sv_bare = concat_bare_nominal_name_v1(sv_name)
+                            if sv_bare != "":
+                                val sv_is_class = self.class_type_names.has(sv_name) or self.class_type_names.has(sv_bare)
+                                struct_label = if sv_is_class: "<object>" else: "<" + sv_bare + ">"
+                    if struct_label == "":
+                        val sym_owner = self.mir_struct_symbol_name(sym)
+                        val sym_bare = concat_bare_nominal_name_v1(sym_owner)
+                        if sym_bare != "":
+                            val sym_kind = enum_payload_nominal_kind(sym, self.symbols)
+                            val sym_is_class = sym_kind == 1 or self.class_type_names.has(sym_owner) or self.class_type_names.has(sym_bare)
+                            struct_label = if sym_is_class: "<object>" else: "<" + sym_bare + ">"
+                    if struct_label == "":
+                        val fallback_kind = enum_payload_nominal_kind(sym, self.symbols)
+                        if fallback_kind == 1:
+                            struct_label = "<object>"
+                        elif fallback_kind == 2:
+                            struct_label = self.interp_short_name_label(sym.id)
+                    if struct_label != "":
+                        return mir_operand_copy(self.emit_interpolation_segment(struct_label))
+                    val bad_struct_label = concat_mir_type_label_v1(ty)
+                    self.error_fatal("cannot format value of non-text type `{bad_struct_label}` as text", None)
+                    return mir_operand_copy(self.emit_interpolation_segment("<{bad_struct_label}>"))
+                case MirTypeKind.Opaque(opaque_name):
+                    if opaque_name == "enum" or opaque_name == "__runtime_array__":
+                        self.emit_enum_name_registrations_v1(local)
+                        val op_rt_op = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str("rt_value_to_string"),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        var b_op_rt = self.builder
+                        val op_rt_res = b_op_rt.emit_call(op_rt_op, [mir_operand_copy(local)], MirType.i64())
+                        self.builder = b_op_rt
+                        if val op_rt_local = op_rt_res:
+                            self.mark_tagged_text_local(op_rt_local.id)
+                            return mir_operand_copy(op_rt_local)
+                        return mir_operand_copy(local)
+                    var opaque_label = self.local_nominal_interp_label(local)
+                    if opaque_label == "":
+                        val op_bare = concat_bare_nominal_name_v1(opaque_name)
+                        if self.class_type_names.has(opaque_name) or (op_bare != "" and self.class_type_names.has(op_bare)):
+                            opaque_label = "<object>"
+                        elif self.struct_field_order.contains_key(opaque_name) or (op_bare != "" and self.struct_field_order.contains_key(op_bare)):
+                            opaque_label = "<" + op_bare + ">"
+                    if opaque_label == "":
+                        val sv_op_opt = self.struct_value_syms.get(local.id)
+                        if sv_op_opt != None:
+                            val sv_op_name = sv_op_opt ?? ""
+                            val sv_op_bare = concat_bare_nominal_name_v1(sv_op_name)
+                            if sv_op_bare != "" and (self.class_type_names.has(sv_op_name) or self.class_type_names.has(sv_op_bare)):
+                                opaque_label = "<object>"
+                            elif sv_op_bare != "" and (self.struct_field_order.contains_key(sv_op_name) or self.struct_field_order.contains_key(sv_op_bare)):
+                                opaque_label = "<" + sv_op_bare + ">"
+                    if opaque_label != "":
+                        return mir_operand_copy(self.emit_interpolation_segment(opaque_label))
+                    val bad_opaque_label = concat_mir_type_label_v1(ty)
+                    self.error_fatal("cannot format value of non-text type `{bad_opaque_label}` as text", None)
+                    return mir_operand_copy(self.emit_interpolation_segment("<{bad_opaque_label}>"))
+                case MirTypeKind.Ptr(pointee, _):
+                    match pointee.kind:
+                        case MirTypeKind.U8 | MirTypeKind.I8:
+                            return mir_operand_copy(local)
+                        case _:
+                            val ptr_label = concat_mir_type_label_v1(ty)
+                            self.error_fatal("cannot format value of non-text type `{ptr_label}` as text", None)
+                            return mir_operand_copy(self.emit_interpolation_segment("<{ptr_label}>"))
+                case MirTypeKind.Never:
+                    return mir_operand_copy(local)
+                case _:
+                    val bad_label = concat_mir_type_label_v1(ty)
+                    self.error_fatal("cannot format value of non-text type `{bad_label}` as text", None)
+                    return mir_operand_copy(self.emit_interpolation_segment("<{bad_label}>"))
         if is_char:
             var b_char = self.builder
             val wide_cp = b_char.emit_cast(mir_operand_copy(local), MirType.i64())

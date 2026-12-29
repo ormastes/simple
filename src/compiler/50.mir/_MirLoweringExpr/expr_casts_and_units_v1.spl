@@ -1769,22 +1769,48 @@ impl MirLowering:
         # it as text instead of emitting an inttoptr cast into Opaque("str").
         # Bug: native_cast_of_optional_read_other_kinds_wrong_2026-12-24
         if target.kind == HirTypeKind.Str and not operand_is_enum and not (self.local_is_str(operand_local) or self.local_hir_type_is_str(operand_local)):
-            val rendered_op = self.coerce_concat_operand(operand_local)
-            var did_render = false
-            match rendered_op.kind:
-                case MirOperandKind.Copy(rendered_local) | MirOperandKind.Move(rendered_local):
-                    did_render = rendered_local.id != operand_local.id
-                case _: ()
-            if did_render:
-                val render_cstr_op = MirOperand(kind: MirOperandKind.Const(
-                    MirConstValue.Str("rt_interp_cstr"),
-                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: mir_target, is_variadic: false)))
-                ), call_origin: MirCallOrigin.Runtime)
-                var b_text_cast = self.builder
-                val text_cast_res = b_text_cast.emit_call(render_cstr_op, [rendered_op], mir_target)
-                self.builder = b_text_cast
-                if val text_cast_local = text_cast_res:
-                    return text_cast_local
+            var can_render_cast_text = self.local_unit_interp_layout_v1(operand_local) != "" or self.local_nominal_interp_label(operand_local) != "" or self.runtime_array_locals.contains(operand_local.id) or self.runtime_dict_locals.contains(operand_local.id) or self.untyped_result_ctor_locals.contains(operand_local.id) or self.untyped_ok_ctor_payload_types.contains(operand_local.id) or self.untyped_err_ctor_payload_types.contains(operand_local.id)
+            if not can_render_cast_text:
+                if val cast_hir = self.find_local_hir_type(operand_local.id):
+                    match cast_hir.kind:
+                        case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                            can_render_cast_text = true
+                        case _: ()
+            if not can_render_cast_text:
+                if val cast_mir = self.local_mir_type_of(operand_local):
+                    match cast_mir.kind:
+                        case MirTypeKind.Bool | MirTypeKind.F32 | MirTypeKind.F64 | MirTypeKind.Char
+                           | MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.I64
+                           | MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64
+                           | MirTypeKind.Tuple(_) | MirTypeKind.Unit | MirTypeKind.Nil
+                           | MirTypeKind.Array(_, _) | MirTypeKind.Slice(_) | MirTypeKind.Dict(_, _)
+                           | MirTypeKind.Result(_, _) | MirTypeKind.Enum(_):
+                            can_render_cast_text = true
+                        case MirTypeKind.Struct(cast_sym):
+                            val cast_nom_k = enum_payload_nominal_kind(cast_sym, self.symbols)
+                            if self.struct_value_syms.contains(operand_local.id) or self.mir_struct_symbol_name(cast_sym) != "" or cast_nom_k == 1 or cast_nom_k == 2:
+                                can_render_cast_text = true
+                        case MirTypeKind.Opaque(cast_op_name):
+                            if cast_op_name == "enum" or cast_op_name == "__runtime_array__":
+                                can_render_cast_text = true
+                        case _: ()
+            if can_render_cast_text:
+                val rendered_op = self.coerce_concat_operand(operand_local)
+                var did_render = false
+                match rendered_op.kind:
+                    case MirOperandKind.Copy(rendered_local) | MirOperandKind.Move(rendered_local):
+                        did_render = rendered_local.id != operand_local.id
+                    case _: ()
+                if did_render:
+                    val render_cstr_op = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str("rt_interp_cstr"),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: mir_target, is_variadic: false)))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    var b_text_cast = self.builder
+                    val text_cast_res = b_text_cast.emit_call(render_cstr_op, [rendered_op], mir_target)
+                    self.builder = b_text_cast
+                    if val text_cast_local = text_cast_res:
+                        return text_cast_local
         var cast_builder = self.builder
         val result = cast_builder.emit_cast(mir_operand_copy(operand_local), mir_target)
         self.builder = cast_builder
