@@ -189,6 +189,14 @@ fn _tls_append(dst: [u8], off: i64, more: [u8]) -> [u8]:
     out.extend(more)
     out
 
+fn _tls_drain_more(engine: TlsEngine, avail_out: i64) -> Result<[u8], text>:
+    val more = engine.take_cipher_out()
+    if more.len() == 0:
+        return Ok([])
+    if more.len() > TLS_MAX_OUT_BYTES or avail_out > TLS_MAX_OUT_BYTES - more.len():
+        return Err("TLS output buffer limit exceeded")
+    Ok(more)
+
 fn _tls_feed_bounded(engine: TlsEngine, buf: [u8], off: i64) -> Result<i64, text>:
     val avail = buf.len() - off
     if avail <= 0:
@@ -496,7 +504,7 @@ pub class NetClient:
                     self._fail(i, NetErrorKind.Tls, "TLS handshake closed before completion")
                     return
                 val avail_in = self.sockets[s].tls_in.len() - self.sockets[s].tls_in_off
-                if avail_in > TLS_MAX_IN_BYTES - bytes.len():
+                if bytes.len() > TLS_MAX_IN_BYTES or avail_in > TLS_MAX_IN_BYTES - bytes.len():
                     self.close(op.conn)
                     self._fail(i, NetErrorKind.Tls, "TLS input buffer limit exceeded")
                     return
@@ -562,9 +570,10 @@ pub class NetClient:
                             op.state = NetStep.Done
                     return
                 val avail_in = self.sockets[s].tls_in.len() - self.sockets[s].tls_in_off
-                if avail_in > TLS_MAX_IN_BYTES - bytes.len():
+                if bytes.len() > TLS_MAX_IN_BYTES or avail_in > TLS_MAX_IN_BYTES - bytes.len():
                     self.sockets[s].tls_in = []
                     self.sockets[s].tls_in_off = 0
+                    self.close(op.conn)
                     self._fail(i, NetErrorKind.Tls, "TLS input buffer limit exceeded")
                     return
                 self.sockets[s].tls_in = _tls_append(self.sockets[s].tls_in, self.sockets[s].tls_in_off, bytes)
@@ -593,17 +602,17 @@ pub class NetClient:
             else:
                 self._send_next(i)
 
-    me _tls_drain_out(s: i64) -> bool:
-        val more = self.sockets[s].tls.take_cipher_out()
-        if more.len() > 0:
-            val avail_out = self.sockets[s].tls_out.len() - self.sockets[s].tls_out_off
-            if avail_out > TLS_MAX_OUT_BYTES - more.len():
+    me _tls_drain_out(s: i64):
+        val avail_out = self.sockets[s].tls_out.len() - self.sockets[s].tls_out_off
+        match _tls_drain_more(self.sockets[s].tls, avail_out):
+            case Err(_):
                 self.sockets[s].tls_out = []
                 self.sockets[s].tls_out_off = 0
-                return false
-            self.sockets[s].tls_out = _tls_append(self.sockets[s].tls_out, self.sockets[s].tls_out_off, more)
-            self.sockets[s].tls_out_off = 0
-        true
+                self.close(self.sockets[s].conn)
+            case Ok(more):
+                if more.len() > 0:
+                    self.sockets[s].tls_out = _tls_append(self.sockets[s].tls_out, self.sockets[s].tls_out_off, more)
+                    self.sockets[s].tls_out_off = 0
 
     me _tls_submit_out(i: i64, s: i64):
         val left = self.sockets[s].tls_out.len() - self.sockets[s].tls_out_off
@@ -627,8 +636,9 @@ pub class NetClient:
         if self.sockets[s].tls_in_off >= self.sockets[s].tls_in.len():
             self.sockets[s].tls_in = []
             self.sockets[s].tls_in_off = 0
-        if not self._tls_drain_out(s):
-            self.close(self.ops[i].conn)
+        val conn = self.ops[i].conn
+        self._tls_drain_out(s)
+        if self.sockets[s].conn != conn:
             self._fail(i, NetErrorKind.Tls, "TLS output buffer limit exceeded")
             return
         if self.sockets[s].tls_out_off < self.sockets[s].tls_out.len():
@@ -665,7 +675,9 @@ pub class NetClient:
         if self.sockets[s].tls_in_off >= self.sockets[s].tls_in.len():
             self.sockets[s].tls_in = []
             self.sockets[s].tls_in_off = 0
-        if not self._tls_drain_out(s):
+        val conn = self.ops[i].conn
+        self._tls_drain_out(s)
+        if self.sockets[s].conn != conn:
             self._fail(i, NetErrorKind.Tls, "TLS output buffer limit exceeded")
             return
         if self.sockets[s].tls_out_off < self.sockets[s].tls_out.len():
@@ -686,8 +698,22 @@ pub class NetClient:
                 self._tls_submit_in(i, s)
 
     me _tls_step_write(i: i64, s: i64):
+        val conn = self.ops[i].conn
+        self._tls_drain_out(s)
+        if self.sockets[s].conn != conn:
+            self._fail(i, NetErrorKind.Tls, "TLS output buffer limit exceeded")
+            return
+        if self.sockets[s].tls_out_off < self.sockets[s].tls_out.len():
+            self._tls_submit_out(i, s)
+            return
         while self.ops[i].written < self.ops[i].data.buf.len():
-            val chunk = if self.ops[i].written == 0: self.ops[i].data.buf else: self.ops[i].data.buf[self.ops[i].written:self.ops[i].data.buf.len()]
+            val left = self.ops[i].data.buf.len() - self.ops[i].written
+            val span = if left > NET_WRITE_SPAN_BYTES: NET_WRITE_SPAN_BYTES else: left
+            val end_off = self.ops[i].written + span
+            val chunk = if self.ops[i].written == 0 and end_off == self.ops[i].data.buf.len():
+                self.ops[i].data.buf
+            else:
+                self.ops[i].data.buf[self.ops[i].written:end_off]
             match self.sockets[s].tls.write_plain(chunk):
                 case Err(msg):
                     self._fail(i, NetErrorKind.Tls, "TLS write failed: {msg}")
@@ -696,11 +722,14 @@ pub class NetClient:
                     if accepted == 0:
                         break
                     self.ops[i].written = self.ops[i].written + accepted
+            self._tls_drain_out(s)
+            if self.sockets[s].conn != conn:
+                self._fail(i, NetErrorKind.Tls, "TLS output buffer limit exceeded")
+                return
+            if self.sockets[s].tls_out_off < self.sockets[s].tls_out.len():
+                break
         if self.ops[i].secret and self.ops[i].written >= self.ops[i].data.buf.len():
             self.ops[i].data.wipe_secret()
-        if not self._tls_drain_out(s):
-            self._fail(i, NetErrorKind.Tls, "TLS output buffer limit exceeded")
-            return
         if self.sockets[s].tls_out_off < self.sockets[s].tls_out.len():
             self._tls_submit_out(i, s)
         elif self.ops[i].written >= self.ops[i].data.buf.len():

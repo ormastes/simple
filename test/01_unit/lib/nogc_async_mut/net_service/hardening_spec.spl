@@ -57,6 +57,17 @@ fn _repeat_char(ch: text, count: i64) -> text:
         i = i + 1
     parts.join("")
 
+fn _answer_tag(answer: NetAnswer) -> text:
+    match answer:
+        case NetAnswer.Ignore: "ignore"
+        case _: "other"
+
+fn _net_error_kind_tag(kind: NetErrorKind) -> text:
+    match kind:
+        case NetErrorKind.Tls: "tls"
+        case NetErrorKind.Invalid: "invalid"
+        case _: "other"
+
 describe "net_service hardening (Lane S9)":
     it "escapes CRLF/control chars and truncates long audit fields":
         expect(svc_audit_open("/tmp/bad\npath.log", true).is_err()).to_equal(true)
@@ -79,7 +90,7 @@ describe "net_service hardening (Lane S9)":
         var huge = AuthThrottle.with_rows(3, 60000, MAX_I64, _secret(), 8)
         huge.record("10.0.0.2", "bob", false, 1000)
         huge.record("10.0.0.2", "bob", false, 1001)
-        expect(huge.delay_ms("10.0.0.2", "bob", 1001) > 0).to_equal(true)
+        expect(huge.delay_ms("10.0.0.2", "bob", 1001)).to_be_greater_than(0)
 
         # High-bit-set corrupt timestamp fails closed in import_bytes
         var dump = huge.export_bytes(2000)
@@ -200,12 +211,8 @@ describe "net_service hardening (Lane S9)":
         expect(net_name_servers(ns_lines.join("\n")).len()).to_equal(16)
 
         val oversized: [u8] = [0u8; 4097]
-        match net_read_answer(oversized, 1, "a.example"):
-            case NetAnswer.Ignore: expect(true).to_equal(true)
-            case _: fail("expected Ignore for oversized DNS answer")
-        match net_read_answer([1u8, 2u8], -1, "a.example"):
-            case NetAnswer.Ignore: expect(true).to_equal(true)
-            case _: fail("expected Ignore for invalid query id")
+        expect(_answer_tag(net_read_answer(oversized, 1, "a.example"))).to_equal("ignore")
+        expect(_answer_tag(net_read_answer([1u8, 2u8], -1, "a.example"))).to_equal("ignore")
 
     it "validates TLS client params and adopt_descriptor port length in NetClient":
         var client = NetClient.standalone(net_client_limits_default())
@@ -216,7 +223,7 @@ describe "net_service hardening (Lane S9)":
             timeout_ms: 1000
         )
         match client.begin_connect(bad_sni):
-            case Err(e): expect(e.kind == NetErrorKind.Tls).to_equal(true)
+            case Err(e): expect(_net_error_kind_tag(e.kind)).to_equal("tls")
             case Ok(_): fail("expected TLS error for bad SNI")
 
         val bad_alpn = NetTarget(
@@ -226,7 +233,7 @@ describe "net_service hardening (Lane S9)":
             timeout_ms: 1000
         )
         match client.begin_connect(bad_alpn):
-            case Err(e): expect(e.kind == NetErrorKind.Tls).to_equal(true)
+            case Err(e): expect(_net_error_kind_tag(e.kind)).to_equal("tls")
             case Ok(_): fail("expected TLS error for empty ALPN")
 
         val bad_trust = NetTarget(
@@ -236,11 +243,11 @@ describe "net_service hardening (Lane S9)":
             timeout_ms: 1000
         )
         match client.begin_connect(bad_trust):
-            case Err(e): expect(e.kind == NetErrorKind.Tls).to_equal(true)
+            case Err(e): expect(_net_error_kind_tag(e.kind)).to_equal("tls")
             case Ok(_): fail("expected TLS error for control char in trust_path")
 
         match client.adopt_descriptor(10, "127.0.0.1:000080"):
-            case Err(e): expect(e.kind == NetErrorKind.Invalid).to_equal(true)
+            case Err(e): expect(_net_error_kind_tag(e.kind)).to_equal("invalid")
             case Ok(_): fail("expected Invalid error for overlong port")
         client.shutdown()
 
@@ -250,7 +257,7 @@ describe "net_service hardening (Lane S9)":
         lim.preauth_deadline_ms = MAX_I64
         var core = PumpCore.new("svc", lim, _quiet_session)
         val cid = core.accepted(1, 0, 0, "127.0.0.1:1234", "127.0.0.1:80", MAX_I64 - 10)
-        expect(cid > 0).to_equal(true)
+        expect(cid).to_be_greater_than(0)
         val slot = core.find(cid)
         core.conns[slot].set_principal(_repeat_char("u", 400))
         core.conns[slot].set_reason(_repeat_char("r", 700))
