@@ -163,6 +163,8 @@ RT_SIMD_UNUSED static void simd_case_init(void) {
  */
 #if defined(SPL_SIMD_TEXT_CASE_PROVIDER)
 
+extern int64_t rt_string_new(const uint8_t* bytes, uint64_t len);
+
 /*
  * rt_text_is_ascii(tagged_string) -> int64_t (1=all ASCII, 0=has non-ASCII)
  *   Caches the result in the reserved field.
@@ -193,7 +195,8 @@ int64_t rt_text_is_ascii(int64_t value) {
 int64_t rt_text_to_upper_ascii(int64_t value) {
     simd_case_init();
     RtCoreStringSimd* s = simd_as_string(value);
-    if (!s || s->len == 0) return value;
+    if (!s) return value;
+    if (s->len == 0) return rt_string_new((const uint8_t*)"", 0);
 
     /* Allocate new RtCoreStringSimd */
     size_t total = sizeof(RtCoreStringSimd) + (size_t)s->len + 1;
@@ -219,7 +222,8 @@ int64_t rt_text_to_upper_ascii(int64_t value) {
 int64_t rt_text_to_lower_ascii(int64_t value) {
     simd_case_init();
     RtCoreStringSimd* s = simd_as_string(value);
-    if (!s || s->len == 0) return value;
+    if (!s) return value;
+    if (s->len == 0) return rt_string_new((const uint8_t*)"", 0);
 
     /* Allocate new RtCoreStringSimd */
     size_t total = sizeof(RtCoreStringSimd) + (size_t)s->len + 1;

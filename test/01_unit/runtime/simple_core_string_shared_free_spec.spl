@@ -1,0 +1,79 @@
+# @cover src/runtime/simple_core/core_string.spl
+# @cover src/runtime/runtime_simd_case.c
+# @req REQ-SSPEC-UNIT
+"""
+# simple-core string shared-flag and case-converter non-aliasing parity
+
+Verifies cross-runtime invariants matching C (`runtime_native.c`), Rust
+(`collections.rs`), SIMD case (`runtime_simd_case.c`), and pure-Simple
+(`src/runtime/simple_core/core_string.spl`):
+1. `core_string.spl` reserves bit 35 (`STRING_SHARED_BIT = 34359738368`),
+   disjoint from transient bit 32 and ASCII cache bits 33-34, marks
+   `rt_string_new(len <= 1)` and `rt_string_new_literal` shared, refuses
+   `rt_string_free` and transient reclamation whenever `STRING_SHARED_BIT` is
+   set, and never returns an unshared empty input unchanged from
+   `rt_string_to_upper` / `rt_string_to_lower`.
+2. `runtime_simd_case.c` returns `rt_string_new("", 0)` instead of aliasing
+   `value` when `s->len == 0`.
+3. Native execution under glibc `M_PERTURB=165` verifies `rt_string_free`
+   refuses empty/1-byte/literal strings and `to_upper`/`to_lower` on an
+   unshared empty string never aliases or frees the input.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "simple_core STRING_SHARED_BIT and case-converter parity":
+    it "enforces bit 35 shared flag and non-aliasing empty case returns in core_string.spl and runtime_simd_case.c":
+        step("Check core_string.spl header bit layout, shared refusal in string_release_owner, and to_upper/to_lower empty returns")
+        val cs = file_read("src/runtime/simple_core/core_string.spl")
+        expect(cs).to_contain("val STRING_ASCII_KNOWN_BIT = 8589934592")
+        expect(cs).to_contain("val STRING_ASCII_YES_BIT = 17179869184")
+        expect(cs).to_contain("val STRING_SHARED_BIT = 34359738368")
+        expect(cs).to_contain("if string_shared_flag(ptr) != 0:")
+        expect(cs).to_contain("removable = string_shared_flag(ptr) == 0 and (not transient_only or string_transient_flag(ptr) != 0)")
+        expect(cs).to_contain("if len <= 1:\n        mark_string_shared(out)")
+        expect(cs).to_contain("pub fn rt_string_new_literal(bytes: i64, len: i64) -> i64:\n    val out = rt_string_new(bytes, len)\n    if out != 3:\n        mark_string_shared(out)")
+
+        val up_start = cs.find("pub fn rt_string_to_upper(value: i64) -> i64:") ?? -1
+        val lo_start = cs.find("pub fn rt_string_to_lower(value: i64) -> i64:") ?? -1
+        val fl_start = cs.find("pub fn rt_string_to_float(value: i64) -> i64:") ?? -1
+        expect(up_start).to_be_greater_than(-1)
+        expect(lo_start).to_be_greater_than(up_start)
+        expect(fl_start).to_be_greater_than(lo_start)
+        val up_body = cs.substring(up_start, lo_start)
+        val lo_body = cs.substring(lo_start, fl_start)
+        expect(up_body).to_contain("mark_string_shared(empty)")
+        expect(up_body.contains("if len < 1:\n        return value")).to_equal(false)
+        expect(lo_body).to_contain("mark_string_shared(empty)")
+        expect(lo_body.contains("if len < 1:\n        return value")).to_equal(false)
+
+        step("Check runtime_simd_case.c does not return input value on s->len == 0")
+        val simd = file_read("src/runtime/runtime_simd_case.c")
+        expect(simd).to_contain("if (s->len == 0) return rt_string_new((const uint8_t*)\"\", 0);")
+        expect(simd.contains("if (!s || s->len == 0) return value;")).to_equal(false)
+
+    if host_os() != "linux":
+        skip("verifies native empty/1-byte/literal and empty to_upper/to_lower store safety", "the link line uses Linux linker flags")
+    else:
+        it "refuses freeing shared short/literal strings and preserves unshared empty inputs across to_upper/to_lower":
+            step("Run native program exercising empty/1-byte/literal stores and empty to_upper/to_lower under M_PERTURB=165")
+            val src = r"""fn main():
+    var o: [text] = ["", "a", "hello-literal-value"]
+    val e = "" + ""
+    var bad = 0
+    for i in 0..200:
+        o[0] = e.to_upper()
+        o[1] = e.to_lower()
+        o[2] = "a"
+        o[0] = ""
+        o[2] = "fresh-{i}-01234567890123456"
+        if e.len() != 0:
+            bad = bad + 1
+    print "bad={bad} e_len={e.len()} o0={o[0].len()} o1={o[1].len()} o2={o[2]}"
+"""
+            expect(native_program_output(src, "core_string_shared_empty_case")).to_equal(
+                "bad=0 e_len=0 o0=0 o1=0 o2=fresh-199-01234567890123456\n"
+            )
