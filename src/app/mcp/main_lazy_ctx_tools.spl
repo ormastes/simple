@@ -70,6 +70,7 @@ use std.nogc_async_mut.sffi.transient.{transient_promote}
 const _CTX_CHUNK_BYTES: i64 = 1200
 const _CTX_DEFAULT_LIMIT: i64 = 5
 const _CTX_MAX_LIMIT: i64 = 25
+const _CTX_MAX_BATCH_COMMANDS: i64 = 64
 const _CTX_SNIPPET_BYTES: i64 = 320
 const _CTX_DEFAULT_TIMEOUT_MS: i64 = 15000
 const _CTX_MAX_TIMEOUT_MS: i64 = 120000
@@ -217,7 +218,7 @@ fn _ctx_parse_chunk_row(line: text) -> CtxChunk?:
         return None
     val bytes = r2.substring(0, p4).to_int() ?? 0
     var cell = r2.substring(p4 + 2)
-    if cell.len() >= 2 and cell.starts_with("\"") and cell.ends_with("\""):
+    if cell.byte_len() >= 2 and cell.starts_with("\"") and cell.ends_with("\""):
         cell = cell.substring(1, cell.byte_len() - 1)
     Some(CtxChunk(id: CtxChunkId(value: id), source: source, ts: CtxUnixSecs(secs: ts), bytes: CtxByteCount(bytes: bytes), body: ctx_unescape_cell(cell)))
 
@@ -1207,7 +1208,10 @@ pub fn ctx_execute_code(language: text, code: text, file_path: text, timeout: Ct
         var argv: [text] = ["run", tmp]
         if file_path != "":
             argv.push(file_path)
-        return (Some(ctx_run_bounded(_ctx_simple_binary(), argv, timeout, cap)), "")
+        val exec_res = ctx_run_bounded(_ctx_simple_binary(), argv, timeout, cap)
+        if file_exists(tmp):
+            file_delete(tmp)
+        return (Some(exec_res), "")
     (None, "Unsupported language: " + language + " (use shell, javascript, or simple)")
 
 # Smart truncation: keep whole lines from the head up to 60% of `cap` bytes
@@ -1350,6 +1354,8 @@ pub fn handle_simple_ctx_batch_execute(id: text, body: text) -> text:
     val commands = ctx_parse_string_array(extract_field_raw(body, "commands"))
     if commands.len() == 0:
         return make_tool_error(id, -32602, "Missing required parameter: commands (array)")
+    if commands.len() > _CTX_MAX_BATCH_COMMANDS:
+        return make_tool_error(id, -32602, "simple_ctx_batch_execute: too many commands (max " + str(_CTX_MAX_BATCH_COMMANDS) + ")")
     val queries = _ctx_queries(body)
     var source = extract_field(body, "source")
     if source == "":
