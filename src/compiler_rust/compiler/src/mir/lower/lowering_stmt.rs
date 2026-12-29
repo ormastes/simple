@@ -767,7 +767,7 @@ impl<'a> MirLowerer<'a> {
                     } else {
                         vreg
                     };
-                    if yields_shared && vreg == pre_copy_vreg {
+                    if yields_shared && vreg == pre_copy_vreg && !self.is_array_copy_reg(vreg)? {
                         self.uncopied_shared_locals.insert(local_idx);
                     } else {
                         self.uncopied_shared_locals.remove(&local_idx);
@@ -2028,10 +2028,23 @@ impl<'a> MirLowerer<'a> {
                         } else {
                             store_val
                         };
-                        if let HirExprKind::Local(local_idx) = &target.kind {
-                            self.uncopied_shared_locals.remove(local_idx);
-                        }
                         let store_val = self.copy_control_flow_array_place(value, store_val, target.ty, ty)?;
+                        if let HirExprKind::Local(local_idx) = &target.kind {
+                            let rhs_still_held = self.expr_is_still_held_at_return(value)
+                                || self.hir_expr_yields_shared_struct(value);
+                            if transfer_source_local.is_none()
+                                && rhs_still_held
+                                && store_val == raw_val_reg
+                                && !self.is_array_copy_reg(store_val)?
+                                && !self.fresh_value_struct_regs.contains(&store_val)
+                            {
+                                self.uncopied_shared_locals.insert(*local_idx);
+                            }
+                            // Keep uncopied_shared_locals / uncopied_for_array_locals
+                            // monotonic (may-alias) across control-flow branches so
+                            // a conditional overwrite (`if flag: row = [7u32]`) never
+                            // clears taint for the untouched path.
+                        }
 
                         // `w = v` to a `mut` / `me`-receiver value-struct
                         // parameter: overwrite the caller's storage in place.
@@ -3802,6 +3815,16 @@ impl<'a> MirLowerer<'a> {
                     self.uncopied_for_struct_locals.remove(&pattern_local_index);
                     self.copy_if_value_type(element, element_ty)?
                 };
+                let element_is_container = self.type_registry.is_some_and(|tr| {
+                    tr.get_array_element(element_ty).is_some()
+                        || matches!(tr.get(element_ty), Some(crate::hir::HirType::Dict { .. }))
+                });
+                let prev_for_array_local = if element_is_container {
+                    !self.uncopied_for_array_locals.insert(pattern_local_index)
+                } else {
+                    self.uncopied_for_array_locals.remove(&pattern_local_index);
+                    false
+                };
 
                 // Store element to loop variable's local
                 self.with_func(|func, current_block| {
@@ -3837,6 +3860,9 @@ impl<'a> MirLowerer<'a> {
                     false
                 };
                 self.lower_loop_body(body, contract)?;
+                if element_is_container && !prev_for_array_local {
+                    self.uncopied_for_array_locals.remove(&pattern_local_index);
+                }
                 if mark_for_array_opt_elem && !prev_array_opt_elem {
                     self.array_elem_option_locals.remove(&pattern_local_index);
                 }
@@ -4708,14 +4734,17 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
-    /// `value` is defined in the current block by `rt_array_copy`
-    /// (`copy_stored_array`): a buffer no other binding holds.
-    fn is_array_copy_reg(&mut self, value: VReg) -> MirLowerResult<bool> {
+    /// `value` is defined in the current block by `rt_array_copy`,
+    /// `rt_dict_copy`, or an outlined `__spl_copy_container_ty_*` helper: a
+    /// buffer no other binding holds.
+    pub(super) fn is_array_copy_reg(&mut self, value: VReg) -> MirLowerResult<bool> {
         self.with_func(|func, current_block| {
             func.block_mut(current_block).is_some_and(|block| {
                 block.instructions.iter().any(|inst| {
                     matches!(inst, MirInst::Call { dest: Some(dest), target, .. }
-                        if *dest == value && target.name() == "rt_array_copy")
+                        if *dest == value
+                            && (matches!(target.name(), "rt_array_copy" | "rt_dict_copy")
+                                || target.name().contains("__spl_copy_container_ty_")))
                 })
             })
         })

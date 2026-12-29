@@ -236,7 +236,7 @@ impl<'a> MirLowerer<'a> {
             } else {
                 expr.ty
             };
-            reg = self.copy_if_value_type(reg, copy_ty)?;
+            reg = self.copy_returned_value_if_needed(reg, copy_ty)?;
         }
         if text_receiver {
             let block = self.with_func(|_, current_block| current_block)?;

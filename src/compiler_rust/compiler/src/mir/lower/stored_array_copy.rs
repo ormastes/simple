@@ -4610,7 +4610,7 @@ impl<'a> MirLowerer<'a> {
 
     /// Deep-copy a value container (`[T]`, `Dict`, `T?`, `Result`, container-bearing
     /// `Enum`, `Tuple`, or nested value struct) to preserve value-struct isolation.
-    fn copy_container_value_with_depth(
+    pub(super) fn copy_container_value_with_depth(
         &mut self,
         value: VReg,
         ty: TypeId,
@@ -4668,7 +4668,7 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
-    fn copy_array_container_with_depth(
+    pub(super) fn copy_array_container_with_depth(
         &mut self,
         value: VReg,
         ty: TypeId,
@@ -4855,7 +4855,7 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
-    fn copy_optional_container_with_depth(
+    pub(super) fn copy_optional_container_with_depth(
         &mut self,
         value: VReg,
         inner_ty: TypeId,
@@ -5050,7 +5050,7 @@ impl<'a> MirLowerer<'a> {
         self.load_merge_slot(addr)
     }
 
-    fn copy_result_container_with_depth(
+    pub(super) fn copy_result_container_with_depth(
         &mut self,
         value: VReg,
         variants: &[(String, Option<Vec<TypeId>>)],
@@ -5064,7 +5064,9 @@ impl<'a> MirLowerer<'a> {
             let Some([pty]) = payload.as_deref() else {
                 continue;
             };
-            if !type_holds_mutable_container(registry, &self.type_value_kinds, *pty) {
+            if !type_holds_mutable_container(registry, &self.type_value_kinds, *pty)
+                && !self.copies_as_value_struct(*pty)
+            {
                 continue;
             }
             if matches!(v_name.as_str(), "Ok" | "Err") {
@@ -5407,7 +5409,7 @@ impl<'a> MirLowerer<'a> {
     }
 }
 
-fn optional_container_inner(registry: &crate::hir::TypeRegistry, ty: TypeId) -> Option<TypeId> {
+pub(super) fn optional_container_inner(registry: &crate::hir::TypeRegistry, ty: TypeId) -> Option<TypeId> {
     if let Some(inner) = registry.optional_inner(ty) {
         return Some(inner);
     }
@@ -5435,7 +5437,7 @@ fn is_alias_param(registry: &crate::hir::TypeRegistry, p: &crate::hir::LocalVar)
         )
 }
 
-fn type_holds_mutable_container(
+pub(super) fn type_holds_mutable_container(
     registry: &crate::hir::TypeRegistry,
     kinds: &std::collections::HashMap<String, bool>,
     ty: TypeId,
