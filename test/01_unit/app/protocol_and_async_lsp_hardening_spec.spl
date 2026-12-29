@@ -1,0 +1,265 @@
+use std.spec.*
+use app.protocol.framing.{
+    FRAME_MAX_CONTENT_LENGTH,
+    frame_content_length_of,
+    frame_scan_headers,
+    frame_encode
+}
+use app.protocol.transport.{
+    _protocol_parse_content_length_line,
+    _protocol_validate_content_length
+}
+use app.protocol.mcp_request_envelope.{mcp_parse_request_envelope_v1}
+use app.lsp.gc_async_mut.lsp_json.{
+    js as gc_js,
+    jp as gc_jp,
+    extract_field as gc_extract_field,
+    extract_id as gc_extract_id
+}
+use app.lsp.nogc_async_mut.lsp_json.{
+    js as nogc_js,
+    jp as nogc_jp,
+    extract_field as nogc_extract_field,
+    extract_id as nogc_extract_id
+}
+use app.lsp.gc_async_mut.protocol.{
+    Position as GcPosition,
+    Range as GcRange,
+    TextDocumentIdentifier as GcTextDocId,
+    JsonRpcRequest as GcJsonRpcRequest,
+    JsonRpcNotification as GcJsonRpcNotification
+}
+use app.lsp.nogc_async_mut.protocol.{
+    Position as NogcPosition,
+    Range as NogcRange,
+    TextDocumentIdentifier as NogcTextDocId,
+    JsonRpcRequest as NogcJsonRpcRequest,
+    JsonRpcNotification as NogcJsonRpcNotification
+}
+use app.lsp.gc_async_mut.server.{
+    LspServer as GcLspServer,
+    ServerState as GcServerState,
+    uri_to_file_path as gc_uri_to_file_path,
+    file_path_to_uri as gc_file_path_to_uri,
+    count_leading_spaces as gc_count_leading_spaces,
+    compute_folding_ranges as gc_compute_folding_ranges
+}
+use app.lsp.nogc_async_mut.server.{
+    LspServer as NogcLspServer,
+    ServerState as NogcServerState,
+    uri_to_file_path as nogc_uri_to_file_path,
+    file_path_to_uri as nogc_file_path_to_uri,
+    count_leading_spaces as nogc_count_leading_spaces,
+    compute_folding_ranges as nogc_compute_folding_ranges
+}
+use app.lsp.gc_async_mut.transport.{parse_message_type as gc_parse_message_type}
+use app.lsp.nogc_async_mut.transport.{parse_message_type as nogc_parse_message_type}
+use app.lsp.gc_async_mut.visibility.{format_visibility_detail as gc_format_visibility_detail}
+use app.lsp.nogc_async_mut.visibility.{format_visibility_detail as nogc_format_visibility_detail}
+use app.lsp.gc_async_mut.handlers.semantic_tokens.{
+    SemanticToken as GcSemanticToken,
+    encode_tokens as gc_encode_tokens
+}
+use app.lsp.nogc_async_mut.handlers.semantic_tokens.{
+    SemanticToken as NogcSemanticToken,
+    encode_tokens as nogc_encode_tokens
+}
+use app.lsp.gc_async_mut.handlers.completion.{extract_prefix_at_cursor as gc_extract_prefix}
+use app.lsp.nogc_async_mut.handlers.completion.{extract_prefix_at_cursor as nogc_extract_prefix}
+use app.lsp.gc_async_mut.handlers.verification.{
+    VerifiedSymbol as GcVerifiedSymbol,
+    get_lean_artifact_path as gc_get_lean_path
+}
+use app.lsp.nogc_async_mut.handlers.verification.{
+    VerifiedSymbol as NogcVerifiedSymbol,
+    get_lean_artifact_path as nogc_get_lean_path
+}
+
+describe "protocol and async LSP hardening":
+    describe "app.protocol.framing":
+        it "rejects conflicting duplicate Content-Length headers":
+            val lines = [
+                "Content-Length: 5\r\n",
+                "Content-Length: 99\r\n",
+                "\r\n"
+            ]
+            expect(frame_scan_headers(lines)).to_equal(-1)
+
+        it "accepts identical duplicate Content-Length headers":
+            val lines = [
+                "Content-Length: 12\r\n",
+                "content-length: 12\r\n",
+                "\r\n"
+            ]
+            expect(frame_scan_headers(lines)).to_equal(12)
+
+        it "rejects interior CR/LF smuggling in header lines":
+            expect(frame_content_length_of("Content-Length: 5\rX: 1\r\n")).to_equal(-1)
+            expect(frame_content_length_of("Content-Length: 5\nContent-Length: 9\r\n")).to_equal(-1)
+            val lines = ["Content-Length: 5\rContent-Length: 99\r\n", "\r\n"]
+            expect(frame_scan_headers(lines)).to_equal(-1)
+
+        it "rejects oversized Content-Length headers":
+            val over = FRAME_MAX_CONTENT_LENGTH + 1
+            val lines = ["Content-Length: " + str(over) + "\r\n", "\r\n"]
+            expect(frame_scan_headers(lines)).to_equal(-1)
+
+        it "rejects oversized header blocks":
+            var lines: [text] = []
+            val pad = "X-Pad: " + "a".repeat(2000) + "\r\n"
+            var i = 0
+            while i < 40:
+                lines.push(pad)
+                i = i + 1
+            lines.push("Content-Length: 2\r\n")
+            lines.push("\r\n")
+            expect(frame_scan_headers(lines)).to_equal(-1)
+
+        it "encodes UTF-8 body lengths in bytes":
+            val wire = frame_encode("{\"m\":\"héllo\"}")
+            val header = wire.split("\r\n")[0]
+            expect(frame_content_length_of(header)).to_equal("{\"m\":\"héllo\"}".byte_len())
+
+    describe "app.protocol.transport":
+        it "matches Content-Length case-insensitively":
+            expect(_protocol_parse_content_length_line("content-length: 42")).to_equal(Ok(Some(42)))
+            expect(_protocol_parse_content_length_line("CONTENT-LENGTH: 7")).to_equal(Ok(Some(7)))
+
+        it "rejects trailing colon suffixes and embedded line breaks":
+            expect(_protocol_parse_content_length_line("Content-Length: 5:999").is_err()).to_equal(true)
+            expect(_protocol_parse_content_length_line("Content-Length: 5:junk").is_err()).to_equal(true)
+            expect(_protocol_parse_content_length_line("Content-Length: 5\rX: 1").is_err()).to_equal(true)
+            expect(_protocol_parse_content_length_line("Content-Length: 5\nX: 1").is_err()).to_equal(true)
+
+        it "rejects zero, negative, and oversized lengths":
+            expect(_protocol_validate_content_length(0).is_err()).to_equal(true)
+            expect(_protocol_validate_content_length(-10).is_err()).to_equal(true)
+            expect(_protocol_validate_content_length(16777217).is_err()).to_equal(true)
+
+    describe "app.protocol.mcp_request_envelope":
+        it "rejects non-container params without capturing scalar payload":
+            val parsed = mcp_parse_request_envelope_v1("{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1,\"params\":true}")
+            expect(parsed.valid).to_equal(false)
+            expect(parsed.error_code).to_equal(-32600)
+            expect(parsed.params_raw).to_equal("{}")
+
+    describe "async LSP lsp_json parity and escaping":
+        it "escapes C0 control characters, quotes, backslashes, and object keys":
+            val raw = "a\"b\\c\n\r\t\x01"
+            expect(gc_js(raw)).to_equal("\"a\\\"b\\\\c\\n\\r\\t\\u0001\"")
+            expect(nogc_js(raw)).to_equal("\"a\\\"b\\\\c\\n\\r\\t\\u0001\"")
+            expect(gc_jp("k\"y", "1")).to_equal("\"k\\\"y\":1")
+            expect(nogc_jp("k\"y", "1")).to_equal("\"k\\\"y\":1")
+
+        it "preserves escaped quotes in extract_field and stops unquoted values at CR/tab":
+            val doc = "{\"msg\":\"hi \\\"there\\\"\",\"id\":42\t}"
+            expect(gc_extract_field(doc, "msg")).to_equal("hi \\\"there\\\"")
+            expect(nogc_extract_field(doc, "msg")).to_equal("hi \\\"there\\\"")
+            expect(gc_extract_id(doc)).to_equal("42")
+            expect(nogc_extract_id(doc)).to_equal("42")
+
+    describe "async LSP protocol validation":
+        it "rejects negative positions and inverted ranges":
+            expect(GcPosition.from_json({"line": -1, "character": 0}).is_err()).to_equal(true)
+            expect(NogcPosition.from_json({"line": 0, "character": -2}).is_err()).to_equal(true)
+            val bad_range = {"start": {"line": 2, "character": 5}, "end": {"line": 2, "character": 3}}
+            expect(GcRange.from_json(bad_range).is_err()).to_equal(true)
+            expect(NogcRange.from_json(bad_range).is_err()).to_equal(true)
+            val ok_range = {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 3}}
+            expect(GcRange.from_json(ok_range).is_ok()).to_equal(true)
+            expect(NogcRange.from_json(ok_range).is_ok()).to_equal(true)
+
+        it "rejects unsafe document URIs":
+            expect(GcTextDocId.from_json({"uri": "file:///a%00.spl"}).is_err()).to_equal(true)
+            expect(NogcTextDocId.from_json({"uri": "file:///a\nb.spl"}).is_err()).to_equal(true)
+            expect(GcTextDocId.from_json({"uri": ""}).is_err()).to_equal(true)
+            expect(NogcTextDocId.from_json({"uri": "file:///ok.spl"}).is_ok()).to_equal(true)
+
+        it "validates jsonrpc version and non-empty method":
+            expect(GcJsonRpcRequest.from_json({"jsonrpc": "1.0", "id": 1, "method": "ping"}).is_err()).to_equal(true)
+            expect(NogcJsonRpcRequest.from_json({"id": 1, "method": ""}).is_err()).to_equal(true)
+            expect(GcJsonRpcNotification.from_json({"jsonrpc": "1.0", "method": "exit"}).is_err()).to_equal(true)
+            expect(NogcJsonRpcNotification.from_json({"jsonrpc": "2.0", "method": ""}).is_err()).to_equal(true)
+            expect(GcJsonRpcRequest.from_json({"jsonrpc": "2.0", "id": 1, "method": "ping"}).is_ok()).to_equal(true)
+
+    describe "async LSP server URI and state-machine safety":
+        it "rejects traversal, %00, remote authorities, and non-file schemes":
+            expect(gc_uri_to_file_path("file:///tmp/main.spl")).to_equal("/tmp/main.spl")
+            expect(nogc_uri_to_file_path("file://localhost/tmp/main.spl")).to_equal("/tmp/main.spl")
+            expect(gc_uri_to_file_path("file:///tmp/../etc/passwd")).to_equal("")
+            expect(nogc_uri_to_file_path("file:///tmp/%00.spl")).to_equal("")
+            expect(gc_uri_to_file_path("file://evil.example/etc/passwd")).to_equal("")
+            expect(nogc_uri_to_file_path("http://evil.example/a.spl")).to_equal("")
+            expect(gc_file_path_to_uri("/tmp/a%00.spl")).to_equal("")
+            expect(nogc_file_path_to_uri("/tmp/a\nb.spl")).to_equal("")
+            expect(gc_file_path_to_uri("/tmp/main.spl")).to_equal("file:///tmp/main.spl")
+
+        it "blocks open_doc and update_doc when shutting down and rejects unsafe URIs":
+            var gc_srv = GcLspServer.create()
+            gc_srv.open_doc("file:///a/../b.spl", 1, "fn a(): pass")
+            expect(gc_srv.doc_uris.len()).to_equal(0)
+            gc_srv.open_doc("file:///ok.spl", 1, "fn ok(): pass")
+            expect(gc_srv.retained_bytes).to_equal("fn ok(): pass".byte_len())
+            gc_srv.state = GcServerState.ShuttingDown
+            gc_srv.open_doc("file:///later.spl", 1, "x")
+            gc_srv.update_doc("file:///ok.spl", 2, "changed")
+            expect(gc_srv.doc_uris.len()).to_equal(1)
+            expect(gc_srv.get_doc("file:///ok.spl").content).to_equal("fn ok(): pass")
+
+            var nogc_srv = NogcLspServer.create()
+            nogc_srv.open_doc("file:///ok.spl", 1, "fn ok(): pass")
+            nogc_srv.state = NogcServerState.ShuttingDown
+            nogc_srv.update_doc("file:///ok.spl", 2, "changed")
+            expect(nogc_srv.get_doc("file:///ok.spl").content).to_equal("fn ok(): pass")
+
+        it "counts leading spaces identically and computes folding ranges":
+            expect(gc_count_leading_spaces("  \tfn a():")).to_equal(6)
+            expect(nogc_count_leading_spaces("  \tfn a():")).to_equal(6)
+            val src = "fn a():\n    1\nfn b():\n    2\n"
+            expect(gc_compute_folding_ranges(src).len()).to_equal(2)
+            expect(nogc_compute_folding_ranges(src).len()).to_equal(2)
+
+    describe "async LSP transport and visibility":
+        it "rejects ambiguous request+response and bad jsonrpc version":
+            expect(gc_parse_message_type({"id": 1, "method": "m", "result": {}}).is_err()).to_equal(true)
+            expect(nogc_parse_message_type({"id": 1, "method": "m", "error": {}}).is_err()).to_equal(true)
+            expect(gc_parse_message_type({"jsonrpc": "1.0", "id": 1, "method": "m"}).is_err()).to_equal(true)
+            expect(nogc_parse_message_type({"jsonrpc": "2.0", "id": 1, "method": "m"}).unwrap()).to_equal("request")
+
+        it "avoids dangling boundary label in format_visibility_detail":
+            expect(gc_format_visibility_detail("f", "public", "", "mod_a")).to_equal("public (exported by mod_a)")
+            expect(nogc_format_visibility_detail("f", "public", "", "mod_a")).to_equal("public (exported by mod_a)")
+
+    describe "async LSP handlers":
+        it "skips negative or out-of-order semantic tokens":
+            val gc_toks = [
+                GcSemanticToken.new(1, 2, 0, 0, 0),
+                GcSemanticToken.new(2, 3, 4, 1, 0),
+                GcSemanticToken.new(1, 0, 2, 1, 0),
+                GcSemanticToken.new(2, 1, 2, 1, 0)
+            ]
+            val nogc_toks = [
+                NogcSemanticToken.new(1, 2, 0, 0, 0),
+                NogcSemanticToken.new(2, 3, 4, 1, 0),
+                NogcSemanticToken.new(1, 0, 2, 1, 0),
+                NogcSemanticToken.new(2, 1, 2, 1, 0)
+            ]
+            expect(gc_encode_tokens(gc_toks)).to_equal([2, 3, 4, 1, 0])
+            expect(nogc_encode_tokens(nogc_toks)).to_equal([2, 3, 4, 1, 0])
+
+        it "extracts completion prefixes safely by byte offset":
+            expect(gc_extract_prefix("val foo_bar = 1", 0, 11)).to_equal("foo_bar")
+            expect(nogc_extract_prefix("val foo_bar = 1", 0, 11)).to_equal("foo_bar")
+            expect(gc_extract_prefix("val x = 1", 5, 1)).to_equal("")
+            expect(nogc_extract_prefix("val x = 1", 0, 99)).to_equal("")
+
+        it "rejects traversal and unsafe paths in verification Lean artifact lookup":
+            val bad_sym_gc = GcVerifiedSymbol.new("../../etc/passwd", "function", GcRange.new(GcPosition.new(0, 0), GcPosition.new(0, 1)))
+            val bad_sym_nogc = NogcVerifiedSymbol.new("a/b", "function", NogcRange.new(NogcPosition.new(0, 0), NogcPosition.new(0, 1)))
+            expect(gc_get_lean_path(bad_sym_gc, "/tmp/out").is_none()).to_equal(true)
+            expect(nogc_get_lean_path(bad_sym_nogc, "/tmp/out").is_none()).to_equal(true)
+            val ok_sym_gc = GcVerifiedSymbol.new("mod.func", "function", GcRange.new(GcPosition.new(0, 0), GcPosition.new(0, 1)))
+            val ok_sym_nogc = NogcVerifiedSymbol.new("mod.func", "function", NogcRange.new(NogcPosition.new(0, 0), NogcPosition.new(0, 1)))
+            expect(gc_get_lean_path(ok_sym_gc, "/tmp/out").unwrap()).to_equal("/tmp/out/mod_func.lean")
+            expect(nogc_get_lean_path(ok_sym_nogc, "/tmp/out").unwrap()).to_equal("/tmp/out/mod_func.lean")
+            expect(gc_get_lean_path(ok_sym_gc, "/tmp/../out").is_none()).to_equal(true)

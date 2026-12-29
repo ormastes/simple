@@ -7,6 +7,8 @@ use compiler.treesitter.{TreeSitter, OutlineModule, ParseError}
 # LIMITATION: Awaiting tree-sitter satellite SFFI
 import app.lsp.nogc_async_mut.handlers.verification as verification
 
+val _DEFINITION_MAX_TREE_DEPTH: i64 = 512
+
 # Symbol definition info
 class SymbolDefinition:
     name: String
@@ -32,18 +34,23 @@ class Scope:
 
     # Lookup symbol in this scope or parent scopes
     fn lookup(name: String) -> Option<SymbolDefinition>:
-        # Check this scope first
+        # Check this scope first (bounded iterative walk over parent chain)
         # NOTE: index read + contains_key, not .get() — Dict<K, class> .get()
         # returns a corrupt payload under native codegen.
         if self.symbols.contains_key(name):
-            Some(self.symbols[name])
-        else:
-            # Check parent scope
-            match self.parent:
+            return Some(self.symbols[name])
+        var current = self.parent
+        var depth: i64 = 0
+        while depth < _DEFINITION_MAX_TREE_DEPTH:
+            match current:
                 case Some(parent):
-                    parent.lookup(name)
+                    if parent.symbols.contains_key(name):
+                        return Some(parent.symbols[name])
+                    current = parent.parent
+                    depth = depth + 1
                 case None:
-                    nil
+                    return None
+        None
 
     # Add symbol to this scope
     var fn add(name: String, symbol_def: SymbolDefinition):
@@ -54,7 +61,9 @@ fn build_symbol_table(tree: Tree) -> Scope:
     var global_scope = Scope.new(nil)
 
     # Traverse tree and collect definitions
-    fn traverse(node_id: NodeId, current_scope: Scope) -> Scope:
+    fn traverse(node_id: NodeId, current_scope: Scope, depth: i64) -> Scope:
+        if depth > _DEFINITION_MAX_TREE_DEPTH:
+            return current_scope
         match tree.arena.get(node_id):
             case None:
                 current_scope
@@ -88,14 +97,14 @@ fn build_symbol_table(tree: Tree) -> Scope:
                         match node.fields.get("params"):
                             case Some(params_id):
                                 # Traverse params to add to func_scope
-                                func_scope = traverse(params_id, func_scope)
+                                func_scope = traverse(params_id, func_scope, depth + 1)
                             case None:
                                 pass
 
                         # Traverse function body with function scope
                         match node.fields.get("body"):
                             case Some(body_id):
-                                traverse(body_id, func_scope)
+                                traverse(body_id, func_scope, depth + 1)
                             case None:
                                 pass
 
@@ -122,7 +131,7 @@ fn build_symbol_table(tree: Tree) -> Scope:
 
                         # Traverse children
                         for child_id in node.children:
-                            scope = traverse(child_id, scope)
+                            scope = traverse(child_id, scope, depth + 1)
 
                         scope
 
@@ -169,11 +178,11 @@ fn build_symbol_table(tree: Tree) -> Scope:
                     case _:
                         # Traverse children for other nodes
                         for child_id in node.children:
-                            scope = traverse(child_id, scope)
+                            scope = traverse(child_id, scope, depth + 1)
 
                         scope
 
-    traverse(tree.root_node, global_scope)
+    traverse(tree.root_node, global_scope, 0)
 
 # Find node at specific position (from hover handler)
 fn find_node_at_position(tree: Tree, line: Int, column: Int) -> Option<Node>:
@@ -186,7 +195,9 @@ fn find_node_at_position(tree: Tree, line: Int, column: Int) -> Option<Node>:
             return false
         true
 
-    fn traverse(node_id: NodeId, best: Option<Node>) -> Option<Node>:
+    fn traverse(node_id: NodeId, best: Option<Node>, depth: i64) -> Option<Node>:
+        if depth > _DEFINITION_MAX_TREE_DEPTH:
+            return best
         match tree.arena.get(node_id):
             case None:
                 best
@@ -195,10 +206,10 @@ fn find_node_at_position(tree: Tree, line: Int, column: Int) -> Option<Node>:
                     return best
                 var new_best = Some(node)
                 for child_id in node.children:
-                    new_best = traverse(child_id, new_best)
+                    new_best = traverse(child_id, new_best, depth + 1)
                 new_best
 
-    traverse(tree.root_node, nil)
+    traverse(tree.root_node, nil, 0)
 
 # Handle textDocument/definition request
 fn handle_definition(tree: Tree, source: String, line: Int, column: Int) -> Result<Option<Dict>, String>:
@@ -239,7 +250,7 @@ fn handle_definition(tree: Tree, source: String, line: Int, column: Int) -> Resu
 # Returns the location of the Lean file for verified symbols
 fn handle_lean_definition(tree: Tree, source: String, line: Int, column: Int, output_dir: String) -> Result<Option<Dict>, String>:
     # Check if we're on a verified symbol
-    match verification.handle_lean_definition(tree, source=source, line=line, column=column, output_dir=output_dir):
+    match verification.handle_lean_definition(tree, line=line, column=column, output_dir=output_dir):
         case Some(location):
             Ok(Some(location))
         case None:

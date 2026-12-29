@@ -12,6 +12,41 @@ val PROTOCOL_MAX_HEADER_LINES: Int = 128
 val PROTOCOL_MAX_HEADER_BYTES: Int = 65536
 val PROTOCOL_MAX_CONTENT_LENGTH: Int = 16777216
 
+fn _protocol_contains_crlf_byte(s: text) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 10 or b == 13:
+            return true
+        i = i + 1
+    false
+
+fn _protocol_strip_eol(line: text) -> text:
+    var end = line.byte_len()
+    if end > 0 and line.byte_at(end - 1) == 10:
+        end = end - 1
+    if end > 0 and line.byte_at(end - 1) == 13:
+        end = end - 1
+    if end == line.byte_len():
+        return line
+    line.substring(0, end)
+
+fn _protocol_starts_with_content_length_ci(line: text) -> bool:
+    val target = "content-length:"
+    val tlen = target.byte_len()
+    if line.byte_len() < tlen:
+        return false
+    var i: i64 = 0
+    while i < tlen:
+        var b = line.byte_at(i)
+        if b >= 65 and b <= 90:
+            b = b + 32
+        if b != target.byte_at(i):
+            return false
+        i = i + 1
+    true
+
 fn _protocol_validate_content_length(length: Int) -> Result<Int, String>:
     if length < 1:
         return Err("Invalid Content-Length: must be >= 1")
@@ -20,13 +55,13 @@ fn _protocol_validate_content_length(length: Int) -> Result<Int, String>:
     Ok(length)
 
 fn _protocol_parse_content_length_line(line: String) -> Result<Option<Int>, String>:
-    val trimmed = line.trim()
-    if not trimmed.starts_with("Content-Length:"):
+    val stripped = _protocol_strip_eol(line)
+    if _protocol_contains_crlf_byte(stripped):
+        return Err("Invalid Content-Length header: embedded line break")
+    val trimmed = stripped.trim()
+    if not _protocol_starts_with_content_length_ci(trimmed):
         return Ok(None)
-    val parts = trimmed.split(":")
-    if parts.len() < 2:
-        return Err("Invalid Content-Length header")
-    val length_str = parts[1].trim()
+    val length_str = trimmed.substring(15, trimmed.byte_len()).trim()
     val n = length_str.byte_len()
     if n == 0 or n > 10:
         return Err("Invalid Content-Length value")
@@ -60,15 +95,19 @@ fn read_message() -> Result<Dict, String>:
         header_lines = header_lines + 1
         if header_lines > PROTOCOL_MAX_HEADER_LINES:
             return Err("Too many header lines")
-        header_bytes = header_bytes + line.byte_len()
-        if header_bytes > PROTOCOL_MAX_HEADER_BYTES:
+        val line_bytes = line.byte_len()
+        if line_bytes > PROTOCOL_MAX_HEADER_BYTES - header_bytes:
             return Err("Header block exceeds maximum size")
-        val trimmed = line.trim()
+        header_bytes = header_bytes + line_bytes
+        val stripped = _protocol_strip_eol(line)
+        if _protocol_contains_crlf_byte(stripped):
+            return Err("Invalid header line: embedded line break")
+        val trimmed = stripped.trim()
 
         if trimmed.is_empty():
             break
 
-        match _protocol_parse_content_length_line(trimmed)?:
+        match _protocol_parse_content_length_line(stripped)?:
             case Some(length):
                 match content_length:
                     case Some(existing):
@@ -85,6 +124,8 @@ fn read_message() -> Result<Dict, String>:
         case Some(length):
             val valid_length = _protocol_validate_content_length(length)?
             val content = stdio.read_exact(valid_length)?
+            if content.byte_len() != valid_length:
+                return Err("Unexpected EOF while reading message body")
 
             match json.parse(content):
                 case Ok(parsed):
@@ -100,12 +141,8 @@ fn read_message() -> Result<Dict, String>:
 # Adds Content-Length header and proper formatting
 fn write_message(data: Dict) -> Result<Nil, String>:
     val json_str = json.stringify(data)?
-    val content_bytes = json_str.as_bytes()
-    val content_length = content_bytes.len()
-
-    var message = "Content-Length: {content_length}\r\n"
-    message = message + "\r\n"
-    message = message + json_str
+    val content_length = _protocol_validate_content_length(json_str.byte_len())?
+    val message = "Content-Length: {content_length}\r\n\r\n{json_str}"
 
     stdio.write(message)?
     stdio.flush()?
