@@ -9,8 +9,8 @@ use std.common.sdn.strict_v1.sdn_parse_strict_v1
 use std.common.sdn.encode.sdn_encode_canonical
 use std.common.build_manager.contracts.builder_identifier_valid_v1
 use std.nogc_sync_mut.io.file_ops.{
-    file_exists, file_is_regular_no_follow, file_read_regular_no_follow_bounded,
-    file_atomic_write}
+    file_exists, file_is_regular_no_follow, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.sffi.fs.file_atomic_write_mode
 use std.nogc_sync_mut.package_sffi.{set_permissions}
 use std.nogc_sync_mut.fs.host_path.host_path_is_absolute
 
@@ -64,20 +64,57 @@ pub struct WorkerOutboundAgentStateV1:
     next_reconnect_mono_ms: i64
     last_heartbeat_sent_mono_ms: i64
 
-fn _reg_sort_keys_v1(keys: [text]) -> [text]:
+fn _reg_merge_sorted_v1(left: [text], right: [text]) -> [text]:
     var out: [text] = []
-    for k in keys:
-        out.push(k)
-    var i = 1
-    while i < out.len():
-        val cur = out[i]
-        var j = i - 1
-        while j >= 0 and out[j] > cur:
-            out[j + 1] = out[j]
-            j = j - 1
-        out[j + 1] = cur
+    var i = 0
+    var j = 0
+    while i < left.len() and j < right.len():
+        if left[i] <= right[j]:
+            out.push(left[i])
+            i = i + 1
+        else:
+            out.push(right[j])
+            j = j + 1
+    while i < left.len():
+        out.push(left[i])
         i = i + 1
+    while j < right.len():
+        out.push(right[j])
+        j = j + 1
     out
+
+fn _reg_sort_keys_v1(keys: [text]) -> [text]:
+    val n = keys.len()
+    if n <= 1:
+        var copy: [text] = []
+        for k in keys:
+            copy.push(k)
+        return copy
+    if n <= 16:
+        var out: [text] = []
+        for k in keys:
+            out.push(k)
+        var i = 1
+        while i < out.len():
+            val cur = out[i]
+            var j = i - 1
+            while j >= 0 and out[j] > cur:
+                out[j + 1] = out[j]
+                j = j - 1
+            out[j + 1] = cur
+            i = i + 1
+        return out
+    val mid = n / 2
+    var left: [text] = []
+    var right: [text] = []
+    var idx = 0
+    while idx < n:
+        if idx < mid:
+            left.push(keys[idx])
+        else:
+            right.push(keys[idx])
+        idx = idx + 1
+    _reg_merge_sorted_v1(_reg_sort_keys_v1(left), _reg_sort_keys_v1(right))
 
 # reason: Initializes registry with monotonic controller leadership generation >= 1.
 @allow(primitive_api)
@@ -141,6 +178,8 @@ pub fn worker_auto_registry_register_channel_v1(reg: WorkerAutoRegistryV1,
         return Err("worker-controller-id-mismatch")
     if hello.controller_generation != reg.controller_generation:
         return Err("worker-controller-generation-mismatch")
+    if now_mono_ms < 0 or now_mono_ms > 9223372036854775807 - WORKER_PLACEMENT_LEASE_MS_V1:
+        return Err("worker-clock-invalid")
     var next_grants = reg.grants
     var next_workers = reg.workers
     if next_workers.contains_key(hello.worker_id):
@@ -238,6 +277,8 @@ pub fn worker_auto_registry_record_heartbeat_v1(reg: WorkerAutoRegistryV1,
         return Err("worker-session-nonce-mismatch")
     if hb.seq <= w.last_heartbeat_seq:
         return Err("worker-heartbeat-seq-stale")
+    if now_mono_ms < 0 or now_mono_ms > 9223372036854775807 - WORKER_PLACEMENT_LEASE_MS_V1:
+        return Err("worker-clock-invalid")
     w.last_heartbeat_seq = hb.seq
     w.last_heartbeat_mono_ms = now_mono_ms
     w.lease_expires_mono_ms = now_mono_ms + WORKER_PLACEMENT_LEASE_MS_V1
@@ -318,15 +359,16 @@ pub fn worker_auto_registry_advance_generation_v1(reg: WorkerAutoRegistryV1) -> 
         w.lease_expires_mono_ms = 0
         w.session_nonce = ""
         next_workers[wid] = w
+    val next_gen = if reg.controller_generation < 9223372036854775807: reg.controller_generation + 1 else: reg.controller_generation
     WorkerAutoRegistryV1(
         controller_id: reg.controller_id,
-        controller_generation: reg.controller_generation + 1,
+        controller_generation: next_gen,
         grants: reg.grants,
         workers: next_workers
     )
 
 fn _reg_worker_stale_v1(w: WorkerAutoRecordV1, now_mono_ms: i64) -> bool:
-    if w.last_heartbeat_mono_ms <= 0:
+    if w.last_heartbeat_mono_ms <= 0 or now_mono_ms < w.last_heartbeat_mono_ms:
         return true
     now_mono_ms - w.last_heartbeat_mono_ms > WORKER_STALE_AFTER_MS_V1
 
@@ -334,6 +376,8 @@ fn _reg_worker_lease_valid_v1(w: WorkerAutoRecordV1, now_mono_ms: i64) -> bool:
     w.active_channel_open and w.lease_expires_mono_ms > now_mono_ms and not _reg_worker_stale_v1(w, now_mono_ms)
 
 fn _reg_worker_free_slots_v1(w: WorkerAutoRecordV1) -> i64:
+    if w.active_launches < 0:
+        return 0
     val free = w.capabilities.max_concurrent_launches - w.active_launches
     if free > 0: free else: 0
 
@@ -342,6 +386,8 @@ fn _reg_worker_free_slots_v1(w: WorkerAutoRecordV1) -> i64:
 pub fn worker_auto_registry_check_placeable_v1(reg: WorkerAutoRegistryV1,
         worker_id: text, principal: text, req_cpu_millis: i64,
         req_mem_mib: i64, req_arch: text, now_mono_ms: i64) -> Result<bool, text>:
+    if req_cpu_millis < 0 or req_mem_mib < 0:
+        return Err("worker-request-invalid")
     if not reg.workers.contains_key(worker_id):
         return Err("worker-unknown")
     val w = reg.workers[worker_id]
@@ -359,8 +405,8 @@ pub fn worker_auto_registry_check_placeable_v1(reg: WorkerAutoRegistryV1,
         return Err("worker-lease-expired")
     if req_arch != "" and w.capabilities.arch != req_arch:
         return Err("worker-arch-mismatch")
-    val cpu_avail = w.capabilities.cpu_capacity_millis - w.cpu_reserved_millis
-    val mem_avail = w.capabilities.mem_capacity_mib - w.mem_reserved_mib
+    val cpu_avail = if w.cpu_reserved_millis < 0: 0 else: w.capabilities.cpu_capacity_millis - w.cpu_reserved_millis
+    val mem_avail = if w.mem_reserved_mib < 0: 0 else: w.capabilities.mem_capacity_mib - w.mem_reserved_mib
     if _reg_worker_free_slots_v1(w) <= 0 or req_cpu_millis > cpu_avail or req_mem_mib > mem_avail:
         return Err("worker-busy")
     Ok(true)
@@ -647,6 +693,13 @@ pub fn worker_auto_registry_decode_v1(source: text) -> Result<WorkerAutoRegistry
         val fp = _reg_req_str_v1(wf, "expectedHostKeyFp", "worker-registry-worker-fp")?
         if not worker_host_key_fp_valid_v1(fp):
             return Err("worker-registry-worker-fp-invalid")
+        val hb_seq = _reg_req_int_v1(wf, "lastHeartbeatSeq", "worker-registry-worker-seq")?
+        val last_seen = _reg_req_int_v1(wf, "lastSeenUnixMs", "worker-registry-worker-seen")?
+        val active_l = _reg_req_int_v1(wf, "activeLaunches", "worker-registry-worker-active")?
+        val cpu_res = _reg_req_int_v1(wf, "cpuReservedMillis", "worker-registry-worker-cpu")?
+        val mem_res = _reg_req_int_v1(wf, "memReservedMib", "worker-registry-worker-mem")?
+        if hb_seq < 0 or last_seen < 0 or active_l < 0 or cpu_res < 0 or mem_res < 0:
+            return Err("worker-registry-worker-counters-invalid")
         # On restart, live channel/lease/nonce are cleared so every worker must
         # re-authenticate over a fresh session while revocations, drains, and
         # consumed grants survive intact.
@@ -656,14 +709,14 @@ pub fn worker_auto_registry_decode_v1(source: text) -> Result<WorkerAutoRegistry
             boot_id: _reg_req_str_v1(wf, "bootId", "worker-registry-worker-boot")?,
             session_nonce: "",
             active_channel_open: false,
-            last_heartbeat_seq: _reg_req_int_v1(wf, "lastHeartbeatSeq", "worker-registry-worker-seq")?,
+            last_heartbeat_seq: hb_seq,
             last_heartbeat_mono_ms: 0,
             lease_expires_mono_ms: 0,
-            last_seen_unix_ms: _reg_req_int_v1(wf, "lastSeenUnixMs", "worker-registry-worker-seen")?,
+            last_seen_unix_ms: last_seen,
             capabilities: caps,
-            active_launches: _reg_req_int_v1(wf, "activeLaunches", "worker-registry-worker-active")?,
-            cpu_reserved_millis: _reg_req_int_v1(wf, "cpuReservedMillis", "worker-registry-worker-cpu")?,
-            mem_reserved_mib: _reg_req_int_v1(wf, "memReservedMib", "worker-registry-worker-mem")?,
+            active_launches: active_l,
+            cpu_reserved_millis: cpu_res,
+            mem_reserved_mib: mem_res,
             authorized_principals: _reg_req_str_list_v1(wf, "authorizedPrincipals", "worker-registry-worker-principals")?,
             draining: _reg_req_bool_v1(wf, "draining", "worker-registry-worker-draining")?,
             revoked: _reg_req_bool_v1(wf, "revoked", "worker-registry-worker-revoked")?,
@@ -684,9 +737,10 @@ pub fn worker_auto_registry_save_v1(path: text, reg: WorkerAutoRegistryV1) -> Re
     val encoded = worker_auto_registry_encode_v1(reg)
     if encoded.byte_len() > 262144:
         return Err("worker-registry-size")
-    if not file_atomic_write(path, encoded):
+    if not file_atomic_write_mode(path, encoded, 0o600):
         return Err("worker-registry-write-failed")
-    val _perm = set_permissions(path, 0o600)
+    if not set_permissions(path, 0o600):
+        return Err("worker-registry-permissions-failed")
     Ok(true)
 
 pub fn worker_auto_registry_load_v1(path: text) -> Result<WorkerAutoRegistryV1, text>:
@@ -771,20 +825,21 @@ pub fn worker_agent_accept_ack_v1(agent: WorkerOutboundAgentStateV1,
 @allow(primitive_api)
 pub fn worker_agent_on_disconnect_v1(agent: WorkerOutboundAgentStateV1,
         now_mono_ms: i64, jitter_seed: i64) -> WorkerOutboundAgentStateV1:
-    val next_attempt = agent.reconnect_attempt + 1
+    val next_attempt = if agent.reconnect_attempt < 9223372036854775807: agent.reconnect_attempt + 1 else: agent.reconnect_attempt
     val delay = worker_reconnect_backoff_ms_v1(next_attempt - 1, jitter_seed)
+    val next_deadline = if now_mono_ms > 9223372036854775807 - delay: 9223372036854775807 else: now_mono_ms + delay
     var next = agent
     next.connected = false
     next.active_session_nonce = ""
     next.reconnect_attempt = next_attempt
-    next.next_reconnect_mono_ms = now_mono_ms + delay
+    next.next_reconnect_mono_ms = next_deadline
     next
 
 # reason: Compares monotonic clock against WORKER_HEARTBEAT_INTERVAL_MS_V1 (15 s).
 @allow(primitive_api)
 pub fn worker_agent_heartbeat_due_v1(agent: WorkerOutboundAgentStateV1,
         now_mono_ms: i64) -> bool:
-    if not agent.connected:
+    if not agent.connected or now_mono_ms < agent.last_heartbeat_sent_mono_ms:
         return false
     now_mono_ms - agent.last_heartbeat_sent_mono_ms >= WORKER_HEARTBEAT_INTERVAL_MS_V1
 
@@ -795,6 +850,10 @@ pub fn worker_agent_next_heartbeat_v1(agent: WorkerOutboundAgentStateV1,
         max_slots: i64, now_mono_ms: i64) -> Result<(WorkerOutboundAgentStateV1, WorkerHeartbeatV1), text>:
     if not agent.connected or agent.active_session_nonce == "":
         return Err("worker-agent-not-connected")
+    if agent.heartbeat_seq >= 9223372036854775807:
+        return Err("worker-heartbeat-seq-exhausted")
+    if active_launches < 0 or max_slots < 0:
+        return Err("worker-heartbeat-usage-invalid")
     val next_seq = agent.heartbeat_seq + 1
     val free_slots = if max_slots > active_launches: max_slots - active_launches else: 0
     val hb = WorkerHeartbeatV1(

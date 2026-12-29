@@ -21,7 +21,11 @@ fn cleanup_read_descriptor_v1(file: RetainedFile, maximum: i64) -> Result<text, 
         val count = if remaining > 1048576u64: 1048576 else: remaining as i64
         val chunk = retained_file_read_at(file, offset, count)?
         if chunk.len() == 0: return Err("host-cleanup-file-truncated")
-        bytes = bytes + chunk
+        if bytes.len() == 0:
+            bytes = chunk
+        else:
+            for b in chunk:
+                bytes.push(b)
         offset = offset + chunk.len() as u64
     # Requires admitted readonly Linux fsync dependency 10408c1baea223fefd777587dff4a002b0f53e05.
     if not retained_file_sync(file): return Err("host-cleanup-file-sync-failed")
@@ -88,10 +92,22 @@ pub fn host_cleanup_publish_v1(root: text, directory_name: text, operation_id: t
     val stage = secure_temp_dir(root, "host-cleanup-stage-")?
     val stage_path = stage + "/proof.sdn"
     val written = cleanup_write_stage_v1(stage_path, bytes)
-    if written.is_err(): return Err(written.unwrap_err())
+    if written.is_err():
+        if file_exists(stage_path):
+            val _ = file_remove(stage_path)
+        val _ = dir_remove(stage, false)
+        return Err(written.unwrap_err())
     val staged = host_cleanup_private_read_v1(stage, "proof.sdn", 2097152)
-    if staged.is_err(): return Err(staged.unwrap_err())
-    if staged.unwrap() != bytes: return Err("host-cleanup-stage-readback-failed")
+    if staged.is_err():
+        if file_exists(stage_path):
+            val _ = file_remove(stage_path)
+        val _ = dir_remove(stage, false)
+        return Err(staged.unwrap_err())
+    if staged.unwrap() != bytes:
+        if file_exists(stage_path):
+            val _ = file_remove(stage_path)
+        val _ = dir_remove(stage, false)
+        return Err("host-cleanup-stage-readback-failed")
     val name = sha256_text(operation_id) + ".sdn"
     val published = file_publish_noreplace(stage_path, directory + "/" + name)
     # Unlink only this invocation's exact stage, never the retained final.
