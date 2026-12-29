@@ -11,6 +11,7 @@ use std.nogc_sync_mut.composition.environment_variants.contracts_v1.{
     VariantRejectionV1, BindingPlanV1,
     environment_snapshot_validate_v1, variant_descriptor_validate_v1,
     binding_plan_validate_v1, ENV_VARIANT_SCHEMA_V1,
+    ENV_VARIANT_MAX_DEPENDENCIES_V1,
     ENV_VARIANT_MAX_FACET_BINDINGS_V1, ENV_VARIANT_MAX_REJECTIONS_V1
 }
 use std.nogc_sync_mut.composition.environment_variants.policy.{
@@ -186,9 +187,21 @@ pub fn variant_eligibility_reason_v1(
         return ENV_ADMISSION_DESCRIPTOR_INVALID_V1
     if descriptor.target_architecture != snapshot.execution_architecture:
         return ENV_ADMISSION_ARCHITECTURE_MISMATCH_V1
+    if descriptor.dependencies.count > ENV_VARIANT_MAX_DEPENDENCIES_V1 or
+       descriptor.dependencies.offset > dependencies.len() as u32 or
+       descriptor.dependencies.count > dependencies.len() as u32 - descriptor.dependencies.offset:
+        return ENV_ADMISSION_DESCRIPTOR_INVALID_V1
+    var local_dependencies: [VariantDependencyV1] = []
+    var di: u32 = 0u32
+    while di < descriptor.dependencies.count:
+        local_dependencies.push(dependencies[(descriptor.dependencies.offset + di) as i64])
+        di = di + 1u32
+    var normalized = descriptor
+    normalized.dependencies = EnvironmentArenaRangeV1(
+        offset: 0u32, count: descriptor.dependencies.count)
     val descriptor_check = variant_descriptor_validate_v1(
-        descriptor, 1048576u32, feature_words.len() as u32,
-        dependencies.len() as u32, dependencies
+        normalized, 1048576u32, feature_words.len() as u32,
+        local_dependencies.len() as u32, local_dependencies
     )
     if descriptor_check != Ok(()):
         return ENV_ADMISSION_DESCRIPTOR_INVALID_V1
@@ -242,6 +255,8 @@ pub fn variant_select_index_v1(
 ) -> i64:
     if descriptors.len() > ENV_VARIANT_MAX_FACET_BINDINGS_V1 as i64:
         return -2
+    if environment_snapshot_validate_v1(snapshot, feature_words, gpu_devices) != Ok(()):
+        return -1
     # First pass is eligibility only.  No candidate is ranked before this
     # pass has completed, including a preferred candidate.
     var best_index: i64 = -1
@@ -283,7 +298,8 @@ pub fn variant_collect_rejections_v1(
 ) -> [VariantRejectionV1]:
     var result: [VariantRejectionV1] = []
     var i: i64 = 0
-    while i < descriptors.len() and result.len() < ENV_VARIANT_MAX_REJECTIONS_V1 as i64:
+    val limit = if descriptors.len() < ENV_VARIANT_MAX_FACET_BINDINGS_V1 as i64: descriptors.len() else: ENV_VARIANT_MAX_FACET_BINDINGS_V1 as i64
+    while i < limit and result.len() < ENV_VARIANT_MAX_REJECTIONS_V1 as i64:
         val descriptor = descriptors[i]
         val eligibility = variant_eligibility_reason_v1(snapshot, descriptor, feature_words, dependencies, gpu_devices)
         var reason = eligibility

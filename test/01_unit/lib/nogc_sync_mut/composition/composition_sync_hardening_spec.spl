@@ -1,0 +1,127 @@
+use std.spec.*
+use std.nogc_sync_mut.composition.source.{parse_composition_source_v1}
+use std.nogc_sync_mut.composition.cli_extension_config.{cli_extension_registry_from_sdn_v1}
+use std.nogc_sync_mut.composition.cli_extension_wire.{cli_extension_from_sdn_v1, cli_extension_validate_v1}
+use std.nogc_sync_mut.composition.cli_option_route.{
+    SimpleCliOptionRouteTableV1, SimpleCliOptionRouteRecordV1,
+    split_cli_extension_token_v1, CLI_TOKEN_EXTENSION,
+    CLI_SCOPE_GLOBAL, CLI_VALUE_MODE_FLAG, CLI_ACTION_HELP_ONLY,
+    CLI_AVAILABILITY_REQUIRED, CLI_MISSING_ERROR
+}
+use std.nogc_sync_mut.composition.cli_help_gen.{
+    cli_help_route_v1, cli_completion_candidates_v1, cli_help_index_render_v1
+}
+use std.nogc_sync_mut.composition.provider_generation.{
+    ProviderGenerationManagerV1, ProviderActivationCandidateV1,
+    provider_generation_activate_v1, provider_generation_issue_static_measured_v1,
+    SIMPLE_GENERATION_DIGEST_MISMATCH
+}
+use std.nogc_sync_mut.composition.environment_variants.contracts_v1.{EnvironmentDigest256V1}
+use std.nogc_sync_mut.composition.environment_variants.provider_generation_v2.{
+    ProviderGenerationManagerV2, ProviderActivationEvidenceV2,
+    provider_generation_activate_v2
+}
+use std.nogc_sync_mut.composition.environment_variants.codec_v1.{
+    environment_variant_catalog_record_frame_v1,
+    ENV_VARIANT_CATALOG_MAX_BYTES_V1,
+    ENV_VARIANT_CATALOG_HEADER_BYTES_V1,
+    ENV_VARIANT_CATALOG_RECORD_HEADER_BYTES_V1
+}
+
+fn _d(low: u64, high: u64 = 0u64) -> EnvironmentDigest256V1:
+    EnvironmentDigest256V1(w0: low, w1: high, w2: 0u64, w3: 0u64)
+
+fn _ev(provider: EnvironmentDigest256V1, variant: u64, mapped: u64) -> ProviderActivationEvidenceV2:
+    ProviderActivationEvidenceV2(
+        provider_identity: provider, variant_identity: _d(variant),
+        artifact_identity: _d(3u64, variant), abi_identity: _d(4u64, variant),
+        contract_identity: _d(5u64), semantic_identity: _d(6u64), grammar_identity: _d(7u64),
+        program_identity: _d(8u64), plan_identity: _d(9u64), environment_identity: _d(10u64),
+        environment_generation: 11u64, mapped_handle: mapped,
+        callable_binding_identity: _d(12u64, mapped), activation_authority_identity: _d(13u64))
+
+describe "composition sync hardening":
+    it "rejects unsafe artifact and provider path segments in composition source":
+        val bad_dot = "schema: simple.composition/1\napps:\n  - id: a\n    name: A\n    artifact: /usr/bin/./a\n"
+        expect(parse_composition_source_v1(bad_dot).is_err()).to_equal(true)
+        val bad_trail = "schema: simple.composition/1\napps:\n  - id: a\n    name: A\n    artifact: /usr/bin/a/\n"
+        expect(parse_composition_source_v1(bad_trail).is_err()).to_equal(true)
+        val bad_bs = "schema: simple.composition/1\napps:\n  - id: a\n    name: A\n    artifact: /usr/bin/a\\b\n"
+        expect(parse_composition_source_v1(bad_bs).is_err()).to_equal(true)
+
+    it "rejects duplicate keys in cli extension config SDN":
+        val dup = "schema: simple.cli_extension/1\nschema: simple.cli_extension/1\nnamespaces:\n  - namespace: log\n    provider_id: p.log\n"
+        expect(cli_extension_registry_from_sdn_v1(dup).is_err()).to_equal(true)
+
+    it "validates namespace, provider_id, option key, and UTF-8 token values in cli_extension_wire":
+        val bad_ns = "schema: simple.cli_extension_wire/1\nnamespace: Bad-NS\nprovider_id: p.log\noptions:\n  - key: level\n    kind: value\n"
+        expect(cli_extension_from_sdn_v1(bad_ns).is_err()).to_equal(true)
+        val bad_key = "schema: simple.cli_extension_wire/1\nnamespace: log\nprovider_id: p.log\noptions:\n  - key: a=b\n    kind: value\n"
+        expect(cli_extension_from_sdn_v1(bad_key).is_err()).to_equal(true)
+        val dup_key = "schema: simple.cli_extension_wire/1\nnamespace: log\nnamespace: log\nprovider_id: p.log\noptions:\n  - key: level\n    kind: value\n"
+        expect(cli_extension_from_sdn_v1(dup_key).is_err()).to_equal(true)
+        val ok_src = "schema: simple.cli_extension_wire/1\nnamespace: log\nprovider_id: p.log\noptions:\n  - key: msg\n    kind: value\n"
+        val ext = cli_extension_from_sdn_v1(ok_src).unwrap()
+        val inv = cli_extension_validate_v1(ext, "--xlog-msg=café").unwrap()
+        expect(inv.value).to_equal("café")
+
+    it "preserves UTF-8 values and rejects intra-record alias and option_id duplicates":
+        val tok = split_cli_extension_token_v1("--xns-key=café")
+        expect(tok.kind).to_equal(CLI_TOKEN_EXTENSION)
+        expect(tok.value).to_equal("café")
+        var table = SimpleCliOptionRouteTableV1.create()
+        val self_dup = SimpleCliOptionRouteRecordV1(
+            option_id: "o1", spelling: "--foo", aliases: ["--foo"],
+            scope_kind: CLI_SCOPE_GLOBAL, value_mode: CLI_VALUE_MODE_FLAG,
+            action_kind: CLI_ACTION_HELP_ONLY, provider_id: "", forward_name: "",
+            help_summary: "", semantic_class: "",
+            availability: CLI_AVAILABILITY_REQUIRED, missing_policy: CLI_MISSING_ERROR)
+        expect(table.register_route(self_dup).ok).to_equal(false)
+        val valid = SimpleCliOptionRouteRecordV1(
+            option_id: "o1", spelling: "--foo", aliases: ["-f"],
+            scope_kind: CLI_SCOPE_GLOBAL, value_mode: CLI_VALUE_MODE_FLAG,
+            action_kind: CLI_ACTION_HELP_ONLY, provider_id: "", forward_name: "",
+            help_summary: "", semantic_class: "",
+            availability: CLI_AVAILABILITY_REQUIRED, missing_policy: CLI_MISSING_ERROR)
+        expect(table.register_route(valid).ok).to_equal(true)
+        val id_dup = SimpleCliOptionRouteRecordV1(
+            option_id: "o1", spelling: "--bar", aliases: ["-b"],
+            scope_kind: CLI_SCOPE_GLOBAL, value_mode: CLI_VALUE_MODE_FLAG,
+            action_kind: CLI_ACTION_HELP_ONLY, provider_id: "", forward_name: "",
+            help_summary: "", semantic_class: "",
+            availability: CLI_AVAILABILITY_REQUIRED, missing_policy: CLI_MISSING_ERROR)
+        expect(table.register_route(id_dup).ok).to_equal(false)
+
+    it "splits non-ASCII aliases accurately in help and completion generation":
+        val r = cli_help_route_v1("--main", "--é --zeta --é", CLI_VALUE_MODE_FLAG, CLI_SCOPE_GLOBAL, "help")
+        val cands = cli_completion_candidates_v1([r], "--")
+        expect(cands).to_equal(["--main", "--zeta", "--é"])
+        expect(cli_help_index_render_v1([r])).to_contain("--main")
+
+    it "enforces canonical 64 lowercase hex digests in provider_generation":
+        val mgr = ProviderGenerationManagerV1.create()
+        val non_hex = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        val bad = ProviderActivationCandidateV1(
+            provider_handle: 1u64, provider_identity_digest: 2u64,
+            implementation_digest: 3u64, abi_digest: 4u64,
+            expected_artifact_digest: non_hex, artifact_digest: non_hex,
+            query_symbol_address: 5, admitted: true, process_callable: true)
+        expect(provider_generation_activate_v1(mgr, bad).status).to_equal(SIMPLE_GENERATION_DIGEST_MISMATCH)
+        expect(provider_generation_issue_static_measured_v1(
+            mgr, 1u64, 1u64, 2u64, 3u64, 4u64, "", Some(""), "plan").status
+        ).to_equal(SIMPLE_GENERATION_DIGEST_MISMATCH)
+
+    it "sweeps retired zero-pin generations on reserve instead of wedging at 256":
+        val mgr = ProviderGenerationManagerV2.create()
+        var i: u64 = 1u64
+        while i <= 260u64:
+            val res = provider_generation_activate_v2(mgr, _ev(_d(1u64, 2u64), i, i))
+            expect(res.is_ok()).to_equal(true)
+            i = i + 1u64
+        expect(mgr.generations.len() <= 256).to_equal(true)
+        expect(mgr.generations.len()).to_equal(5)
+
+    it "caps catalog record frame body size to leave space for headers":
+        val max_body = ENV_VARIANT_CATALOG_MAX_BYTES_V1 as i64 - ENV_VARIANT_CATALOG_HEADER_BYTES_V1 as i64 - ENV_VARIANT_CATALOG_RECORD_HEADER_BYTES_V1 as i64
+        var oversized: [u8] = [0u8; max_body + 1]
+        expect(environment_variant_catalog_record_frame_v1(oversized).is_err()).to_equal(true)

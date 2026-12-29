@@ -445,11 +445,11 @@ pub fn sql_tokenize(input: text) -> [SqlToken]:
             i = i + 1
             continue
         if c == "$":
-            # `$1`..`$99999`; any other spelling stays an Unknown token.
+            # `$1`..`$99999`; longer runs stay a single Unknown token.
             var stop = i + 1
-            while stop < n and stop < i + 6 and input.byte_at(stop) >= 48 and input.byte_at(stop) <= 57:
+            while stop < n and input.byte_at(stop) >= 48 and input.byte_at(stop) <= 57:
                 stop = stop + 1
-            if stop > i + 1 and input.byte_at(i + 1) != 48:
+            if stop > i + 1:
                 tokens.push(SqlToken(kind: SqlTokenKind.Unknown, value: input.substring(i, stop), pos: i))
                 i = stop
                 continue
@@ -503,7 +503,7 @@ pub fn sql_tokenize(input: text) -> [SqlToken]:
             # Strings, so a mid-codepoint 1-byte slice materializes as
             # U+FFFD there (native keeps raw bytes) and per-byte
             # accumulation corrupted every multi-byte SQL string literal.
-            var lit = ""
+            var lit_parts: [text] = []
             val start = i
             i = i + 1
             var run_start = i
@@ -511,22 +511,25 @@ pub fn sql_tokenize(input: text) -> [SqlToken]:
             while i < n:
                 val sc = input.substring(i, i + 1)
                 if sc == "'" and i + 1 < n and input.substring(i + 1, i + 2) == "'":
-                    lit = lit + input.substring(run_start, i) + "'"
+                    if i > run_start:
+                        lit_parts.push(input.substring(run_start, i))
+                    lit_parts.push("'")
                     i = i + 2
                     run_start = i
                 elif sc == "'":
-                    lit = lit + input.substring(run_start, i)
+                    if i > run_start:
+                        lit_parts.push(input.substring(run_start, i))
                     i = i + 1
                     closed = true
                     break
                 else:
                     i = i + 1
-                    if i >= n:
-                        lit = lit + input.substring(run_start, i)
+                    if i >= n and i > run_start:
+                        lit_parts.push(input.substring(run_start, i))
+            val lit = lit_parts.join("")
             tokens.push(SqlToken(kind: if closed: SqlTokenKind.StringLit else: SqlTokenKind.Unknown, value: lit, pos: start))
             continue
         if _is_digit(c):
-            var num = ""
             val start = i
             var has_dot = false
             while i < n and (_is_digit(input.substring(i, i + 1)) or input.substring(i, i + 1) == "."):
@@ -534,7 +537,6 @@ pub fn sql_tokenize(input: text) -> [SqlToken]:
                     if has_dot:
                         break
                     has_dot = true
-                num = num + input.substring(i, i + 1)
                 i = i + 1
             # Exponent: e or E, an optional sign, then at least one digit.
             if i + 1 < n and (input.substring(i, i + 1) == "e" or input.substring(i, i + 1) == "E"):
@@ -544,30 +546,37 @@ pub fn sql_tokenize(input: text) -> [SqlToken]:
                 if digits_at < n and _is_digit(input.substring(digits_at, digits_at + 1)):
                     while digits_at < n and _is_digit(input.substring(digits_at, digits_at + 1)):
                         digits_at = digits_at + 1
-                    num = num + input.substring(i, digits_at)
                     i = digits_at
                     has_dot = true
+            val num = input.substring(start, i)
             if has_dot:
                 tokens.push(SqlToken(kind: SqlTokenKind.FloatLit, value: num, pos: start))
             else:
                 tokens.push(SqlToken(kind: SqlTokenKind.IntLit, value: num, pos: start))
             continue
         if _is_alpha(c):
-            var word = ""
             val start = i
             while i < n:
                 val current = input.substring(i, i + 1)
                 if not _is_alpha(current) and not _is_digit(current):
                     break
-                word = word + current
                 i = i + 1
+            val word = input.substring(start, i)
             val kw = _keyword_kind(word)
             match kw:
                 case Some(kind): tokens.push(SqlToken(kind: kind, value: word, pos: start))
                 case None: tokens.push(SqlToken(kind: SqlTokenKind.Ident, value: word, pos: start))
             continue
-        tokens.push(SqlToken(kind: SqlTokenKind.Unknown, value: c, pos: i))
-        i = i + 1
+        val first_byte = input.byte_at(i)
+        var step: i64 = 1
+        if first_byte >= 240 and i + 4 <= n:
+            step = 4
+        elif first_byte >= 224 and i + 3 <= n:
+            step = 3
+        elif first_byte >= 192 and i + 2 <= n:
+            step = 2
+        tokens.push(SqlToken(kind: SqlTokenKind.Unknown, value: input.substring(i, i + step), pos: i))
+        i = i + step
     tokens.push(SqlToken(kind: SqlTokenKind.Eof, value: "", pos: i))
     tokens
 
@@ -614,11 +623,22 @@ impl SqlParser:
     # Consumes a placeholder and returns its ordinal; -1 when there is none.
     me fn _take_placeholder() -> i64:
         val t = self._cur()
-        if t.kind != SqlTokenKind.Unknown or (t.value != "?" and (t.value.byte_len() < 2 or not t.value.starts_with("$"))):
+        if t.kind != SqlTokenKind.Unknown or (t.value != "?" and (t.value.byte_len() < 2 or t.value.byte_len() > 6 or not t.value.starts_with("$"))):
             return -1
+        if t.value != "?":
+            if t.value.byte_at(1) == 48:
+                return -1
+            val parsed_idx = match t.value.substring(1, t.value.byte_len()).parse_int():
+                case Some(v): v
+                case None: return -1
+            if parsed_idx <= 0:
+                return -1
+            self.pos = self.pos + 1
+            self.param_count = _after_placeholder(t.value, self.param_count)
+            return parsed_idx - 1
         self.pos = self.pos + 1
         self.param_count = _after_placeholder(t.value, self.param_count)
-        if t.value == "?": self.param_count - 1 else: (t.value.slice(1, t.value.byte_len()).parse_int() ?? 1) - 1
+        self.param_count - 1
 
     # ── Expression parsing with precedence climbing ───────────────────────
 
@@ -1189,7 +1209,9 @@ impl SqlParser:
                 val lv = match self._expect(SqlTokenKind.IntLit):
                     case Ok(value): value
                     case Err(err): return Err(err)
-                limit_val = lv.value.parse_int() ?? -1
+                limit_val = match lv.value.parse_int():
+                    case Some(v): v
+                    case None: return Err("invalid LIMIT value at pos {lv.pos}")
         if self._skip_if(SqlTokenKind.Offset):
             offset_param = self._take_placeholder()
             if offset_param >= 0:
@@ -1203,7 +1225,9 @@ impl SqlParser:
                 val ov = match self._expect(SqlTokenKind.IntLit):
                     case Ok(value): value
                     case Err(err): return Err(err)
-                offset_val = ov.value.parse_int() ?? -1
+                offset_val = match ov.value.parse_int():
+                    case Some(v): v
+                    case None: return Err("invalid OFFSET value at pos {ov.pos}")
         self._skip_if(SqlTokenKind.Semicolon)
         val sel = SqlSelect(
             distinct: distinct,
@@ -1458,7 +1482,10 @@ impl SqlParser:
             val named = word == "constraint"
             if named or ((word == "primary" or word == "unique") and self._starts_table_constraint()):
                 if named:
-                    self.pos = self.pos + 2
+                    self._advance()
+                    match self._expect(SqlTokenKind.Ident):
+                        case Ok(_): pass
+                        case Err(err): return Err(err)
                 val is_key = self._skip_word("primary")
                 if is_key:
                     if not self._skip_word("key") or primary_key.len() > 0:

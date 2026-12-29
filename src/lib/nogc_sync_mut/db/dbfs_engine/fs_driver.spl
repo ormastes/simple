@@ -309,13 +309,17 @@ impl DbfsFsDriver:
         val inode = _de_inodes[inode_idx]
         if inode.arena_id < 0:
             return Err(FsError.InvalidArg)
-        # Discard old arena; create a fresh one with the new content
-        val _ = arena_discard_impl(inode.arena_id)
+        # Create + append new arena before discarding old arena so failure preserves existing content
         val new_aid = arena_create_impl(0, 65536)
+        if new_aid < 0:
+            return Err(FsError.IoError(code: 0u32))
         val buf = text_to_bytes(content)
-        val _ = arena_append_impl(new_aid, buf, 0)
-        # Replace inode with updated arena_id
+        val appended = arena_append_impl(new_aid, buf, 0)
+        if appended < 0 or appended != buf.len() as i64:
+            val _ = arena_discard_impl(new_aid)
+            return Err(FsError.IoError(code: 0u32))
         val old = _de_inodes[inode_idx]
+        val _ = arena_discard_impl(old.arena_id)
         _de_inodes.remove(inode_idx)
         _de_inodes.push(DbfsEngineInode(
             inst_id:  old.inst_id,
@@ -374,6 +378,10 @@ impl DbfsFsDriver:
         if idx < 0:
             return Err(FsError.NotFound)
         val old = _de_inodes[idx]
+        if old.id == 1:
+            return Err(FsError.InvalidArg)
+        if old.arena_id >= 0:
+            val _ = arena_discard_impl(old.arena_id)
         _de_inodes.remove(idx)
         _de_inodes.push(DbfsEngineInode(
             inst_id:  old.inst_id,
@@ -381,7 +389,7 @@ impl DbfsFsDriver:
             kind:     old.kind,
             path:     old.path,
             parent:   old.parent,
-            arena_id: old.arena_id,
+            arena_id: -1,
             unlinked: true,
         ))
         _tree_delete(self.inst_id, path)
@@ -390,8 +398,15 @@ impl DbfsFsDriver:
     # --- rename_path ---
 
     fn rename_path(old_path: text, new_path: text) -> Result<(), FsError>:
+        if old_path == new_path:
+            return Ok(())
+        val src_check_idx = _find_inode_idx(self.inst_id, old_path)
+        if src_check_idx < 0:
+            return Err(FsError.NotFound)
         val target_idx = _find_inode_idx(self.inst_id, new_path)
         if target_idx >= 0:
+            if _de_inodes[target_idx].id == 1:
+                return Err(FsError.InvalidArg)
             _de_inodes.remove(target_idx)
             _tree_delete(self.inst_id, new_path)
         val src_idx = _find_inode_idx(self.inst_id, old_path)
