@@ -89,20 +89,44 @@ fn _parse_inode(line: text) -> InodeRow?:
         flags:      flags_val as u32
     )
 
+fn _escape_meta_field(value: text) -> text:
+    value.replace("\\", "\\\\").replace("|", "\\p").replace("~", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+
+fn _unescape_meta_field(value: text) -> text:
+    val n = value.byte_len()
+    var out: [text] = []
+    var i: i64 = 0
+    while i < n:
+        if value.byte_at(i) == 92 and i + 1 < n:
+            val nxt = value.byte_at(i + 1)
+            if nxt == 92: out.push("\\")
+            elif nxt == 112: out.push("|")
+            elif nxt == 116: out.push("~")
+            elif nxt == 110: out.push("\n")
+            elif nxt == 114: out.push("\r")
+            else: out.push(value.substring(i, i + 2))
+            i = i + 2
+        else:
+            out.push(value.substring(i, i + 1))
+            i = i + 1
+    out.join("")
+
 fn _serialize_dentry(row: DentryRow) -> text:
     row.parent_ino.to_text() + "|" +
-    row.name + "|" +
+    _escape_meta_field(row.name) + "|" +
     row.child_ino.to_text() + "|" +
     row.gen.to_text()
 
 fn _parse_dentry(line: text) -> DentryRow?:
     val parts = line.split("|")
-    if parts.len() < 4:
+    if parts.len() != 4:
         return None
-    val parent_ino = parts[0].to_int() ?? 0
-    val name_val   = parts[1]
-    val child_ino  = parts[2].to_int() ?? 0
-    val gen_val    = parts[3].to_int() ?? 0
+    val parent_ino = parts[0].to_int() ?? -1
+    val name_val   = _unescape_meta_field(parts[1])
+    val child_ino  = parts[2].to_int() ?? -1
+    val gen_val    = parts[3].to_int() ?? -1
+    if parent_ino < 0 or child_ino < 0 or gen_val < 0:
+        return None
     DentryRow(
         parent_ino: parent_ino,
         name:       name_val,
@@ -135,9 +159,9 @@ fn _serialize_journal_entry(entry: MetaJournalEntry) -> text:
             case MetaOp.DentryWrite(row):
                 _serialize_dentry(row)
             case MetaOp.DentryDelete(parent_ino, name):
-                parent_ino.to_text() + "|" + name
+                parent_ino.to_text() + "|" + _escape_meta_field(name)
             case MetaOp.InlineWrite(ino_id, data_hex):
-                ino_id.to_text() + "|" + data_hex
+                ino_id.to_text() + "|" + _escape_meta_field(data_hex)
             case MetaOp.InlineDelete(ino_id):
                 ino_id.to_text()
             case MetaOp.Checkpoint:
@@ -174,14 +198,20 @@ fn _parse_journal_entry(line: text) -> MetaJournalEntry?:
                 return nil
     else if op_tag == "DENTRY_DELETE":
         val dp = payload.split("|")
-        if dp.len() < 2:
-            return nil
-        return MetaJournalEntry(sequence: seq, op: MetaOp.DentryDelete(parent_ino: dp[0].to_int() ?? 0, name: dp[1]), timestamp: ts)
+        if dp.len() != 2:
+            return None
+        val p_ino = dp[0].to_int() ?? -1
+        if p_ino < 0:
+            return None
+        return MetaJournalEntry(sequence: seq, op: MetaOp.DentryDelete(parent_ino: p_ino, name: _unescape_meta_field(dp[1])), timestamp: ts)
     else if op_tag == "INLINE_WRITE":
         val ip = payload.split("|")
-        if ip.len() < 2:
-            return nil
-        return MetaJournalEntry(sequence: seq, op: MetaOp.InlineWrite(ino_id: ip[0].to_int() ?? 0, data_hex: ip[1]), timestamp: ts)
+        if ip.len() != 2:
+            return None
+        val i_ino = ip[0].to_int() ?? -1
+        if i_ino < 0:
+            return None
+        return MetaJournalEntry(sequence: seq, op: MetaOp.InlineWrite(ino_id: i_ino, data_hex: _unescape_meta_field(ip[1])), timestamp: ts)
     else if op_tag == "INLINE_DELETE":
         val id = payload.to_int() ?? 0
         return MetaJournalEntry(sequence: seq, op: MetaOp.InlineDelete(ino_id: id), timestamp: ts)
@@ -317,7 +347,8 @@ impl MetaStore:
         val content = self._serialize_checkpoint(inodes, dentries, new_gen)
         if not atomic_write(self.checkpoint_path, content):
             return false
-        atomic_write(self.journal_path, "")
+        if not atomic_write(self.journal_path, ""):
+            return false
         self.journal = []
         self.last_checkpoint = MetaCheckpoint(
             gen:          new_gen,
@@ -359,23 +390,23 @@ impl MetaStore:
     # --- Internal: checkpoint serialization ---
 
     fn _serialize_checkpoint(inodes: InodeTable, dentries: DentryTable, generation: i64) -> text:
-        var out: text = "[inodes]\n"
+        var lines: [text] = ["[inodes]"]
         var i: i32 = 0
         while i < inodes.entries.len() as i32:
-            out = out + _serialize_inode(inodes.entries[i].row) + "\n"
+            lines.push(_serialize_inode(inodes.entries[i].row))
             i = i + 1
-        out = out + "[dentries]\n"
+        lines.push("[dentries]")
         var j: i32 = 0
         while j < dentries.entries.len() as i32:
-            out = out + _serialize_dentry(dentries.entries[j].row) + "\n"
+            lines.push(_serialize_dentry(dentries.entries[j].row))
             j = j + 1
-        out = out + "[meta]\n"
-        out = out + "gen:" + generation.to_text() + "|" +
+        lines.push("[meta]")
+        lines.push("gen:" + generation.to_text() + "|" +
             "inode_count:" + inodes.entries.len().to_text() + "|" +
             "dentry_count:" + dentries.entries.len().to_text() + "|" +
             "inline_count:0|" +
-            "timestamp:" + get_timestamp().to_text() + "\n"
-        out
+            "timestamp:" + get_timestamp().to_text())
+        lines.join("\n") + "\n"
 
     static fn _parse_checkpoint_text(content: text) -> MetaCheckpoint?:
         val lines = content.split("\n")

@@ -61,18 +61,18 @@ fn _scope_label(scope_kind: i64) -> text:
 
 fn _split_ws(s: text) -> [text]:
     var out: [text] = []
-    var cur = ""
+    val n = s.byte_len()
+    var start = -1
     var i = 0
-    while i < s.len():
-        val ch = s.slice(i, i + 1)
-        if ch == " ":
-            if cur.len() > 0:
-                out.push(cur)
-                cur = ""
-        else:
-            cur = cur + ch
+    while i < n:
+        if s.byte_at(i) == 32:
+            if start >= 0:
+                out.push(s.substring(start, i))
+                start = -1
+        elif start < 0:
+            start = i
         i = i + 1
-    if cur.len() > 0: out.push(cur)
+    if start >= 0: out.push(s.substring(start, n))
     out
 
 # One rendered help line per route: usage form, alias list, scope, summary —
@@ -113,18 +113,19 @@ fn _sorted_routes(routes: [CliHelpRouteV1]) -> [CliHelpRouteV1]:
 # containing exactly one line per registered route. Empty input renders the
 # header only — never fabricated option lines.
 fn cli_help_index_render_v1(routes: [CliHelpRouteV1]) -> text:
-    var out = "Options (generated from option-route data):\n"
+    var lines: [text] = ["Options (generated from option-route data):"]
     val sorted = _sorted_routes(routes)
     var i = 0
     while i < sorted.len():
-        out = out + cli_help_line_v1(sorted[i]) + "\n"
+        lines.push(cli_help_line_v1(sorted[i]))
         i = i + 1
-    out
+    lines.join("\n") + "\n"
 
 # Shell-completion candidates: every spelling and every alias whose text
 # starts with `prefix`, sorted and de-duplicated. `prefix` == "" lists all.
 fn cli_completion_candidates_v1(routes: [CliHelpRouteV1], prefix: text) -> [text]:
     var cands: [text] = []
+    var seen_map: Dict<text, bool> = {}
     var i = 0
     while i < routes.len():
         var words: [text] = [routes[i].spelling]
@@ -136,39 +137,27 @@ fn cli_completion_candidates_v1(routes: [CliHelpRouteV1], prefix: text) -> [text
         var w = 0
         while w < words.len():
             val word = words[w]
-            if word.starts_with(prefix):
-                var seen = false
-                var s = 0
-                while s < cands.len():
-                    if cands[s] == word: seen = true
-                    s = s + 1
-                if not seen: cands.push(word)
+            if word.starts_with(prefix) and not seen_map.contains_key(word):
+                seen_map[word] = true
+                cands.push(word)
             w = w + 1
         i = i + 1
-    # selection sort for deterministic completion scripts
-    var sorted: [text] = []
-    while cands.len() > 0:
-        var best = 0
-        var j = 1
-        while j < cands.len():
-            if cands[j] < cands[best]: best = j
-            j = j + 1
-        sorted.push(cands[best])
-        var rest: [text] = []
-        var k = 0
-        while k < cands.len():
-            if k != best: rest.push(cands[k])
-            k = k + 1
-        cands = rest
-    sorted
+    # insertion sort for deterministic completion scripts
+    var j = 1
+    while j < cands.len():
+        val cur = cands[j]
+        var k = j
+        while k > 0 and cands[k - 1] > cur:
+            cands[k] = cands[k - 1]
+            k = k - 1
+        cands[k] = cur
+        j = j + 1
+    cands
 
 # Rendered completion word list (one candidate per line) for `complete -W` /
 # compgen consumption — same derivation as the help index, by construction.
 fn cli_completion_render_v1(routes: [CliHelpRouteV1], prefix: text) -> text:
     val cands = cli_completion_candidates_v1(routes, prefix)
-    var out = ""
-    var i = 0
-    while i < cands.len():
-        out = out + cands[i] + "\n"
-        i = i + 1
-    out
+    if cands.len() == 0:
+        return ""
+    cands.join("\n") + "\n"

@@ -3,6 +3,7 @@
 # evidence before mutation and retains retired generations while pinned.
 
 use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.crypto.constant_time.{constant_time_compare}
 
 val SIMPLE_GENERATION_OK: i32 = 0
 val SIMPLE_GENERATION_CANDIDATE_INVALID: i32 = 1
@@ -74,12 +75,23 @@ class ProviderGenerationManagerV1:
 fn _activation_receipt(status: i32, handle: u64, generation: u64, previous: u64, reason: text) -> ProviderActivationReceiptV1:
     ProviderActivationReceiptV1(status: status, provider_handle: handle, generation: generation, previous_generation: previous, reason: reason)
 
+fn _is_canonical_hex64(digest: text) -> bool:
+    if digest.byte_len() != 64:
+        return false
+    var i = 0
+    while i < 64:
+        val b = digest.byte_at(i)
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)):
+            return false
+        i = i + 1
+    true
+
 fn _candidate_error(candidate: ProviderActivationCandidateV1) -> ProviderActivationReceiptV1:
     if candidate.provider_handle == 0 or candidate.provider_identity_digest == 0 or candidate.abi_digest == 0:
         return _activation_receipt(SIMPLE_GENERATION_CANDIDATE_INVALID, candidate.provider_handle, 0, 0, "candidate-identity-invalid")
     if not candidate.admitted or not candidate.process_callable or candidate.query_symbol_address <= 0:
         return _activation_receipt(SIMPLE_GENERATION_ADMISSION_REQUIRED, candidate.provider_handle, 0, 0, "process-callable-admission-required")
-    if candidate.expected_artifact_digest.len() != 64 or candidate.artifact_digest != candidate.expected_artifact_digest:
+    if not _is_canonical_hex64(candidate.expected_artifact_digest) or not _is_canonical_hex64(candidate.artifact_digest) or not constant_time_compare(candidate.artifact_digest, candidate.expected_artifact_digest):
         return _activation_receipt(SIMPLE_GENERATION_DIGEST_MISMATCH, candidate.provider_handle, 0, 0, "artifact-digest-mismatch")
     _activation_receipt(SIMPLE_GENERATION_OK, candidate.provider_handle, 0, 0, "validated")
 
@@ -126,9 +138,11 @@ pub(package) fn provider_generation_issue_static_measured_v1(manager: ProviderGe
     if handle == 0u64 or provider == 0u64 or abi == 0u64 or implementation == 0u64 or plan == "" or
        expected_generation != manager.next_generation or _active_index(manager, handle) >= 0:
         return _activation_receipt(SIMPLE_GENERATION_CANDIDATE_INVALID, handle, 0, 0, "static-generation-identity-mismatch")
-    if measured_image.is_none() or measured_image.unwrap() != expected_image:
+    if not _is_canonical_hex64(expected_image) or measured_image.is_none():
         return _activation_receipt(SIMPLE_GENERATION_DIGEST_MISMATCH, handle, 0, 0, "static-generation-image-mismatch")
     val measured = measured_image.unwrap()
+    if not _is_canonical_hex64(measured) or not constant_time_compare(measured, expected_image):
+        return _activation_receipt(SIMPLE_GENERATION_DIGEST_MISMATCH, handle, 0, 0, "static-generation-image-mismatch")
     val candidate = ProviderActivationCandidateV1(provider_handle: handle, provider_identity_digest: provider,
         implementation_digest: implementation, abi_digest: abi, expected_artifact_digest: measured,
         artifact_digest: measured, query_symbol_address: 0, admitted: true, process_callable: false)

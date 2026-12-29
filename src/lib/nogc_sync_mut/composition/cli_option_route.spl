@@ -90,20 +90,20 @@ fn _diag_ok() -> CliOptionRouteDiagnosticV1:
 fn _diag_err(code: i64, detail: text) -> CliOptionRouteDiagnosticV1:
     CliOptionRouteDiagnosticV1(ok: false, code: code, detail: detail)
 
-fn _is_lower(ch: text) -> bool:
-    ch >= "a" and ch <= "z"
+fn _is_lower_byte(b: i64) -> bool:
+    b >= 97 and b <= 122
 
-fn _is_ns_char(ch: text) -> bool:
-    _is_lower(ch) or (ch >= "0" and ch <= "9") or ch == "_"
+fn _is_ns_byte(b: i64) -> bool:
+    _is_lower_byte(b) or (b >= 48 and b <= 57) or b == 95
 
 # namespace must match [a-z][a-z0-9_]{0,31}
 fn cli_namespace_shape_valid_v1(namespace: text) -> bool:
     val n = namespace.byte_len()
     if n < 1 or n > 32: return false
-    if not _is_lower(namespace.slice(0, 1)): return false
+    if not _is_lower_byte(namespace.byte_at(0)): return false
     var i = 1
     while i < n:
-        if not _is_ns_char(namespace.slice(i, i + 1)): return false
+        if not _is_ns_byte(namespace.byte_at(i)): return false
         i = i + 1
     true
 
@@ -131,24 +131,24 @@ fn split_cli_extension_token_v1(token: text) -> CliExtensionTokenV1:
     var eq = -1
     var i = body_start
     while i < n:
-        val ch = token.slice(i, i + 1)
-        if ch == "=":
+        val ch = token.byte_at(i)
+        if ch == 61:
             eq = i
             break
-        if ch == "-" and dash < 0:
+        if ch == 45 and dash < 0:
             dash = i
         i = i + 1
     if dash < 0 or dash == body_start:
         return CliExtensionTokenV1(kind: CLI_TOKEN_MALFORMED, namespace: "", key: "", value: "", has_value: false, error_code: CLI_ROUTE_ERR_BAD_NAMESPACE_SHAPE)
-    val namespace = token.slice(body_start, dash)
+    val namespace = token.substring(body_start, dash)
     if not cli_namespace_shape_valid_v1(namespace):
         return CliExtensionTokenV1(kind: CLI_TOKEN_MALFORMED, namespace: "", key: "", value: "", has_value: false, error_code: CLI_ROUTE_ERR_BAD_NAMESPACE_SHAPE)
     val key_end = if eq >= 0: eq else: n
-    val key = token.slice(dash + 1, key_end)
-    if key.len() == 0:
+    val key = token.substring(dash + 1, key_end)
+    if key.byte_len() == 0:
         return CliExtensionTokenV1(kind: CLI_TOKEN_MALFORMED, namespace: "", key: "", value: "", has_value: false, error_code: CLI_ROUTE_ERR_BAD_NAMESPACE_SHAPE)
     if eq >= 0:
-        return CliExtensionTokenV1(kind: CLI_TOKEN_EXTENSION, namespace: namespace, key: key, value: token.slice(eq + 1, n), has_value: true, error_code: CLI_ROUTE_OK)
+        return CliExtensionTokenV1(kind: CLI_TOKEN_EXTENSION, namespace: namespace, key: key, value: token.substring(eq + 1, n), has_value: true, error_code: CLI_ROUTE_OK)
     CliExtensionTokenV1(kind: CLI_TOKEN_EXTENSION, namespace: namespace, key: key, value: "", has_value: false, error_code: CLI_ROUTE_OK)
 
 # Boundary-aware classification of a whole token list: after the hard `--`
@@ -202,14 +202,26 @@ class SimpleCliOptionRouteTableV1:
             return _diag_err(CLI_ROUTE_ERR_RESERVED_SPELLING, record.spelling)
         var a = 0
         while a < record.aliases.len():
-            if cli_spelling_reserved_v1(record.aliases[a]):
-                return _diag_err(CLI_ROUTE_ERR_RESERVED_SPELLING, record.aliases[a])
+            val alias = record.aliases[a]
+            if alias.len() == 0:
+                return _diag_err(CLI_ROUTE_ERR_BAD_FIELD, "empty alias")
+            if cli_spelling_reserved_v1(alias):
+                return _diag_err(CLI_ROUTE_ERR_RESERVED_SPELLING, alias)
+            if alias == record.spelling:
+                return _diag_err(CLI_ROUTE_ERR_DUPLICATE_ALIAS, alias)
+            var b = a + 1
+            while b < record.aliases.len():
+                if record.aliases[b] == alias:
+                    return _diag_err(CLI_ROUTE_ERR_DUPLICATE_ALIAS, alias)
+                b = b + 1
             a = a + 1
-        # duplicate detection across all existing spellings + aliases; a
+        # duplicate detection across all existing option_ids, spellings + aliases; a
         # command-scoped route may only collide with a different command scope.
         var i = 0
         while i < self.routes.len():
             val other = self.routes[i]
+            if other.option_id == record.option_id:
+                return _diag_err(CLI_ROUTE_ERR_BAD_FIELD, "duplicate option_id: " + record.option_id)
             val global_conflict = record.scope_kind == CLI_SCOPE_GLOBAL or other.scope_kind == CLI_SCOPE_GLOBAL
             if global_conflict and _spellings_overlap(record, other):
                 return _diag_err(CLI_ROUTE_ERR_DUPLICATE_ALIAS, record.spelling)
