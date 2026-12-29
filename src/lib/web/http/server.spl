@@ -22,7 +22,7 @@ use std.common.text_bytes.{text_to_utf8_bytes}
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.http_server.connection.{Connection}
 use std.http_server.send_queue.{SendQueue}
-use std.common.net.http_core.{request_path_refusal}
+use std.common.net.http_core.{request_path_refusal, header_field_injects, header_field_name_is_token}
 use std.http_server.shared.{parse_http_request, serialize_http_response}
 use std.http_server.types.{ConnectionAction, HttpRequestData, default_server_config}
 
@@ -127,16 +127,28 @@ impl HttpResponse:
         self
 
     me header(name: text, value: text) -> HttpResponse:
-        """Add a response header."""
+        """Add a response header (rejecting CRLF/NUL/control-character injection)."""
+        if not _is_safe_header_name(name) or not _is_safe_header_value(value):
+            return self
         self.headers[name] = value
         self
 
     fn to_text() -> text:
         """Serialize to HTTP/1.1 wire format."""
+        if self.status_code < 100 or self.status_code > 599 or _has_ctl(self.status_text, false):
+            return "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         var header_lines: [text] = []
         header_lines.push("HTTP/1.1 {self.status_code} {self.status_text}")
         for key in self.headers.keys():
-            header_lines.push("{key}: {self.headers.get(key) ?? \"\"}")
+            val v = self.headers.get(key) ?? ""
+            if not _is_safe_header_name(key) or not _is_safe_header_value(v):
+                return "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            if _header_key_eq_lower(key, "content-length"):
+                continue
+            header_lines.push("{key}: {v}")
+        val allow_content_length = self.status_code >= 200 and self.status_code != 204 and self.status_code != 304
+        if allow_content_length:
+            header_lines.push("Content-Length: {self.body.byte_len()}")
         header_lines.push("")
         header_lines.push(self.body)
         header_lines.join("\r\n")
@@ -263,7 +275,7 @@ impl UnfinishedRequestTable:
         if incoming <= 0:
             self.release(slot)
             return ReadingStep.Close
-        if self.total_bytes + incoming > self.limits.max_unfinished_bytes.bytes:
+        if incoming > self.limits.max_unfinished_bytes.bytes - self.total_bytes:
             self.release(slot)
             return ReadingStep.Respond(error_response_text(503, "Service Unavailable"))
         val prev = self.held_bytes.get(slot.fd) ?? 0
@@ -376,7 +388,7 @@ impl HttpServer:
 
     fn dispatch_request(request_data: HttpRequestData) -> text:
         """Run a parsed request through the handler and serialize the response."""
-        if request_path_refusal(request_data.path) != "":
+        if _has_ctl(request_data.path, false) or request_path_refusal(request_data.path) != "":
             return error_response_text(400, "Bad Request")
         var headers: Dict<text, text> = {}
         for pair in request_data.headers:
@@ -386,9 +398,16 @@ impl HttpServer:
                                   body_bytes: request_data.body_bytes)
         val handler = self.handler_fn ?? default_handler
         val response = handler(request)
+        if response.status_code < 100 or response.status_code > 599:
+            return error_response_text(500, "Internal Server Error")
         var out_headers: [(text, text)] = []
         for key in response.headers.keys():
-            out_headers.push((key, response.headers.get(key) ?? ""))
+            val v = response.headers.get(key) ?? ""
+            if not _is_safe_header_name(key) or not _is_safe_header_value(v):
+                return error_response_text(500, "Internal Server Error")
+            if _is_server_owned_header(key):
+                continue
+            out_headers.push((key, v))
         out_headers.push(("Connection", "close"))
         serialize_http_response(response.status_code, response.body, out_headers)
 
@@ -489,23 +508,31 @@ impl HttpServer:
                                 reading.release(slot)
                                 tcp_backend_close(fd)
                         else:
-                            var queue = sending[fd]
-                            sending.remove(fd)
-                            if queue.took(result, current_time_ms()) and not queue.is_done():
-                                val rest_op = driver.submit_send_span(fd, queue.buffers[0], queue.sent, queue.next_length())
-                                sending[fd] = queue
-                                op_to_fd[rest_op] = fd
-                                op_is_recv[rest_op] = false
+                            if sending.contains_key(fd):
+                                var queue = sending[fd]
+                                sending.remove(fd)
+                                if queue.took(result, current_time_ms()) and not queue.is_done():
+                                    val rest_op = driver.submit_send_span(fd, queue.buffers[0], queue.sent, queue.next_length())
+                                    sending[fd] = queue
+                                    op_to_fd[rest_op] = fd
+                                    op_is_recv[rest_op] = false
+                                else:
+                                    tcp_backend_close(fd)
                             else:
                                 tcp_backend_close(fd)
                 idx = idx + 1
 
             val now = current_time_ms()
+            var expired_ops: [i64] = []
             for op_id in op_to_fd.keys():
                 val fd = op_to_fd[op_id]
-                val slot = HttpConnSlot(fd: fd)
                 if (_table_read_timed_out(reading, fd, now, read_timeout_ms) or
-                    sending.contains_key(fd) and sending[fd].is_stalled(now, write_timeout_ms)):
+                    (sending.contains_key(fd) and sending[fd].is_stalled(now, write_timeout_ms))):
+                    expired_ops.push(op_id)
+            for op_id in expired_ops:
+                if op_to_fd.contains_key(op_id):
+                    val fd = op_to_fd[op_id]
+                    val slot = HttpConnSlot(fd: fd)
                     val _cancelled = driver.cancel(op_id)
                     sending.remove(fd)
                     op_to_fd.remove(op_id)
@@ -519,6 +546,31 @@ impl HttpServer:
 # ============================================================================
 # Internal helpers
 # ============================================================================
+
+fn _has_ctl(s: text, allow_htab: bool) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if (b < 32 and (not allow_htab or b != 9)) or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _header_key_eq_lower(name: text, lower_target: text) -> bool:
+    name.lower() == lower_target
+
+fn _is_safe_header_name(name: text) -> bool:
+    header_field_name_is_token(name)
+
+fn _is_safe_header_value(value: text) -> bool:
+    if header_field_injects("", value) or _has_ctl(value, true):
+        return false
+    true
+
+fn _is_server_owned_header(name: text) -> bool:
+    val lower = name.lower()
+    lower == "connection" or lower == "transfer-encoding" or lower == "keep-alive" or lower == "trailer" or lower == "content-length"
 
 fn error_response_text(status: i64, message: text) -> text:
     serialize_http_response(status, message, [("Connection", "close")])

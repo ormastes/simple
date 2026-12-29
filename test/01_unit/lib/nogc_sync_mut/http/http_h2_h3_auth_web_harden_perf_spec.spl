@@ -1,0 +1,265 @@
+# Focused unit spec for Lane S8 hardening & perf fixes across:
+#   - nogc_sync_mut/http/h2 (parser, writer, stream, connection)
+#   - nogc_sync_mut/http/h3 (frame, stream, qpack_static, qpack_decoder, qpack_encoder)
+#   - nogc_sync_mut/http/auth (basic, digest)
+#   - web/http/server
+
+use std.spec.{describe, it, expect}
+use std.common.text_bytes.{text_to_bytes, bytes_to_text}
+
+use std.nogc_sync_mut.http.h2.h2_frame.{
+    H2Frame, H2Setting, H2SettingsFrame, H2WindowUpdateFrame, H2PriorityFrame,
+    H2PushPromiseFrame
+}
+use std.nogc_sync_mut.http.h2.h2_parser.{h2_parse_frame, h2_parse_frame_header}
+use std.nogc_sync_mut.http.h2.h2_stream.{
+    h2_stream_new, h2_stream_next_state, h2_stream_consume_send,
+    h2_stream_consume_recv, h2_stream_apply_window_update, h2_stream_grow_recv,
+    h2_state_idle, h2_state_open, h2_state_closed,
+    h2_event_recv_rst_stream, h2_max_window_size
+}
+use std.nogc_sync_mut.http.h2.h2_connection.{
+    h2_connection_new, h2_connection_consume_send, h2_connection_consume_recv,
+    h2_connection_apply_window_update, h2_apply_window_update
+}
+
+use std.nogc_sync_mut.http.h3.h3_frame.{
+    H3VarintResult, H3FrameResult, H3_DEFAULT_MAX_FRAME_PAYLOAD,
+    h3_varint_decode, h3_frame_parse_bounded
+}
+use std.nogc_sync_mut.http.h3.h3_stream.{
+    h3_stream_id_is_client_initiated, h3_stream_id_is_bidi
+}
+use std.nogc_sync_mut.http.h3.qpack_static.{qpack_static_lookup}
+use std.nogc_sync_mut.http.h3.qpack_encoder.{
+    QpackHeader, qpack_encode_prefixed_int, qpack_encode_indexed_static,
+    qpack_encode_literal_with_static_name, qpack_encode_literal, qpack_encode_header_block
+}
+use std.nogc_sync_mut.http.h3.qpack_decoder.{
+    QpackDecodeBlockResult, qpack_decode_header_block
+}
+
+use std.nogc_sync_mut.http.auth.basic.{
+    http_basic_encode, http_basic_parse, http_basic_ct_verify
+}
+use std.nogc_sync_mut.http.auth.digest.{
+    http_digest_make_challenge, http_digest_make_response, http_digest_verify
+}
+
+use std.web.http.server.{
+    HttpServer, HttpRequest, HttpResponse,
+    HttpByteLimit, HttpConnectionLimit, HttpConnSlot, HttpTimeMs,
+    HttpServerLimits, UnfinishedRequestTable, ReadingStep
+}
+
+fn _u8(vals: [i64]) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < vals.len():
+        out.push(vals[i].to_u8())
+        i = i + 1
+    out
+
+fn _is_varint_err(r: H3VarintResult) -> bool:
+    match r:
+        case Err(_): true
+        case Ok(_): false
+
+fn _is_h3_frame_err(r: H3FrameResult) -> bool:
+    match r:
+        case Err(_): true
+        case Ok(_): false
+
+fn _is_qpack_err(r: QpackDecodeBlockResult) -> bool:
+    match r:
+        case Err(_): true
+        case Ok(_): false
+
+fn _bad_header_handler(req: HttpRequest) -> HttpResponse:
+    var resp = HttpResponse.ok().text_body("ok")
+    resp.headers["X-Evil"] = "a\r\nInjected: 1"
+    resp
+
+fn _bad_status_handler(req: HttpRequest) -> HttpResponse:
+    HttpResponse.new(99, "Bad").text_body("no")
+
+fn _framing_override_handler(req: HttpRequest) -> HttpResponse:
+    var resp = HttpResponse.ok().text_body("hi")
+    resp = resp.header("Transfer-Encoding", "chunked")
+    resp = resp.header("Connection", "keep-alive")
+    resp = resp.header("Content-Length", "999")
+    resp
+
+describe "H2 hardening (RFC 9113)":
+    it "rejects WINDOW_UPDATE with zero increment":
+        val bytes = _u8([0, 0, 4, 0x08, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+        expect(h2_parse_frame(bytes, 0).is_none()).to_equal(true)
+
+    it "rejects PRIORITY self-dependency":
+        val bytes = _u8([0, 0, 5, 0x02, 0, 0, 0, 0, 3, 0, 0, 0, 3, 16])
+        expect(h2_parse_frame(bytes, 0).is_none()).to_equal(true)
+
+    it "rejects invalid SETTINGS parameter values":
+        # ENABLE_PUSH = 2
+        val bad_push = _u8([0, 0, 6, 0x04, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2])
+        expect(h2_parse_frame(bad_push, 0).is_none()).to_equal(true)
+        # INITIAL_WINDOW_SIZE = 0x80000000 (> 2^31 - 1)
+        val bad_win = _u8([0, 0, 6, 0x04, 0, 0, 0, 0, 0, 0, 4, 0x80, 0, 0, 0])
+        expect(h2_parse_frame(bad_win, 0).is_none()).to_equal(true)
+        # MAX_FRAME_SIZE = 16383 (< 16384)
+        val bad_mfs = _u8([0, 0, 6, 0x04, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0x3f, 0xff])
+        expect(h2_parse_frame(bad_mfs, 0).is_none()).to_equal(true)
+
+    it "rejects PUSH_PROMISE with zero or odd promised stream id":
+        val zero_pid = _u8([0, 0, 4, 0x05, 0x04, 0, 0, 0, 1, 0, 0, 0, 0])
+        expect(h2_parse_frame(zero_pid, 0).is_none()).to_equal(true)
+        val odd_pid = _u8([0, 0, 4, 0x05, 0x04, 0, 0, 0, 1, 0, 0, 0, 3])
+        expect(h2_parse_frame(odd_pid, 0).is_none()).to_equal(true)
+
+    it "rejects huge positive offsets without i64 overflow":
+        val bytes = _u8([0, 0, 4, 0x08, 0, 0, 0, 0, 1, 0, 0, 0, 1])
+        expect(h2_parse_frame_header(bytes, 9223372036854775805).is_none()).to_equal(true)
+        expect(h2_parse_frame(bytes, 9223372036854775805).is_none()).to_equal(true)
+
+    it "does not close an IDLE stream on RST_STREAM":
+        expect(h2_stream_next_state(h2_state_idle(), h2_event_recv_rst_stream())).to_equal(h2_state_idle())
+        expect(h2_stream_next_state(h2_state_open(), h2_event_recv_rst_stream())).to_equal(h2_state_closed())
+
+    it "guards stream and connection windows against negative consume and i64 overflow":
+        val s = h2_stream_new(1, 65535)
+        expect(h2_stream_consume_send(s, -100).send_window).to_equal(65535)
+        expect(h2_stream_consume_recv(s, -100).recv_window).to_equal(65535)
+        expect(h2_stream_apply_window_update(s, 9223372036854775807).is_none()).to_equal(true)
+        expect(h2_stream_grow_recv(s, -5).recv_window).to_equal(65535)
+        expect(h2_stream_grow_recv(s, h2_max_window_size()).recv_window).to_equal(h2_max_window_size())
+
+        val c = h2_connection_new()
+        expect(h2_connection_consume_send(c, -100).send_window).to_equal(65535)
+        expect(h2_connection_consume_recv(c, -100).recv_window).to_equal(65535)
+        expect(h2_connection_apply_window_update(c, 9223372036854775807).is_none()).to_equal(true)
+        expect(h2_apply_window_update(c, s, -1, 10).is_none()).to_equal(true)
+        expect(h2_apply_window_update(c, s, 3, 10).is_none()).to_equal(true)
+        expect(h2_apply_window_update(c, s, 1, 10).is_some()).to_equal(true)
+
+describe "H3 and QPACK hardening (RFC 9114 / RFC 9204)":
+    it "guards h3_varint_decode against huge offset overflow":
+        expect(_is_varint_err(h3_varint_decode(_u8([0x40, 0x01]), 9223372036854775807))).to_equal(true)
+
+    it "guards h3_stream_id helpers against negative ids":
+        expect(h3_stream_id_is_client_initiated(-2)).to_equal(false)
+        expect(h3_stream_id_is_bidi(-4)).to_equal(false)
+        expect(h3_stream_id_is_client_initiated(0)).to_equal(true)
+        expect(h3_stream_id_is_bidi(0)).to_equal(true)
+
+    it "bounds-checks qpack_static_lookup":
+        expect(qpack_static_lookup(-1).name).to_equal("")
+        expect(qpack_static_lookup(99).name).to_equal("")
+        expect(qpack_static_lookup(25).value).to_equal("200")
+
+    it "guards qpack_encoder bounds and CRLF injection":
+        expect(qpack_encode_prefixed_int(-1, 6, 0).len()).to_equal(0)
+        expect(qpack_encode_prefixed_int(1, 0, 0).len()).to_equal(0)
+        expect(qpack_encode_prefixed_int(1, 9, 0).len()).to_equal(0)
+        expect(qpack_encode_indexed_static(99).len()).to_equal(0)
+        expect(qpack_encode_literal_with_static_name(-1, "x").len()).to_equal(0)
+        expect(qpack_encode_literal_with_static_name(1, "/a\r\nb").len()).to_equal(0)
+        expect(qpack_encode_literal("x-test", "a\nb").len()).to_equal(0)
+        val bad = [QpackHeader(name: "x-test", value: "a\r\nb")]
+        expect(qpack_encode_header_block(bad).len()).to_equal(0)
+
+    it "round-trips extended static indices (>= 63) through encoder and decoder":
+        val headers = [
+            QpackHeader(name: ":status", value: "204"),
+            QpackHeader(name: "server", value: "simple")
+        ]
+        val encoded = qpack_encode_header_block(headers)
+        expect(encoded.len() > 2).to_equal(true)
+        match qpack_decode_header_block(encoded):
+            case Ok(res):
+                expect(res.headers.len()).to_equal(2)
+                expect(res.headers[0].name).to_equal(":status")
+                expect(res.headers[0].value).to_equal("204")
+                expect(res.headers[1].name).to_equal("server")
+                expect(res.headers[1].value).to_equal("simple")
+            case Err(msg):
+                expect(msg).to_equal("Ok")
+
+    it "rejects non-zero RIC, invalid static index, and CRLF header values in QPACK decode":
+        # RIC = 1, Delta Base = 0
+        expect(_is_qpack_err(qpack_decode_header_block(_u8([1, 0])))).to_equal(true)
+        # RIC = 0, Delta Base = 1 (invalid)
+        expect(_is_qpack_err(qpack_decode_header_block(_u8([0, 1])))).to_equal(true)
+        # RIC = 0, S = 1 (invalid)
+        expect(_is_qpack_err(qpack_decode_header_block(_u8([0, 0x80])))).to_equal(true)
+        # Literal name containing uppercase 'A' (0x41)
+        expect(_is_qpack_err(qpack_decode_header_block(_u8([0, 0, 0x21, 0x41, 0x01, 0x78])))).to_equal(true)
+        # Indexed static index 99 (out of range: 0b11_111111=0xff, 99-63=36=0x24)
+        expect(_is_qpack_err(qpack_decode_header_block(_u8([0, 0, 0xff, 0x24])))).to_equal(true)
+        # Literal with static name ref :path (1), value containing CR (0x0d)
+        expect(_is_qpack_err(qpack_decode_header_block(_u8([0, 0, 0x51, 3, 0x2f, 0x0d, 0x61])))).to_equal(true)
+
+describe "HTTP Basic and Digest auth hardening":
+    it "rejects colon in Basic user and CRLF/NUL in credentials or header":
+        expect(http_basic_encode(text_to_bytes("a:b"), text_to_bytes("pw")).len()).to_equal(0)
+        expect(http_basic_encode(text_to_bytes("u\r\n"), text_to_bytes("pw")).len()).to_equal(0)
+        expect(http_basic_encode(_u8([117, 1]), text_to_bytes("pw")).len()).to_equal(0)
+        expect(http_basic_parse(text_to_bytes("Basic dXNlcjpwYXNz\r\n")).is_none()).to_equal(true)
+        # base64("a:b\nc") = "YTpiCmM="
+        expect(http_basic_parse(text_to_bytes("Basic YTpiCmM=")).is_none()).to_equal(true)
+        expect(http_basic_ct_verify(text_to_bytes("u"), text_to_bytes("p"), text_to_bytes("u"), text_to_bytes("p"))).to_equal(true)
+        expect(http_basic_ct_verify(text_to_bytes("u"), text_to_bytes("x"), text_to_bytes("u"), text_to_bytes("p"))).to_equal(false)
+
+    it "rejects non-canonical Base64 padding and non-zero padding bits":
+        # Non-final padding quantum
+        expect(http_basic_parse(text_to_bytes("Basic AA==AAAA")).is_none()).to_equal(true)
+        # c3='=' with c4!='='
+        expect(http_basic_parse(text_to_bytes("Basic AA=A")).is_none()).to_equal(true)
+        # Non-zero trailing bits in "dXNlcjpwYXNz" altered padding case
+        expect(http_basic_parse(text_to_bytes("Basic AB==")).is_none()).to_equal(true)
+
+    it "validates Digest challenge/response/verify inputs against CRLF, quote, colon, and bad nc/qop":
+        expect(http_digest_make_challenge("r\"m", "n", "SHA-256", "auth")).to_equal("")
+        expect(http_digest_make_challenge("", "n", "SHA-256", "auth")).to_equal("")
+        expect(http_digest_make_challenge("r", "", "SHA-256", "auth")).to_equal("")
+        expect(http_digest_make_challenge("r:1", "n:2", "SHA-256", "auth")).to_contain("realm=\"r:1\"")
+        expect(http_digest_make_challenge("r", "n\r\n", "SHA-256", "auth")).to_equal("")
+        expect(http_digest_make_challenge("r", "n", "BADALG", "auth")).to_equal("")
+        expect(http_digest_make_challenge("r", "n", "SHA-256", "auth-int")).to_equal("")
+        val bad_colon = ("a:b", "c", "pw", "SHA-256", "GET", "/", "n", "00000001", "cn", "auth")
+        expect(http_digest_make_response(bad_colon)).to_equal("")
+        val bad_nc = ("a", "c", "pw", "SHA-256", "GET", "/", "n", "00000001\r\nX:1", "cn", "auth")
+        expect(http_digest_make_response(bad_nc)).to_equal("")
+        val verify_bad_qop = ("a", "c", "", "SHA-256", "GET", "/", "n", "00000001", "cn", "auth-int", "deadbeef")
+        expect(http_digest_verify(verify_bad_qop, "pw")).to_equal(false)
+
+describe "std.web.http.server hardening":
+    it "drops CRLF headers in HttpResponse.header and fails closed in to_text":
+        var resp = HttpResponse.ok().text_body("ok")
+        resp = resp.header("X-Bad", "v\r\nEvil: 1")
+        expect(resp.headers.contains_key("X-Bad")).to_equal(false)
+        resp = resp.header("X(Bad)", "ok")
+        expect(resp.headers.contains_key("X(Bad)")).to_equal(false)
+        resp.headers["X-Raw"] = "v\nEvil: 2"
+        expect(resp.to_text()).to_start_with("HTTP/1.1 500")
+
+        val no_content = HttpResponse.new(204, "No Content")
+        expect(no_content.to_text()).not_to_contain("Content-Length:")
+
+        val bad_status = HttpResponse.new(200, "OK\r\nEvil: 1").text_body("ok")
+        expect(bad_status.to_text()).to_start_with("HTTP/1.1 500")
+
+    it "fails closed on CRLF response headers and invalid status in dispatch_request":
+        var s1 = HttpServer.localhost(0).handler(_bad_header_handler)
+        expect(s1.dispatch_raw("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")).to_start_with("HTTP/1.1 500")
+        var s2 = HttpServer.localhost(0).handler(_bad_status_handler)
+        expect(s2.dispatch_raw("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")).to_start_with("HTTP/1.1 500")
+
+    it "strips handler-supplied Connection, Transfer-Encoding, and Content-Length headers":
+        var s = HttpServer.localhost(0).handler(_framing_override_handler)
+        val out = s.dispatch_raw("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        expect(out).to_start_with("HTTP/1.1 200")
+        expect(out).not_to_contain("Transfer-Encoding:")
+        expect(out).not_to_contain("Content-Length: 999")
+        expect(out).to_contain("Content-Length: 2")
+        expect(out).not_to_contain("keep-alive")
+        expect(out).to_contain("Connection: close")
