@@ -44,7 +44,21 @@ extern int64_t rt_array_get(SplArray* array, int64_t idx);
 extern int64_t rt_array_len(SplArray* array);
 extern void rt_array_free(SplArray* array);
 extern int64_t rt_array_free_deep(int64_t value);
+extern int64_t rt_array_free_deep_numbers(int64_t value);
 extern int64_t rt_enum_new(int32_t enum_id, int32_t discriminant, int64_t payload);
+extern int64_t rt_value_float(double value);
+extern double  rt_value_as_float(int64_t value);
+extern int64_t rt_value_int_wide(int64_t value);
+extern int64_t rt_value_as_int_wide(int64_t value);
+extern int64_t rt_value_u64(int64_t bits);
+extern int64_t rt_value_as_u64(int64_t value);
+extern int64_t rt_boxed_number_release_fresh(int64_t value);
+extern int8_t  rt_rc_share(int64_t value);
+extern int8_t  rt_rc_release(int64_t value);
+extern int64_t rt_num_box_rc_share_fresh(int64_t value);
+extern int64_t rt_num_box_rc_release(int64_t value);
+extern int8_t  rt_transient_array_scope_begin(void);
+extern int8_t  rt_transient_array_scope_end(void);
 
 static int failures = 0;
 
@@ -223,6 +237,145 @@ int main(void) {
     SplArray* post = rt_array_new(4);
     rt_array_push(post, mkstr("post-churn allocation must still register and free"));
     check(rt_array_free_deep(handle(post)) == 1, "post-churn structure frees");
+
+    /* ---- 11. boxed numeric leaves: rt_array_free_deep MUST refuse;
+     *  dedicated rt_array_free_deep_numbers reclaims slab/malloc floats,
+     *  wide ints, and uints ---- */
+    base = rt_heap_registry_count();
+    SplArray* nums = rt_array_new(8);
+    int64_t bf = rt_value_float(3.141592653589793);
+    int64_t bw = rt_value_int_wide(4000000000000000123LL);
+    int64_t bu = rt_value_u64((int64_t)UINT64_C(0x9000000000000042));
+    rt_array_push(nums, bf);
+    rt_array_push(nums, bw);
+    rt_array_push(nums, bu);
+    rt_array_push(nums, 12345 << 3);
+    check(rt_heap_registry_count() == base + 4, "array + 3 boxed numbers registered");
+    check(rt_array_free_deep(handle(nums)) == 0, "rt_array_free_deep refuses boxed numeric leaves (P0-1 invariant)");
+    check(rt_heap_registry_count() == base + 4, "rt_array_free_deep refusal freed nothing");
+    check(rt_array_free_deep_numbers(handle(nums)) == 1, "rt_array_free_deep_numbers reclaims boxed float/wide-int/uint");
+    check(rt_heap_registry_count() == base, "all boxed numbers and array reclaimed");
+    check(rt_boxed_number_release_fresh(bf) == 0, "freed float box refuses second release");
+    check(rt_boxed_number_release_fresh(bw) == 0, "freed wide-int box refuses second release");
+    check(rt_boxed_number_release_fresh(bu) == 0, "freed uint box refuses second release");
+
+    /* ---- 12. duplicated boxed number pointer inside one array refuses ---- */
+    base = rt_heap_registry_count();
+    SplArray* dup_num = rt_array_new(4);
+    int64_t shared_f = rt_value_float(2.718281828459045);
+    rt_array_push(dup_num, shared_f);
+    rt_array_push(dup_num, shared_f);
+    peak = rt_heap_registry_count();
+    check(rt_array_free_deep_numbers(handle(dup_num)) == 0, "duplicated boxed float pointer refused");
+    check(rt_heap_registry_count() == peak, "duplicated float refusal freed nothing");
+    check(rt_value_as_float(shared_f) == 2.718281828459045, "aliased float still readable");
+    rt_array_set(dup_num, 1, 0);
+    check(rt_array_free_deep_numbers(handle(dup_num)) == 1, "frees once duplicate float slot cleared");
+    check(rt_heap_registry_count() == base, "deduped float array reclaimed");
+
+    /* ---- 13. RC-rooted boxed numbers must refuse (all-or-nothing) ---- */
+    {
+        int64_t rc_boxes[3];
+        rc_boxes[0] = rt_value_float(7.5);
+        rc_boxes[1] = rt_value_int_wide(5000000000000000777LL);
+        rc_boxes[2] = rt_value_u64((int64_t)UINT64_C(0xa000000000000099));
+        for (int i = 0; i < 3; i++) {
+            SplArray* holder = rt_array_new(4);
+            int64_t sibling_f = rt_value_float(1.25);
+            check(rt_rc_share(rc_boxes[i]) == 1, "rc_share roots boxed number");
+            rt_array_push(holder, sibling_f);
+            rt_array_push(holder, rc_boxes[i]);
+            peak = rt_heap_registry_count();
+            check(rt_array_free_deep_numbers(handle(holder)) == 0, "rc-rooted boxed number refuses deep_numbers");
+            check(rt_heap_registry_count() == peak, "rc-rooted refusal freed nothing");
+            rt_array_set(holder, 1, 0);
+            check(rt_array_free_deep_numbers(handle(holder)) == 1, "holder + sibling free once rc box removed");
+            check(rt_rc_release(rc_boxes[i]) == 1, "rc_release frees rooted box cleanly");
+        }
+        check(rt_value_as_float(rt_value_float(1.5)) == 1.5, "float boxing healthy after rc tests");
+    }
+
+    /* ---- 13b. Wave 5C num-RC-rooted boxed numbers must refuse (all-or-nothing) ---- */
+    {
+        int64_t nrc_boxes[3];
+        nrc_boxes[0] = rt_value_float(8.5);
+        nrc_boxes[1] = rt_value_int_wide(5000000000000000888LL);
+        nrc_boxes[2] = rt_value_u64((int64_t)UINT64_C(0xa0000000000000aa));
+        for (int i = 0; i < 3; i++) {
+            SplArray* holder = rt_array_new(4);
+            int64_t sibling_f = rt_value_float(2.25);
+            check(rt_num_box_rc_share_fresh(nrc_boxes[i]) == 1, "num_box_rc_share_fresh roots boxed number");
+            rt_array_push(holder, sibling_f);
+            rt_array_push(holder, nrc_boxes[i]);
+            peak = rt_heap_registry_count();
+            check(rt_array_free_deep_numbers(handle(holder)) == 0, "num-rc-rooted boxed number refuses deep_numbers");
+            check(rt_heap_registry_count() == peak, "num-rc-rooted refusal freed nothing");
+            rt_array_set(holder, 1, 0);
+            check(rt_array_free_deep_numbers(handle(holder)) == 1, "holder + sibling free once num-rc box removed");
+            check(rt_num_box_rc_release(nrc_boxes[i]) == 1, "num_box_rc_release frees rooted box cleanly");
+        }
+    }
+
+    /* ---- 14. transient-scoped boxed numbers must refuse (scope owns them) ---- */
+    {
+        SplArray* outer_unscoped = rt_array_new(4);
+        int64_t unscoped_f = rt_value_float(6.25);
+        rt_array_push(outer_unscoped, unscoped_f);
+        base = rt_heap_registry_count();
+        check(rt_transient_array_scope_begin() == 1, "transient scope begin");
+        int64_t sf = rt_value_float(9.5);
+        int64_t sw = rt_value_int_wide(6000000000000000001LL);
+        int64_t su = rt_value_u64((int64_t)UINT64_C(0xb000000000000001));
+        rt_array_push(outer_unscoped, sf);
+        rt_array_push(outer_unscoped, sw);
+        rt_array_push(outer_unscoped, su);
+        peak = rt_heap_registry_count();
+        check(rt_array_free_deep_numbers(handle(outer_unscoped)) == 0, "transient-scoped boxed numbers refuse deep_numbers");
+        check(rt_heap_registry_count() == peak, "transient-scoped refusal freed nothing");
+        rt_array_set(outer_unscoped, 1, 0);
+        rt_array_set(outer_unscoped, 2, 0);
+        rt_array_set(outer_unscoped, 3, 0);
+        check(rt_transient_array_scope_end() == 1, "transient scope end reclaims scoped boxes");
+        check(rt_heap_registry_count() == base, "all 3 transient-scoped boxes reclaimed by scope");
+        check(rt_array_free_deep_numbers(handle(outer_unscoped)) == 1, "outer unscoped array + float now free cleanly");
+    }
+
+    /* ---- 15. non-numeric heap elements (owned string, shared string, nested array)
+     *  must ALL refuse rt_array_free_deep_numbers cleanly ---- */
+    {
+        SplArray* mixed = rt_array_new(4);
+        int64_t mf = rt_value_float(42.5);
+        int64_t ms = mkstr("z");
+        rt_array_push(mixed, ms);
+        rt_array_push(mixed, mf);
+        peak = rt_heap_registry_count();
+        check(rt_array_free_deep_numbers(handle(mixed)) == 0, "mixed shared-string + float refuses deep_numbers");
+        check(rt_heap_registry_count() == peak, "mixed refusal freed nothing");
+        check(rt_string_len(ms) == 1 && rt_value_as_float(mf) == 42.5, "both shared string and float intact");
+        rt_array_free(mixed);
+        check(rt_boxed_number_release_fresh(mf) == 1, "float still freeable after shallow array free");
+        check(rt_string_len(ms) == 1, "shared string still intact");
+
+        SplArray* with_owned_str = rt_array_new(4);
+        int64_t os = mkstr("owned string must never be freed by deep_numbers");
+        rt_array_push(with_owned_str, os);
+        peak = rt_heap_registry_count();
+        check(rt_array_free_deep_numbers(handle(with_owned_str)) == 0, "owned string refuses deep_numbers");
+        check(rt_heap_registry_count() == peak, "owned string refusal freed nothing");
+        check(rt_string_len(os) > 0, "owned string still readable");
+        rt_array_free(with_owned_str);
+        check(rt_string_free(os) == 1, "owned string still freeable afterwards");
+
+        SplArray* with_nested = rt_array_new(4);
+        SplArray* inner = rt_array_new(2);
+        rt_array_push(with_nested, handle(inner));
+        peak = rt_heap_registry_count();
+        check(rt_array_free_deep_numbers(handle(with_nested)) == 0, "nested array refuses deep_numbers");
+        check(rt_heap_registry_count() == peak, "nested array refusal freed nothing");
+        check(rt_array_len(inner) == 0, "inner array still live");
+        rt_array_free(with_nested);
+        rt_array_free(inner);
+    }
 
     printf("%s (%d failure%s)\n", failures ? "SELFCHECK FAILED" : "SELFCHECK PASSED",
            failures, failures == 1 ? "" : "s");

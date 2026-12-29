@@ -260,7 +260,7 @@ const LANGUAGE_RUNTIME: &[&str] = &[
     "rt_any_mod", "rt_any_mul", "rt_any_sub", "rt_any_to_int", "rt_any_to_int_opt", "rt_array_all", "rt_array_all_truthy", "rt_array_any",
     "rt_array_any_truthy", "rt_array_at", "rt_array_clear", "rt_array_concat", "rt_array_concat_checked", "rt_array_copy", "rt_array_count",
     "rt_array_data_ptr_text", "rt_array_each", "rt_array_enumerate", "rt_array_extend_i64", "rt_array_fill",
-    "rt_array_filter", "rt_array_find", "rt_array_first", "rt_array_flatten", "rt_array_free", "rt_array_free_deep",
+    "rt_array_filter", "rt_array_find", "rt_array_first", "rt_array_flatten", "rt_array_free", "rt_array_free_deep", "rt_array_free_deep_numbers",
     "rt_array_get", "rt_array_get_text", "rt_array_index_of", "rt_array_join", "rt_array_last",
     "rt_array_last_index_of", "rt_array_len", "rt_array_len_safe", "rt_array_map", "rt_array_max", "rt_array_min",
     "rt_array_new", "rt_array_new_with_cap", "rt_array_new_with_cap_bool", "rt_array_new_with_cap_f64", "rt_array_new_with_cap_i64",

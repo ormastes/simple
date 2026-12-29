@@ -59,6 +59,11 @@ fn rsf_buffer_only_layout_v1(layout: text) -> bool:
 var _rsf_array_field_overwrite_allowed_v1: Dict<text, bool> = {}
 var _rsf_rc3_last_let_copied_v1: bool = false
 var _rsf_array_field_overwrite_revoked_v1: Dict<text, bool> = {}
+var _rsf_fresh_scalar_prim_array_returns_v1: Dict<text, bool> = {}
+var _rsf_array_field_overwrite_deep_v1: Dict<text, bool> = {}
+var _rsf_array_field_deep_init_v1: Dict<text, bool> = {}
+var _rsf_array_field_deep_fields_by_sym_v1: Dict<i64, [text]> = {}
+var _rsf_array_field_deep_slot_v1: Dict<text, i64> = {}
 var _rsf_array_release_elem_layout_v1: Dict<i64, text> = {}
 var _rsf_rc3_place_copy_lets_v1: Dict<i64, bool> = {}
 var _rsf_rc3_struct_overwrite_layout_v1: Dict<i64, text> = {}
@@ -323,6 +328,15 @@ impl MirLowering:
                             return s.kind == SymbolKind.Class
                         false
                     case _: false
+            case _: false
+
+    fn rsf_array_scalar_prim_elem_v1(t: HirType) -> bool:
+        """The array's element type is strictly a primitive scalar (bool / integer /
+        float / char) — excluding `[text]` and untyped `list`, whose elements may
+        borrow caller-owned heap strings or objects."""
+        match t.kind:
+            case HirTypeKind.Array(element, _):
+                rsf_type_is_primitive_scalar_v1(element)
             case _: false
 
     fn rsf_array_prim_elem_v1(t: HirType) -> bool:
@@ -595,6 +609,30 @@ impl MirLowering:
             return link
         ""
 
+    fn rsf_scalar_prim_array_call_link_v1(kind: HirExprKind) -> text:
+        """Link name of a direct call to a function returning a fresh scalar-primitive
+        typed array (`[i64]`, `[u64]`, `[f64]`, `[u8]`, `[bool]`, `[char]`), else ""."""
+        val link = self.rsf_prim_array_call_link_v1(kind)
+        if link != "" and _rsf_fresh_scalar_prim_array_returns_v1.has(link):
+            return link
+        ""
+
+    fn rsf_expr_is_deep_owned_list_source_v1(kind: HirExprKind) -> bool:
+        """True when storing `kind` into a `list` field can ONLY populate the
+        tagged array with immediates or freshly boxed numeric leaves owned
+        exclusively by that list (never borrowed strings/arrays/objects)."""
+        match kind:
+            case HirExprKind.ArrayLit(elems, _):
+                for el in elems:
+                    val ok = match el.kind:
+                        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_): true
+                        case _: false
+                    if not ok:
+                        return false
+                true
+            case _:
+                self.rsf_scalar_prim_array_call_link_v1(kind) != ""
+
     fn rsf_kind_array_call_link_v1(kind: HirExprKind) -> text:
         """`rsf_expr_array_call_link_v1` on an expression kind."""
         match kind:
@@ -700,6 +738,200 @@ impl MirLowering:
                     return false
         true
 
+    fn rsf_expr_is_unboxed_scalar_v1(el: HirExpr, scalar_syms: Dict<i64, bool>, depth: i64) -> bool:
+        """Strictly provable unboxed scalar expression for `rt_array_free_deep_numbers`
+        producer validation. Deliberately does NOT trust contextual `el.type_`,
+        rejects `any` params/locals, `list[i]`/`arr[i]` index reads, fields,
+        calls, and mutable/reassigned locals so a runtime-tagged boxed pointer
+        can NEVER pass through `box_runtime_value` verbatim into a `[i64]` slot."""
+        if depth > 16:
+            return false
+        match el.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_):
+                true
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                scalar_syms.has(symbol.id)
+            case HirExprKind.Cast(inner, target_ty):
+                rsf_type_is_primitive_scalar_v1(target_ty) and self.rsf_expr_is_unboxed_scalar_v1(inner, scalar_syms, depth + 1)
+            case HirExprKind.Binary(bop, left, right):
+                val bin_op: HirBinOp = bop
+                val scalar_op = match bin_op:
+                    case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow: true
+                    case HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq: true
+                    case HirBinOp.And | HirBinOp.Or | HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor | HirBinOp.Shl | HirBinOp.Shr: true
+                    case _: false
+                scalar_op and self.rsf_expr_is_unboxed_scalar_v1(left, scalar_syms, depth + 1) and self.rsf_expr_is_unboxed_scalar_v1(right, scalar_syms, depth + 1)
+            case HirExprKind.Unary(uop, operand):
+                val unary_op: HirUnaryOp = uop
+                match unary_op:
+                    case HirUnaryOp.Ref | HirUnaryOp.RefMut | HirUnaryOp.Deref: false
+                    case _: self.rsf_expr_is_unboxed_scalar_v1(operand, scalar_syms, depth + 1)
+            case _:
+                false
+
+    fn rsf_collect_unboxed_scalar_syms_v1(fn_def: HirFunction) -> Dict<i64, bool>:
+        """Collect symbol IDs guaranteed to hold an unboxed primitive scalar
+        throughout `fn_def`:
+        1. Parameters explicitly typed as a primitive scalar (never `any`).
+        2. `for i in a..b:` loop variables over `Range`.
+        3. Immutable `Let` bindings explicitly typed as a primitive scalar whose
+           initializer is itself an unboxed scalar (checked in 2 passes) and
+           never targeted by an `Assign`."""
+        var reassigned: Dict<i64, bool> = {}
+        var scalar_syms: Dict<i64, bool> = {}
+        for p in fn_def.params:
+            if not p.is_mutable and rsf_type_is_primitive_scalar_v1(p.type_):
+                scalar_syms[p.symbol.id] = true
+        var work: [HirNode] = hir_children_of_block(fn_def.body)
+        var let_syms: [i64] = []
+        var let_inits: [HirExpr] = []
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            match node:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Assign(target, _, _):
+                            val tsid = rsf_bare_symbol_v1(target)
+                            if tsid >= 0:
+                                reassigned[tsid] = true
+                        case _:
+                            val lsid = rsf_let_symbol_id_v1(stmt.kind)
+                            if lsid >= 0 and rsf_let_type_present_v1(stmt.kind):
+                                val dt: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
+                                if rsf_type_is_primitive_scalar_v1(dt):
+                                    let_syms.push(lsid)
+                                    let_inits.push(rsf_let_init_v1(stmt.kind, rsf_dummy_expr_v1()))
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.For(loop_var, iter_expr, _, _):
+                            if rsf_is_range_expr_v1(iter_expr):
+                                scalar_syms[loop_var.id] = true
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                work = work.push(child)
+        # Drop any symbol that was ever reassigned (including a param/for-var).
+        var clean: Dict<i64, bool> = {}
+        for k in scalar_syms.keys():
+            if not reassigned.has(k):
+                clean[k] = true
+        var pass_i = 0
+        while pass_i < 2:
+            var li = 0
+            while li < let_syms.len():
+                val lsid = let_syms[li]
+                if not reassigned.has(lsid) and not clean.has(lsid):
+                    if self.rsf_expr_is_unboxed_scalar_v1(let_inits[li], clean, 0):
+                        clean[lsid] = true
+                li = li + 1
+            pass_i = pass_i + 1
+        clean
+
+    me rsf_pushed_empty_scalar_local_ok_v1(fn_def: HirFunction, sid: i64, scalar_syms: Dict<i64, bool>) -> bool:
+        """Strictly freshly-constructed local array for `_rsf_fresh_scalar_prim_array_returns_v1`:
+        `var r: [ScalarPrim] = []` (NEVER initialized from a param, global, field,
+        index, or call), whose every other mention is a dropped/self-assign push
+        of a provably unboxed scalar expression, read-only scalar read, or bare
+        return leaf."""
+        if sid < 0:
+            return false
+        for p in fn_def.params:
+            if p.symbol.id == sid:
+                return false
+        var lets = 0
+        var empty_typed_init = false
+        var all_pushes_unboxed = true
+        var work: [HirNode] = hir_children_of_block(fn_def.body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            match node:
+                case HirNode.Stmt(stmt):
+                    if rsf_let_symbol_id_v1(stmt.kind) == sid:
+                        lets = lets + 1
+                        val init_expr: HirExpr = rsf_let_init_v1(stmt.kind, rsf_dummy_expr_v1())
+                        val is_empty_lit = match init_expr.kind:
+                            case HirExprKind.ArrayLit(elems, _): elems.len() == 0
+                            case _: false
+                        if is_empty_lit and rsf_let_type_present_v1(stmt.kind):
+                            val dt: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
+                            if self.rsf_array_scalar_prim_elem_v1(dt):
+                                empty_typed_init = true
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.MethodCall(receiver, method, args, _):
+                            if method == "push" and args.len() == 1 and rsf_bare_symbol_v1(receiver) == sid:
+                                if not self.rsf_expr_is_unboxed_scalar_v1(args[0].value, scalar_syms, 0):
+                                    all_pushes_unboxed = false
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                work = work.push(child)
+        if lets != 1 or not empty_typed_init or not all_pushes_unboxed:
+            return false
+        val self_assign_pushes = self.rsf_self_assign_push_count_v1(fn_def.body, sid)
+        if self_assign_pushes < 0:
+            return false
+        val (pushes, _) = self.rsf_push_scan_v1(fn_def.body, sid, RSF_PRIM_LAYOUT_V1, true, self_assign_pushes)
+        if pushes < 0:
+            return false
+        val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
+        var leaf_mentions: i64 = 0
+        for leaf in leaves:
+            if rsf_bare_symbol_v1(leaf) == sid:
+                leaf_mentions = leaf_mentions + 1
+        val bare = rsf_escape_scan_ex_v1(fn_def.body, sid, sid, false, self_assign_pushes > 0)
+        val reads = self.rsf_array_read_exempt_count_v1(fn_def.body, sid, RSF_PRIM_LAYOUT_V1)
+        bare >= 0 and bare == pushes + self_assign_pushes + reads + leaf_mentions
+
+    me rsf_def_returns_fresh_scalar_prim_array_v1(fn_def: HirFunction, proven_links: Dict<text, bool>) -> bool:
+        """Strictly freshly-constructed scalar-primitive array producer.
+        NEVER admits M6 callee-copy `Var`/`NamedVar`/`Field`/`Index` returns
+        (whose shallow `rt_array_copy` aliases caller/global/field `RtCoreWideInt*`
+        boxes), NEVER `param_init`, NEVER `ArrayRepeat`, NEVER pushes/literals of
+        `any` or `list[i]` expressions, and ONLY admits direct `Call` leaves
+        targeting functions already in `proven_links`."""
+        if not self.rsf_def_shape_eligible_v1(fn_def):
+            return false
+        if not self.rsf_array_scalar_prim_elem_v1(fn_def.return_type):
+            return false
+        val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
+        if leaves.len() == 0:
+            return false
+        val scalar_syms = self.rsf_collect_unboxed_scalar_syms_v1(fn_def)
+        for leaf in leaves:
+            match leaf.kind:
+                case HirExprKind.ArrayLit(elems, _):
+                    for el in elems:
+                        if not self.rsf_expr_is_unboxed_scalar_v1(el, scalar_syms, 0):
+                            return false
+                case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
+                    if not self.rsf_pushed_empty_scalar_local_ok_v1(fn_def, rsf_bare_symbol_v1(leaf), scalar_syms):
+                        return false
+                case HirExprKind.Call(callee, _, _):
+                    var direct_symbol = SymbolId(id: -1)
+                    var direct_name = ""
+                    match callee.kind:
+                        case HirExprKind.Var(symbol):
+                            direct_symbol = symbol
+                        case HirExprKind.NamedVar(symbol, name):
+                            direct_symbol = symbol
+                            direct_name = name
+                        case _:
+                            return false
+                    if direct_symbol.id < 0:
+                        return false
+                    val source_name = if direct_name != "": direct_name else: self.bootstrap_resolved_call_name(direct_symbol)
+                    val resolved_name = self.provider_callable_symbol_name(direct_symbol, source_name)
+                    if resolved_name == "" or not proven_links.has(resolved_name):
+                        return false
+                case _:
+                    return false
+        true
+
     me compute_fresh_array_returns_v1(module: HirModule):
         """Functions whose every result is a fresh array literal of owned value-struct elements
         (`[x, x]`, `[Memo(..), make(n)]`). An array built by `push`, returned from a field or global, or
@@ -707,10 +939,13 @@ impl MirLowering:
         the seed: field/global/index place elements are not admitted (their snapshot is not proven here)."""
         self.fresh_array_returns = {}
         self.fresh_array_safe_overwrite_params = {}
+        _rsf_fresh_scalar_prim_array_returns_v1 = {}
         val fn_values: [HirFunction] = module.functions.values()
         var bad_names: Dict<text, bool> = {}
         var bad_links: Dict<text, bool> = {}
         var layouts: Dict<text, text> = {}
+        var scalar_prim_candidates: [HirFunction] = []
+        var scalar_prim_candidate_links: [text] = []
         var safe_param_map: Dict<text, [bool]> = {}
         var order: [text] = []
         var bare_of: Dict<text, text> = {}
@@ -725,6 +960,7 @@ impl MirLowering:
                     bad_links[link_name] = true
                     continue
                 var layout = self.rsf_array_value_elem_layout_v1(fn_def.return_type)
+                val is_scalar_prim = layout == "" and self.rsf_array_scalar_prim_elem_v1(fn_def.return_type)
                 if layout == "" and (self.rsf_array_prim_elem_v1(fn_def.return_type) or self.hir_is_untyped_list_v1(fn_def.return_type)):
                     layout = RSF_PRIM_LAYOUT_V1
                 if layout == "" or not self.rsf_def_returns_fresh_array_v1(fn_def, layout):
@@ -735,10 +971,15 @@ impl MirLowering:
                     if layouts[link_name] != layout:
                         bad_names[fn_def.name] = true
                         bad_links[link_name] = true
+                    else:
+                        bad_links[link_name] = true
                 else:
                     layouts[link_name] = layout
                     bare_of[link_name] = fn_def.name
                     order.push(link_name)
+                    if is_scalar_prim:
+                        scalar_prim_candidates.push(fn_def)
+                        scalar_prim_candidate_links.push(link_name)
                     if layout == RSF_PRIM_LAYOUT_V1 and not self.nogc_strict:
                         var safe_flags: [bool] = []
                         for p in fn_def.params:
@@ -752,6 +993,23 @@ impl MirLowering:
                 self.fresh_array_returns[link_name] = layouts[link_name]
                 if layouts[link_name] == RSF_PRIM_LAYOUT_V1 and safe_param_map.has(link_name):
                     self.fresh_array_safe_overwrite_params[link_name] = safe_param_map[link_name]
+        # Prove strictly freshly-constructed scalar-primitive producers in two
+        # passes (pass 1: direct ArrayLit / empty typed pushed local; pass 2:
+        # thin wrappers forwarding a direct Call to a pass-1 producer).
+        var proven_scalar: Dict<text, bool> = {}
+        var pass_idx = 0
+        while pass_idx < 2:
+            var ci = 0
+            while ci < scalar_prim_candidates.len():
+                val clink = scalar_prim_candidate_links[ci]
+                if not proven_scalar.has(clink) and self.fresh_array_returns.has(clink):
+                    if self.rsf_def_returns_fresh_scalar_prim_array_v1(scalar_prim_candidates[ci], proven_scalar):
+                        proven_scalar[clink] = true
+                ci = ci + 1
+            pass_idx = pass_idx + 1
+        for clink in scalar_prim_candidate_links:
+            if proven_scalar.has(clink):
+                _rsf_fresh_scalar_prim_array_returns_v1[clink] = true
 
     # ------------------------------------------------------------------
     # Fresh `Option<[S]>` / `Result<[S], E>` (twin of the seed's
@@ -1994,53 +2252,63 @@ impl MirLowering:
                 fname == field_name and rsf_bare_symbol_v1(base) == sid
             case _: false
 
-    fn rsf_check_array_field_expr_v1(fn_: HirFunction, expr: HirExpr, sid: i64, field_name: text, dead: bool, allow_overwrites: bool) -> (bool, i64):
+    fn rsf_scalar_only_list_method_v1(method: text) -> bool:
+        """Read-only methods on a `list` field that return only a scalar
+        (`i64`/`bool`) and never return or insert an element pointer."""
+        method == "len" or method == "size" or method == "is_empty" or method == "contains" or method == "index_of"
+
+    fn rsf_check_array_field_expr_v1(fn_: HirFunction, expr: HirExpr, sid: i64, field_name: text, dead: bool, allow_overwrites: bool, deep_only: bool = false) -> (bool, i64):
         """Verify every mention of `sid.field_name` inside `expr` is provably
         non-escaping: read-only method call, index read, dropped statement push/clear,
         or nested statement-position overwrite. Any other mention (value alias,
         call argument, return, `for` iterable, self-store, lambda, container store)
-        returns `(false, 0)`."""
+        returns `(false, 0)`. When `deep_only` is true (for `list` deep-free
+        eligibility), ALSO reject any element read (`h.l[i]`, `first`, `last`,
+        `get`) and any element mutation (`push`, `clear`, `h.l[i] = v`)."""
         if self.rsf_is_field_of_sym_v1(expr, sid, field_name):
             return (false, 0)
         match expr.kind:
             case HirExprKind.MethodCall(receiver, method, args, _):
                 if self.rsf_is_field_of_sym_v1(receiver, sid, field_name):
-                    val read_only = rsf_read_only_array_method_v1(method)
-                    val dead_mut = dead and ((method == "push" and args.len() == 1) or (method == "clear" and args.len() == 0))
+                    val read_only = if deep_only: self.rsf_scalar_only_list_method_v1(method) else: rsf_read_only_array_method_v1(method)
+                    val dead_mut = (not deep_only) and dead and ((method == "push" and args.len() == 1) or (method == "clear" and args.len() == 0))
                     if not read_only and not dead_mut:
                         return (false, 0)
                     for arg in args:
-                        val (aok, aov) = self.rsf_check_array_field_expr_v1(fn_, arg.value, sid, field_name, false, false)
+                        val (aok, aov) = self.rsf_check_array_field_expr_v1(fn_, arg.value, sid, field_name, false, false, deep_only)
                         if not aok or aov != 0:
                             return (false, 0)
                     return (true, 0)
-                val (rok, rov) = self.rsf_check_array_field_expr_v1(fn_, receiver, sid, field_name, false, false)
+                val (rok, rov) = self.rsf_check_array_field_expr_v1(fn_, receiver, sid, field_name, false, false, deep_only)
                 if not rok or rov != 0:
                     return (false, 0)
                 for arg in args:
-                    val (aok, aov) = self.rsf_check_array_field_expr_v1(fn_, arg.value, sid, field_name, false, false)
+                    val (aok, aov) = self.rsf_check_array_field_expr_v1(fn_, arg.value, sid, field_name, false, false, deep_only)
                     if not aok or aov != 0:
                         return (false, 0)
                 return (true, 0)
             case HirExprKind.Index(base, idx):
-                if not self.rsf_is_field_of_sym_v1(base, sid, field_name):
-                    val (bok, bov) = self.rsf_check_array_field_expr_v1(fn_, base, sid, field_name, false, false)
+                if self.rsf_is_field_of_sym_v1(base, sid, field_name):
+                    if deep_only:
+                        return (false, 0)
+                else:
+                    val (bok, bov) = self.rsf_check_array_field_expr_v1(fn_, base, sid, field_name, false, false, deep_only)
                     if not bok or bov != 0:
                         return (false, 0)
-                val (iok, iov) = self.rsf_check_array_field_expr_v1(fn_, idx, sid, field_name, false, false)
+                val (iok, iov) = self.rsf_check_array_field_expr_v1(fn_, idx, sid, field_name, false, false, deep_only)
                 if not iok or iov != 0:
                     return (false, 0)
                 return (true, 0)
             case HirExprKind.If(cond, then_, else_):
-                val (cok, cov) = self.rsf_check_array_field_expr_v1(fn_, cond, sid, field_name, false, false)
+                val (cok, cov) = self.rsf_check_array_field_expr_v1(fn_, cond, sid, field_name, false, false, deep_only)
                 if not cok or cov != 0:
                     return (false, 0)
-                val (tok, tov) = self.rsf_check_array_field_block_v1(fn_, then_, sid, field_name, dead, allow_overwrites)
+                val (tok, tov) = self.rsf_check_array_field_block_v1(fn_, then_, sid, field_name, dead, allow_overwrites, deep_only)
                 if not tok:
                     return (false, 0)
                 var total_ov = tov
                 if val eb = else_:
-                    val (eok, eov) = self.rsf_check_array_field_block_v1(fn_, eb, sid, field_name, dead, allow_overwrites)
+                    val (eok, eov) = self.rsf_check_array_field_block_v1(fn_, eb, sid, field_name, dead, allow_overwrites, deep_only)
                     if not eok:
                         return (false, 0)
                     total_ov = total_ov + eov
@@ -2048,44 +2316,44 @@ impl MirLowering:
             case HirExprKind.IfChain(arms, else_):
                 var total_ov: i64 = 0
                 for arm in arms:
-                    val (cok, cov) = self.rsf_check_array_field_expr_v1(fn_, arm.cond, sid, field_name, false, false)
+                    val (cok, cov) = self.rsf_check_array_field_expr_v1(fn_, arm.cond, sid, field_name, false, false, deep_only)
                     if not cok or cov != 0:
                         return (false, 0)
-                    val (tok, tov) = self.rsf_check_array_field_block_v1(fn_, arm.then_, sid, field_name, dead, allow_overwrites)
+                    val (tok, tov) = self.rsf_check_array_field_block_v1(fn_, arm.then_, sid, field_name, dead, allow_overwrites, deep_only)
                     if not tok:
                         return (false, 0)
                     total_ov = total_ov + tov
                 if val eb = else_:
-                    val (eok, eov) = self.rsf_check_array_field_block_v1(fn_, eb, sid, field_name, dead, allow_overwrites)
+                    val (eok, eov) = self.rsf_check_array_field_block_v1(fn_, eb, sid, field_name, dead, allow_overwrites, deep_only)
                     if not eok:
                         return (false, 0)
                     total_ov = total_ov + eov
                 return (true, total_ov)
             case HirExprKind.While(cond, body, _):
-                val (cok, cov) = self.rsf_check_array_field_expr_v1(fn_, cond, sid, field_name, false, false)
+                val (cok, cov) = self.rsf_check_array_field_expr_v1(fn_, cond, sid, field_name, false, false, deep_only)
                 if not cok or cov != 0:
                     return (false, 0)
-                return self.rsf_check_array_field_block_v1(fn_, body, sid, field_name, true, allow_overwrites)
+                return self.rsf_check_array_field_block_v1(fn_, body, sid, field_name, true, allow_overwrites, deep_only)
             case HirExprKind.Loop(body, _):
-                return self.rsf_check_array_field_block_v1(fn_, body, sid, field_name, true, allow_overwrites)
+                return self.rsf_check_array_field_block_v1(fn_, body, sid, field_name, true, allow_overwrites, deep_only)
             case HirExprKind.For(_, iterable, body, _):
                 # `for x in h.l: ...` reads `h.l` as a value expression -> rejected!
-                val (iok, iov) = self.rsf_check_array_field_expr_v1(fn_, iterable, sid, field_name, false, false)
+                val (iok, iov) = self.rsf_check_array_field_expr_v1(fn_, iterable, sid, field_name, false, false, deep_only)
                 if not iok or iov != 0:
                     return (false, 0)
-                return self.rsf_check_array_field_block_v1(fn_, body, sid, field_name, true, allow_overwrites)
+                return self.rsf_check_array_field_block_v1(fn_, body, sid, field_name, true, allow_overwrites, deep_only)
             case HirExprKind.Block(inner):
-                return self.rsf_check_array_field_block_v1(fn_, inner, sid, field_name, dead, allow_overwrites)
+                return self.rsf_check_array_field_block_v1(fn_, inner, sid, field_name, dead, allow_overwrites, deep_only)
             case HirExprKind.MatchCase(scrutinee, arms):
-                val (sok, sov) = self.rsf_check_array_field_expr_v1(fn_, scrutinee, sid, field_name, false, false)
+                val (sok, sov) = self.rsf_check_array_field_expr_v1(fn_, scrutinee, sid, field_name, false, false, deep_only)
                 if not sok or sov != 0:
                     return (false, 0)
                 for arm in arms:
                     if val g = arm.guard:
-                        val (gok, gov) = self.rsf_check_array_field_expr_v1(fn_, g, sid, field_name, false, false)
+                        val (gok, gov) = self.rsf_check_array_field_expr_v1(fn_, g, sid, field_name, false, false, deep_only)
                         if not gok or gov != 0:
                             return (false, 0)
-                    val (bok, bov) = self.rsf_check_array_field_block_v1(fn_, arm.body, sid, field_name, dead, false)
+                    val (bok, bov) = self.rsf_check_array_field_block_v1(fn_, arm.body, sid, field_name, dead, false, deep_only)
                     if not bok or bov != 0:
                         return (false, 0)
                 return (true, 0)
@@ -2097,56 +2365,58 @@ impl MirLowering:
                 for child in hir_children_of(HirNode.Expr(expr)):
                     match child:
                         case HirNode.Expr(ce):
-                            val (cok, cov) = self.rsf_check_array_field_expr_v1(fn_, ce, sid, field_name, false, false)
+                            val (cok, cov) = self.rsf_check_array_field_expr_v1(fn_, ce, sid, field_name, false, false, deep_only)
                             if not cok or cov != 0:
                                 return (false, 0)
                         case HirNode.Stmt(cs):
-                            val (sok, sov) = self.rsf_check_array_field_stmt_v1(fn_, cs, sid, field_name, false, false)
+                            val (sok, sov) = self.rsf_check_array_field_stmt_v1(fn_, cs, sid, field_name, false, false, deep_only)
                             if not sok or sov != 0:
                                 return (false, 0)
                         case _: ()
                 return (true, 0)
 
-    fn rsf_check_array_field_stmt_v1(fn_: HirFunction, stmt: HirStmt, sid: i64, field_name: text, dead: bool, allow_overwrites: bool) -> (bool, i64):
+    fn rsf_check_array_field_stmt_v1(fn_: HirFunction, stmt: HirStmt, sid: i64, field_name: text, dead: bool, allow_overwrites: bool, deep_only: bool = false) -> (bool, i64):
         match stmt.kind:
             case HirStmtKind.Assign(target, op, value):
                 if self.rsf_is_field_of_sym_v1(target, sid, field_name):
                     if not allow_overwrites or op.?:
                         return (false, 0)
-                    val m6_place_copy_ok = self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1() and rsf_is_place_expr_v1(value) and not self.m6_is_dead_store_site_v1(value)
+                    val m6_place_copy_ok = (not deep_only) and self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1() and rsf_is_place_expr_v1(value) and not self.m6_is_dead_store_site_v1(value)
                     if not self.rsf_expr_is_fresh_buffer_array_v1(fn_, value, true) and not m6_place_copy_ok:
                         return (false, 0)
-                    val (vok, vov) = self.rsf_check_array_field_expr_v1(fn_, value, sid, field_name, false, false)
+                    val (vok, vov) = self.rsf_check_array_field_expr_v1(fn_, value, sid, field_name, false, false, deep_only)
                     if not vok or vov != 0:
                         return (false, 0)
                     return (true, 1)
                 match target.kind:
                     case HirExprKind.Index(idx_base, idx_expr):
                         if self.rsf_is_field_of_sym_v1(idx_base, sid, field_name):
-                            val (iok, iov) = self.rsf_check_array_field_expr_v1(fn_, idx_expr, sid, field_name, false, false)
+                            if deep_only:
+                                return (false, 0)
+                            val (iok, iov) = self.rsf_check_array_field_expr_v1(fn_, idx_expr, sid, field_name, false, false, deep_only)
                             if not iok or iov != 0:
                                 return (false, 0)
-                            val (vok, vov) = self.rsf_check_array_field_expr_v1(fn_, value, sid, field_name, false, false)
+                            val (vok, vov) = self.rsf_check_array_field_expr_v1(fn_, value, sid, field_name, false, false, deep_only)
                             if not vok or vov != 0:
                                 return (false, 0)
                             return (true, 0)
                     case _: ()
-                val (tok, tov) = self.rsf_check_array_field_expr_v1(fn_, target, sid, field_name, false, false)
+                val (tok, tov) = self.rsf_check_array_field_expr_v1(fn_, target, sid, field_name, false, false, deep_only)
                 if not tok or tov != 0:
                     return (false, 0)
-                val (vok, vov) = self.rsf_check_array_field_expr_v1(fn_, value, sid, field_name, false, false)
+                val (vok, vov) = self.rsf_check_array_field_expr_v1(fn_, value, sid, field_name, false, false, deep_only)
                 if not vok or vov != 0:
                     return (false, 0)
                 return (true, 0)
             case HirStmtKind.Expr(e):
-                return self.rsf_check_array_field_expr_v1(fn_, e, sid, field_name, dead, allow_overwrites)
+                return self.rsf_check_array_field_expr_v1(fn_, e, sid, field_name, dead, allow_overwrites, deep_only)
             case HirStmtKind.Block(nested):
-                return self.rsf_check_array_field_block_v1(fn_, nested, sid, field_name, dead, allow_overwrites)
+                return self.rsf_check_array_field_block_v1(fn_, nested, sid, field_name, dead, allow_overwrites, deep_only)
             case HirStmtKind.Let(let_sym, _, init):
                 if let_sym.id == sid:
                     # The owner's own declaration was already verified for fresh field init.
                     return (true, 0)
-                val (iok, iov) = self.rsf_check_array_field_expr_v1(fn_, init, sid, field_name, false, false)
+                val (iok, iov) = self.rsf_check_array_field_expr_v1(fn_, init, sid, field_name, false, false, deep_only)
                 if not iok or iov != 0:
                     return (false, 0)
                 return (true, 0)
@@ -2154,30 +2424,30 @@ impl MirLowering:
                 for child in hir_children_of(HirNode.Stmt(stmt)):
                     match child:
                         case HirNode.Expr(ce):
-                            val (cok, cov) = self.rsf_check_array_field_expr_v1(fn_, ce, sid, field_name, false, false)
+                            val (cok, cov) = self.rsf_check_array_field_expr_v1(fn_, ce, sid, field_name, false, false, deep_only)
                             if not cok or cov != 0:
                                 return (false, 0)
                         case HirNode.Stmt(cs):
-                            val (sok, sov) = self.rsf_check_array_field_stmt_v1(fn_, cs, sid, field_name, false, false)
+                            val (sok, sov) = self.rsf_check_array_field_stmt_v1(fn_, cs, sid, field_name, false, false, deep_only)
                             if not sok or sov != 0:
                                 return (false, 0)
                         case _: ()
                 return (true, 0)
 
-    fn rsf_check_array_field_block_v1(fn_: HirFunction, blk: HirBlock, sid: i64, field_name: text, value_dead: bool, allow_overwrites: bool) -> (bool, i64):
+    fn rsf_check_array_field_block_v1(fn_: HirFunction, blk: HirBlock, sid: i64, field_name: text, value_dead: bool, allow_overwrites: bool, deep_only: bool = false) -> (bool, i64):
         var total_ov: i64 = 0
         val n = blk.stmts.len()
         var i = 0
         while i < n:
             val stmt: HirStmt = blk.stmts[i]
             val dead = value_dead or blk.has or i + 1 < n
-            val (sok, sov) = self.rsf_check_array_field_stmt_v1(fn_, stmt, sid, field_name, dead, allow_overwrites)
+            val (sok, sov) = self.rsf_check_array_field_stmt_v1(fn_, stmt, sid, field_name, dead, allow_overwrites, deep_only)
             if not sok:
                 return (false, 0)
             total_ov = total_ov + sov
             i = i + 1
         if blk.has:
-            val (tok, tov) = self.rsf_check_array_field_expr_v1(fn_, blk.value, sid, field_name, value_dead, allow_overwrites)
+            val (tok, tov) = self.rsf_check_array_field_expr_v1(fn_, blk.value, sid, field_name, value_dead, allow_overwrites, deep_only)
             if not tok:
                 return (false, 0)
             total_ov = total_ov + tov
@@ -2239,6 +2509,34 @@ impl MirLowering:
                     return candidate
         ""
 
+    fn rsf_expr_is_nontrivial_deep_list_source_v1(kind: HirExprKind) -> bool:
+        """True when `kind` is a proven non-empty scalar-primitive list producer
+        that can actually populate boxed numeric leaves needing `rt_array_free_deep_numbers`."""
+        match kind:
+            case HirExprKind.ArrayLit(elems, _):
+                elems.len() > 0 and self.rsf_expr_is_deep_owned_list_source_v1(kind)
+            case _:
+                self.rsf_scalar_prim_array_call_link_v1(kind) != ""
+
+    fn rsf_field_has_nontrivial_deep_overwrite_v1(body: HirBlock, sid: i64, field_name: text) -> bool:
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            match node:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Assign(target, op, value):
+                            if not op.? and self.rsf_is_field_of_sym_v1(target, sid, field_name):
+                                if self.rsf_expr_is_nontrivial_deep_list_source_v1(value.kind):
+                                    return true
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                work = work.push(child)
+        false
+
     me scan_array_field_overwrite_let_v1(fn_: HirFunction, blk: HirBlock, stmt_index: i64, stmt: HirStmt, sid: i64, init_expr: HirExpr, ix: RsfBodyIndexV1):
         """Prove when a local struct/class `h` has a buffer-only array field `f`
         that is exclusively owned by `h` and safely overwritten in place
@@ -2254,6 +2552,8 @@ impl MirLowering:
         if field_names.len() != field_types.len():
             return
         var candidate_fields: [text] = []
+        var candidate_list_init_deep: Dict<text, bool> = {}
+        var candidate_list_init_nontrivial: Dict<text, bool> = {}
         for pair in init_fields:
             val fname: text = pair.0
             val fexpr: HirExpr = pair.1
@@ -2267,6 +2567,9 @@ impl MirLowering:
             if fidx >= 0 and self.rsf_array_field_buffer_only_type_v1(field_types[fidx]):
                 if self.rsf_expr_is_fresh_buffer_array_v1(fn_, fexpr, true):
                     candidate_fields.push(fname)
+                    if self.hir_is_untyped_list_v1(field_types[fidx]):
+                        candidate_list_init_deep[fname] = self.rsf_expr_is_deep_owned_list_source_v1(fexpr.kind)
+                        candidate_list_init_nontrivial[fname] = self.rsf_expr_is_nontrivial_deep_list_source_v1(fexpr.kind)
         if candidate_fields.len() == 0:
             return
         var ix_ref = ix
@@ -2280,10 +2583,41 @@ impl MirLowering:
         if total != 1 + later:
             return
         val body_value_dead = rsf_returns_unit_v1(fn_)
+        var deep_fields_for_sid: [text] = []
         for fname in candidate_fields:
-            val (ok, overwrites) = self.rsf_check_array_field_block_v1(fn_, fn_.body, sid, fname, body_value_dead, true)
+            val (ok, overwrites) = self.rsf_check_array_field_block_v1(fn_, fn_.body, sid, fname, body_value_dead, true, false)
             if ok and overwrites > 0:
-                _rsf_array_field_overwrite_allowed_v1["{sid}:{fname}"] = true
+                val key = "{sid}:{fname}"
+                _rsf_array_field_overwrite_allowed_v1[key] = true
+                if candidate_list_init_deep.has(fname):
+                    val (deep_ok, deep_ov) = self.rsf_check_array_field_block_v1(fn_, fn_.body, sid, fname, body_value_dead, true, true)
+                    val has_nontrivial = (candidate_list_init_nontrivial.get(fname) ?? false) or self.rsf_field_has_nontrivial_deep_overwrite_v1(fn_.body, sid, fname)
+                    if deep_ok and deep_ov > 0 and has_nontrivial:
+                        _rsf_array_field_overwrite_deep_v1[key] = true
+                        _rsf_array_field_deep_init_v1[key] = candidate_list_init_deep[fname]
+                        deep_fields_for_sid.push(fname)
+        if deep_fields_for_sid.len() > 0:
+            _rsf_array_field_deep_fields_by_sym_v1[sid] = deep_fields_for_sid
+
+    me init_array_field_deep_slots_v1(sym_id: i64):
+        """Initialize the per-field `bool` ownership slot for each `list` field
+        of `sym_id` proved eligible for deep replacement release."""
+        if not self.free_returned_structs or self.nogc_strict:
+            return
+        if not _rsf_array_field_deep_fields_by_sym_v1.has(sym_id):
+            return
+        if self.builder.current_block_has_explicit_terminator() or self.builder.loop_view_capture_v1.?:
+            return
+        val fnames: [text] = _rsf_array_field_deep_fields_by_sym_v1[sym_id]
+        for fname in fnames:
+            val key = "{sym_id}:{fname}"
+            val init_deep = _rsf_array_field_deep_init_v1.get(key) ?? false
+            var b = self.builder
+            val slot = b.new_local(None, MirType.bool(), LocalKind.Var)
+            val init_val = b.emit_const_bool(init_deep)
+            b.emit_copy(slot, init_val)
+            self.builder = b
+            _rsf_array_field_deep_slot_v1[key] = slot.id
 
     me maybe_free_replaced_array_field_v1(base: HirExpr, receiver: LocalId, field_name: text, field_index: i64, rhs_value: LocalId, store_value: LocalId, value_kind: HirExprKind, call_local_id: i64 = -1, call_local_name: text = ""):
         """Release the array buffer replaced by `h.f = rhs` when
@@ -2297,7 +2631,16 @@ impl MirLowering:
         if sid < 0:
             return
         val key = "{sid}:{field_name}"
-        if not _rsf_array_field_overwrite_allowed_v1.has(key) or _rsf_array_field_overwrite_revoked_v1.has(key):
+        val has_deep_slot = _rsf_array_field_overwrite_deep_v1.has(key) and _rsf_array_field_deep_slot_v1.has(key)
+        if not _rsf_array_field_overwrite_allowed_v1.has(key):
+            return
+        if _rsf_array_field_overwrite_revoked_v1.has(key):
+            if has_deep_slot:
+                val deep_slot_rev = LocalId(id: _rsf_array_field_deep_slot_v1[key])
+                var b_rev = self.builder
+                val false_rev = b_rev.emit_const_bool(false)
+                b_rev.emit_copy(deep_slot_rev, false_rev)
+                self.builder = b_rev
             return
         val call_link = self.rsf_prim_array_call_link_v1(value_kind)
         val eff_call_id = if call_local_id >= 0: call_local_id else: self.last_plain_struct_call_local
@@ -2311,6 +2654,12 @@ impl MirLowering:
             case _: false
         if not fresh_lit and not fresh_call and not fresh_repeat:
             _rsf_array_field_overwrite_revoked_v1[key] = true
+            if has_deep_slot:
+                val deep_slot_rev = LocalId(id: _rsf_array_field_deep_slot_v1[key])
+                var b_rev = self.builder
+                val false_rev = b_rev.emit_const_bool(false)
+                b_rev.emit_copy(deep_slot_rev, false_rev)
+                self.builder = b_rev
             return
         var b = self.builder
         val old_arr = b.emit_get_field(mir_operand_copy(receiver), field_index, MirType.i64())
@@ -2331,12 +2680,41 @@ impl MirLowering:
         val done_block = b.new_block(Some("arr_field_replace_done"))
         b.terminate_if(mir_operand_copy(should_free), free_block, done_block)
         b.switch_to_block(free_block)
-        self.builder = b
-        self.emit_array_buffer_free_v1(old_arr)
-        var b_done = self.builder
-        b_done.terminate_goto(done_block)
-        b_done.switch_to_block(done_block)
-        self.builder = b_done
+        if has_deep_slot:
+            val deep_slot = LocalId(id: _rsf_array_field_deep_slot_v1[key])
+            val deep_block = b.new_block(Some("arr_field_replace_deep"))
+            val shallow_block = b.new_block(Some("arr_field_replace_shallow"))
+            b.terminate_if(mir_operand_copy(deep_slot), deep_block, shallow_block)
+            b.switch_to_block(deep_block)
+            val freed = b.emit_call(
+                rsf_rt_operand_v1("rt_array_free_deep_numbers", [MirType.i64()], MirType.i64()),
+                [mir_operand_copy(old_arr)], MirType.i64()) ?? b.emit_const_int(0)
+            val zero_f = b.emit_const_int(0)
+            val refused = b.emit_binop(MirBinOp.Eq, mir_operand_copy(freed), mir_operand_copy(zero_f), MirType.bool())
+            b.terminate_if(mir_operand_copy(refused), shallow_block, done_block)
+            b.switch_to_block(shallow_block)
+            self.builder = b
+            self.emit_array_buffer_free_v1(old_arr)
+            var b_done = self.builder
+            b_done.terminate_goto(done_block)
+            b_done.switch_to_block(done_block)
+            val scalar_link = self.rsf_scalar_prim_array_call_link_v1(value_kind)
+            val fresh_scalar_call = scalar_link != "" and (
+                (eff_call_id == rhs_value.id and eff_call_name.replace("::", ".") == scalar_link.replace("::", ".")) or
+                (eff_call_id == store_value.id and eff_call_name.replace("::", ".") == scalar_link.replace("::", ".")))
+            val fresh_scalar_lit = match value_kind:
+                case HirExprKind.ArrayLit(_, _): self.rsf_expr_is_deep_owned_list_source_v1(value_kind)
+                case _: false
+            val next_deep_val = b_done.emit_const_bool(fresh_scalar_call or fresh_scalar_lit)
+            b_done.emit_copy(deep_slot, next_deep_val)
+            self.builder = b_done
+        else:
+            self.builder = b
+            self.emit_array_buffer_free_v1(old_arr)
+            var b_done = self.builder
+            b_done.terminate_goto(done_block)
+            b_done.switch_to_block(done_block)
+            self.builder = b_done
 
     me maybe_free_discarded_array_call_v1(expr: HirExpr, result_local: LocalId) -> bool:
         """A discarded call statement / loop-body value of a fresh-array function: nothing holds the array
@@ -2461,6 +2839,10 @@ impl MirLowering:
         _rsf_rc3_last_let_copied_v1 = false
         _rsf_array_field_overwrite_allowed_v1 = {}
         _rsf_array_field_overwrite_revoked_v1 = {}
+        _rsf_array_field_overwrite_deep_v1 = {}
+        _rsf_array_field_deep_init_v1 = {}
+        _rsf_array_field_deep_fields_by_sym_v1 = {}
+        _rsf_array_field_deep_slot_v1 = {}
         _rsf_array_release_elem_layout_v1 = {}
         _rsf_rc3_place_copy_lets_v1 = {}
         _rsf_rc3_struct_overwrite_layout_v1 = {}

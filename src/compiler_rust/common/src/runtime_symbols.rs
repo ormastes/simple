@@ -2675,6 +2675,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     // Codegen-reachable, unconditionally exported runtime projection. Keep
     // this block lexicographically ordered so manifest updates are stable.
     "rt_array_free_deep",
+    "rt_array_free_deep_numbers",
     "rt_array_remove",
     "rt_atomic_flag_load",
     "rt_collection_remove",

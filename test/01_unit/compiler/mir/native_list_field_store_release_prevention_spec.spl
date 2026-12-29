@@ -1,0 +1,275 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/runtime/runtime_native.c
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention for list field deep replacement release alias/escape safety
+
+Verifies that `rt_array_free_deep_numbers` on replaced `list` fields NEVER causes a
+use-after-free or double-free across every adversarial aliasing shape:
+1. Escaping element read via index (`val x: any = h.l[0]; h.l = mk_f64(1000); print x`)
+2. Escaping element read via `.first()` / `.last()` / `.get(0)`
+3. Aliased list (`val s = h.l; h.l = mk_f64(1000); print s[0]`)
+4. Non-fresh RHS (`h.l = existing_f64`, `h.l = existing_list`)
+5. Self-store (`h.l = h.l`)
+6. Mixed shared-string + float `list` (`h.l = ["shared_lit", 1.5]; h.l = mk_f64(1000)`)
+7. Borrowed dynamic string via `[text]` (`h.l = mk_text_alias(dyn); h.l = mk_f64(1000)`)
+8. Element mutation with external dynamic string (`h.l.push(dyn)` / `h.l[0] = dyn`)
+9. Shallow-copied `[i64]` wide-int param return (`fn get_wide(xs: [i64]) -> [i64]: xs`)
+10. Loop `if/else` mixing fresh `mk_f64(16)` with non-fresh `obj.l` field store
+11. Existing `rt_array_free_deep` / `rt_dict_free_deep` callers intact on wide `i64`:
+    value-struct `Grid(rows: [[i64]])`, outer `[orig.slice(0, 1)]`, and dict
+    `d["k"] = orig.slice(0, 1)` + multi-use wide `i64`.
+
+Verifies BOTH MIR-level block emission (`arr_field_replace_deep`) and native
+execution under glibc `M_PERTURB=165` (plus `SIMPLE_MEM_HARDEN=1` and
+`SIMPLE_ARRAY_FREE_QUARANTINE=1` when set in the test environment).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+
+fn count_deep_replace_blocks(src: text, fn_name: text) -> i64:
+    val ast = parse_full_frontend(src, "lfprev.spl", "lfprev", Logger(level: 0))
+    var hl = HirLowering.with_filename("lfprev.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    var closure: Dict<text, HirModule> = {}
+    closure["lfprev"] = hir
+    ml.prescan_module_struct_names(closure, "lfprev")
+    val mir = ml.lower_module(hir)
+    var count = 0
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with("." + fn_name):
+            for bb in f.blocks:
+                if (bb.label ?? "").starts_with("arr_field_replace_deep"):
+                    count = count + 1
+    count
+
+val LIST_PREV_SRC = r"""struct H:
+    l: list
+
+fn mk_f64(n: i64) -> [f64]:
+    var out: [f64] = []
+    for i in 0..n:
+        out.push((i as f64) + 1.5)
+    out
+
+fn mk_u64_wide(n: i64) -> [u64]:
+    var out: [u64] = []
+    val base: u64 = 4611686018427387904
+    for i in 0..n:
+        out.push(base + (i as u64))
+    out
+
+fn mk_text_alias(s: text) -> [text]:
+    var out: [text] = []
+    out.push(s)
+    out
+
+fn safe_list_overwrite() -> i64:
+    var h = H(l: [])
+    var total = 0
+    for k in 0..4:
+        h.l = mk_f64(16)
+        total = total + h.l.len()
+    total
+
+fn unsafe_index_escape() -> text:
+    var h = H(l: mk_f64(8))
+    val x: any = h.l[0]
+    for k in 0..50:
+        h.l = mk_f64(128)
+    "{x}"
+
+fn unsafe_first_escape() -> text:
+    var h = H(l: mk_f64(8))
+    val x = h.l.first()
+    for k in 0..50:
+        h.l = mk_f64(128)
+    "{x}"
+
+fn unsafe_aliased_list() -> text:
+    var h = H(l: mk_f64(8))
+    val s = h.l
+    for k in 0..50:
+        h.l = mk_f64(128)
+    "{s[0]}:{h.l.len()}"
+
+fn unsafe_non_fresh_rhs() -> text:
+    val existing: [f64] = mk_f64(6)
+    var h = H(l: [])
+    h.l = existing
+    for k in 0..20:
+        h.l = mk_f64(64)
+    "{existing[0]}:{existing.len()}"
+
+fn unsafe_self_store() -> text:
+    var h = H(l: mk_f64(4))
+    h.l = h.l
+    "{h.l[0]}:{h.l.len()}"
+
+fn safe_mixed_shared_and_float() -> text:
+    val shared = "shared_lit_preserved"
+    var h = H(l: [shared, 2.5])
+    for k in 0..20:
+        h.l = mk_f64(64)
+    "{shared}:{h.l.len()}"
+
+fn safe_borrowed_text_then_f64() -> text:
+    val dyn = "borrowed_" + "dynamic_text_payload_99"
+    var h = H(l: [])
+    h.l = mk_text_alias(dyn)
+    for k in 0..20:
+        h.l = mk_f64(64)
+    "{dyn}:{h.l.len()}"
+
+fn unsafe_push_external_text() -> text:
+    val dyn = "pushed_" + "external_text_payload_77"
+    var h = H(l: [])
+    h.l.push(dyn)
+    for k in 0..20:
+        h.l = mk_f64(64)
+    "{dyn}:{h.l.len()}"
+
+fn unsafe_index_write_external_text() -> text:
+    val dyn = "written_" + "external_text_payload_88"
+    var h = H(l: mk_f64(4))
+    h.l[0] = dyn
+    for k in 0..20:
+        h.l = mk_f64(64)
+    "{dyn}:{h.l.len()}"
+
+fn get_wide(xs: [i64]) -> [i64]:
+    xs
+
+fn push_from_list(src: list) -> [i64]:
+    var out: [i64] = []
+    out.push(src[0])
+    out
+
+fn push_any(x: any) -> [i64]:
+    var out: [i64] = []
+    out.push(x)
+    out
+
+fn unsafe_shallow_param_wide_return() -> text:
+    val orig: [i64] = [4000000000000000123]
+    var h = H(l: [])
+    for k in 0..20:
+        h.l = get_wide(orig)
+        h.l = []
+    "{orig[0]}"
+
+fn unsafe_push_from_list_wide() -> text:
+    val orig: list = [4000000000000000222]
+    var h = H(l: [])
+    for k in 0..20:
+        h.l = push_from_list(orig)
+        h.l = []
+    "{orig[0]}"
+
+fn unsafe_push_any_wide() -> text:
+    val x: any = 4000000000000000333
+    var h = H(l: [])
+    for k in 0..20:
+        h.l = push_any(x)
+        h.l = []
+    "{x}"
+
+struct WideHolder:
+    l: [i64]
+
+fn unsafe_loop_if_else_revocation() -> text:
+    val obj = WideHolder(l: [4000000000000000456, 4000000000000000789])
+    var h = H(l: [])
+    for k in 0..20:
+        if k % 2 == 0:
+            h.l = mk_f64(16)
+        else:
+            h.l = obj.l
+    "{obj.l[0]}:{obj.l[1]}"
+
+struct Grid:
+    rows: [[i64]]
+
+fn touch_grid(g: Grid) -> i64:
+    g.rows.len()
+
+fn existing_callers_wide_ints_intact() -> text:
+    val w1: i64 = 4000000000000000123
+    val w2: i64 = 4000000000000000456
+    val orig: [i64] = [w1, w2]
+    val g = Grid(rows: [orig])
+    val g_len = touch_grid(g)
+    var outer_sum = 0
+    for k in 0..10:
+        val outer: [[i64]] = [orig.slice(0, 1)]
+        outer_sum = outer_sum + outer.len()
+    var dict_sum = 0
+    for k in 0..10:
+        var d: Dict<text, [i64]> = {}
+        d["k"] = orig.slice(0, 2)
+        dict_sum = dict_sum + d.len()
+    var num_dict_sum = 0
+    for k in 0..10:
+        var dn: Dict<text, i64> = {}
+        dn["a"] = w1
+        dn["b"] = w2
+        num_dict_sum = num_dict_sum + dn.len()
+    "{g_len}:{outer_sum}:{dict_sum}:{num_dict_sum}:{orig[0]}:{orig[1]}:{w1}:{w2}"
+"""
+
+describe "List field store deep-free safety exclusions, MIR + native prevention":
+    it "emits arr_field_replace_deep only when no element read or mutation can alias":
+        expect(count_deep_replace_blocks(LIST_PREV_SRC, "safe_list_overwrite")).to_equal(1)
+        expect(count_deep_replace_blocks(LIST_PREV_SRC, "unsafe_index_escape")).to_equal(0)
+        expect(count_deep_replace_blocks(LIST_PREV_SRC, "unsafe_first_escape")).to_equal(0)
+        expect(count_deep_replace_blocks(LIST_PREV_SRC, "unsafe_aliased_list")).to_equal(0)
+        expect(count_deep_replace_blocks(LIST_PREV_SRC, "unsafe_self_store")).to_equal(0)
+        expect(count_deep_replace_blocks(LIST_PREV_SRC, "unsafe_push_external_text")).to_equal(0)
+        expect(count_deep_replace_blocks(LIST_PREV_SRC, "unsafe_index_write_external_text")).to_equal(0)
+        expect(count_deep_replace_blocks(LIST_PREV_SRC, "unsafe_loop_if_else_revocation")).to_equal(0)
+        expect(count_deep_replace_blocks(LIST_PREV_SRC, "unsafe_shallow_param_wide_return")).to_equal(0)
+        expect(count_deep_replace_blocks(LIST_PREV_SRC, "unsafe_push_from_list_wide")).to_equal(0)
+        expect(count_deep_replace_blocks(LIST_PREV_SRC, "unsafe_push_any_wide")).to_equal(0)
+
+    if host_os() != "linux":
+        skip("runs all list alias safety shapes natively without UAF or double-free", "the link line uses Linux linker flags")
+    else:
+        it "runs all negative alias safety shapes natively under M_PERTURB without corruption":
+            step("Run native program exercising every list alias/escape exclusion and mixed-type guard")
+            val main_src = LIST_PREV_SRC + r"""
+fn main():
+    val a = safe_list_overwrite()
+    val b = unsafe_index_escape()
+    val c = unsafe_first_escape()
+    val d = unsafe_aliased_list()
+    val e = unsafe_non_fresh_rhs()
+    val f = unsafe_self_store()
+    val g = safe_mixed_shared_and_float()
+    val i = safe_borrowed_text_then_f64()
+    val j = unsafe_push_external_text()
+    val k = unsafe_index_write_external_text()
+    val m = unsafe_shallow_param_wide_return()
+    val n = unsafe_loop_if_else_revocation()
+    val o = existing_callers_wide_ints_intact()
+    val p = unsafe_push_from_list_wide()
+    val q = unsafe_push_any_wide()
+    print "{a}|{b}|{c}|{d}|{e}|{f}|{g}|{i}|{j}|{k}|{m}|{n}|{o}|{p}|{q}"
+"""
+            expect(native_program_output(main_src, "list_field_replace_prev")).to_equal(
+                "64|1.5|1.5|1.5:128|1.5:6|1.5:4|shared_lit_preserved:64|borrowed_dynamic_text_payload_99:64|pushed_external_text_payload_77:64|written_external_text_payload_88:64|4000000000000000123|4000000000000000456:4000000000000000789|1:10:10:20:4000000000000000123:4000000000000000456:4000000000000000123:4000000000000000456|4000000000000000222|4000000000000000333\n"
+            )

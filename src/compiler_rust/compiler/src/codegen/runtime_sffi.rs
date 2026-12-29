@@ -3075,6 +3075,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // Restored 2026-08-11: entries dropped by the stale-snapshot half of 6e2f613d302.
     RuntimeFuncSpec::new("rt_array_each", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_free_deep", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_free_deep_numbers", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_map", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_reduce", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_remove", &[I64, I64], &[I64]),
