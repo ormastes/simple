@@ -1,0 +1,119 @@
+"""
+## Purpose and audience
+What happens to unsaved drawing edits when the game editor opens, closes and
+saves its drawing tool. Audience: engineers wiring the texture panel.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/editor/editor_drawing_tool_close_spec.spl
+## Compatibility and limitations
+`save_drawing_tool` writes the layered paint format, not PNG. The async editor
+is a separate copy with its own spec of the same scenarios.
+## Verification guidance and troubleshooting
+A saved file is read back with `open_paint_file`; an event alone is no proof.
+"""
+
+use std.spec
+use std.spec.step
+use std.common.drawing.paint_edit.{PaintError}
+use std.nogc_sync_mut.drawing.paint_file.{open_paint_file}
+use std.nogc_sync_mut.drawing.tool_app.{DrawingTool, DrawingToolApp}
+use std.nogc_sync_mut.editor.app.{EditorApp}
+use std.nogc_sync_mut.editor.typed_event_bus.{EditorEvent}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+
+fn failure(result: Result<(), PaintError>) -> text:
+    match result:
+        case Ok(_): "ok"
+        case Err(error): error.message()
+
+# An editor whose 16x16 drawing has one painted pixel, (3,3).
+fn painted_editor() -> EditorApp:
+    val app = EditorApp.new(800.0, 600.0)
+    val tool = DrawingToolApp.new(16, 16)
+    tool.set_tool(DrawingTool.PencilTool)
+    tool.begin_stroke(3.5, 3.5, 1.0)
+    tool.end_stroke()
+    app.drawing_tool = Some(tool)
+    app
+
+fn painted_word(app: EditorApp) -> i64:
+    match app.drawing_tool:
+        case Some(tool): tool.document.layers[0].get_pixel(3, 3)
+        case None: -1
+
+# Paths of the TextureSaved events that are waiting.
+fn saved_events(mut app: EditorApp) -> [text]:
+    var paths: [text] = []
+    for event in app.event_queue.drain():
+        match event:
+            EditorEvent.TextureSaved(path) => paths.push(path)
+            _ => pass_dn
+    paths
+
+describe "editor drawing tool":
+    it "refuses to close a drawing with unsaved edits and reports no save":
+        step("Paint a pixel and close the tool")
+        val app = painted_editor()
+        expect(failure(app.close_drawing_tool())).to_equal("the drawing has unsaved changes")
+        expect(app.has_drawing_tool()).to_equal(true)
+        # oracle: opaque black
+        expect(painted_word(app)).to_equal(255)
+        expect(saved_events(app)).to_equal([])
+
+    it "keeps the drawing when a save event or another texture arrives":
+        step("Dispatch TextureSaved and AssetOpened onto unsaved edits")
+        val app = painted_editor()
+        app.dispatch_event(EditorEvent.TextureSaved(asset_path: "other.spaint"))
+        expect(painted_word(app)).to_equal(255)
+        app.dispatch_event(EditorEvent.AssetOpened(asset_path: "b.png", asset_type: "texture"))
+        expect(painted_word(app)).to_equal(255)
+        expect(failure(app.open_drawing_tool("b.png"))).to_equal("the drawing has unsaved changes")
+
+    it "counts a stroke in progress as unsaved":
+        step("Close and save in the middle of a stroke")
+        val app = EditorApp.new(800.0, 600.0)
+        val tool = DrawingToolApp.new(16, 16)
+        app.drawing_tool = Some(tool)
+        tool.begin_stroke(3.5, 3.5, 1.0)
+        expect(failure(app.close_drawing_tool())).to_equal("the drawing has unsaved changes")
+        expect(failure(app.save_drawing_tool("unused.spaint"))).to_equal("a stroke is active")
+
+    it "drops the edits only when told to":
+        step("Discard, then open another texture")
+        val app = painted_editor()
+        app.discard_drawing_tool()
+        expect(app.has_drawing_tool()).to_equal(false)
+        expect(saved_events(app)).to_equal([])
+        expect(failure(app.open_drawing_tool("b.png"))).to_equal("ok")
+
+    it "closes a clean or absent drawing without a save event":
+        step("Close twice")
+        val app = EditorApp.new(800.0, 600.0)
+        app.drawing_tool = Some(DrawingToolApp.new(16, 16))
+        expect(failure(app.close_drawing_tool())).to_equal("ok")
+        expect(app.has_drawing_tool()).to_equal(false)
+        expect(failure(app.close_drawing_tool())).to_equal("ok")
+        expect(saved_events(app)).to_equal([])
+
+    it "reports a save after the file is written, and only then":
+        step("Save into a missing directory, then into a real one")
+        val dir = secure_temp_dir(get_temp_dir(), "editor-drawing-spec-").unwrap()
+        val app = painted_editor()
+        expect(failure(app.save_drawing_tool("{dir}/absent/a.spaint"))).to_start_with("file operation failed: ")
+        expect(saved_events(app)).to_equal([])
+        expect(failure(app.close_drawing_tool())).to_equal("the drawing has unsaved changes")
+        expect(failure(app.save_drawing_tool("{dir}/a.spaint"))).to_equal("ok")
+        expect(open_paint_file("{dir}/a.spaint").unwrap().layers[0].get_pixel(3, 3)).to_equal(255)
+        expect(saved_events(app)).to_equal(["{dir}/a.spaint"])
+        expect(failure(app.close_drawing_tool())).to_equal("ok")
+        dir_remove_all(dir)
+        step("Save without an open drawing")
+        expect(failure(app.save_drawing_tool("{dir}/a.spaint"))).to_equal("invalid value: no drawing is open")
+
+    it "keeps the opened drawing when events are processed":
+        step("Open from the asset browser event, then run more ticks")
+        val app = EditorApp.new(800.0, 600.0)
+        app.dispatch_event(EditorEvent.AssetOpened(asset_path: "a.png", asset_type: "texture"))
+        expect(app.has_drawing_tool()).to_equal(true)
+        expect(app.event_queue.drain().len()).to_equal(0)

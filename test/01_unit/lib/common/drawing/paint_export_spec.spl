@@ -5,8 +5,7 @@ engineers adding save, open and export commands to a paint frontend.
 ## Operator workflow
 bin/simple test test/01_unit/lib/common/drawing/paint_export_spec.spl
 ## Compatibility and limitations
-Normal and Multiply layers flatten; every other blend mode is refused with a
-typed error. The native file is version 1 and is not compressed.
+The pixels of each blend mode are in paint_blend_modes_spec.spl. The native file is version 1 and is not compressed.
 ## Verification guidance and troubleshooting
 PNG bytes are read back with `decode_png_to_argb`, which shares no code with
 the encoder. Damaged files carry a recomputed checksum where the scenario is
@@ -99,11 +98,19 @@ describe "paint flatten":
         val b = a.with_layer(a.layers[1].with_pixels([3363832063]).with_blend_mode(BlendMode.Multiply)).unwrap()
         expect(flat(b, transparent_compositor_config())).to_equal("157,32,0,255")
 
-    it "refuses a visible layer whose blend mode is not implemented":
-        step("Flatten a Screen layer, then hide it")
+    it "blends a visible layer with its mode and skips a hidden one":
+        step("Flatten a Screen layer over white, then hide it")
         val screen = DrawingLayer.create(0, "Glow", 1, 1).with_pixels([OCHRE]).with_blend_mode(BlendMode.Screen)
-        expect(flat(one_pixel(screen), transparent_compositor_config())).to_equal("blend mode is not implemented: screen")
+        # oracle: screen with white is white
+        expect(flat(one_pixel(screen), default_compositor_config())).to_equal("255,255,255,255")
         expect(flat(one_pixel(screen.with_visibility(false)), transparent_compositor_config())).to_equal("0,0,0,0")
+
+    it "refuses pixel words and backgrounds outside 32 bits":
+        step("Flatten bad words, then a bad background")
+        for word in [-1, 4294967296]:
+            val layer = DrawingLayer.create(0, "Ink", 1, 1).with_pixels([word])
+            expect(flat(one_pixel(layer), transparent_compositor_config())).to_equal("malformed paint document: layer 0 pixel value")
+            expect(flat(DrawingDocument.create(1, 1), CompositorConfig(background_color: word))).to_equal("invalid value: background color")
 
     it "refuses a layer whose buffers do not fit the canvas":
         step("Give a 1x1 layer two pixels")
@@ -111,6 +118,14 @@ describe "paint flatten":
         expect(flat(one_pixel(broken), transparent_compositor_config())).to_equal("malformed paint document: layer 0 pixel count")
 
 describe "paint PNG export":
+    it "refuses a picture too large for one PNG before drawing it":
+        step("Export canvases without layers around the 2^31-1 byte limit")
+        val huge = DrawingDocument(width: 23170, height: 23171, layers: [], active_layer_id: 0, next_layer_id: 0)
+        # oracle: rows of 4*23170 + 1 bytes, 23171 of them = 2147511451
+        match export_png_bytes(huge, transparent_compositor_config()):
+            case Ok(_): expect("exported").to_equal("refused")
+            case Err(error): expect(error.message()).to_equal("invalid value: PNG size")
+
     it "writes exact straight-alpha channels and keeps the rest transparent":
         step("Export the masked 2x2 document and decode it")
         val png = export_png_bytes(masked_doc(), transparent_compositor_config()).unwrap()
