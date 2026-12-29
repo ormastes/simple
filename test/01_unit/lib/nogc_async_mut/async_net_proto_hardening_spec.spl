@@ -1,0 +1,342 @@
+# Hardening regression spec for nogc_async_mut async net/protocol modules.
+# Covers bounds, input validation, CRLF/path-traversal guards, overflow checks,
+# and session/cardinality caps added in lane S94b2.
+
+use std.spec.{describe, it, expect}
+
+use std.nogc_async_mut.dns.wire.{
+    wire_encode_name, wire_decode_name, dns_wire_decode_message
+}
+use std.nogc_async_mut.dns.resolve.{dns_validate_domain}
+use std.nogc_async_mut.dns.utilities.{dns_parse_int, dns_parse_ttl}
+use std.nogc_async_mut.http_client.types.{parse_url}
+use std.nogc_async_mut.http_client.connection.{
+    serialize_headers, serialize_request, parse_response
+}
+use std.nogc_async_mut.http_client.utilities.{base64_encode}
+use std.nogc_async_mut.mqtt.packet.{
+    mqtt_encode_remaining_length, mqtt_decode_remaining_length,
+    mqtt_decode_string, mqtt_decode_binary,
+    mqtt_encode_two_byte_int, mqtt_decode_two_byte_int,
+    mqtt_encode_four_byte_int, mqtt_decode_four_byte_int,
+    mqtt_decode_variable_byte_int, mqtt_parse_fixed_header,
+    mqtt_set_qos_in_flags
+}
+use std.nogc_async_mut.mqtt.utilities.{mqtt_topic_is_valid}
+use std.nogc_async_mut.kafka.serialization.{
+    encode_varint_unsigned, decode_varint_unsigned,
+    int32_to_bytes, bytes_to_int32, deserialize_string
+}
+use std.nogc_async_mut.kafka.utilities.{is_valid_group_id}
+use std.nogc_async_mut.game_net.input_buffer.{InputBuffer}
+use std.nogc_async_mut.game_net.interest.{interest_filter}
+use std.nogc_async_mut.game_net.loopback.{LoopbackChannel}
+use std.nogc_async_mut.game_net.txn.{validate_spend}
+use std.nogc_async_mut.game_net.wire.{
+    InputFrame, EntityState, Snapshot, TxnMsg,
+    PROTO_VER, MSG_SNAPSHOT, SNAPSHOT_MODE_DELTA, DIRTY_REMOVE,
+    decode_snapshot, encode_txn_msg
+}
+use std.nogc_async_mut.process_set.ipc.{
+    IpcMessage, IpcReply, FileQueueTransport,
+    _is_safe_segment, _ipc_serialize_message, _ipc_serialize_reply
+}
+use std.nogc_async_mut.process_set.config.{parse_process_config, validate_process_config}
+use std.nogc_async_mut.process_set.types.{default_process_config}
+use std.nogc_async_mut.spipe_process_harness.core.{
+    state_path, event_log_path, hook_jsonl
+}
+use std.nogc_async_mut.spipe_process_harness.types.{
+    Provider, FeatureSlug, HookSessionId, ModelName
+}
+use std.nogc_async_mut.failsafe.core.{ErrorCategory, FailSafeError, MetricsRegistry}
+use std.nogc_async_mut.failsafe.panic.{safe_div}
+use std.nogc_async_mut.failsafe.ratelimit.{TokenBucket, RateLimitConfig, RateLimiter, RateLimitDecision}
+use std.nogc_async_mut.failsafe.resource_monitor.{ResourceType, ResourceUsage}
+use std.nogc_async_mut.failsafe.timeout.{TimeoutConfig, TimeoutManager, Deadline}
+use std.nogc_async_mut.websocket.upgrade.{WsUpgradeRequest}
+use std.http_server.types.{HttpRequestData}
+
+describe "async_net_proto hardening":
+    describe "dns hardening":
+        it "rejects oversized section counts in dns_wire_decode_message":
+            val forged_qd: [u8] = [
+                0x12u8, 0x34u8, 0x01u8, 0x00u8,
+                0xffu8, 0xffu8, 0x00u8, 0x00u8,
+                0x00u8, 0x00u8, 0x00u8, 0x00u8
+            ]
+            expect(dns_wire_decode_message(forged_qd).valid).to_equal(false)
+
+        it "rejects oversized answer counts in dns_wire_decode_message":
+            val forged_an: [u8] = [
+                0x12u8, 0x34u8, 0x81u8, 0x80u8,
+                0x00u8, 0x00u8, 0x00u8, 0x10u8,
+                0x00u8, 0x00u8, 0x00u8, 0x00u8
+            ]
+            expect(dns_wire_decode_message(forged_an).valid).to_equal(false)
+
+        it "rejects total wire name length above 255 bytes":
+            val label60 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            val too_long = "{label60}.{label60}.{label60}.{label60}.{label60}"
+            expect(wire_encode_name([], too_long).len()).to_equal(0)
+
+        it "rejects NUL byte inside DNS label encoding":
+            expect(wire_encode_name([], "bad\0name.example").len()).to_equal(0)
+
+        it "validates DNS domain label characters strictly":
+            expect(dns_validate_domain("example.com")).to_equal(1)
+            expect(dns_validate_domain("_http._tcp.example.com")).to_equal(1)
+            expect(dns_validate_domain("bad domain.com")).to_equal(0)
+            expect(dns_validate_domain("bad/domain.com")).to_equal(0)
+            expect(dns_validate_domain("bad\r\n.com")).to_equal(0)
+
+        it "fails closed on invalid dns_parse_int and dns_parse_ttl":
+            expect(dns_parse_int("300")).to_equal(300)
+            expect(dns_parse_int("12a3")).to_equal(0)
+            expect(dns_parse_int("99999999999999999999999999")).to_equal(0)
+            expect(dns_parse_ttl("60s")).to_equal(60)
+            expect(dns_parse_ttl("2m")).to_equal(120)
+            expect(dns_parse_ttl("-5s")).to_equal(0)
+            expect(dns_parse_ttl("9999999999999999999d")).to_equal(0)
+
+    describe "http_client hardening":
+        it "rejects CRLF injection in headers and request serialization":
+            val bad_headers = [("X-Test", "ok\r\nInjected: yes")]
+            expect(serialize_headers(bad_headers)).to_equal("")
+            val req = ("GET", "https://example.com/ok", bad_headers, "")
+            expect(serialize_request(req)).to_equal("")
+
+        it "rejects invalid method tokens and colon in header names":
+            expect(serialize_request(("GET\r\n", "https://example.com/", [], ""))).to_equal("")
+            expect(serialize_headers([("Bad:Name", "val")])).to_equal("")
+
+        it "validates normal request serialization":
+            val req = ("GET", "https://example.com/hi?a=1", [("Host", "example.com")], "")
+            val raw = serialize_request(req)
+            expect(raw).to_start_with("GET /hi?a=1 HTTP/1.1\r\n")
+            expect(raw).to_contain("Host: example.com\r\n")
+
+        it "rejects out-of-range status codes and truncated headers in parse_response":
+            val bad_status = parse_response("HTTP/1.1 999 Weird\r\n\r\nbody")
+            expect(bad_status.0).to_equal(0)
+            val no_blank = parse_response("HTTP/1.1 200 OK\r\nX-A: 1\r\nX-B: 2")
+            expect(no_blank.0).to_equal(200)
+            expect(no_blank.3).to_equal("")
+
+        it "rejects control characters in URL hosts":
+            expect(parse_url("http://ex\0ample.com/").is_none()).to_equal(true)
+
+        it "masks codepoints in base64_encode without crashing":
+            expect(base64_encode("hi")).to_equal("aGk=")
+            expect(base64_encode("é").len()).to_be_greater_than(0)
+
+    describe "websocket hardening":
+        it "rejects CRLF and oversized Sec-WebSocket-Key values":
+            val bad_req = HttpRequestData(
+                method: "GET",
+                path: "/ws",
+                version: "HTTP/1.1",
+                headers: [
+                    ("Upgrade", "websocket"),
+                    ("Connection", "Upgrade"),
+                    ("Sec-WebSocket-Key", "abc\r\nInjected: 1")
+                ],
+                body: "",
+                body_bytes: []
+            )
+            expect(WsUpgradeRequest.from_request(bad_req).is_none()).to_equal(true)
+
+        it "accepts valid WebSocket upgrade headers":
+            val good_req = HttpRequestData(
+                method: "GET",
+                path: "/ws",
+                version: "HTTP/1.1",
+                headers: [
+                    ("Upgrade", "websocket"),
+                    ("Connection", "Upgrade"),
+                    ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                ],
+                body: "",
+                body_bytes: []
+            )
+            expect(WsUpgradeRequest.from_request(good_req).is_some()).to_equal(true)
+
+    describe "mqtt hardening":
+        it "rejects negative and oversized remaining length":
+            expect(mqtt_encode_remaining_length(-1).len()).to_equal(0)
+            expect(mqtt_encode_remaining_length(268435456).len()).to_equal(0)
+            expect(mqtt_encode_remaining_length(127)).to_equal([127])
+
+        it "rejects 5-byte or out-of-range variable byte integers":
+            expect(mqtt_decode_remaining_length([0x80, 0x80, 0x80, 0x80, 0x01]).is_none()).to_equal(true)
+            expect(mqtt_decode_remaining_length([-1]).is_none()).to_equal(true)
+            expect(mqtt_decode_remaining_length([256]).is_none()).to_equal(true)
+            val ok = mqtt_decode_variable_byte_int([0x80, 0x01, 0x00, 0x00, 0x00, 0x00], 0)
+            expect(ok.is_some()).to_equal(true)
+            expect(ok.0).to_equal(128)
+            expect(ok.1).to_equal(2)
+
+        it "rejects out-of-range byte elements in string/binary/int decoders":
+            expect(mqtt_decode_string([0, 1, 300], 0).is_none()).to_equal(true)
+            expect(mqtt_decode_binary([0, 1, -5], 0).is_none()).to_equal(true)
+            expect(mqtt_decode_two_byte_int([0, 256], 0).is_none()).to_equal(true)
+            expect(mqtt_decode_four_byte_int([0, 0, 0, -1], 0).is_none()).to_equal(true)
+
+        it "encodes two- and four-byte ints with masked byte values":
+            expect(mqtt_encode_two_byte_int(0x0102)).to_equal([1, 2])
+            expect(mqtt_encode_four_byte_int(-1)).to_equal([255, 255, 255, 255])
+            val hdr = mqtt_parse_fixed_header(0x132)
+            expect(hdr.0).to_equal(3)
+            expect(hdr.1).to_equal(2)
+            expect(mqtt_set_qos_in_flags(0, 7)).to_equal(6)
+
+        it "validates MQTT topics by UTF-8 byte length and rejects NUL":
+            expect(mqtt_topic_is_valid("sensors/room1")).to_equal(true)
+            expect(mqtt_topic_is_valid("bad\0topic")).to_equal(false)
+
+    describe "kafka hardening":
+        it "rejects negative and overflowing varints":
+            expect(encode_varint_unsigned(-1).len()).to_equal(0)
+            expect(decode_varint_unsigned([0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02])).to_equal(0)
+            expect(decode_varint_unsigned([0x80])).to_equal(0)
+            expect(decode_varint_unsigned([-1])).to_equal(0)
+            expect(decode_varint_unsigned(encode_varint_unsigned(300))).to_equal(300)
+
+        it "handles negative ints and out-of-range byte arrays safely":
+            expect(int32_to_bytes(-1)).to_equal([255, 255, 255, 255])
+            expect(bytes_to_int32([0, 0, 0, 300])).to_equal(0)
+            expect(deserialize_string([0, 0, 0, 1, 300], 0)).to_equal("")
+
+        it "rejects control characters in Kafka group IDs":
+            expect(is_valid_group_id("group-1")).to_equal(true)
+            expect(is_valid_group_id("bad\ngroup")).to_equal(false)
+            expect(is_valid_group_id("bad\0group")).to_equal(false)
+
+    describe "game_net hardening":
+        it "caps InputBuffer size to prevent unbounded growth":
+            var buf = InputBuffer.new()
+            var i: u32 = 0u32
+            while i < 300u32:
+                buf.push(InputFrame(seq: i, tick: i, move_x: 0.0, move_y: 0.0))
+                i = i + 1u32
+            expect(buf.len()).to_equal(256u64)
+
+        it "returns empty list for negative interest radius":
+            val ents = [EntityState(entity_id: 1u32, pos_x: 0.0, pos_y: 0.0, vel_x: 0.0, vel_y: 0.0)]
+            expect(interest_filter(ents, 0.0, 0.0, -5.0).len()).to_equal(0)
+            expect(interest_filter(ents, 0.0, 0.0, 5.0).len()).to_equal(1)
+
+        it "rejects negative spend cost in validate_spend":
+            expect(validate_spend(10, 5)).to_equal(true)
+            expect(validate_spend(10, -5)).to_equal(false)
+            expect(validate_spend(10, 11)).to_equal(false)
+
+        it "rejects invalid snapshot mode even with zero entities and invalid dirty mask":
+            val bad_mode: [u8] = [
+                0u8, 1u8, MSG_SNAPSHOT, 99u8,
+                0u8, 0u8, 0u8, 1u8,
+                0u8, 0u8, 0u8, 0u8,
+                0u8, 0u8
+            ]
+            expect(decode_snapshot(bad_mode, []).is_err()).to_equal(true)
+            val bad_mask: [u8] = [
+                0u8, 1u8, MSG_SNAPSHOT, SNAPSHOT_MODE_DELTA,
+                0u8, 0u8, 0u8, 1u8,
+                0u8, 0u8, 0u8, 0u8,
+                0u8, 1u8,
+                0u8, 0u8, 0u8, 1u8,
+                0x20u8
+            ]
+            expect(decode_snapshot(bad_mask, []).is_err()).to_equal(true)
+
+        it "enqueues loopback packets safely with negative seed":
+            var ch = LoopbackChannel.new(-42, 0u64, 5u64, 0u64)
+            ch.send(0u64, [1u8, 2u8])
+            expect(ch.pending_count()).to_equal(1u64)
+
+    describe "process_set hardening":
+        it "rejects path traversal and unsafe IPC segments":
+            expect(_is_safe_segment("worker_1")).to_equal(true)
+            expect(_is_safe_segment("../escape")).to_equal(false)
+            expect(_is_safe_segment("a/b")).to_equal(false)
+            expect(_is_safe_segment("-flag")).to_equal(false)
+            expect(_is_safe_segment("")).to_equal(false)
+
+        it "sanitizes newlines in serialized IPC headers and keeps payload last":
+            val msg = IpcMessage(
+                id: "1\nforged: x",
+                source: "main",
+                target: "w1",
+                method: "ping",
+                payload: "line1\ntimestamp: 999",
+                timestamp: 42,
+                reply_to: ""
+            )
+            val serialized = _ipc_serialize_message(msg)
+            expect(serialized).to_contain("id: 1forged: x\n")
+            expect(serialized).to_contain("timestamp: 42\n")
+            val r = IpcReply(id: "r1", in_reply_to: "1\r\n", payload: "ok", error: "bad\nerr")
+            val r_ser = _ipc_serialize_reply(r)
+            expect(r_ser).to_contain("error: baderr\n")
+
+        it "rejects unsafe target on FileQueueTransport.send":
+            val t = FileQueueTransport(queue_dir: "/tmp/nonexistent_s94b2", process_name: "main", sequence: 0)
+            val msg = IpcMessage(id: "1_1", source: "main", target: "../../etc", method: "m", payload: "", timestamp: 0, reply_to: "")
+            expect(t.send(msg).is_err()).to_equal(true)
+
+        it "clamps invalid worker config counts and warns on traversal queue_dir":
+            val cfg = parse_process_config("workers:\n    w1:\n        count: -3\n        max_memory_mb: -10\n").unwrap()
+            expect(cfg.workers[0].count).to_equal(1)
+            expect(cfg.workers[0].max_memory_mb).to_equal(512)
+            var bad_cfg = default_process_config()
+            bad_cfg.queue_dir = "../bad"
+            expect(validate_process_config(bad_cfg).len()).to_be_greater_than(0)
+
+    describe "spipe_process_harness hardening":
+        it "rejects traversal feature slugs in state_path and event_log_path":
+            expect(state_path(FeatureSlug(value: "../../etc/passwd"))).to_equal(".spipe/spipe-process-harness/state.md")
+            expect(event_log_path(FeatureSlug(value: "a/b"))).to_equal(".spipe/spipe-process-harness/events.jsonl")
+            expect(state_path(FeatureSlug(value: "-bad"))).to_equal(".spipe/spipe-process-harness/state.md")
+            expect(state_path(FeatureSlug(value: "demo"))).to_equal(".spipe/demo/state.md")
+
+        it "escapes quotes and control chars across all hook_jsonl fields":
+            val line = hook_jsonl(Provider.Codex, "ev\"1\n", HookSessionId(value: "s\t1"), ModelName(value: "m\r1"), "p\0q")
+            expect(line).to_contain("\"event\":\"ev\\\"1\\n\"")
+            expect(line).to_contain("\"session_id\":\"s\\t1\"")
+            expect(line).to_contain("\"model\":\"m\\r1\"")
+            expect(line).to_contain("\"raw\":\"p\\u0000q\"")
+
+    describe "failsafe hardening":
+        it "guards INT64_MIN / -1 overflow in safe_div":
+            val min_i64 = -9223372036854775807 - 1
+            expect(safe_div(min_i64, -1).is_err()).to_equal(true)
+            expect(safe_div(10, 2).unwrap()).to_equal(5)
+
+        it "rejects negative token consumption and clamps negative capacity":
+            var b = TokenBucket.new(-5.0, -1.0)
+            expect(b.available()).to_equal(0.0)
+            expect(b.try_consume(-10.0)).to_equal(false)
+            expect(b.available()).to_equal(0.0)
+
+        it "uses configured penalty duration and clamps negative retry":
+            val rl = RateLimiter.new(RateLimitConfig(10.0, 0, 2500))
+            val dec = rl.check("c1")
+            match dec:
+                case RateLimitDecision.Deny(ms):
+                    expect(ms).to_equal(2500)
+                case _:
+                    expect(false).to_equal(true)
+            val err = FailSafeError.new(ErrorCategory.Network, "down").with_retry(-50)
+            expect(err.retry_after_ms).to_equal(0)
+
+        it "returns 0.0 usage_percent for negative limits":
+            val usage = ResourceUsage.new(ResourceType.Memory, 100, -10)
+            expect(usage.usage_percent()).to_equal(0.0)
+
+        it "clamps negative and excessive timeouts":
+            var tm = TimeoutManager.new(TimeoutConfig(500, 1000))
+            expect(tm.start_timeout_ms("op", -5).timeout_ms).to_equal(0)
+            expect(tm.start_timeout_ms("op", 99999).timeout_ms).to_equal(1000)
+            expect(Deadline.new(-10).remaining_ms()).to_equal(0)
+            var metrics = MetricsRegistry.new()
+            expect(metrics.get_counter("ok").name).to_equal("ok")
