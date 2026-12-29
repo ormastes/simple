@@ -10,6 +10,9 @@ use std.io_runtime.{file_exists, read_file_text_result}
 use std.editor.services.file_watcher.{FileWatcher, FileWatchEvent}
 use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost}
 
+val MAX_A2UI_WATCH_BINDINGS: i64 = 256
+val MAX_A2UI_WATCH_DIAGNOSTICS: i64 = 512
+
 # Watch binding state for a single mounted IDE A2UI surface view.
 pub struct IdeA2uiScreenWatchBinding:
     view_id: text
@@ -92,7 +95,11 @@ pub class IdeA2uiFileWatchCoordinator:
     me bind_screen_file(view_id: text, screen_path: text) -> Result<bool, text>:
         if view_id == "" or screen_path == "":
             return Err("invalid_screen_watch_binding")
+        if screen_path.contains("\0") or screen_path.contains("\r") or screen_path.contains("\n"):
+            return Err("invalid_screen_watch_binding")
         val existing_idx = self._find_binding_index(view_id)
+        if existing_idx < 0 and self.bindings.len() >= MAX_A2UI_WATCH_BINDINGS:
+            return Err("screen_watch_binding_capacity_exceeded")
         if existing_idx >= 0:
             var existing = self.bindings[existing_idx]
             val old_path = existing.screen_path
@@ -133,6 +140,8 @@ pub class IdeA2uiFileWatchCoordinator:
         true
 
     me _record_diagnostic(diag: IdeA2uiReloadDiagnostic):
+        if self.diagnostics.len() >= MAX_A2UI_WATCH_DIAGNOSTICS:
+            self.diagnostics = self.diagnostics.slice(self.diagnostics.len() - MAX_A2UI_WATCH_DIAGNOSTICS + 1, self.diagnostics.len())
         self.diagnostics.push(diag)
 
     me _process_binding_poll(
@@ -263,6 +272,8 @@ pub class IdeA2uiFileWatchCoordinator:
 
     # Poll bound screen files only when the configured debounce interval has elapsed.
     me poll_and_reload_debounced(host: IdeA2uiHost, elapsed_ms: i64, now_ms: i64) -> [IdeA2uiReloadDiagnostic]:
+        if elapsed_ms < 0:
+            return []
         val should_poll = self.watcher.poll_interval_ms <= 0 or (self.watcher.debounce_elapsed_ms + elapsed_ms) >= self.watcher.poll_interval_ms
         val events = self.watcher.check_events_debounced(elapsed_ms)
         if not should_poll:
