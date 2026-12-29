@@ -174,6 +174,11 @@ pub(package) fn mir_copy_dict_value_v1(b_in: MirBuilder, src_local: LocalId, eff
     b.terminate_goto(cond_block)
 
     b.switch_to_block(exit_block)
+    val aclear_op = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str("rt_array_clear"),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    _ = b.emit_call(aclear_op, [mir_operand_copy(keys)], MirType(kind: MirTypeKind.I8))
     _ = b.emit_call(afree_op, [mir_operand_copy(keys)], MirType.unit())
     (b, new_d)
 
@@ -468,17 +473,18 @@ impl MirLowering:
                     val fsid = free_syms[fi]
                     var live_local = self.lambda_binding_local(fsid)
                     if live_local.id >= 0:
-                        # `r.s = x` on a `var` record after this must not show here.
-                        if self.symbol_is_reassignable(fsid) and self.struct_value_syms.contains(live_local.id):
+                        val cap_is_mut = self.symbol_is_reassignable(fsid) or self.mut_param_syms.contains(fsid)
+                        # `r.s = x` on a `var`/`mut` record after this must not show here.
+                        if cap_is_mut and self.struct_value_syms.contains(live_local.id):
                             if val own_record = self.maybe_copy_struct_value(live_local, Some(self.struct_value_syms[live_local.id]), true):
                                 live_local = own_record
-                        elif self.symbol_is_reassignable(fsid) and self.local_is_runtime_array(live_local):
+                        elif cap_is_mut and self.local_is_runtime_array(live_local):
                             val live_arr_ty = self.lookup_local_type(live_local)
                             if val own_array = self.maybe_copy_array_value(live_local, live_arr_ty, true):
                                 if self.m6_value_ownership_enabled_v1():
                                     self.m6_copied_array_locals[own_array.id] = true
                                 live_local = own_array
-                        elif self.symbol_is_reassignable(fsid) and self.local_is_runtime_dict(live_local) and not self.option_value_locals.contains(live_local.id) and not self.nil_locals.contains(live_local.id):
+                        elif cap_is_mut and self.local_is_runtime_dict(live_local) and not self.option_value_locals.contains(live_local.id) and not self.nil_locals.contains(live_local.id):
                             val live_dict_ty = self.lookup_local_type(live_local)
                             val (b_dc, own_dict) = mir_copy_dict_value_v1(self.builder, live_local, live_dict_ty)
                             self.builder = b_dc
