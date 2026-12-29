@@ -1,0 +1,306 @@
+# @req REQ-SSPEC-UNIT
+use std.spec
+use std.common.structural.identity.entity_id.{entity_ref, hash128}
+use std.common.structural.parallel_commit.commit_contracts.{
+    ParallelCommitOrder,
+    ParallelConflictPolicy,
+    ParallelResultKind,
+    result_envelope_v1
+}
+use std.common.structural.parallel_commit.commit_engine.{
+    parallel_commit_batch_has_duplicate_identity,
+    parallel_commit_validate
+}
+use std.common.structural.parallel_commit.simpleos_ledger_commit_v1.{
+    SimpleOsCapabilityLedgerCandidateV1,
+    SimpleOsCapabilityLedgerV1,
+    SimpleOsCapabilityRowV1,
+    SimpleOsCapabilityStatus,
+    SIMPLEOS_LEDGER_SCHEMA_VERSION,
+    simpleos_capability_ledger_check_v1,
+    simpleos_capability_ledger_order_candidates,
+    simpleos_capability_row_key_bounded
+}
+use std.common.structural.receipt.simpleos_evidence_receipt_v1.{
+    SimpleOsEvidenceEnvironment,
+    SimpleOsEvidenceReceiptV1
+}
+use std.common.structural.parse.dialect.{parse_dialect_legacy, validate_parse_dialect}
+use std.common.structural.parse.parse_types.{
+    PARSE_NO_ID_I64,
+    ParseLexProgram,
+    parse_lex_program,
+    parse_lex_transition
+}
+use std.common.structural.placement.placement_codec.{place_put_hash, place_read_hash}
+use std.common.structural.profile.profile_codec.{
+    decode_layout_profile_descriptor,
+    decode_resolve_profile_descriptor,
+    encode_layout_profile_descriptor,
+    encode_resolve_profile_descriptor
+}
+use std.common.structural.profile.profile_types.{
+    LAYOUT_FLAG_GPU_ELIGIBLE,
+    LAYOUT_STEP_MANDATORY,
+    RESOLVE_CORE_MANDATORY,
+    RESOLVE_CORE_PATCH_EMISSION,
+    RESOLVE_STEP_MANDATORY,
+    layout_flags_valid,
+    layout_profile_descriptor,
+    layout_step_mask_valid,
+    resolve_core_mask_valid,
+    resolve_profile_descriptor,
+    resolve_step_mask_valid
+}
+use std.common.structural.query.query_program.{
+    CaptureKind,
+    capture_schema_well_formed,
+    capture_slot
+}
+use std.common.structural.receipt.receipt_codec.{
+    encode_stage_receipt,
+    receipt_text_ascii,
+    stage_receipt_zero
+}
+use std.common.compute.placement_contracts.semantic.{ExecutionMode}
+use std.common.structural.resolve.resolve_codec.{
+    decode_definition_record,
+    decode_reference_record,
+    decode_resolution_record,
+    encode_definition_record,
+    encode_reference_record,
+    encode_resolution_record
+}
+use std.common.structural.resolve.resolve_types.{
+    definition_record,
+    reference_record,
+    resolution_record,
+    resolve_key
+}
+use std.common.structural.tagmap.tag_codec.{decode_tag_value, encode_tag_value, tagmap_empty_value}
+use std.common.structural.tagmap.tag_schema.{TagValueType}
+use std.common.structural.transfer.object_handle_capability_registry.{
+    ObjectHandleCapabilityRegistryV1
+}
+use std.common.structural.transfer.process_frame_auth.{
+    decode_process_transfer_authenticated_text_line,
+    process_transfer_auth_tag,
+    process_transfer_authenticated_text_line_encode
+}
+use std.common.structural.transfer.process_frame_codec.{
+    decode_process_transfer_text_line,
+    encode_process_transfer_frame,
+    process_transfer_frame_v1,
+    process_transfer_text_line_encode
+}
+use std.common.structural.transfer.transfer_contracts.{
+    ParallelExecutionDomain,
+    ParallelTransferMode,
+    ParallelTransferPayload,
+    transfer_envelope_v1
+}
+
+fn _empty_receipt() -> SimpleOsEvidenceReceiptV1:
+    SimpleOsEvidenceReceiptV1(
+        schema_version: 1, receipt_id: "", nonce: "", requirement_id: "",
+        capability: "", target: "", target_abi: "",
+        environment: SimpleOsEvidenceEnvironment.NativeHost,
+        firmware_profile: "", board_identity: "", accelerator: "",
+        filesystem: "", protocol_profile: "",
+        source_hash: "", image_hash: "", binary_hash: "", config_hash: "",
+        exact_argv: [], artifact_hashes: [], steps: [],
+        performance_workload: "", performance_unit: "",
+        performance_warmup_count: 0, performance_cpu_identity: "",
+        performance_frequency_hz: 0, performance_noise_profile: "",
+        performance_comparable: false, performance_samples: [],
+        started_unix_us: 0, finished_unix_us: 0,
+        owner: "", reviewer: "", signer_key_id: "", signature: "")
+
+fn _row(req_id: text, cap: text) -> SimpleOsCapabilityRowV1:
+    SimpleOsCapabilityRowV1(
+        requirement_id: req_id, capability: cap, target: "x86_64",
+        environment: SimpleOsEvidenceEnvironment.NativeHost,
+        filesystem: "ext4", protocol_profile: "default",
+        status: SimpleOsCapabilityStatus.Pass,
+        receipt_id: "r1", receipt_nonce: "n1",
+        source_hash: "", image_hash: "", binary_hash: "", config_hash: "",
+        artifacts: [], artifact_paths: [],
+        blocker_reason: "", todo: "", prerequisite: "",
+        resume_command: "", owner: "owner", reviewer: "reviewer")
+
+fn _minimal_lex_program() -> ParseLexProgram:
+    var byte_class: [u8] = []
+    var i: i64 = 0
+    while i < 256:
+        byte_class.push(0u8)
+        i = i + 1
+    parse_lex_program(1u32, 1, 1, 0u32, byte_class, [0u32], [1u16], [0u16])
+
+describe "common/structural wave B hardening":
+    it "detects duplicate identities and conflicts via sorted linear scans":
+        var batch = []
+        var i: i64 = 0
+        while i < 32:
+            batch.push(result_envelope_v1(1, 32 - i, 0, 100 + i,
+                ParallelResultKind.Patch, 500 + i, "k-{i}"))
+            i = i + 1
+        assert_false(parallel_commit_batch_has_duplicate_identity(batch))
+        val ok = parallel_commit_validate(batch,
+            ParallelCommitOrder.TaskIdThenSequence, ParallelConflictPolicy.Reject)
+        assert_true(ok.ok)
+        assert_equal(ok.ordered[0].task_id, 1)
+        assert_equal(ok.ordered[31].task_id, 32)
+
+        batch.push(result_envelope_v1(1, 10, 0, 999,
+            ParallelResultKind.Patch, 999, "dup-id"))
+        assert_true(parallel_commit_batch_has_duplicate_identity(batch))
+
+        val dup_tok = [
+            result_envelope_v1(1, 1, 0, 10, ParallelResultKind.Patch, 777, "a"),
+            result_envelope_v1(1, 2, 0, 11, ParallelResultKind.Patch, 777, "b")
+        ]
+        assert_true(parallel_commit_batch_has_duplicate_identity(dup_tok))
+
+        val mixed = [
+            result_envelope_v1(1, 1, 0, 50, ParallelResultKind.Reduce, 101, "a"),
+            result_envelope_v1(1, 2, 0, 50, ParallelResultKind.Reduce, 102, "b"),
+            result_envelope_v1(1, 3, 0, 50, ParallelResultKind.Patch, 103, "c")
+        ]
+        assert_equal(parallel_commit_validate(mixed,
+            ParallelCommitOrder.TaskIdThenSequence, ParallelConflictPolicy.Reduce).reason,
+            "reduce-policy-requires-reduction-results")
+        assert_equal(parallel_commit_validate(
+            [mixed[0], mixed[1]],
+            ParallelCommitOrder.TaskIdThenSequence, ParallelConflictPolicy.Reject).reason,
+            "reduction-requires-reduce-policy")
+
+    it "rejects delimiter collisions and control bytes in ledger row keys":
+        assert_true(simpleos_capability_row_key_bounded(_row("REQ-1", "net")))
+        assert_false(simpleos_capability_row_key_bounded(_row("REQ|1", "net")))
+        assert_false(simpleos_capability_row_key_bounded(_row("REQ-1", "net\n")))
+        val bad_ledger = SimpleOsCapabilityLedgerV1(
+            schema_version: SIMPLEOS_LEDGER_SCHEMA_VERSION,
+            revision: 0,
+            rows: [_row("REQ|1", "net")],
+            consumed_nonces: [])
+        assert_false(simpleos_capability_ledger_check_v1(bad_ledger).ok)
+        val c_b = SimpleOsCapabilityLedgerCandidateV1(
+            row: _row("REQ-B", "net"), receipt_present: false, receipt: _empty_receipt())
+        val c_a = SimpleOsCapabilityLedgerCandidateV1(
+            row: _row("REQ-A", "net"), receipt_present: false, receipt: _empty_receipt())
+        val ordered = simpleos_capability_ledger_order_candidates([c_b, c_a])
+        assert_equal(ordered[0].row.requirement_id, "REQ-A")
+        assert_equal(ordered[1].row.requirement_id, "REQ-B")
+
+    it "returns None span on invalid dialect and guards truncated transition tables":
+        val bad_dialect = parse_dialect_legacy(0u32, _minimal_lex_program())
+        val res = validate_parse_dialect(bad_dialect)
+        match res:
+            Ok(_): assert_false(true)
+            Err(err): assert_true(err.span == None)
+        val truncated = parse_lex_program(1u32, 2, 3, 0u32, [], [0u32], [], [])
+        assert_equal(parse_lex_transition(truncated, 2, 0), PARSE_NO_ID_I64)
+
+    it "rejects trailing bytes and negative masks in profile contracts":
+        val rp = resolve_profile_descriptor(
+            hash128(1, 2), 0, RESOLVE_STEP_MANDATORY,
+            RESOLVE_CORE_MANDATORY | RESOLVE_CORE_PATCH_EMISSION, 1, 1)
+        val rp_enc = encode_resolve_profile_descriptor(rp)
+        assert_true(rp_enc.ok)
+        var rp_trail = rp_enc.bytes
+        rp_trail.push(0u8)
+        assert_false(decode_resolve_profile_descriptor(rp_trail).ok)
+
+        val lp = layout_profile_descriptor(
+            hash128(3, 4), 0, LAYOUT_STEP_MANDATORY, LAYOUT_FLAG_GPU_ELIGIBLE, 0)
+        val lp_enc = encode_layout_profile_descriptor(lp)
+        assert_true(lp_enc.ok)
+        var lp_trail = lp_enc.bytes
+        lp_trail.push(0u8)
+        assert_false(decode_layout_profile_descriptor(lp_trail).ok)
+
+        assert_false(resolve_step_mask_valid(-1))
+        assert_false(resolve_core_mask_valid(-1))
+        assert_false(layout_step_mask_valid(-1))
+        assert_false(layout_flags_valid(-1))
+
+    it "detects duplicate capture names after sorting":
+        val ok_slots = [
+            capture_slot(30u32, CaptureKind.Entity),
+            capture_slot(10u32, CaptureKind.EntitySet),
+            capture_slot(20u32, CaptureKind.Entity)
+        ]
+        assert_true(capture_schema_well_formed(ok_slots))
+        val dup_slots = [
+            capture_slot(30u32, CaptureKind.Entity),
+            capture_slot(10u32, CaptureKind.EntitySet),
+            capture_slot(30u32, CaptureKind.EntitySet)
+        ]
+        assert_false(capture_schema_well_formed(dup_slots))
+
+    it "rejects control bytes on receipt encode and matches decode validation":
+        assert_true(receipt_text_ascii("stage_ok"))
+        assert_false(receipt_text_ascii("bad\nstage"))
+        assert_false(receipt_text_ascii("bad\tstage"))
+        var r = stage_receipt_zero()
+        r.stage = "bad\nstage"
+        assert_equal(encode_stage_receipt(r, ExecutionMode.CpuReference).len(), 0)
+
+    it "rejects trailing bytes in resolve record decoders":
+        val key = resolve_key(hash128(1, 2), 0u32)
+        var d_bytes = encode_definition_record(definition_record(key, entity_ref(1, 2), 0, 0))
+        d_bytes.push(0u8)
+        assert_false(decode_definition_record(d_bytes).ok)
+        var rf_bytes = encode_reference_record(reference_record(key, entity_ref(1, 2), 0, 0))
+        rf_bytes.push(0u8)
+        assert_false(decode_reference_record(rf_bytes).ok)
+        var rs_bytes = encode_resolution_record(resolution_record(entity_ref(1, 2), entity_ref(3, 4), 1u32, 0u32))
+        rs_bytes.push(0u8)
+        assert_false(decode_resolution_record(rs_bytes).ok)
+
+    it "rejects trailing bytes and non-canonical bool values in tagmap decoder":
+        var tv = tagmap_empty_value()
+        tv.value_type = TagValueType.Bool
+        tv.num = 1
+        var encoded = encode_tag_value(tv)
+        assert_true(decode_tag_value(encoded).ok)
+        var trailing = encoded
+        trailing.push(0u8)
+        assert_false(decode_tag_value(trailing).ok)
+        var bad_bool = encoded
+        bad_bool[bad_bool.len() - 1] = 2u8
+        assert_false(decode_tag_value(bad_bool).ok)
+
+    it "round trips placement hex digests linearly":
+        val digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val bytes = place_put_hash([], digest)
+        assert_equal(place_read_hash(bytes, 0), digest)
+
+    it "hardens transfer capability registry and authenticated frame lines":
+        var neg_cap = ObjectHandleCapabilityRegistryV1.create(7, -5)
+        assert_equal(neg_cap.capacity(), 0)
+        assert_false(neg_cap.mint(1, 1, ParallelExecutionDomain.Process).ok)
+
+        val env = transfer_envelope_v1(7, 2,
+            ParallelExecutionDomain.Process, ParallelExecutionDomain.Parent,
+            ParallelTransferMode.Copy, ParallelTransferPayload.EncodedCopy,
+            0, false)
+        val frame = process_transfer_frame_v1(env, [116, 121])
+        val wire = encode_process_transfer_frame(frame)
+        assert_equal(process_transfer_auth_tag("k", "sess|bad", 1, wire), "")
+        assert_equal(process_transfer_auth_tag("k", "sess-ok", -1, wire), "")
+
+        val line = process_transfer_authenticated_text_line_encode(frame, "k", "sess-ok", 1)
+        val bare_auth = line.substring(0, line.len() - 1)
+        assert_true(decode_process_transfer_authenticated_text_line(
+            bare_auth, ParallelExecutionDomain.Parent).ok)
+        val bare_plain = process_transfer_text_line_encode(frame)
+        val bare_plain_line = bare_plain.substring(0, bare_plain.len() - 1)
+        val bad_tag = "SPRF2 " +
+            "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ" +
+            " " + bare_plain_line
+        assert_equal(decode_process_transfer_authenticated_text_line(
+            bad_tag, ParallelExecutionDomain.Parent).reason, "invalid-auth-tag-hex")
+        val cr_line = bare_plain_line + "\r"
+        assert_true(decode_process_transfer_text_line(
+            cr_line, ParallelExecutionDomain.Parent).ok)
