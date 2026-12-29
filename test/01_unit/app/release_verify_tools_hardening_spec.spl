@@ -15,6 +15,11 @@ use app.stats.json_formatter.{_stats_json_escape}
 use app.stats.render_adapter.{_stats_html_escape}
 use app.verify.independent_replay_adapter.{adapter_config}
 use app.verify.riscv_scalar_runtime_pipeline_v9_formal_bundle.{riscv_v9_formal_bundle_name_is_safe, _bundle_file_name_is_safe}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.sffi.path_absolute.{path_absolute}
+use app.verify.main.{_collect_lean_files}
 use app.verify.tooling_gate.{parse_name_only_output, parse_git_status_output, collect_tooling_sensitive_paths}
 use app.cli_debug.spy_broker_endpoint_v1.{_spy_sdn_escape}
 use app.cli_debug.debug_child_v1.{debug_child_spawn_v1}
@@ -47,7 +52,7 @@ describe "release/verify/stats/cli_debug hardening":
         expect(_is_safe_release_version("1.0.0$(id)")).to_equal(false)
         val good_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         expect(_hex_identity_valid(good_sha, 64)).to_equal(true)
-        expect(_hex_identity_valid("é" + good_sha.slice(1, 64), 64)).to_equal(false)
+        expect(_hex_identity_valid("é" + good_sha.slice(2, 64), 64)).to_equal(false)
         expect(_sha256_valid(good_sha)).to_equal(true)
         expect(_release_ref_valid("release/1.0")).to_equal(true)
         expect(_release_ref_valid("release/1.é")).to_equal(false)
@@ -98,3 +103,24 @@ describe "release/verify/stats/cli_debug hardening":
         expect(status.len()).to_equal(2)
         val sensitive = collect_tooling_sensitive_paths(["src/app/verify/a.spl", "README.md", "src/app/verify/a.spl", "src/app/mcp/b.spl"])
         expect(sensitive.len()).to_equal(2)
+
+    it "skips symlink cycles, symlinked files, and broken .lean symlinks in _collect_lean_files":
+        val base = "/tmp/simple_verify_collect_lean_test"
+        dir_remove_all(base)
+        dir_create(base + "/sub", true)
+        file_write(base + "/ok.lean", "theorem ok : True := trivial\n")
+        file_write(base + "/sub/nested.lean", "theorem nested : True := trivial\n")
+        val root = path_absolute(base)
+        val (_o1, _e1, c1) = process_run("ln", ["-s", root, root + "/loop"])
+        val (_o2, _e2, c2) = process_run("ln", ["-s", root + "/ok.lean", root + "/link.lean"])
+        val (_o3, _e3, c3) = process_run("ln", ["-s", root + "/does_not_exist.lean", root + "/broken.lean"])
+        expect(c1).to_equal(0)
+        expect(c2).to_equal(0)
+        expect(c3).to_equal(0)
+        var collected: [text] = []
+        _collect_lean_files(root, collected)
+        collected.sort()
+        dir_remove_all(base)
+        expect(collected.len()).to_equal(2)
+        expect(collected[0]).to_equal(root + "/ok.lean")
+        expect(collected[1]).to_equal(root + "/sub/nested.lean")
