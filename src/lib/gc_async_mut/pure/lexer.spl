@@ -38,16 +38,16 @@ fn lex_source(source: text) -> [Token]:
 
         # Handle indentation at line start
         if at_line_start and ch != "\n" and ch != "#":
-            val (indent_level, spaces_consumed) = measure_indentation(source[i:])
+            val (indent_level, spaces_consumed) = _measure_indentation_at(source, i)
 
             # Emit Indent/Dedent tokens
-            val current_indent = indent_stack[indent_stack.len() - 1]
+            val current_indent = if indent_stack.len() > 0: indent_stack[indent_stack.len() - 1] else: 0
             if indent_level > current_indent:
                 indent_stack.push(indent_level)
                 tokens.push(Token(kind: TokenKind.Indent, line: line, column: column))
             elif indent_level < current_indent:
                 # Emit dedents for all popped levels
-                while indent_stack.len() > 0 and indent_stack[indent_stack.len() - 1] > indent_level:
+                while indent_stack.len() > 1 and indent_stack[indent_stack.len() - 1] > indent_level:
                     indent_stack.pop()
                     tokens.push(Token(kind: TokenKind.Dedent, line: line, column: column))
 
@@ -80,7 +80,7 @@ fn lex_source(source: text) -> [Token]:
 
         # Numbers
         if not handled and is_digit(ch):
-            val (num, len) = lex_number(source[i:])
+            val (num, len) = _lex_number_at(source, i)
             tokens.push(Token(kind: TokenKind.Number(num), line: line, column: column))
             i = i + len
             column = column + len
@@ -88,7 +88,7 @@ fn lex_source(source: text) -> [Token]:
 
         # Strings
         if not handled and ch == "\"":
-            val (str, len) = lex_string(source[i:])
+            val (str, len) = _lex_string_at(source, i)
             tokens.push(Token(kind: TokenKind.String(str), line: line, column: column))
             i = i + len
             column = column + len
@@ -96,7 +96,7 @@ fn lex_source(source: text) -> [Token]:
 
         # Identifiers and keywords
         if not handled and (is_alpha(ch) or ch == "_"):
-            val (id, len) = lex_identifier(source[i:])
+            val (id, len) = _lex_identifier_at(source, i)
             val kind = if is_keyword(id): TokenKind.Keyword(id) else: TokenKind.Identifier(id)
             tokens.push(Token(kind: kind, line: line, column: column))
             i = i + len
@@ -105,7 +105,7 @@ fn lex_source(source: text) -> [Token]:
 
         # Operators and punctuation
         if not handled:
-            val (op, len) = lex_operator(source[i:])
+            val (op, len) = _lex_operator_at(source, i)
             if len > 0:
                 tokens.push(Token(kind: TokenKind.Operator(op), line: line, column: column))
                 i = i + len
@@ -116,6 +116,7 @@ fn lex_source(source: text) -> [Token]:
         if not handled:
             tokens.push(Token(kind: TokenKind.Error("Unknown: {ch}"), line: line, column: column))
             i = i + 1
+            column = column + 1
 
     # Emit remaining dedents at EOF
     while indent_stack.len() > 1:
@@ -124,6 +125,72 @@ fn lex_source(source: text) -> [Token]:
 
     tokens.push(Token(kind: TokenKind.Eof, line: line, column: column))
     tokens
+
+# Index-based lexing helpers (avoid O(N^2) tail slicing and concatenation)
+fn _measure_indentation_at(source: text, start: i64) -> (i64, i64):
+    var spaces = 0
+    var i = start
+    while i < source.len():
+        val ch = source[i:i + 1]
+        if ch == " ":
+            spaces = spaces + 1
+            i = i + 1
+        elif ch == "\t":
+            spaces = spaces + 4
+            i = i + 1
+        else:
+            break
+    (spaces, i - start)
+
+fn _lex_number_at(source: text, start: i64) -> (text, i64):
+    var i = start
+    var has_dot = false
+    while i < source.len():
+        val ch = source[i:i + 1]
+        if is_digit(ch):
+            i = i + 1
+        elif ch == "." and not has_dot:
+            has_dot = true
+            i = i + 1
+        else:
+            break
+    (source[start:i], i - start)
+
+fn _lex_string_at(source: text, start: i64) -> (text, i64):
+    var i = start + 1
+    while i < source.len():
+        val ch = source[i:i + 1]
+        if ch == "\"":
+            i = i + 1
+            break
+        i = i + 1
+    (source[start:i], i - start)
+
+fn _lex_identifier_at(source: text, start: i64) -> (text, i64):
+    var i = start
+    while i < source.len():
+        val ch = source[i:i + 1]
+        if is_alpha(ch) or is_digit(ch) or ch == "_":
+            i = i + 1
+        else:
+            break
+    (source[start:i], i - start)
+
+fn _lex_operator_at(source: text, start: i64) -> (text, i64):
+    val rem = source.len() - start
+    if rem >= 3:
+        val three_char = source[start:start + 3]
+        if three_char == ">>>" or three_char == "<<=" or three_char == ">>=" or three_char == "**=":
+            return (three_char, 3)
+    if rem >= 2:
+        val two_char = source[start:start + 2]
+        if two_char == "->" or two_char == "=>" or two_char == "==" or two_char == "!=" or two_char == "<=" or two_char == ">=" or two_char == "&&" or two_char == "||" or two_char == "|>" or two_char == "<<" or two_char == ">>" or two_char == "~>" or two_char == "//" or two_char == "**" or two_char == "?." or two_char == "??" or two_char == ".+" or two_char == ".-" or two_char == ".*" or two_char == "./" or two_char == ".^" or two_char == "+=" or two_char == "-=" or two_char == "*=" or two_char == "/=" or two_char == "%=" or two_char == "&=" or two_char == "|=" or two_char == "^=":
+            return (two_char, 2)
+    if rem >= 1:
+        val ch = source[start:start + 1]
+        if ch == "+" or ch == "-" or ch == "*" or ch == "/" or ch == "%" or ch == "=" or ch == "<" or ch == ">" or ch == "!" or ch == "?" or ch == "&" or ch == "|" or ch == "^" or ch == "~" or ch == "(" or ch == ")" or ch == "{" or ch == "}" or ch == "[" or ch == "]" or ch == ":" or ch == "," or ch == "." or ch == "@" or ch == "\\":
+            return (ch, 1)
+    ("", 0)
 
 # Measure indentation at start of line
 fn measure_indentation(source: text) -> (i64, i64):

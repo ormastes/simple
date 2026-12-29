@@ -16,12 +16,24 @@ use std.pure.lexer (Token, TokenKind, lex_source)
 use std.pure.ast (Expr, Stmt, Pattern, TypeExpr, BinOp, UnaryOp, Literal)
 use std.gc_async_mut.pure.parser.{Parser, ParseError, parse_expr}
 
+val _PARSE_MAX_DEPTH: i64 = 40
+var _parse_depth: i64 = 0
+
 impl Parser:
 
     # ===== Expression Parsing =====
 
     me parse_expression() -> Result<Expr, ParseError>:
-        self.parse_pipeline()
+        if _parse_depth >= _PARSE_MAX_DEPTH:
+            return Err(ParseError(
+                message: "Maximum expression nesting depth exceeded",
+                line: self.peek().line,
+                column: self.peek().column
+            ))
+        _parse_depth = _parse_depth + 1
+        val result = self.parse_pipeline()
+        _parse_depth = _parse_depth - 1
+        result
 
     me parse_pipeline() -> Result<Expr, ParseError>:
         match self.parse_coalesce():
@@ -250,6 +262,12 @@ impl Parser:
 
     me parse_unary() -> Result<Expr, ParseError>:
         if self.check("-") or self.check("!") or self.check("~"):
+            if _parse_depth >= _PARSE_MAX_DEPTH:
+                return Err(ParseError(
+                    message: "Maximum expression nesting depth exceeded",
+                    line: self.peek().line,
+                    column: self.peek().column
+                ))
             val op_token = self.advance()
             val op = match op_token.kind:
                 case TokenKind.Operator("-"): UnaryOp.Neg
@@ -257,7 +275,10 @@ impl Parser:
                 case TokenKind.Operator("~"): UnaryOp.Not
                 case _: UnaryOp.Neg
 
-            match self.parse_unary():
+            _parse_depth = _parse_depth + 1
+            val right_res = self.parse_unary()
+            _parse_depth = _parse_depth - 1
+            match right_res:
                 case Ok(right):
                     Ok(Expr.Unary(op, right))
                 case Err(e):
@@ -474,28 +495,22 @@ impl Parser:
                 ))
 
     me parse_string_interpolation(s: text) -> Result<Expr, ParseError>:
-        # Parse "Hello {name} world {x + 1}" into parts
-        # For now, simplified: just detect {...} and mark as interpolation
-        # Full implementation would parse expressions inside braces
-
         var parts: [Expr] = []
-        var current = ""
+        var seg_start = 0
         var i = 0
         var in_brace = false
-        var brace_content = ""
+        var brace_start = 0
 
         while i < s.len():
             val ch = s[i:i + 1]
 
             if ch == "{" and not in_brace:
-                # Save current string part
-                if current.len() > 0:
-                    parts.push(Expr.Literal(Literal.String(current)))
-                    current = ""
+                if i > seg_start:
+                    parts.push(Expr.Literal(Literal.String(s[seg_start:i])))
                 in_brace = true
-                brace_content = ""
+                brace_start = i + 1
             elif ch == "}" and in_brace:
-                # Parse expression in braces
+                val brace_content = s[brace_start:i]
                 match parse_expr(brace_content):
                     case Ok(expr):
                         parts.push(expr)
@@ -506,17 +521,19 @@ impl Parser:
                             column: self.peek().column
                         ))
                 in_brace = false
-                brace_content = ""
-            elif in_brace:
-                brace_content = brace_content + ch
-            else:
-                current = current + ch
+                seg_start = i + 1
 
             i = i + 1
 
-        # Add remaining string part
-        if current.len() > 0:
-            parts.push(Expr.Literal(Literal.String(current)))
+        if in_brace:
+            return Err(ParseError(
+                message: "Unterminated interpolation brace",
+                line: self.peek().line,
+                column: self.peek().column
+            ))
+
+        if seg_start < s.len():
+            parts.push(Expr.Literal(Literal.String(s[seg_start:s.len()])))
 
         Ok(Expr.StringInterpolation(parts))
 

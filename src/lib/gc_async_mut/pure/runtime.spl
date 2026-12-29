@@ -44,12 +44,14 @@ fn alloc(value: RuntimeValue) -> GcHandle:
     GcHandle(id: id, refcount: RefCount(count: 1))
 
 fn hash_value(value: RuntimeValue) -> i64:
-    # Simple hash function for value
-    var hash = value.type_tag
+    # Simple bounded hash function for value (avoids signed i64 overflow)
+    var hash = value.type_tag % 1000000007
+    if hash < 0:
+        hash = -hash
     val data = value.data
     var i = 0
     while i < data.len():
-        hash = hash * 31 + char_code(data[i:i+1])
+        hash = (hash * 31 + char_code(data[i:i+1])) % 1000000007
         i = i + 1
     if hash < 0:
         -hash
@@ -77,8 +79,9 @@ fn char_code(ch: text) -> i64:
 fn dealloc(handle: GcHandle):
     # REAL IMPLEMENTATION: Mark object as freed
     # Would remove from allocator's objects list
-    # For now, just decrement refcount
-    handle.refcount.count = handle.refcount.count - 1
+    # For now, just decrement refcount without underflowing below 0
+    if handle.refcount.count > 0:
+        handle.refcount.count = handle.refcount.count - 1
 
 fn gc_collect() -> i64:
     # REAL IMPLEMENTATION: Mark-and-sweep garbage collection
@@ -107,14 +110,58 @@ fn gc_stats() -> (i64, i64, i64):
 # I/O Operations (Pure Simple via shell)
 # ============================================================================
 
+fn _shell_single_quote(value: text) -> text:
+    # Single-quote for POSIX sh, escaping embedded single quotes as '\''
+    # and dropping NUL bytes which cannot be represented safely in argv.
+    var parts: [text] = ["'"]
+    var seg_start = 0
+    var i = 0
+    while i < value.len():
+        val ch = value[i:i + 1]
+        if ch == "'" or ch == "\0":
+            if i > seg_start:
+                parts.push(value[seg_start:i])
+            if ch == "'":
+                parts.push("'\\''")
+            seg_start = i + 1
+        i = i + 1
+    if value.len() > seg_start:
+        parts.push(value[seg_start:value.len()])
+    parts.push("'")
+    parts.join("")
+
+fn _is_safe_path(path: text) -> bool:
+    if path.len() == 0:
+        return false
+    not path.contains("\0")
+
+fn _is_safe_env_key(key: text) -> bool:
+    if key.len() == 0:
+        return false
+    var i = 0
+    while i < key.len():
+        val ch = key[i:i + 1]
+        val is_alpha = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z")
+        val is_digit = ch >= "0" and ch <= "9"
+        if i == 0:
+            if not (is_alpha or ch == "_"):
+                return false
+        else:
+            if not (is_alpha or is_digit or ch == "_"):
+                return false
+        i = i + 1
+    true
+
 fn print_impl(text: text):
-    # Use echo command
-    val _ = system_shell("echo '{text}'")
+    # Use POSIX-quoted echo command
+    val quoted = _shell_single_quote(text)
+    val _ = system_shell("echo {quoted}")
     ()
 
 fn eprintln_impl(text: text):
-    # Use echo to stderr
-    val _ = system_shell("echo '{text}' >&2")
+    # Use POSIX-quoted echo to stderr
+    val quoted = _shell_single_quote(text)
+    val _ = system_shell("echo {quoted} >&2")
     ()
 
 fn panic_impl(message: text):
@@ -174,10 +221,18 @@ fn string_length(s: text) -> i64:
     s.len()
 
 fn string_substring(s: text, start: i64, end: i64) -> text:
-    s[start:end]
+    val n = s.len()
+    val lo = if start < 0: 0 elif start > n: n else: start
+    val hi = if end < 0: 0 elif end > n: n else: end
+    if lo >= hi:
+        ""
+    else:
+        s[lo:hi]
 
 pub fn string_to_int(s: text) -> i64:
-    # Simple string to int conversion
+    # Simple string to int conversion with signed i64 overflow saturation
+    val max_i64 = 9223372036854775807
+    val max_div_10 = 922337203685477580
     var result = 0
     var i = 0
     var negative = false
@@ -190,6 +245,11 @@ pub fn string_to_int(s: text) -> i64:
         val ch = s[i:i + 1]
         if ch >= "0" and ch <= "9":
             val digit = char_to_digit(ch)
+            if result > max_div_10 or (result == max_div_10 and digit > 7):
+                if negative:
+                    return -max_i64 - 1
+                else:
+                    return max_i64
             result = result * 10 + digit
         i = i + 1
 
@@ -228,7 +288,13 @@ fn list_push<T>(list: [T], item: T) -> [T]:
     new_list
 
 fn list_slice<T>(list: [T], start: i64, end: i64) -> [T]:
-    list[start:end]
+    val n = list.len()
+    val lo = if start < 0: 0 elif start > n: n else: start
+    val hi = if end < 0: 0 elif end > n: n else: end
+    if lo >= hi:
+        []
+    else:
+        list[lo:hi]
 
 # ============================================================================
 # Math Operations (Pure Simple)
@@ -244,11 +310,17 @@ pub fn math_max(a: i64, b: i64) -> i64:
     if a > b: a else: b
 
 pub fn math_pow(base: i64, exp: i64) -> i64:
+    if exp < 0:
+        return 0
     var result = 1
-    var i = 0
-    while i < exp:
-        result = result * base
-        i = i + 1
+    var b = base
+    var e = exp
+    while e > 0:
+        if (e % 2) == 1:
+            result = result * b
+        e = e / 2
+        if e > 0:
+            b = b * b
     result
 
 # ============================================================================
@@ -256,19 +328,33 @@ pub fn math_pow(base: i64, exp: i64) -> i64:
 # ============================================================================
 
 fn file_exists(path: text) -> bool:
-    val result = system_shell("test -f '{path}'")
+    if not _is_safe_path(path):
+        return false
+    val qpath = _shell_single_quote(path)
+    val result = system_shell("test -f {qpath}")
     result.exit_code == 0
 
 fn file_write(path: text, content: text) -> bool:
-    val result = system_shell("echo '{content}' > '{path}'")
+    if not _is_safe_path(path):
+        return false
+    val qpath = _shell_single_quote(path)
+    val qcontent = _shell_single_quote(content)
+    val result = system_shell("printf '%s\\n' {qcontent} > {qpath}")
     result.exit_code == 0
 
 fn file_append(path: text, content: text) -> bool:
-    val result = system_shell("echo '{content}' >> '{path}'")
+    if not _is_safe_path(path):
+        return false
+    val qpath = _shell_single_quote(path)
+    val qcontent = _shell_single_quote(content)
+    val result = system_shell("printf '%s\\n' {qcontent} >> {qpath}")
     result.exit_code == 0
 
 fn file_delete(path: text) -> bool:
-    val result = system_shell("rm '{path}'")
+    if not _is_safe_path(path):
+        return false
+    val qpath = _shell_single_quote(path)
+    val result = system_shell("rm -- {qpath}")
     result.exit_code == 0
 
 # ============================================================================
@@ -276,22 +362,38 @@ fn file_delete(path: text) -> bool:
 # ============================================================================
 
 fn dir_create(path: text) -> bool:
-    val result = system_shell("mkdir -p '{path}'")
+    if not _is_safe_path(path):
+        return false
+    val qpath = _shell_single_quote(path)
+    val result = system_shell("mkdir -p -- {qpath}")
     result.exit_code == 0
 
 fn dir_exists(path: text) -> bool:
-    val result = system_shell("test -d '{path}'")
+    if not _is_safe_path(path):
+        return false
+    val qpath = _shell_single_quote(path)
+    val result = system_shell("test -d {qpath}")
     result.exit_code == 0
 
 fn dir_list(path: text) -> [text]:
-    val result = system_shell("ls '{path}'")
+    if not _is_safe_path(path):
+        return []
+    val qpath = _shell_single_quote(path)
+    val result = system_shell("ls -- {qpath}")
     if result.exit_code == 0:
-        result.stdout.split("\n")
+        val trimmed = result.stdout.trim()
+        if trimmed.len() == 0:
+            []
+        else:
+            trimmed.split("\n")
     else:
         []
 
 fn dir_remove(path: text) -> bool:
-    val result = system_shell("rm -rf '{path}'")
+    if not _is_safe_path(path):
+        return false
+    val qpath = _shell_single_quote(path)
+    val result = system_shell("rm -rf -- {qpath}")
     result.exit_code == 0
 
 # ============================================================================
@@ -299,18 +401,22 @@ fn dir_remove(path: text) -> bool:
 # ============================================================================
 
 fn process_run(cmd: text, args: [text]) -> ShellResult:
-    val args_str = join_args(args)
-    system_shell("{cmd} {args_str}")
+    if not _is_safe_path(cmd):
+        return ShellResult(stdout: "", stderr: "invalid command", exit_code: 1)
+    val qcmd = _shell_single_quote(cmd)
+    if args.len() == 0:
+        system_shell(qcmd)
+    else:
+        val args_str = join_args(args)
+        system_shell("{qcmd} {args_str}")
 
 fn join_args(args: [text]) -> text:
-    var result = ""
+    var parts: [text] = []
     var i = 0
     while i < args.len():
-        if i > 0:
-            result = result + " "
-        result = result + "'" + args[i] + "'"
+        parts.push(_shell_single_quote(args[i]))
         i = i + 1
-    result
+    parts.join(" ")
 
 fn process_exit(code: i64):
     system_exit(code)
@@ -336,11 +442,16 @@ fn time_now_ms() -> i64:
 # ============================================================================
 
 fn env_get(key: text) -> text:
-    val result = system_shell("echo ${key}")
+    if not _is_safe_env_key(key):
+        return ""
+    val result = system_shell("printenv -- {key}")
     result.stdout.trim()
 
 fn env_set(key: text, value: text) -> bool:
-    val result = system_shell("export {key}='{value}'")
+    if not _is_safe_env_key(key):
+        return false
+    val qval = _shell_single_quote(value)
+    val result = system_shell("export {key}={qval}")
     result.exit_code == 0
 
 fn cwd() -> text:
