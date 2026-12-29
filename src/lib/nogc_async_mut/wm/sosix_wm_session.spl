@@ -176,15 +176,22 @@ fn _frame_outcome_label(outcome: SosixFrameOutcome) -> text:
 fn _rect_area(r: Rect) -> u64:
     (r.size.width as u64) * (r.size.height as u64)
 
+val SOSIX_MAX_INFLIGHT: u32 = 64u32
+val SOSIX_MAX_INPUT_CAPACITY: u32 = 4096u32
+val SOSIX_MAX_BUFFERS: i64 = 256
+val SOSIX_MAX_WINDOWS: i64 = 1024
+val SOSIX_MAX_DAMAGE_RECTS: i64 = 1024
+val SOSIX_MAX_FRAME_DIM: u32 = 16384u32
+
 fn _rect_covers(outer: Rect, inner: Rect) -> bool:
-    val ox1 = outer.origin.x
-    val oy1 = outer.origin.y
-    val ox2 = ox1 + (outer.size.width as i32)
-    val oy2 = oy1 + (outer.size.height as i32)
-    val ix1 = inner.origin.x
-    val iy1 = inner.origin.y
-    val ix2 = ix1 + (inner.size.width as i32)
-    val iy2 = iy1 + (inner.size.height as i32)
+    val ox1 = outer.origin.x as i64
+    val oy1 = outer.origin.y as i64
+    val ox2 = ox1 + (outer.size.width as i64)
+    val oy2 = oy1 + (outer.size.height as i64)
+    val ix1 = inner.origin.x as i64
+    val iy1 = inner.origin.y as i64
+    val ix2 = ix1 + (inner.size.width as i64)
+    val iy2 = iy1 + (inner.size.height as i64)
     ix1 >= ox1 and iy1 >= oy1 and ix2 <= ox2 and iy2 <= oy2
 
 fn _count_occluded_windows(windows: [SosixWmWindowEntry]) -> u64:
@@ -245,8 +252,8 @@ pub fn sosix_wm_session_create(
     input_capacity: SosixCapacity,
     transfer_mode: SosixTransferMode
 ) -> SosixWmSession:
-    val eff_inflight = if max_inflight.value == 0u32: 2u32 else: max_inflight.value
-    val eff_input = if input_capacity.value == 0u32: 64u32 else: input_capacity.value
+    val eff_inflight = if max_inflight.value == 0u32: 2u32 elif max_inflight.value > SOSIX_MAX_INFLIGHT: SOSIX_MAX_INFLIGHT else: max_inflight.value
+    val eff_input = if input_capacity.value == 0u32: 64u32 elif input_capacity.value > SOSIX_MAX_INPUT_CAPACITY: SOSIX_MAX_INPUT_CAPACITY else: input_capacity.value
     val eff_theme = if theme_id.trim() != "": theme_id.trim() else: "liquid_light"
     val full_rect = Rect.xywh(0, 0, viewport.width as i32, viewport.height as i32)
     val display = SosixWmDisplayRing(
@@ -315,6 +322,11 @@ pub fn sosix_wm_session_register_buffer(
             session: session,
             receipt: _rejected_receipt(session, "invalid-buffer-size", 0u64)
         )
+    if session.buffers.len() >= SOSIX_MAX_BUFFERS:
+        return SosixWmStepResult(
+            session: session,
+            receipt: _rejected_receipt(session, "buffer-limit-reached", 0u64)
+        )
     val slot = SosixWmBufferSlot(
         slot: session.next_buffer_slot,
         generation: session.display.surface_generation,
@@ -363,10 +375,13 @@ pub fn sosix_wm_session_add_window(
     id: WindowId,
     bounds: Rect
 ) -> SosixWmSession:
+    if session.windows.len() >= SOSIX_MAX_WINDOWS:
+        return session
     var windows = session.windows
     windows.push(SosixWmWindowEntry(id: id, bounds: bounds, opaque_flag: SosixDecision.Accepted))
     var damage = session.damage_rects
-    damage.push(bounds)
+    if damage.len() < SOSIX_MAX_DAMAGE_RECTS:
+        damage.push(bounds)
     SosixWmSession(
         viewport: session.viewport,
         theme_id: session.theme_id,
@@ -627,6 +642,11 @@ pub fn sosix_wm_session_step(
         return SosixWmStepResult(
             session: idle_next,
             receipt: _ok_receipt(idle_next, SosixFrameOutcome.SkippedIdle, "no-damage", idle_next.display.next_frame_sequence.value, 0u64)
+        )
+    if session.viewport.width > SOSIX_MAX_FRAME_DIM or session.viewport.height > SOSIX_MAX_FRAME_DIM:
+        return SosixWmStepResult(
+            session: session,
+            receipt: _rejected_receipt(session, "frame-too-large", drained)
         )
     val surface = host.surface_acquire(session.viewport.width, session.viewport.height)
     if not surface.ok:
