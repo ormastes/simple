@@ -37,6 +37,8 @@
 #include <string.h>
 
 #if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <winioctl.h>
 #include "platform/runtime_win_long_path.h"
@@ -50,12 +52,18 @@
 #endif
 #undef max
 #else
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <dirent.h>
+#include <time.h>
 #include <unistd.h>
 #if defined(__FreeBSD__)
 #include <sys/types.h>
@@ -1756,4 +1764,610 @@ const char* rt_base64url_encode(const char* input, int64_t len) {
     else if (rem == 2) j -= 1;
     out[j] = '\0';
     return out;
+}
+
+/* ---- Browser one-hop HTTP jobs (core-C parity with value/net_http_job.rs) ----
+ *
+ * Workers retain only plain C buffers and OS sockets; RuntimeValue allocation
+ * stays strictly on the caller/polling thread (take_response / take_error).
+ */
+
+#define BHJ_JOB_LIMIT 64
+#define BHJ_RAW_LIMIT ((size_t)(50u * 1024u * 1024u + 64u * 1024u))
+#define BHJ_ERR_NETWORK "network: Network request failed"
+#define BHJ_ERR_TIMEOUT "network-timeout: Network request timed out"
+#define BHJ_ERR_TLS_PROTO "tls-protocol: TLS protocol negotiation failed"
+
+#if defined(_WIN32)
+typedef SOCKET bhj_sock_t;
+#define BHJ_INVALID_SOCK INVALID_SOCKET
+static CRITICAL_SECTION bhj_lock;
+static INIT_ONCE bhj_init_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK bhj_init_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    WSADATA wsa;
+    (void)WSAStartup(MAKEWORD(2, 2), &wsa);
+    InitializeCriticalSection(&bhj_lock);
+    return TRUE;
+}
+static void bhj_mutex_lock(void) {
+    InitOnceExecuteOnce(&bhj_init_once, bhj_init_cb, NULL, NULL);
+    EnterCriticalSection(&bhj_lock);
+}
+static void bhj_mutex_unlock(void) { LeaveCriticalSection(&bhj_lock); }
+static void bhj_sock_close(bhj_sock_t s) { if (s != BHJ_INVALID_SOCK) closesocket(s); }
+static void bhj_sock_shutdown(bhj_sock_t s) { if (s != BHJ_INVALID_SOCK) shutdown(s, SD_BOTH); }
+static int bhj_sock_set_nonblock(bhj_sock_t s) {
+    u_long mode = 1;
+    return ioctlsocket(s, FIONBIO, &mode) == 0 ? 0 : -1;
+}
+static int bhj_sock_would_block(void) {
+    int e = WSAGetLastError();
+    return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS;
+}
+static int64_t bhj_now_ms(void) {
+    return (int64_t)GetTickCount64();
+}
+#else
+typedef int bhj_sock_t;
+#define BHJ_INVALID_SOCK (-1)
+static pthread_mutex_t bhj_lock = PTHREAD_MUTEX_INITIALIZER;
+static void bhj_mutex_lock(void) { pthread_mutex_lock(&bhj_lock); }
+static void bhj_mutex_unlock(void) { pthread_mutex_unlock(&bhj_lock); }
+static void bhj_sock_close(bhj_sock_t s) { if (s >= 0) close(s); }
+static void bhj_sock_shutdown(bhj_sock_t s) { if (s >= 0) shutdown(s, SHUT_RDWR); }
+static int bhj_sock_set_nonblock(bhj_sock_t s) {
+    int flags = fcntl(s, F_GETFL, 0);
+    if (flags < 0) return -1;
+    return fcntl(s, F_SETFL, flags | O_NONBLOCK);
+}
+static int bhj_sock_would_block(void) {
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS;
+}
+static int64_t bhj_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+#endif
+
+typedef struct bhj_job {
+    int64_t id;
+    int refcount;
+    int canceled;
+    int done;
+    int public_only;
+    int is_https;
+    int64_t port;
+    int64_t timeout_ms;
+    size_t max_response_bytes;
+    char* host;
+    uint8_t* req_buf;
+    size_t req_len;
+    bhj_sock_t sock;
+    uint8_t* resp_buf;
+    size_t resp_len;
+    char* error_msg;
+    struct bhj_job* next;
+} bhj_job_t;
+
+static bhj_job_t* bhj_jobs_head = NULL;
+static int64_t bhj_next_id = 1;
+static size_t bhj_live_count = 0;
+
+static void bhj_job_release_locked(bhj_job_t* job) {
+    if (!job) return;
+    job->refcount--;
+    if (job->refcount > 0) return;
+    free(job->host);
+    free(job->req_buf);
+    free(job->resp_buf);
+    free(job->error_msg);
+    free(job);
+}
+
+static bhj_job_t* bhj_job_find_locked(int64_t handle) {
+    for (bhj_job_t* cur = bhj_jobs_head; cur; cur = cur->next) {
+        if (cur->id == handle) return cur;
+    }
+    return NULL;
+}
+
+static void bhj_job_set_error_locked(bhj_job_t* job, const char* msg) {
+    if (!job->error_msg) {
+        size_t n = strlen(msg);
+        char* copy = (char*)malloc(n + 1u);
+        if (copy) {
+            memcpy(copy, msg, n + 1u);
+            job->error_msg = copy;
+        }
+    }
+    free(job->resp_buf);
+    job->resp_buf = NULL;
+    job->resp_len = 0;
+}
+
+static int bhj_ipv4_in(uint32_t addr_host_order, uint32_t net_host_order, int prefix) {
+    uint32_t mask = (prefix <= 0) ? 0u : (uint32_t)(0xffffffffu << (32 - prefix));
+    return (addr_host_order & mask) == (net_host_order & mask);
+}
+
+static int bhj_ipv4_is_public(const uint8_t b[4]) {
+    uint32_t a = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+                 ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+    if (bhj_ipv4_in(a, 0x00000000u, 8)) return 0;   /* 0.0.0.0/8 */
+    if (bhj_ipv4_in(a, 0x0a000000u, 8)) return 0;   /* 10.0.0.0/8 */
+    if (bhj_ipv4_in(a, 0x64400000u, 10)) return 0;  /* 100.64.0.0/10 */
+    if (bhj_ipv4_in(a, 0x7f000000u, 8)) return 0;   /* 127.0.0.0/8 */
+    if (bhj_ipv4_in(a, 0xa9fe0000u, 16)) return 0;  /* 169.254.0.0/16 */
+    if (bhj_ipv4_in(a, 0xac100000u, 12)) return 0;  /* 172.16.0.0/12 */
+    if (bhj_ipv4_in(a, 0xc0000000u, 24)) return 0;  /* 192.0.0.0/24 */
+    if (bhj_ipv4_in(a, 0xc0000200u, 24)) return 0;  /* 192.0.2.0/24 */
+    if (bhj_ipv4_in(a, 0xc0a80000u, 16)) return 0;  /* 192.168.0.0/16 */
+    if (bhj_ipv4_in(a, 0xc6120000u, 15)) return 0;  /* 198.18.0.0/15 */
+    if (bhj_ipv4_in(a, 0xc6336400u, 24)) return 0;  /* 198.51.100.0/24 */
+    if (bhj_ipv4_in(a, 0xcb007100u, 24)) return 0;  /* 203.0.113.0/24 */
+    if (bhj_ipv4_in(a, 0xe0000000u, 4)) return 0;   /* 224.0.0.0/4 */
+    if (bhj_ipv4_in(a, 0xf0000000u, 4)) return 0;   /* 240.0.0.0/4 */
+    return 1;
+}
+
+static int bhj_sockaddr_is_public(const struct sockaddr* sa) {
+    if (!sa) return 0;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in* in4 = (const struct sockaddr_in*)sa;
+        const uint8_t* b = (const uint8_t*)&in4->sin_addr;
+        return bhj_ipv4_is_public(b);
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6* in6 = (const struct sockaddr_in6*)sa;
+        const uint8_t* b = (const uint8_t*)&in6->sin6_addr;
+        int all_zero = 1;
+        for (int i = 0; i < 16; i++) {
+            if (b[i] != 0) { all_zero = 0; break; }
+        }
+        if (all_zero) return 0; /* :: */
+        int is_lo = 1;
+        for (int i = 0; i < 15; i++) {
+            if (b[i] != 0) { is_lo = 0; break; }
+        }
+        if (is_lo && b[15] == 1) return 0; /* ::1 */
+        if ((b[0] & 0xfe) == 0xfc) return 0; /* fc00::/7 */
+        if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) return 0; /* fe80::/10 */
+        if (b[0] == 0xff) return 0; /* ff00::/8 */
+        if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8) return 0; /* 2001:db8::/32 */
+        int is_v4_mapped = 1;
+        for (int i = 0; i < 10; i++) {
+            if (b[i] != 0) { is_v4_mapped = 0; break; }
+        }
+        if (is_v4_mapped && b[10] == 0xff && b[11] == 0xff) {
+            return bhj_ipv4_is_public(b + 12);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int bhj_wait_sock(bhj_sock_t s, int want_write, int64_t deadline_ms, bhj_job_t* job) {
+    for (;;) {
+        bhj_mutex_lock();
+        int canceled = job->canceled;
+        bhj_mutex_unlock();
+        if (canceled) return -2;
+        int64_t rem = deadline_ms - bhj_now_ms();
+        if (rem <= 0) return -3;
+        if (rem > 100) rem = 100;
+#if defined(_WIN32)
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(s, &set);
+        struct timeval tv;
+        tv.tv_sec = (long)(rem / 1000);
+        tv.tv_usec = (long)((rem % 1000) * 1000);
+        int rc = want_write ? select(0, NULL, &set, NULL, &tv) : select(0, &set, NULL, NULL, &tv);
+        if (rc > 0) return 1;
+        if (rc < 0) return -1;
+#else
+        struct pollfd pfd;
+        pfd.fd = s;
+        pfd.events = want_write ? POLLOUT : POLLIN;
+        pfd.revents = 0;
+        int rc = poll(&pfd, 1, (int)rem);
+        if (rc > 0) return 1;
+        if (rc < 0 && errno != EINTR) return -1;
+#endif
+    }
+}
+
+static void bhj_worker_run(bhj_job_t* job) {
+    int64_t deadline_ms = bhj_now_ms() + job->timeout_ms;
+    const char* err = NULL;
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%lld", (long long)job->port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(job->host, port_str, &hints, &res) != 0 || !res) {
+        err = BHJ_ERR_NETWORK;
+        goto finish;
+    }
+
+    if (job->public_only) {
+        for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+            if (!bhj_sockaddr_is_public(ai->ai_addr)) {
+                err = BHJ_ERR_NETWORK;
+                goto finish;
+            }
+        }
+    }
+
+    bhj_sock_t sock = BHJ_INVALID_SOCK;
+    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+        bhj_mutex_lock();
+        int canceled = job->canceled;
+        bhj_mutex_unlock();
+        if (canceled) { err = BHJ_ERR_NETWORK; goto finish; }
+
+        bhj_sock_t cand = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (cand == BHJ_INVALID_SOCK) continue;
+        if (bhj_sock_set_nonblock(cand) != 0) {
+            bhj_sock_close(cand);
+            continue;
+        }
+        bhj_mutex_lock();
+        canceled = job->canceled;
+        if (!canceled) job->sock = cand;
+        bhj_mutex_unlock();
+        if (canceled) {
+            bhj_sock_close(cand);
+            err = BHJ_ERR_NETWORK;
+            goto finish;
+        }
+        int crc = connect(cand, ai->ai_addr, (socklen_t)ai->ai_addrlen);
+        if (crc != 0) {
+            if (!bhj_sock_would_block()) {
+                bhj_mutex_lock();
+                if (job->sock == cand) job->sock = BHJ_INVALID_SOCK;
+                bhj_mutex_unlock();
+                bhj_sock_close(cand);
+                continue;
+            }
+            int wrc = bhj_wait_sock(cand, 1, deadline_ms, job);
+            if (wrc <= 0) {
+                bhj_mutex_lock();
+                if (job->sock == cand) job->sock = BHJ_INVALID_SOCK;
+                bhj_mutex_unlock();
+                bhj_sock_close(cand);
+                if (wrc == -3) { err = BHJ_ERR_TIMEOUT; goto finish; }
+                if (wrc == -2) { err = BHJ_ERR_NETWORK; goto finish; }
+                continue;
+            }
+            int so_err = 0;
+            socklen_t so_len = (socklen_t)sizeof(so_err);
+            if (getsockopt(cand, SOL_SOCKET, SO_ERROR, (char*)&so_err, &so_len) != 0 || so_err != 0) {
+                bhj_mutex_lock();
+                if (job->sock == cand) job->sock = BHJ_INVALID_SOCK;
+                bhj_mutex_unlock();
+                bhj_sock_close(cand);
+                continue;
+            }
+        }
+        sock = cand;
+        break;
+    }
+    freeaddrinfo(res);
+    res = NULL;
+
+    if (sock == BHJ_INVALID_SOCK) {
+        err = BHJ_ERR_NETWORK;
+        goto finish;
+    }
+
+    if (job->is_https) {
+        /* Core-C bootstrap runtime has no linked TLS library; HTTPS provider
+         * tests use SIMPLE_RUNTIME_WM_PATH. Fail closed cleanly. */
+        err = BHJ_ERR_TLS_PROTO;
+        goto finish;
+    }
+
+    /* Send full HTTP request bytes. */
+    size_t sent = 0;
+    while (sent < job->req_len) {
+        int wrc = bhj_wait_sock(sock, 1, deadline_ms, job);
+        if (wrc == -3) { err = BHJ_ERR_TIMEOUT; goto finish; }
+        if (wrc <= 0) { err = BHJ_ERR_NETWORK; goto finish; }
+        size_t chunk = job->req_len - sent;
+        if (chunk > 65536u) chunk = 65536u;
+        long n = (long)send(sock, (const char*)(job->req_buf + sent),
+#if defined(_WIN32)
+                            (int)chunk, 0);
+#else
+                            chunk, MSG_NOSIGNAL);
+#endif
+        if (n > 0) {
+            sent += (size_t)n;
+        } else if (n < 0 && bhj_sock_would_block()) {
+            continue;
+        } else {
+            err = BHJ_ERR_NETWORK;
+            goto finish;
+        }
+    }
+
+    /* Read response bytes up to max_response_bytes until EOF. */
+    size_t cap = 4096u;
+    if (cap > job->max_response_bytes) cap = job->max_response_bytes;
+    uint8_t* resp = (uint8_t*)malloc(cap > 0 ? cap : 1u);
+    if (!resp) { err = BHJ_ERR_NETWORK; goto finish; }
+    size_t len = 0;
+    for (;;) {
+        int wrc = bhj_wait_sock(sock, 0, deadline_ms, job);
+        if (wrc == -3) { free(resp); err = BHJ_ERR_TIMEOUT; goto finish; }
+        if (wrc <= 0) { free(resp); err = BHJ_ERR_NETWORK; goto finish; }
+        uint8_t tmp[8192];
+        long n = (long)recv(sock, (char*)tmp,
+#if defined(_WIN32)
+                            (int)sizeof(tmp), 0);
+#else
+                            sizeof(tmp), 0);
+#endif
+        if (n == 0) break;
+        if (n < 0) {
+            if (bhj_sock_would_block()) continue;
+            free(resp);
+            err = BHJ_ERR_NETWORK;
+            goto finish;
+        }
+        size_t un = (size_t)n;
+        if (un > job->max_response_bytes - len) {
+            free(resp);
+            err = BHJ_ERR_NETWORK;
+            goto finish;
+        }
+        if (len + un > cap) {
+            size_t new_cap = cap * 2u;
+            if (new_cap < len + un) new_cap = len + un;
+            if (new_cap > job->max_response_bytes) new_cap = job->max_response_bytes;
+            uint8_t* grown = (uint8_t*)realloc(resp, new_cap);
+            if (!grown) { free(resp); err = BHJ_ERR_NETWORK; goto finish; }
+            resp = grown;
+            cap = new_cap;
+        }
+        memcpy(resp + len, tmp, un);
+        len += un;
+    }
+
+    bhj_mutex_lock();
+    if (job->canceled) {
+        free(resp);
+        bhj_job_set_error_locked(job, BHJ_ERR_NETWORK);
+    } else {
+        job->resp_buf = resp;
+        job->resp_len = len;
+    }
+    bhj_mutex_unlock();
+
+finish:
+    if (res) freeaddrinfo(res);
+    bhj_mutex_lock();
+    if (job->sock != BHJ_INVALID_SOCK) {
+        bhj_sock_t to_close = job->sock;
+        job->sock = BHJ_INVALID_SOCK;
+        bhj_sock_close(to_close);
+    }
+    if (err) bhj_job_set_error_locked(job, err);
+    job->done = 1;
+    if (bhj_live_count > 0) bhj_live_count--;
+    bhj_job_release_locked(job);
+    bhj_mutex_unlock();
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI bhj_thread_main(LPVOID arg) {
+    bhj_worker_run((bhj_job_t*)arg);
+    return 0;
+}
+#else
+static void* bhj_thread_main(void* arg) {
+    bhj_worker_run((bhj_job_t*)arg);
+    return NULL;
+}
+#endif
+
+static int64_t bhj_start_impl(
+    int64_t scheme_val, int64_t host_val, int64_t port,
+    int64_t request_val, int64_t timeout_ms, int64_t max_response_bytes,
+    int public_only
+) {
+    char scheme[16];
+    char host[1024];
+    if (!core_text_arg(scheme_val, scheme, sizeof(scheme))) return -1;
+    if (!core_text_arg(host_val, host, sizeof(host))) return -1;
+    int is_https = 0;
+    if (strcmp(scheme, "https") == 0) {
+        is_https = 1;
+    } else if (strcmp(scheme, "http") != 0) {
+        return -1;
+    }
+    if (host[0] == '\0' || port <= 0 || port > 65535 || timeout_ms <= 0) return -1;
+    if (max_response_bytes <= 0) return -1;
+    size_t max_resp = (size_t)max_response_bytes;
+    if (max_resp > BHJ_RAW_LIMIT) max_resp = BHJ_RAW_LIMIT;
+
+    SplArray* req_arr = (SplArray*)(uintptr_t)request_val;
+    int64_t req_len_i64 = req_arr ? rt_array_len(req_arr) : 0;
+    if (req_len_i64 < 0 || (size_t)req_len_i64 > BHJ_RAW_LIMIT) return -1;
+    size_t req_len = (size_t)req_len_i64;
+
+    bhj_job_t* job = (bhj_job_t*)calloc(1, sizeof(bhj_job_t));
+    if (!job) return -1;
+    job->sock = BHJ_INVALID_SOCK;
+    job->host = (char*)malloc(strlen(host) + 1u);
+    if (!job->host) { free(job); return -1; }
+    memcpy(job->host, host, strlen(host) + 1u);
+    if (req_len > 0) {
+        job->req_buf = (uint8_t*)malloc(req_len);
+        if (!job->req_buf) { free(job->host); free(job); return -1; }
+        for (int64_t i = 0; i < req_len_i64; i++) {
+            job->req_buf[i] = (uint8_t)(rt_bytes_u8_at(req_arr, i) & 0xff);
+        }
+    }
+    job->req_len = req_len;
+    job->port = port;
+    job->timeout_ms = timeout_ms;
+    job->max_response_bytes = max_resp;
+    job->public_only = public_only;
+    job->is_https = is_https;
+    job->refcount = 2;
+
+    bhj_mutex_lock();
+    if (bhj_live_count >= BHJ_JOB_LIMIT) {
+        bhj_mutex_unlock();
+        free(job->req_buf);
+        free(job->host);
+        free(job);
+        return -1;
+    }
+    int64_t handle = bhj_next_id++;
+    job->id = handle;
+    job->next = bhj_jobs_head;
+    bhj_jobs_head = job;
+    bhj_live_count++;
+    bhj_mutex_unlock();
+
+#if defined(_WIN32)
+    HANDLE th = CreateThread(NULL, 0, bhj_thread_main, job, 0, NULL);
+    if (!th) {
+        bhj_mutex_lock();
+        bhj_job_t** pp = &bhj_jobs_head;
+        while (*pp) {
+            if (*pp == job) { *pp = job->next; break; }
+            pp = &(*pp)->next;
+        }
+        if (bhj_live_count > 0) bhj_live_count--;
+        job->refcount = 1;
+        bhj_job_release_locked(job);
+        bhj_mutex_unlock();
+        return -1;
+    }
+    CloseHandle(th);
+#else
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int prc = pthread_create(&th, &attr, bhj_thread_main, job);
+    pthread_attr_destroy(&attr);
+    if (prc != 0) {
+        bhj_mutex_lock();
+        bhj_job_t** pp = &bhj_jobs_head;
+        while (*pp) {
+            if (*pp == job) { *pp = job->next; break; }
+            pp = &(*pp)->next;
+        }
+        if (bhj_live_count > 0) bhj_live_count--;
+        job->refcount = 1;
+        bhj_job_release_locked(job);
+        bhj_mutex_unlock();
+        return -1;
+    }
+#endif
+    return handle;
+}
+
+int64_t rt_browser_http_job_start(
+    int64_t scheme, int64_t host, int64_t port, int64_t request, int64_t timeout_ms
+) {
+    return bhj_start_impl(scheme, host, port, request, timeout_ms, (int64_t)BHJ_RAW_LIMIT, 0);
+}
+
+int64_t rt_browser_http_job_start_public_limited(
+    int64_t scheme, int64_t host, int64_t port,
+    int64_t request, int64_t timeout_ms, int64_t max_response_bytes
+) {
+    return bhj_start_impl(scheme, host, port, request, timeout_ms, max_response_bytes, 1);
+}
+
+int64_t rt_browser_http_job_poll(int64_t handle) {
+    bhj_mutex_lock();
+    bhj_job_t* job = bhj_job_find_locked(handle);
+    int64_t state = !job ? -1 : (job->done ? 1 : 0);
+    bhj_mutex_unlock();
+    return state;
+}
+
+int64_t rt_browser_http_job_take_response(int64_t handle) {
+    uint8_t* copy = NULL;
+    size_t len = 0;
+    bhj_mutex_lock();
+    bhj_job_t* job = bhj_job_find_locked(handle);
+    if (job && job->done && !job->error_msg && job->resp_buf && job->resp_len > 0) {
+        copy = (uint8_t*)malloc(job->resp_len);
+        if (copy) {
+            memcpy(copy, job->resp_buf, job->resp_len);
+            len = job->resp_len;
+        }
+    }
+    bhj_mutex_unlock();
+    if (!copy) return (int64_t)(uintptr_t)rt_array_new(0);
+    int64_t out = rt_bytes_from_raw((int64_t)(uintptr_t)copy, (int64_t)len);
+    free(copy);
+    return out;
+}
+
+int64_t rt_browser_http_job_take_error(int64_t handle) {
+    char* copy = NULL;
+    size_t len = 0;
+    bhj_mutex_lock();
+    bhj_job_t* job = bhj_job_find_locked(handle);
+    if (job && job->done && job->error_msg) {
+        len = strlen(job->error_msg);
+        copy = (char*)malloc(len + 1u);
+        if (copy) memcpy(copy, job->error_msg, len + 1u);
+    }
+    bhj_mutex_unlock();
+    if (!copy) return rt_string_new((const uint8_t*)"", 0);
+    int64_t out = rt_string_new((const uint8_t*)copy, (uint64_t)len);
+    free(copy);
+    return out;
+}
+
+bool rt_browser_http_job_cancel(int64_t handle) {
+    bhj_mutex_lock();
+    bhj_job_t* job = bhj_job_find_locked(handle);
+    if (!job) {
+        bhj_mutex_unlock();
+        return false;
+    }
+    job->canceled = 1;
+    if (job->sock != BHJ_INVALID_SOCK) bhj_sock_shutdown(job->sock);
+    bhj_mutex_unlock();
+    return true;
+}
+
+bool rt_browser_http_job_free(int64_t handle) {
+    bhj_mutex_lock();
+    bhj_job_t** pp = &bhj_jobs_head;
+    bhj_job_t* job = NULL;
+    while (*pp) {
+        if ((*pp)->id == handle) {
+            job = *pp;
+            *pp = job->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    if (!job) {
+        bhj_mutex_unlock();
+        return false;
+    }
+    job->canceled = 1;
+    if (job->sock != BHJ_INVALID_SOCK) bhj_sock_shutdown(job->sock);
+    bhj_job_release_locked(job);
+    bhj_mutex_unlock();
+    return true;
 }
