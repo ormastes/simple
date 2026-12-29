@@ -478,6 +478,9 @@ pub fn resolve_frozen_lockfile_with_options(root: Manifest, catalog: RegistryCat
             pass_do_nothing("lockfile valid")
 
     val root_deps = if options.include_dev: root.all_dependencies() else: root.dependencies
+    var locked_map: Dict<text, LockedPackage> = {}
+    for lp in lockfile.packages:
+        locked_map[lp.name] = lp
     var visited: Dict<text, bool> = {}
     var queue: [PendingRequirement] = []
     for dep in root_deps:
@@ -502,14 +505,13 @@ pub fn resolve_frozen_lockfile_with_options(root: Manifest, catalog: RegistryCat
                 lockfile: None
             )
 
-        val locked_pkg = match lockfile.find_package(dep.name):
-            case Some(lp): lp
-            case None:
-                return GraphResolutionResult(
-                    nodes: [],
-                    conflicts: ["Frozen lockfile missing required package '{dep.name}' (required by '{req.parent}')"],
-                    lockfile: None
-                )
+        if not locked_map.contains_key(dep.name):
+            return GraphResolutionResult(
+                nodes: [],
+                conflicts: ["Frozen lockfile missing required package '{dep.name}' (required by '{req.parent}')"],
+                lockfile: None
+            )
+        val locked_pkg = locked_map[dep.name]
 
         if not satisfies_with_options(locked_pkg.version, dep.constraint, options.allow_prerelease):
             return GraphResolutionResult(
@@ -559,14 +561,13 @@ pub fn resolve_frozen_lockfile_with_options(root: Manifest, catalog: RegistryCat
             for child_dep in rel.dependencies:
                 if child_dep.optional:
                     continue
-                val child_lp = match lockfile.find_package(child_dep.name):
-                    case Some(cp): cp
-                    case None:
-                        return GraphResolutionResult(
-                            nodes: [],
-                            conflicts: ["Frozen lockfile missing transitive dependency '{child_dep.name}' of '{dep.name}'"],
-                            lockfile: None
-                        )
+                if not locked_map.contains_key(child_dep.name):
+                    return GraphResolutionResult(
+                        nodes: [],
+                        conflicts: ["Frozen lockfile missing transitive dependency '{child_dep.name}' of '{dep.name}'"],
+                        lockfile: None
+                    )
+                val child_lp = locked_map[child_dep.name]
                 dep_refs.push("{child_dep.name}@{child_lp.version.to_string()}")
                 queue.push(PendingRequirement(
                     parent: "{dep.name}@{locked_pkg.version.to_string()}",

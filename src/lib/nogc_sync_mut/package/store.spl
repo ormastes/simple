@@ -153,13 +153,27 @@ fn _verify_generation_dir(gen_dir: text, expected_digest: text) -> Result<(), te
 
     Ok(())
 
+fn _validate_owner(owner: text) -> Result<(), text>:
+    val n = owner.byte_len()
+    if n == 0:
+        return Err("Lease owner cannot be empty")
+    if n > 256:
+        return Err("Lease owner exceeds 256 bytes")
+    var i = 0
+    while i < n:
+        val b = owner.byte_at(i)
+        if b < 32 or b == 127:
+            return Err("Lease owner contains control character")
+        i = i + 1
+    Ok(())
+
 fn _cleanup_temp_stages(store_root: text):
     if not is_dir(store_root):
         return
     for entry in dir_list(store_root):
         if entry.starts_with("tmp-gen-"):
             val full = store_root + "/" + entry
-            if is_dir(full):
+            if dir_is_real_no_follow(full):
                 dir_remove_all(full)
 
 fn _ensure_store_dirs(store_root: text) -> Result<(), text>:
@@ -283,6 +297,7 @@ fn _collect_leased_generations(store_root: text, now_unix_seconds: i64, cleanup_
         val lgen = if kv.contains_key("generation"): kv["generation"] else: ""
         if lgen == "":
             return Err("Refusing operation: corrupt lease '{item}' missing generation")
+        _validate_leaf_id(lgen, "lease generation")?
         var is_expired = false
         if kv.contains_key("expires_unix_seconds"):
             val raw_exp = kv["expires_unix_seconds"]
@@ -502,8 +517,7 @@ pub fn acquire_lease(store_root: text, lease_id: text, gen_id: text, owner: text
     """Acquire a durable preparation/pin lease on a generation so GC preserves it."""
     _validate_leaf_id(lease_id, "lease id")?
     _validate_leaf_id(gen_id, "generation id")?
-    if owner == "":
-        return Err("Lease owner cannot be empty")
+    _validate_owner(owner)?
     _ensure_store_dirs(store_root)?
 
     val lock = FileLock.acquire(store_root + "/.store", timeout_secs)?
@@ -526,8 +540,7 @@ pub fn renew_lease(store_root: text, lease_id: text, gen_id: text, owner: text,
     """Create or renew a durable preparation lease with an explicit Unix expiry bound."""
     _validate_leaf_id(lease_id, "lease id")?
     _validate_leaf_id(gen_id, "generation id")?
-    if owner == "":
-        return Err("Lease owner cannot be empty")
+    _validate_owner(owner)?
     if expires_unix_seconds < 0:
         return Err("Lease expiry cannot be negative")
     _ensure_store_dirs(store_root)?
@@ -551,8 +564,7 @@ pub fn release_lease(store_root: text, lease_id: text, owner: text,
         timeout_secs: i64) -> Result<(), text>:
     """Release an existing preparation lease; only its recorded owner may release it."""
     _validate_leaf_id(lease_id, "lease id")?
-    if owner == "":
-        return Err("Lease owner cannot be empty")
+    _validate_owner(owner)?
     _ensure_store_dirs(store_root)?
 
     val lock = FileLock.acquire(store_root + "/.store", timeout_secs)?
@@ -611,7 +623,7 @@ pub fn gc_unreferenced_generations_at(store_root: text, now_unix_seconds: i64,
             if keep.contains_key(gen_name):
                 continue
             val full = gens_dir + "/" + gen_name
-            if is_dir(full):
+            if dir_is_real_no_follow(full):
                 if dir_remove_all(full):
                     reclaimed.push(gen_name)
 
