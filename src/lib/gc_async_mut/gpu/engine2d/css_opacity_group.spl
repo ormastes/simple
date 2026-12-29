@@ -74,19 +74,20 @@ pub fn css_opacity_group_composite_pixel(layer: u32, dst: u32, alpha8: i32) -> u
     val la = ((layer >> 24) & 255u32) as i32
     if la == 0 or alpha8 <= 0:
         return dst
+    val a8 = if alpha8 > 255: 255 else: alpha8
     val ee_code = effect_engine_override_code()
     if ee_code != 0:
         val eff_a = if ee_code == 2:
-            val a_f = (la.to_f64() * alpha8.to_f64() / 255.0 + 0.5).to_i32()
+            val a_f = (la.to_f64() * a8.to_f64() / 255.0 + 0.5).to_i32()
             if a_f > 255: 255 else: a_f
         else:
-            (la * alpha8 + 127) / 255
+            (la * a8 + 127) / 255
         if eff_a <= 0:
             return dst
         val src_eff = ((eff_a as u32) << 24) | (layer & 0x00FFFFFFu32)
         return effect_engine_override_blend_pixel(src_eff, dst)
     val da = ((dst >> 24) & 255u32) as i32
-    val sc = alpha8 + 1
+    val sc = a8 + 1
     val p = 0xFFFF - la * sc
     val ds = (p + (p >> 8)) >> 8
     # An opaque destination stays opaque: Chrome's backing shows the
@@ -106,11 +107,21 @@ pub fn css_opacity_group_composite_into(fb: [u32], fb_w: i32, fb_h: i32,
                                         layer: [u32], w: i32, h: i32,
                                         dst_x: i32, dst_y: i32, alpha8: i32) -> [u32]:
     var out = fb
-    if alpha8 <= 0 or w <= 0 or h <= 0 or layer.len() < w.to_i64() * h.to_i64():
+    if alpha8 <= 0 or w <= 0 or h <= 0 or fb_w <= 0 or fb_h <= 0:
         return out
-    # Clip the column span once instead of testing every pixel.
-    val col0: i32 = if dst_x < 0: 0 - dst_x else: 0
-    val col1: i32 = if dst_x + w > fb_w: fb_w - dst_x else: w
+    val fb_w64 = fb_w.to_i64()
+    val fb_h64 = fb_h.to_i64()
+    val w64 = w.to_i64()
+    val h64 = h.to_i64()
+    val dst_x64 = dst_x.to_i64()
+    val dst_y64 = dst_y.to_i64()
+    if layer.len().to_i64() < w64 * h64 or out.len().to_i64() < fb_w64 * fb_h64:
+        return out
+    # Clip the column span once instead of testing every pixel (in i64 to avoid wrap).
+    val col0: i64 = if dst_x64 < 0: 0 - dst_x64 else: 0
+    val col1: i64 = if dst_x64 + w64 > fb_w64: fb_w64 - dst_x64 else: w64
+    if col0 >= col1:
+        return out
     # Painted regions are mostly uniform, so the last (layer, dst) pair and
     # its result are reused; the full per-channel restore runs only when
     # either pixel changes.
@@ -118,15 +129,13 @@ pub fn css_opacity_group_composite_into(fb: [u32], fb_w: i32, fb_h: i32,
     var last_d = 0u32
     var last_r = 0u32
     var have_last = false
-    var row = 0
-    while row < h:  # cpu-lane-loop-ok: per-pixel group restore over the layer's clipped bounds only (CSS opacity group, Chrome SkBlendARGB32)
-        val fy = dst_y + row
-        if fy >= 0 and fy < fb_h:
+    var row: i64 = 0
+    while row < h64:  # cpu-lane-loop-ok: per-pixel group restore over the layer's clipped bounds only (CSS opacity group, Chrome SkBlendARGB32)
+        val fy = dst_y64 + row
+        if fy >= 0 and fy < fb_h64:
             var col = col0
-            # WA-NATIVE-TOI64-TEXT: `as i64`, not `.to_i64()`, on values of an untyped if/match/?? local
-            # (doc/08_tracking/bug/native_to_i64_untyped_if_local_parsed_as_text_2026-12-23.md)
-            var li = ((row * w + col0) as i64)
-            var idx = ((fy * fb_w + dst_x + col0) as i64)
+            var li = row * w64 + col0
+            var idx = fy * fb_w64 + dst_x64 + col0
             while col < col1:  # cpu-lane-loop-ok: inner row of the same bounded group restore
                 val s = layer[li]
                 if (s >> 24) != 0u32:
@@ -146,7 +155,9 @@ pub fn css_opacity_group_composite_into(fb: [u32], fb_w: i32, fb_h: i32,
 # reason: Draw IR readback twin; returns w*h composited pixels for a dst region already read back (region-local indexing)
 # @allow(primitive_api)
 pub fn css_opacity_group_composite_region(layer: [u32], dst: [u32], w: i32, h: i32, alpha8: i32) -> [u32]:
+    if w <= 0 or h <= 0:
+        return dst
     val total = w.to_i64() * h.to_i64()
-    if layer.len() < total or dst.len() < total:
+    if layer.len().to_i64() < total or dst.len().to_i64() < total:
         return dst
     css_opacity_group_composite_into(dst, w, h, layer, w, h, 0, 0, alpha8)
