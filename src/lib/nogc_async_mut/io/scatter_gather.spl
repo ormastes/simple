@@ -46,15 +46,18 @@ fn sg_list_single(buffer_id: u64, offset: u64, len: u64) -> ScatterGatherList:
     val vec = iovec_new(buffer_id, offset, len)
     ScatterGatherList(vecs: [vec], total_len: len)
 
+val SG_MAX_U64: u64 = 0xffffffffffffffffu64
+
 fn sg_list_append(sg: ScatterGatherList, vec: IoVec) -> ScatterGatherList:
-    """Append one IoVec segment to the list."""
+    """Append one IoVec segment to the list (saturates total_len on u64 overflow)."""
     var next_vecs: [IoVec] = []
     for existing in sg.vecs:
         next_vecs.push(existing)
     next_vecs.push(vec)
+    val next_total = if vec.len > SG_MAX_U64 - sg.total_len: SG_MAX_U64 else: sg.total_len + vec.len
     ScatterGatherList(
         vecs: next_vecs,
-        total_len: sg.total_len + vec.len
+        total_len: next_total
     )
 
 fn sg_list_len(sg: ScatterGatherList) -> u64:
@@ -86,7 +89,7 @@ fn sg_split(sg: ScatterGatherList, at_byte: u64) -> SgSplitResult:
     for v in sg.vecs:
         if taken >= clamped:
             tail_vecs.push(v)
-        elif taken + v.len <= clamped:
+        elif v.len <= clamped - taken:
             head_vecs.push(v)
             taken = taken + v.len
         else:

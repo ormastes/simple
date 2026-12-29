@@ -329,14 +329,17 @@ class AsyncTlsListener:
 
     fn accept() -> Result<AsyncTlsStream, IoError>:
         """Accept a TCP connection, perform TLS handshake, return encrypted stream."""
-        if not self.is_open:
+        if not self.is_open or self.listener_fd < 0:
             return Err(IoError(kind: IoErrorKind.Other, message: "TLS listener is closed"))
 
         # A driver of its own: a wait here must not take the completions of
         # other operations on the shared one.
         var driver = IoDriver.new()
         val accept_op = driver.submit_accept(self.listener_fd)
-        val deadline_ms = current_time_ms() + self.accept_timeout_ms
+        val now_ms = current_time_ms()
+        val max_timeout: i64 = 1152921504606846975
+        val clamped_timeout = if self.accept_timeout_ms < 0: 0 elif self.accept_timeout_ms > max_timeout: max_timeout else: self.accept_timeout_ms
+        val deadline_ms = if now_ms > 9223372036854775807 - clamped_timeout: 9223372036854775807 else: now_ms + clamped_timeout
         var client_fd: i64 = -1
         var matched = false
         while not matched:

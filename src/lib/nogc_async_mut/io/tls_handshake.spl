@@ -176,7 +176,7 @@ pub class TlsServerHandshake:
                 IoError(kind: IoErrorKind.InvalidData, message: "TLS handshake already failed"),
                 []
             )
-        if self.rx_buf.len() + raw_bytes.len() > MAX_HANDSHAKE_RX_BUFFER:
+        if raw_bytes.len() > MAX_HANDSHAKE_RX_BUFFER - self.rx_buf.len():
             self.stage = HANDSHAKE_STAGE_FAILED
             return TlsHandshakeStep.Failed(
                 IoError(kind: IoErrorKind.InvalidData, message: "TLS handshake buffer overflow"),
@@ -439,7 +439,7 @@ pub class TlsServerHandshake:
         TlsHandshakeStep.NeedMore([])
 
     me _on_client_finished(rec_u8: [u8]) -> TlsHandshakeStep:
-        if rec_u8[0].to_i64() != CONTENT_TYPE_HANDSHAKE:
+        if rec_u8.len() == 0 or rec_u8[0].to_i64() != CONTENT_TYPE_HANDSHAKE:
             return TlsHandshakeStep.Failed(
                 IoError(kind: IoErrorKind.InvalidData, message: "expected Finished record"),
                 _fatal_alert_bytes(ALERT_DESC_UNEXPECTED_MESSAGE)
@@ -587,14 +587,14 @@ fn parse_client_hello_payload(data: [i64]) -> (i64, [i64], [i64], [i64], [i64])?
 
     val cipher_suites_len = (byte_at(data, offset) * 256) + byte_at(data, offset + 1)
     offset = offset + 2
+    if (cipher_suites_len % 2) != 0 or cipher_suites_len > data_len - offset:
+        return None
 
     var cipher_suites: [i64] = []
     var cs_offset = 0
     while cs_offset < cipher_suites_len:
-        if offset + 1 >= data_len:
-            break
         val cs = (byte_at(data, offset) * 256) + byte_at(data, offset + 1)
-        cipher_suites = cipher_suites + [cs]
+        cipher_suites.push(cs)
         offset = offset + 2
         cs_offset = cs_offset + 2
 
@@ -652,18 +652,20 @@ fn build_certificate_body(chain: TlsCertificateChain) -> text:
 
     Format: total_length(3) + [cert_length(3) + cert_der]*
     """
-    var certs_wire = ""
+    var parts: [text] = []
+    var total_len: i64 = 0
     val count = chain.chain_length()
     var i = 0
     while i < count:
         val cert = chain.certs[i]
         val der = cert.raw_der
         val der_len = wire_to_bytes(der).len()
-        certs_wire = certs_wire + encode_u24_be(der_len) + der
+        parts.push(encode_u24_be(der_len))
+        parts.push(der)
+        total_len = total_len + 3 + der_len
         i = i + 1
 
-    val total_len = wire_to_bytes(certs_wire).len()
-    encode_u24_be(total_len) + certs_wire
+    encode_u24_be(total_len) + parts.join("")
 
 fn usable_pre_master_secret(decrypted: [i64], substitute: [i64], hello_version: i64) -> [i64]:
     """The decrypted pre-master secret, or the random substitute if it is unusable.
@@ -800,7 +802,7 @@ fn build_server_hello_extensions(alpn: text, send_reneg_info: bool) -> text:
     var ext_total_len: i64 = 0
 
     val name_len = alpn.byte_len()
-    if name_len > 0:
+    if name_len > 0 and name_len <= 255:
         var alpn_ext = encode_u16_be(EXTENSION_TYPE_ALPN)
         alpn_ext = alpn_ext + encode_u16_be(name_len + 3)
         alpn_ext = alpn_ext + encode_u16_be(name_len + 1)
@@ -834,7 +836,7 @@ fn build_alpn_extension_block(protocol: text) -> text:
     # usable here — it returns [] on both engines (see the bug note in
     # doc/08_tracking/bug/wire_to_bytes_returns_empty_2026-07-28.md).
     val name_len = protocol.byte_len()
-    if name_len == 0:
+    if name_len == 0 or name_len > 255:
         return ""
 
     var ext = encode_u16_be(EXTENSION_TYPE_ALPN)
@@ -883,9 +885,9 @@ fn parse_alpn_extension(ext_data: [i64]) -> text:
     # Build the name straight off `ext_data` via the shared byte->wire hook.
     # slice() + a printable-ASCII lookup table was the previous route and
     # yielded "" for every input while this function was dead code.
-    var name = ""
+    var name_bytes: [i64] = []
     var i = 0
     while i < name_len:
-        name = name + bytes_to_wire([byte_at(ext_data, 3 + i)])
+        name_bytes.push(byte_at(ext_data, 3 + i))
         i = i + 1
-    name
+    bytes_to_wire(name_bytes)

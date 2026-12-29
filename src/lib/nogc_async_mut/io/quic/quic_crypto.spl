@@ -152,7 +152,10 @@ class QuicCryptoState:
 fn quic_hkdf_expand_label(secret: [u8], label: text, ctx: [u8], length: i64) -> [u8]:
     """HKDF-Expand-Label per RFC 8446 §7.1 with 'tls13 ' prefix."""
     val prefix = "tls13 "
-    val full_label_len = prefix.len() + label.len()
+    val label_byte_len = label.byte_len()
+    val full_label_len = prefix.byte_len() + label_byte_len
+    if length <= 0 or length > 65535 or full_label_len > 255 or ctx.len() > 255:
+        return []
 
     # Build info: length(2) || label_len(1) || "tls13 " || label || ctx_len(1) || ctx
     var info: [u8] = []
@@ -174,18 +177,14 @@ fn quic_hkdf_expand_label(secret: [u8], label: text, ctx: [u8], length: i64) -> 
 
     # label bytes
     var li = 0
-    loop:
-        if li >= label.len():
-            break
-        info.push((_char_code_at(label, li) & 0xff) as u8)
+    while li < label_byte_len:
+        info.push(label.byte_at(li))
         li = li + 1
 
     # opaque context<0..255>: length prefix + context bytes
     info.push((ctx.len() & 0xff) as u8)
     var ci = 0
-    loop:
-        if ci >= ctx.len():
-            break
+    while ci < ctx.len():
         info.push(ctx[ci])
         ci = ci + 1
 
@@ -392,6 +391,8 @@ fn quic_aead_encrypt(keys: QuicPacketKeys, pn: i64, header: [u8], payload: [u8])
         payload: plaintext payload
     Returns: hex-encoded ciphertext+tag, or empty text on error
     """
+    if keys.aead_key.len() != AES_128_KEY_LEN or keys.iv.len() != QUIC_IV_LEN:
+        return ""
     val nonce = quic_compute_nonce(keys.iv, pn)
 
     val ct_tag = aes128_gcm_encrypt(keys.aead_key, nonce, payload, header)
@@ -407,6 +408,8 @@ fn quic_aead_decrypt(keys: QuicPacketKeys, pn: i64, header: [u8], ciphertext: [u
         ciphertext: ciphertext+tag
     Returns: hex-encoded plaintext, or empty text on auth failure
     """
+    if keys.aead_key.len() != AES_128_KEY_LEN or keys.iv.len() != QUIC_IV_LEN:
+        return ""
     val nonce = quic_compute_nonce(keys.iv, pn)
 
     val n = ciphertext.len()
@@ -661,16 +664,17 @@ fn extract_handshake_messages(buf: [u8], start_pos: i64) -> ([QuicCryptoEvent], 
     """
     var events: [QuicCryptoEvent] = []
     var pos = start_pos
+    if pos < 0:
+        return (events, start_pos)
 
-    loop:
-        if pos + 4 > buf.len():
-            break
-
+    while pos <= buf.len() - 4:
         val (msg_type, msg_len, hdr_end) = parse_tls_handshake_header(buf, pos)
         if msg_type == 0 and msg_len == 0:
             break
+        if msg_len < 0:
+            break
 
-        if hdr_end + msg_len > buf.len():
+        if msg_len > buf.len() - hdr_end:
             # Incomplete message — need more CRYPTO data
             events.push(QuicCryptoEvent.NeedMore)
             break
@@ -678,9 +682,7 @@ fn extract_handshake_messages(buf: [u8], start_pos: i64) -> ([QuicCryptoEvent], 
         # Extract message body
         var body: [u8] = []
         var i = 0
-        loop:
-            if i >= msg_len:
-                break
+        while i < msg_len:
             body.push(buf[hdr_end + i])
             i = i + 1
 
@@ -742,28 +744,18 @@ fn _zeros_u8(n: i64) -> [u8]:
         i = i + 1
     return out
 
-fn _char_code_at(s: text, idx: i64) -> i64:
-    """ASCII code point for HKDF labels."""
-    val c = s[idx]
-    val tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
-    var i: i64 = 0
-    while i < tbl.len():
-        if tbl[i] == c:
-            return 32 + i
-        i = i + 1
-    return 0x3f
-
 fn _hex_nibble(v: i64) -> text:
     "0123456789abcdef"[v & 0x0f]
 
 fn _bytes_to_hex_u8(data: [u8]) -> text:
-    var out = ""
+    var parts: [text] = []
     var i = 0
     while i < data.len():
-        val b = data[i]
-        out = out + _hex_nibble((b >> 4) & 0x0f) + _hex_nibble(b & 0x0f)
+        val b = data[i].to_i64()
+        parts.push(_hex_nibble((b >> 4) & 0x0f))
+        parts.push(_hex_nibble(b & 0x0f))
         i = i + 1
-    return out
+    parts.join("")
 
 export QUIC_INITIAL_SALT_V1, SHA256_HASH_LEN, AES_128_KEY_LEN, QUIC_IV_LEN, QUIC_HP_KEY_LEN, QUIC_AEAD_TAG_LEN, QUIC_MAX_CRYPTO_BUFFER
 export QuicEncryptionLevel, QuicTlsState, QuicPacketKeys, QuicCryptoState
