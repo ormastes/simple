@@ -1,0 +1,253 @@
+use std.spec.{describe, it, expect}
+use std.common.engine.color.{EngineColor}
+use std.common.engine.ids.{RawHandle, TextureId}
+use std.common.engine.rect.{Rect2}
+use std.common.engine.units.{ZIndex}
+use std.common.gpu.device.{GpuBackend, Gpu}
+use std.gc_async_mut.gpu.context.{Context}
+use std.nogc_sync_mut.engine.render.backend3d.{
+    BufferHandle, PipelineDesc3D, RenderPassHandle, TextureFormat3D, TextureHandle
+}
+use std.nogc_sync_mut.engine.render.vulkan_backend3d.{VulkanRenderBackend3D}
+use std.nogc_sync_mut.engine.render.gpu_pipeline.{GpuRenderer2D, SpriteBatch}
+use std.nogc_sync_mut.engine.render.gpu_bridge.{
+    GpuRenderState, init_gpu_render_state, submit_gpu_batch, destroy_gpu_render_state
+}
+use std.nogc_sync_mut.engine.render.gpu_texture_cache.{
+    GpuTextureCache, create_gpu_texture_desc, upload_texture_to_gpu, get_or_upload
+}
+use std.nogc_sync_mut.engine.render.command.{RenderCommand, RenderCommandBuffer}
+use std.nogc_sync_mut.engine.sprite.texture.{Texture, TextureStore}
+
+fn make_none_ctx() -> Context:
+    val gpu = Gpu(backend: GpuBackend.None_, device_id: 0)
+    Context(backend: GpuBackend.None_, device: gpu, default_stream: None)
+
+fn make_pipeline_desc_stride(stride: i64) -> PipelineDesc3D:
+    PipelineDesc3D(
+        vertex_shader_spirv: [],
+        fragment_shader_spirv: [],
+        vertex_shader_wgsl: "",
+        fragment_shader_wgsl: "",
+        vertex_stride: stride,
+        cull_back_faces: true,
+        depth_write: true,
+        depth_test: true
+    )
+
+describe "VulkanRenderBackend3D hardening":
+    it "rejects double init without leaking":
+        var backend = VulkanRenderBackend3D.create()
+        backend.initialized = true
+        expect(backend.init(64, 64)).to_equal(false)
+        expect(backend.blocker_reason).to_equal("vulkan-already-initialized")
+
+    it "rejects invalid vertex stride in create_pipeline":
+        var backend = VulkanRenderBackend3D.create()
+        val p0 = backend.create_pipeline(make_pipeline_desc_stride(0))
+        expect(p0.id).to_equal(0)
+        expect(backend.blocker_reason).to_equal("vulkan-vertex-stride-out-of-range")
+        val p_huge = backend.create_pipeline(make_pipeline_desc_stride(8192))
+        expect(p_huge.id).to_equal(0)
+
+    it "rejects misaligned SPIR-V in create_pipeline":
+        var backend = VulkanRenderBackend3D.create()
+        val bad_desc = PipelineDesc3D(
+            vertex_shader_spirv: [1u8, 2u8, 3u8],
+            fragment_shader_spirv: [],
+            vertex_shader_wgsl: "",
+            fragment_shader_wgsl: "",
+            vertex_stride: 32,
+            cull_back_faces: true,
+            depth_write: true,
+            depth_test: true
+        )
+        val pip = backend.create_pipeline(bad_desc)
+        expect(pip.id).to_equal(0)
+        expect(backend.blocker_reason).to_equal("vulkan-spirv-invalid")
+
+    it "rejects misaligned SPIR-V in create_font_pipeline and create_font_world_pipeline":
+        var backend = VulkanRenderBackend3D.create()
+        val p1 = backend.create_font_pipeline([1u8, 2u8], [])
+        expect(p1.id).to_equal(0)
+        val p2 = backend.create_font_world_pipeline([], [1u8, 2u8, 3u8])
+        expect(p2.id).to_equal(0)
+
+    it "rejects out-of-range buffer uploads":
+        var backend = VulkanRenderBackend3D.create()
+        backend.buffer_ids = [1]
+        backend.buffer_native = [100]
+        val buf = BufferHandle(id: 1)
+        expect(backend.upload_buffer_checked(BufferHandle(id: 0), [1u8], 0)).to_equal(false)
+        expect(backend.upload_buffer_checked(buf, [1u8], -1)).to_equal(false)
+        expect(backend.upload_buffer_checked(buf, [], 0)).to_equal(false)
+        expect(backend.upload_buffer_checked(buf, [1u8], 268435456)).to_equal(false)
+
+    it "rejects out-of-range texture uploads":
+        var backend = VulkanRenderBackend3D.create()
+        backend.texture_ids = [1]
+        backend.texture_native = [100]
+        expect(backend.upload_texture_checked(TextureHandle(id: 0), [1u8])).to_equal(false)
+        expect(backend.upload_texture_checked(TextureHandle(id: 1), [])).to_equal(false)
+
+    it "blocks draw_indexed on invalid counts or negative base_vertex":
+        var backend = VulkanRenderBackend3D.create()
+        backend.begin_frame()
+        backend.draw_indexed(RenderPassHandle.invalid(), 0, 0)
+        expect(backend.recording_blocked).to_equal(true)
+        expect(backend.cmds.len()).to_equal(0)
+        backend.begin_frame()
+        backend.draw_indexed(RenderPassHandle.invalid(), 2147483648, 0)
+        expect(backend.recording_blocked).to_equal(true)
+        expect(backend.cmds.len()).to_equal(0)
+        backend.begin_frame()
+        backend.draw_indexed(RenderPassHandle.invalid(), 6, -1)
+        expect(backend.recording_blocked).to_equal(true)
+        expect(backend.cmds.len()).to_equal(0)
+
+    it "blocks draw_font_vertices on invalid counts":
+        var backend = VulkanRenderBackend3D.create()
+        backend.begin_frame()
+        backend.draw_font_vertices(RenderPassHandle.invalid(), 0)
+        expect(backend.recording_blocked).to_equal(true)
+        expect(backend.cmds.len()).to_equal(0)
+        backend.begin_frame()
+        backend.draw_font_vertices(RenderPassHandle.invalid(), 2147483648)
+        expect(backend.recording_blocked).to_equal(true)
+        expect(backend.cmds.len()).to_equal(0)
+
+    it "keeps recording blocked when completion_unknown is set":
+        var backend = VulkanRenderBackend3D.create()
+        backend.completion_unknown = true
+        backend.begin_frame()
+        expect(backend.recording_blocked).to_equal(true)
+        expect(backend.blocker_reason).to_equal("graphics-submission-completion-unknown")
+
+    it "safely handles zero handles and clears state on shutdown":
+        var backend = VulkanRenderBackend3D.create()
+        backend.framebuffer_native = [0, -1]
+        backend.pipeline_native = [0]
+        backend.shader_native = [0]
+        backend.buffer_native = [0]
+        backend.texture_native = [0]
+        backend.last_readback_pixels = [1u8, 2u8, 3u8, 4u8]
+        backend.last_readback_bytes = 4
+        backend.base_submit_ok = true
+        backend.font_binding_submitted = true
+        backend.font_draw_count = 6
+        backend.destroy_buffer(BufferHandle(id: 0))
+        backend.shutdown()
+        expect(backend.last_readback_pixels.len()).to_equal(0)
+        expect(backend.last_readback_bytes).to_equal(0)
+        expect(backend.base_submit_ok).to_equal(false)
+        expect(backend.font_binding_submitted).to_equal(false)
+        expect(backend.font_draw_count).to_equal(0)
+
+    it "avoids dimension overflow in device_evidence":
+        var backend = VulkanRenderBackend3D.create()
+        backend.width = 1000000000
+        backend.height = 1000000000
+        val ev = backend.device_evidence()
+        expect(ev.status).to_equal("unavailable")
+        expect(ev.readback_source).to_equal("unavailable")
+
+describe "GpuRenderer2D hardening":
+    it "clamps negative dimensions on create and resize":
+        var renderer = GpuRenderer2D.create(-100, -50)
+        expect(renderer.screen_width).to_equal(0)
+        expect(renderer.screen_height).to_equal(0)
+        renderer.resize(-1, 200)
+        expect(renderer.screen_width).to_equal(0)
+        expect(renderer.screen_height).to_equal(200)
+
+    it "avoids division by zero in screen_to_ndc":
+        val renderer = GpuRenderer2D.create(0, 0)
+        val ndc = renderer.screen_to_ndc(100.0, 100.0)
+        expect(ndc.x).to_equal(0.0)
+        expect(ndc.y).to_equal(0.0)
+
+    it "clamps negative radius and line width":
+        var renderer = GpuRenderer2D.create(100, 100)
+        var buf = RenderCommandBuffer(commands: [])
+        val c = EngineColor(r: 1.0, g: 1.0, b: 1.0, a: 1.0)
+        buf.commands.push(RenderCommand.DrawCircle(cx: 50.0, cy: 50.0, radius: -10.0, color: c, z_order: ZIndex(value: 0)))
+        buf.commands.push(RenderCommand.DrawLine(x1: 10.0, y1: 10.0, x2: 20.0, y2: 20.0, width: -4.0, color: c, z_order: ZIndex(value: 1)))
+        val stats = renderer.submit_commands(buf)
+        expect(stats.draw_calls).to_equal(2)
+        val batch = renderer.batches[0]
+        # Circle quad with clamped radius 0 has x0 == x1 == 50.0
+        expect(batch.vertices[0].pos_x).to_equal(50.0)
+        expect(batch.vertices[1].pos_x).to_equal(50.0)
+        # Line quad with clamped width 0 starts at x1 == 10.0
+        expect(batch.vertices[4].pos_x).to_equal(10.0)
+
+    it "flushes safely when max_quads_per_batch is non-positive":
+        var renderer = GpuRenderer2D.create(100, 100)
+        renderer.max_quads_per_batch = 0
+        var buf = RenderCommandBuffer(commands: [])
+        val c = EngineColor(r: 1.0, g: 0.0, b: 0.0, a: 1.0)
+        val rect = Rect2(x: 0.0, y: 0.0, width: 10.0, height: 10.0)
+        buf.commands.push(RenderCommand.DrawRect(rect: rect, color: c, z_order: ZIndex(value: 0)))
+        val stats = renderer.submit_commands(buf)
+        expect(stats.draw_calls).to_equal(1)
+        expect(renderer.get_batch_count()).to_equal(1)
+
+    it "resets gpu_state on destroy_gpu and short-circuits submit_commands_gpu":
+        val ctx = make_none_ctx()
+        var renderer = GpuRenderer2D.create(320, 240)
+        expect(renderer.init_gpu(ctx, 0)).to_equal(true)
+        expect(renderer.is_available()).to_equal(true)
+        renderer.destroy_gpu(ctx)
+        expect(renderer.is_available()).to_equal(false)
+        var buf = RenderCommandBuffer(commands: [])
+        val c = EngineColor(r: 1.0, g: 0.0, b: 0.0, a: 1.0)
+        buf.commands.push(RenderCommand.DrawRect(rect: Rect2(x: 0.0, y: 0.0, width: 10.0, height: 10.0), color: c, z_order: ZIndex(value: 0)))
+        val stats = renderer.submit_commands_gpu(buf, ctx)
+        expect(stats.draw_calls).to_equal(0)
+        expect(renderer.get_batch_count()).to_equal(0)
+
+describe "gpu_bridge hardening":
+    it "rejects zero, negative, and oversized dimensions":
+        val ctx = make_none_ctx()
+        expect(init_gpu_render_state(ctx, 0, 100, 0).is_initialized).to_equal(false)
+        expect(init_gpu_render_state(ctx, -10, 100, 0).is_initialized).to_equal(false)
+        expect(init_gpu_render_state(ctx, 20000, 100, 0).is_initialized).to_equal(false)
+
+    it "initializes cleanly for GpuBackend.None_ with valid dimensions":
+        val ctx = make_none_ctx()
+        val state = init_gpu_render_state(ctx, 640, 480, 0)
+        expect(state.is_initialized).to_equal(true)
+        expect(state.screen_width).to_equal(640)
+        expect(state.screen_height).to_equal(480)
+        destroy_gpu_render_state(ctx, state)
+
+    it "returns zero stats for empty batch submission":
+        val ctx = make_none_ctx()
+        val state = init_gpu_render_state(ctx, 640, 480, 0)
+        val empty = SpriteBatch.create(0)
+        val stats = submit_gpu_batch(ctx, state, empty)
+        expect(stats.draw_calls).to_equal(0)
+        expect(stats.triangles).to_equal(0)
+
+describe "gpu_texture_cache hardening":
+    it "clamps negative descriptor dimensions to zero":
+        val desc = create_gpu_texture_desc(-16, -32)
+        expect(desc.width).to_equal(0)
+        expect(desc.height).to_equal(0)
+
+    it "rejects out-of-range texture upload dimensions":
+        val ctx = make_none_ctx()
+        val zero_tex = Texture(width: 0, height: 4, pixels: [])
+        val huge_tex = Texture(width: 20000, height: 4, pixels: [])
+        expect(upload_texture_to_gpu(ctx, zero_tex).handle).to_equal(0)
+        expect(upload_texture_to_gpu(ctx, huge_tex).handle).to_equal(0)
+
+    it "does not poison cache when upload fails":
+        val ctx = make_none_ctx()
+        var cache = GpuTextureCache.create()
+        var store = TextureStore.new()
+        val tex_id = store.add(Texture(width: 0, height: 0, pixels: []))
+        val res = get_or_upload(cache, ctx, tex_id, store)
+        expect(res.handle).to_equal(0)
+        expect(cache.count()).to_equal(0)
+        expect(cache.total_uploads()).to_equal(0)

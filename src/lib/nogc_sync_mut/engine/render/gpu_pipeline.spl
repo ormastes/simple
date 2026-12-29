@@ -73,9 +73,11 @@ class GpuRenderer2D:
 
 impl GpuRenderer2D:
     static fn create(width: i64, height: i64) -> GpuRenderer2D:
+        val safe_w = if width > 0: width else: 0
+        val safe_h = if height > 0: height else: 0
         GpuRenderer2D(
-            screen_width: width,
-            screen_height: height,
+            screen_width: safe_w,
+            screen_height: safe_h,
             batches: [],
             current_batch: SpriteBatch.create(0),
             stats: DrawStats.zero(),
@@ -84,8 +86,8 @@ impl GpuRenderer2D:
         )
 
     me resize(width: i64, height: i64):
-        self.screen_width = width
-        self.screen_height = height
+        self.screen_width = if width > 0: width else: 0
+        self.screen_height = if height > 0: height else: 0
 
     me begin_frame():
         # Reset batches for new frame
@@ -132,10 +134,11 @@ impl GpuRenderer2D:
                 )
             case DrawCircle(cx, cy, radius, color, z_order):
                 # Approximate circle as a rect for GPU (tessellation done in shader)
+                val safe_r = if radius > 0.0: radius else: 0.0
                 self._ensure_batch(0)
                 self.current_batch.add_quad(
-                    cx - radius, cy - radius,
-                    cx + radius, cy + radius,
+                    cx - safe_r, cy - safe_r,
+                    cx + safe_r, cy + safe_r,
                     0.0, 0.0, 1.0, 1.0,
                     color
                 )
@@ -147,8 +150,9 @@ impl GpuRenderer2D:
                 )
             case DrawLine(x1, y1, x2, y2, line_width, color, z_order):
                 # Convert line to thin quad
+                val safe_lw = if line_width > 0.0: line_width else: 0.0
                 self._ensure_batch(0)
-                val hw = line_width / 2.0
+                val hw = safe_lw / 2.0
                 self.current_batch.add_quad(
                     x1 - hw, y1 - hw,
                     x2 + hw, y2 + hw,
@@ -187,6 +191,8 @@ impl GpuRenderer2D:
                     triangles: self.stats.triangles + tri_count,
                     vertices: self.stats.vertices + verts.len()
                 )
+            case _:
+                pass_do_nothing
 
     me _ensure_batch(tex_handle: i64):
         # If current batch has a different texture, flush and start new
@@ -195,7 +201,8 @@ impl GpuRenderer2D:
             self.current_batch = SpriteBatch.create(tex_handle)
 
     me _check_batch_flush():
-        if self.current_batch.quad_count >= self.max_quads_per_batch:
+        val limit = if self.max_quads_per_batch > 0: self.max_quads_per_batch else: 1
+        if self.current_batch.quad_count >= limit:
             self.flush_batch()
 
     fn get_batches() -> [SpriteBatch]:
@@ -215,16 +222,25 @@ impl GpuRenderer2D:
 
     # Convert screen coordinates to normalized device coordinates (-1 to 1)
     fn screen_to_ndc(sx: f64, sy: f64) -> Vec2:
+        if self.screen_width <= 0 or self.screen_height <= 0:
+            return Vec2(x: 0.0, y: 0.0)
         val nx = (sx / (self.screen_width * 1.0)) * 2.0 - 1.0
         val ny = 1.0 - (sy / (self.screen_height * 1.0)) * 2.0
         Vec2(x: nx, y: ny)
 
     me init_gpu(ctx: Context, window_handle: i64) -> bool:
+        # Release any existing GPU state before re-initializing
+        if self.gpu_state.is_initialized:
+            self.destroy_gpu(ctx)
         # Initialize GPU resources for rendering via Context
         self.gpu_state = init_gpu_render_state(ctx, self.screen_width, self.screen_height, window_handle)
         self.gpu_state.is_initialized
 
     me submit_commands_gpu(commands: RenderCommandBuffer, ctx: Context) -> DrawStats:
+        if not self.gpu_state.is_initialized:
+            self.begin_frame()
+            return self.stats
+
         # Sort + batch commands (reuse existing logic)
         self.begin_frame()
         val sorted = sort_commands_by_z(commands.commands)
@@ -233,26 +249,24 @@ impl GpuRenderer2D:
         self.flush_batch()
 
         # Submit batches to GPU via Context
-        if self.gpu_state.is_initialized:
-            val clear = EngineColor(r: 0.0, g: 0.0, b: 0.0, a: 1.0)
-            begin_gpu_frame(ctx, self.gpu_state, clear)
-            var total = DrawStats.zero()
-            var bi = 0
-            while bi < self.batches.len():
-                val batch = self.batches[bi]
-                val batch_stats = submit_gpu_batch(ctx, self.gpu_state, batch)
-                total = DrawStats(
-                    draw_calls: total.draw_calls + batch_stats.draw_calls,
-                    triangles: total.triangles + batch_stats.triangles,
-                    vertices: total.vertices + batch_stats.vertices
-                )
-                bi = bi + 1
-            end_gpu_frame(ctx, self.gpu_state)
-            self.stats = total
-        else:
-            self.stats = DrawStats.zero()
+        val clear = EngineColor(r: 0.0, g: 0.0, b: 0.0, a: 1.0)
+        begin_gpu_frame(ctx, self.gpu_state, clear)
+        var total = DrawStats.zero()
+        var bi = 0
+        while bi < self.batches.len():
+            val batch = self.batches[bi]
+            val batch_stats = submit_gpu_batch(ctx, self.gpu_state, batch)
+            total = DrawStats(
+                draw_calls: total.draw_calls + batch_stats.draw_calls,
+                triangles: total.triangles + batch_stats.triangles,
+                vertices: total.vertices + batch_stats.vertices
+            )
+            bi = bi + 1
+        end_gpu_frame(ctx, self.gpu_state)
+        self.stats = total
         self.stats
 
     me destroy_gpu(ctx: Context):
         if self.gpu_state.is_initialized:
             destroy_gpu_render_state(ctx, self.gpu_state)
+            self.gpu_state = GpuRenderState.uninitialized()
