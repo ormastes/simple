@@ -1,8 +1,11 @@
 # @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
-"""A field of a receiver whose class is not known is reported, not taken from the first field in silence.
+"""A field of a receiver whose class is not known fails closed with E-FIELD-UNKNOWN-RECEIVER.
 
-The search for the slot of a field ended with `0`, so such a read gave the first field without a word.
-It is a counted warning until the compiler's own sources have none, then an error (decision 50).
+The search for the slot of a field previously ended with `0`, silently reading
+the first field. Decision 50 promotes this fallback to the unconditional fatal
+MIR lowering error `E-FIELD-UNKNOWN-RECEIVER`, removing `W-FIELD-UNKNOWN-RECEIVER`
+from `mir_lowering_advisory_ids()` so `SIMPLE_MIR_VERIFY_LEVELS="*=off"` cannot
+silence it.
 Bug: `native_parameter_struct_fields_all_read_at_offset_zero_2026-12-24`,
 `native_field_of_untyped_object_reads_slot_zero_2026-12-23`.
 @req: REQ-SSPEC-UNIT
@@ -11,38 +14,43 @@ Bug: `native_parameter_struct_fields_all_read_at_offset_zero_2026-12-24`,
 use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.spec.{skip}
 use std.io_runtime.{host_os}
-use std.nogc_sync_mut.io.env_ops.{env_set}
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir_lowering.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_verify_levels.{mir_lowering_advisory_ids, mir_verify_levels_from_spec}
 use test.helpers.native_program_run.{native_program_output}
 
 val RECORD: text = "struct Rec:\n    a: i64\n    b: i64\n\n"
 val UNKNOWN: text = RECORD + "fn second(items) -> i64:\n    items[0].b\n\nfn main() -> i64:\n    print \"\{second([Rec(a: 1, b: 2)])}\"\n    0\n"
 
-fn lowered(source: text) -> [text]:
+fn lowered(source: text, disable_advisories: bool = false) -> [text]:
     """What the lowering says about fields: its advisories, then its errors."""
     val hir = HirLowering.with_filename("unknown_receiver.spl").lower_module(parse_full_frontend(source, "unknown_receiver.spl", "unknown_receiver", Logger(level: 0)))
     var lowering = MirLowering.new(hir.symbols)
+    if disable_advisories:
+        lowering.mir_advisory_levels = mir_verify_levels_from_spec("*=off").levels
+        lowering.mir_advisory_levels_loaded = true
     lowering.lower_module(hir)
     val said = lowering.mir_advisories.map(\a: "warning " + a.message) + lowering.errors.map(\e: "error " + e.message)
-    said.filter(\line: line.contains("W-FIELD-"))
+    said.filter(\line: line.contains("FIELD-UNKNOWN-RECEIVER"))
 
 describe "a field of a value of unknown class":
-    it "is reported with the field and the receiver":
-        val said = lowered(UNKNOWN)
-        expect(said.len()).to_equal(1)
-        expect(said[0]).to_start_with("warning W-FIELD-UNKNOWN-RECEIVER: field 'b' of ")
+    it "is promoted out of mir_lowering_advisory_ids so it is unconditionally fatal":
+        expect(mir_lowering_advisory_ids().contains("W-FIELD-UNKNOWN-RECEIVER")).to_equal(false)
+        expect(mir_lowering_advisory_ids().contains("E-FIELD-UNKNOWN-RECEIVER")).to_equal(false)
 
-    it "is an error when the level says so":
-        env_set("SIMPLE_MIR_VERIFY_LEVELS", "W-FIELD-UNKNOWN-RECEIVER=error")
+    it "fails closed with the field name and receiver":
         val said = lowered(UNKNOWN)
-        env_set("SIMPLE_MIR_VERIFY_LEVELS", "")
         expect(said.len()).to_equal(1)
-        expect(said[0]).to_start_with("error W-FIELD-UNKNOWN-RECEIVER: field 'b' of ")
+        expect(said[0]).to_start_with("error E-FIELD-UNKNOWN-RECEIVER: field 'b' of ")
+
+    it "cannot be silenced by SIMPLE_MIR_VERIFY_LEVELS=*=off":
+        val said = lowered(UNKNOWN, true)
+        expect(said.len()).to_equal(1)
+        expect(said[0]).to_start_with("error E-FIELD-UNKNOWN-RECEIVER: field 'b' of ")
 
     it "is not reported when the parameter is annotated":
         expect(lowered(UNKNOWN.replace("items)", "items: [Rec])")).len()).to_equal(0)

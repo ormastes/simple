@@ -1,0 +1,78 @@
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""Reproducer spec for `native_field_of_untyped_object_reads_slot_zero_2026-12-23`.
+
+Reproduces the exact bug report case:
+  class Box: n: i64; s: text
+  fn second(d: list) -> text: "{d[0].s}"
+
+Previously MIR lowering emitted advisory W-FIELD-UNKNOWN-RECEIVER and silently
+returned field slot 0 (reading `n` instead of `s`). After Decision 50 promotion,
+MIR lowering fails closed with fatal `E-FIELD-UNKNOWN-RECEIVER` naming field `s`
+and asking to declare the receiver's type, while annotated forms (`val b: Box = d[0]`
+and `d: [Box]`) lower with zero errors.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lower_field_diagnostics(source: text) -> ([text], [text]):
+    """Return (fatal_errors, advisories) from MIR lowering `source`."""
+    val ast = parse_full_frontend(source, "untyped_field_repro.spl", "untyped_field_repro", Logger(level: 0))
+    var hl = HirLowering.with_filename("untyped_field_repro.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    val _mir = ml.lower_module(hir)
+    var fatal_errors: [text] = []
+    for err in ml.errors:
+        if err.fatal:
+            fatal_errors.push(err.message)
+    var advisories: [text] = []
+    for adv in ml.mir_advisories:
+        if adv.message.contains("FIELD-UNKNOWN-RECEIVER"):
+            advisories.push(adv.message)
+    (fatal_errors, advisories)
+
+val BOX_DECL: text = "class Box:\n    n: i64\n    s: text\n\n"
+
+describe "native_field_of_untyped_object_reads_slot_zero_2026-12-23 reproducer":
+    it "fails closed with fatal E-FIELD-UNKNOWN-RECEIVER on d[0].s when d is untyped list":
+        val src = BOX_DECL +
+            "fn second(d: list) -> text:\n" +
+            "    \"\{d[0].s}\"\n\n" +
+            "fn main() -> i64:\n" +
+            "    print second([Box(n: 7, s: \"x\")])\n" +
+            "    0\n"
+        val (fatals, advisories) = lower_field_diagnostics(src)
+        expect(advisories).to_equal([])
+        expect(fatals.len()).to_equal(1)
+        expect(fatals[0]).to_start_with("E-FIELD-UNKNOWN-RECEIVER: field 's' of ")
+        expect(fatals[0]).to_contain("declare the receiver's type")
+
+    it "lowers cleanly when d[0] is bound with a declared Box type":
+        val src = BOX_DECL +
+            "fn second(d: list) -> text:\n" +
+            "    val b: Box = d[0]\n" +
+            "    \"\{b.s}\"\n\n" +
+            "fn main() -> i64:\n" +
+            "    print second([Box(n: 7, s: \"x\")])\n" +
+            "    0\n"
+        val (fatals, advisories) = lower_field_diagnostics(src)
+        expect(advisories).to_equal([])
+        expect(fatals).to_equal([])
+
+    it "lowers cleanly when the parameter is typed as [Box]":
+        val src = BOX_DECL +
+            "fn second(d: [Box]) -> text:\n" +
+            "    \"\{d[0].s}\"\n\n" +
+            "fn main() -> i64:\n" +
+            "    print second([Box(n: 7, s: \"x\")])\n" +
+            "    0\n"
+        val (fatals, advisories) = lower_field_diagnostics(src)
+        expect(advisories).to_equal([])
+        expect(fatals).to_equal([])

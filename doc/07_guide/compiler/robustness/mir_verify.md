@@ -79,15 +79,15 @@ so no line is not a zero), add up unique lines (`sort -u`), and match the code w
 the space after it: `W-RECORD-ALIAS ` is the certain cases only.
 `SIMPLE_MIR_VERIFY_LEVELS="W-RECORD-ALIAS=off"` silences it.
 
-`W-FIELD-UNKNOWN-RECEIVER` names a field read or write on a value whose class
-the compiler does not know. The first field is used, which is right only by
-luck. Annotate the receiver. It becomes an error once a build of the compiler,
-the library and the applications reports none (decision 50); count unique
-`[W-FIELD-UNKNOWN-RECEIVER]` lines over all workers of a build, with
-`SIMPLE_MIR_VERIFY_WARNING_CAP=100000`.
+`E-FIELD-UNKNOWN-RECEIVER` (promoted from the former `W-FIELD-UNKNOWN-RECEIVER`
+lowering advisory in decision 50) refuses a field read or write on a value whose
+class or fields the compiler does not know at compile time, instead of silently
+reading or writing slot 0. Declare the receiver's type.
 
 ```simple
-fn second(items) -> i64:           # `items: [Rec]` has no warning
+fn second(items) -> i64:           # error E-FIELD-UNKNOWN-RECEIVER: declare receiver type
+    items[0].b
+fn second(items: [Rec]) -> i64:    # fine
     items[0].b
 ```
 

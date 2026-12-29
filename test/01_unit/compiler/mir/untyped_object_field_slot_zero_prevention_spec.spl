@@ -1,0 +1,114 @@
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/mir_verify_levels.spl
+# @req REQ-SSPEC-UNIT
+"""Prevention spec for Decision 50 (`E-FIELD-UNKNOWN-RECEIVER`).
+
+Verifies:
+1. `W-FIELD-UNKNOWN-RECEIVER` and `E-FIELD-UNKNOWN-RECEIVER` are absent from
+   `mir_lowering_advisory_ids()`, so `SIMPLE_MIR_VERIFY_LEVELS="*=off"` cannot
+   silence or downgrade the check.
+2. Unknown-receiver field reads (indexed untyped list, untyped parameter,
+   ExistsCheck `.?.field`), field writes (`obj.f = v`), and compound field
+   writes (`obj.n += 1`) all fail closed with fatal `E-FIELD-UNKNOWN-RECEIVER`
+   naming the field and asking to declare the receiver's type.
+3. Typed forms matching the four compiler/plugin sites cleaned up for Decision 50
+   (typed list-comprehension helper, enum formatting without bogus `.kind`,
+   `Result.unwrap()` into a typed struct binding, and `Dict.keys()` lookup into
+   a typed struct binding) emit zero `E-FIELD-UNKNOWN-RECEIVER` errors.
+Row: `native_field_of_untyped_object_reads_slot_zero_2026-12-23`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_verify_levels.{mir_lowering_advisory_ids, mir_verify_levels_from_spec}
+
+fn fatal_field_errors_with_advisories_off(source: text) -> [text]:
+    val ast = parse_full_frontend(source, "untyped_field_prev.spl", "untyped_field_prev", Logger(level: 0))
+    var hl = HirLowering.with_filename("untyped_field_prev.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    ml.mir_advisory_levels = mir_verify_levels_from_spec("*=off").levels
+    ml.mir_advisory_levels_loaded = true
+    val _mir = ml.lower_module(hir)
+    var out: [text] = []
+    for err in ml.errors:
+        if err.fatal and err.message.contains("FIELD-UNKNOWN-RECEIVER"):
+            out.push(err.message)
+    for adv in ml.mir_advisories:
+        if adv.message.contains("FIELD-UNKNOWN-RECEIVER"):
+            out.push("advisory:" + adv.message)
+    out
+
+val REC_DECL: text = "struct Rec:\n    a: i64\n    b: text\n\n"
+
+describe "E-FIELD-UNKNOWN-RECEIVER prevention contract":
+    it "removes W-FIELD-UNKNOWN-RECEIVER from mir_lowering_advisory_ids":
+        expect(mir_lowering_advisory_ids().contains("W-FIELD-UNKNOWN-RECEIVER")).to_equal(false)
+        expect(mir_lowering_advisory_ids().contains("E-FIELD-UNKNOWN-RECEIVER")).to_equal(false)
+
+    it "rejects unknown-receiver field reads even when advisories are *=off":
+        val idx_errs = fatal_field_errors_with_advisories_off(
+            REC_DECL +
+            "fn read_idx(xs) -> text:\n    xs[0].b\n" +
+            "fn main() -> i64:\n    0\n")
+        expect(idx_errs.len()).to_equal(1)
+        expect(idx_errs[0]).to_start_with("E-FIELD-UNKNOWN-RECEIVER: field 'b' of ")
+        expect(idx_errs[0]).to_contain("declare the receiver's type")
+
+        val param_errs = fatal_field_errors_with_advisories_off(
+            REC_DECL +
+            "fn read_param(obj) -> text:\n    obj.b\n" +
+            "fn main() -> i64:\n    0\n")
+        expect(param_errs.len()).to_equal(1)
+        expect(param_errs[0]).to_start_with("E-FIELD-UNKNOWN-RECEIVER: field 'b' of obj:")
+
+        val exists_errs = fatal_field_errors_with_advisories_off(
+            REC_DECL +
+            "fn read_exists(r: Result<Rec, text>) -> text:\n    r.?.b\n" +
+            "fn main() -> i64:\n    0\n")
+        expect(exists_errs.len()).to_equal(1)
+        expect(exists_errs[0]).to_start_with("E-FIELD-UNKNOWN-RECEIVER: field 'b' of a value of kind ExistsCheck:")
+
+    it "rejects unknown-receiver field writes and compound writes even when advisories are *=off":
+        val write_errs = fatal_field_errors_with_advisories_off(
+            REC_DECL +
+            "fn write_param(obj):\n    obj.b = \"next\"\n" +
+            "fn main() -> i64:\n    0\n")
+        expect(write_errs.len()).to_equal(1)
+        expect(write_errs[0]).to_start_with("E-FIELD-UNKNOWN-RECEIVER: field 'b' of obj:")
+
+        val compound_errs = fatal_field_errors_with_advisories_off(
+            REC_DECL +
+            "fn bump_param(obj):\n    obj.a += 1\n" +
+            "fn main() -> i64:\n    0\n")
+        expect(compound_errs.len()).to_equal(1)
+        expect(compound_errs[0]).to_start_with("E-FIELD-UNKNOWN-RECEIVER: field 'a' of obj:")
+
+    it "accepts typed receiver patterns from the cleaned compiler and plugin sites":
+        val clean_src =
+            "struct BlockId:\n    id: i64\n\n" +
+            "struct Receipt:\n    admission: i64\n\n" +
+            "struct FuncInfo:\n    is_extern: bool\n    name: text\n\n" +
+            "enum Term:\n    Goto(target: BlockId)\n    Stop\n\n" +
+            "fn block_id_value(block: BlockId) -> i64:\n    block.id\n\n" +
+            "fn exits_of(blocks: [BlockId]) -> [i64]:\n    [for block in blocks: block_id_value(block)]\n\n" +
+            "fn unwrap_receipt(res: Result<Receipt, text>) -> i64:\n" +
+            "    if res.is_err():\n        return 0\n" +
+            "    val receipt: Receipt = res.unwrap()\n" +
+            "    receipt.admission\n\n" +
+            "fn export_names(funcs: Dict<i64, FuncInfo>) -> [text]:\n" +
+            "    var names: [text] = []\n" +
+            "    for sym in funcs.keys():\n" +
+            "        val func: FuncInfo = funcs[sym]\n" +
+            "        if not func.is_extern:\n" +
+            "            names.push(func.name)\n" +
+            "    names\n\n" +
+            "fn format_term(term: Term) -> text:\n    \"\{term}\"\n\n" +
+            "fn main() -> i64:\n    0\n"
+        val errs = fatal_field_errors_with_advisories_off(clean_src)
+        expect(errs).to_equal([])
