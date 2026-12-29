@@ -9,9 +9,65 @@
 # Used by: power/controller.spl dispatch layer
 
 use std.terminal.types.{PowerConfig, PowerState, POWER_STATE_ON, POWER_STATE_OFF, POWER_STATE_UNKNOWN, make_power_state}
-
-extern fn rt_shell_exec_tuple(cmd: text) -> (text, text, i64)
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded_environment_v1}
 use std.io_runtime.{time_now_unix_micros}
+
+val RELAY_POWER_TIMEOUT_MS: i64 = 30000
+val RELAY_POWER_MAX_OUTPUT: i64 = 65536
+
+fn _valid_relay_script(script: text) -> bool:
+    if script.trim() == "":
+        return false
+    if script.starts_with("-"):
+        return false
+    if script.contains("\0") or script.contains("\r") or script.contains("\n"):
+        return false
+    true
+
+fn _push_relay_env(env_pairs: [(text, text)], key: text, value: text) -> bool:
+    if value == "":
+        return true
+    if value.contains("\0"):
+        return false
+    env_pairs.push((key, value))
+    true
+
+fn _relay_env_pairs(config: PowerConfig) -> Result<[(text, text)], text>:
+    var env_pairs: [(text, text)] = []
+    if not _push_relay_env(env_pairs, "RELAY_DEVICE", config.relay_device):
+        return Err("invalid RELAY_DEVICE")
+    if not _push_relay_env(env_pairs, "RELAY_BAUD", config.relay_baud):
+        return Err("invalid RELAY_BAUD")
+    if not _push_relay_env(env_pairs, "RELAY_USB_VID", config.relay_usb_vid):
+        return Err("invalid RELAY_USB_VID")
+    if not _push_relay_env(env_pairs, "RELAY_USB_PID", config.relay_usb_pid):
+        return Err("invalid RELAY_USB_PID")
+    if not _push_relay_env(env_pairs, "RELAY_CMD_ON", config.relay_cmd_on):
+        return Err("invalid RELAY_CMD_ON")
+    if not _push_relay_env(env_pairs, "RELAY_CMD_OFF", config.relay_cmd_off):
+        return Err("invalid RELAY_CMD_OFF")
+    if not _push_relay_env(env_pairs, "RELAY_CMD_STATE", config.relay_cmd_state):
+        return Err("invalid RELAY_CMD_STATE")
+    if not _push_relay_env(env_pairs, "RELAY_CMD_TOGGLE", config.relay_cmd_toggle):
+        return Err("invalid RELAY_CMD_TOGGLE")
+    if not _push_relay_env(env_pairs, "RELAY_RESET_DELAY", config.relay_reset_delay):
+        return Err("invalid RELAY_RESET_DELAY")
+    Ok(env_pairs)
+
+fn _relay_run_script(config: PowerConfig, script: text) -> (text, text, i64):
+    if not _valid_relay_script(script):
+        return ("", "invalid relay script path", -1)
+    val env_res = _relay_env_pairs(config)
+    match env_res:
+        Err(msg):
+            return ("", msg, -1)
+        Ok(env_pairs):
+            val run_res = process_run_bounded_environment_v1(script, [], env_pairs, RELAY_POWER_TIMEOUT_MS, RELAY_POWER_MAX_OUTPUT)
+            match run_res:
+                Ok(res):
+                    (res.stdout, res.stderr, res.exit_code)
+                Err(msg):
+                    ("", msg, -1)
 
 # ============================================================================
 # Relay Environment Builder
@@ -82,9 +138,9 @@ fn relay_power_on(config: PowerConfig) -> PowerState:
         PowerState with POWER_STATE_ON on success, POWER_STATE_UNKNOWN on failure
     """
     val timestamp = time_now_unix_micros()
-    if config.on_script == "":
+    if not _valid_relay_script(config.on_script):
         return make_power_state(POWER_STATE_UNKNOWN, timestamp)
-    val (stdout, stderr, exit_code) = rt_shell_exec_tuple(relay_cmd(config, config.on_script))
+    val (stdout, stderr, exit_code) = _relay_run_script(config, config.on_script)
     if exit_code == 0:
         make_power_state(POWER_STATE_ON, timestamp)
     else:
@@ -103,9 +159,9 @@ fn relay_power_off(config: PowerConfig) -> PowerState:
         PowerState with POWER_STATE_OFF on success, POWER_STATE_UNKNOWN on failure
     """
     val timestamp = time_now_unix_micros()
-    if config.off_script == "":
+    if not _valid_relay_script(config.off_script):
         return make_power_state(POWER_STATE_UNKNOWN, timestamp)
-    val (stdout, stderr, exit_code) = rt_shell_exec_tuple(relay_cmd(config, config.off_script))
+    val (stdout, stderr, exit_code) = _relay_run_script(config, config.off_script)
     if exit_code == 0:
         make_power_state(POWER_STATE_OFF, timestamp)
     else:
@@ -124,9 +180,9 @@ fn relay_power_toggle(config: PowerConfig) -> PowerState:
         PowerState with detected state after toggle, POWER_STATE_UNKNOWN on failure
     """
     val timestamp = time_now_unix_micros()
-    if config.toggle_script == "":
+    if not _valid_relay_script(config.toggle_script):
         return make_power_state(POWER_STATE_UNKNOWN, timestamp)
-    val (stdout, stderr, exit_code) = rt_shell_exec_tuple(relay_cmd(config, config.toggle_script))
+    val (stdout, stderr, exit_code) = _relay_run_script(config, config.toggle_script)
     if exit_code == 0:
         # Query resulting state after toggle
         return relay_power_state(config)
@@ -145,9 +201,9 @@ fn relay_power_reset(config: PowerConfig) -> PowerState:
         PowerState with POWER_STATE_ON on success, POWER_STATE_UNKNOWN on failure
     """
     val timestamp = time_now_unix_micros()
-    if config.reset_script == "":
+    if not _valid_relay_script(config.reset_script):
         return make_power_state(POWER_STATE_UNKNOWN, timestamp)
-    val (stdout, stderr, exit_code) = rt_shell_exec_tuple(relay_cmd(config, config.reset_script))
+    val (stdout, stderr, exit_code) = _relay_run_script(config, config.reset_script)
     if exit_code == 0:
         make_power_state(POWER_STATE_ON, timestamp)
     else:
@@ -166,9 +222,9 @@ fn relay_power_state(config: PowerConfig) -> PowerState:
         PowerState with parsed state, POWER_STATE_UNKNOWN if script fails or output unrecognized
     """
     val timestamp = time_now_unix_micros()
-    if config.state_script == "":
+    if not _valid_relay_script(config.state_script):
         return make_power_state(POWER_STATE_UNKNOWN, timestamp)
-    val (stdout, stderr, exit_code) = rt_shell_exec_tuple(relay_cmd(config, config.state_script))
+    val (stdout, stderr, exit_code) = _relay_run_script(config, config.state_script)
     if exit_code == 0:
         val trimmed = stdout.trim()
         if trimmed == "on":

@@ -64,9 +64,6 @@ impl XrayEdgeSourceV1 for XrayWinEdgeSourceV1:
     me drain() -> i64:
         self.leaf.drain()
     fn site_name(id: i64) -> text:
-        unsafe:
-            if self.site_cache == nil:
-                self.site_cache = {}
         val cached = self.site_cache.get(id)
         match cached:
             case Some(name): return name
@@ -158,7 +155,18 @@ pub class XraySpyV1:
     context_last_seq: Dict<i64, u64> = {}
     _stored_loss: u64 = 0u64
 
+val _XRAY_MAX_COLLECT_BATCH_V1: i64 = 65536
+val _XRAY_U64_MAX_V1: u64 = 18446744073709551615u64
+
+fn _xray_sat_add_u64(a: u64, b: u64) -> u64:
+    if b > _XRAY_U64_MAX_V1 - a:
+        _XRAY_U64_MAX_V1
+    else:
+        a + b
+
 fn _xray_align8_v1(raw: i64) -> i64:
+    if raw <= 0 or raw > 9223372036854775800:
+        return 0
     raw + ((8 - (raw % 8)) % 8)
 
 # Raw-edge spy intake accepts edges with a site and disclosed Loss control
@@ -187,12 +195,14 @@ impl XraySpyV1:
     me enable(config: TraceConfigV1, selection: TraceSelectionV1) -> Result<TraceSessionV1, TraceFailureV1>:
         if self.adapter.state_code() != XRAY_LLVM_STATE_IDLE_V1: return Err(TraceFailureV1.Busy)
         val bytes = trace_native_channel_bytes_v1(self.capacity)
+        if bytes <= 0: return Err(TraceFailureV1.InvalidArgument)
         if self.arena_raw == 0:
             self.arena_raw = rt_alloc(bytes + 8)
             if self.arena_raw == 0: return Err(TraceFailureV1.ResourceExhausted)
         if self.poll_raw == 0: return Err(TraceFailureV1.ResourceExhausted)
         val prepared = self.adapter.prepare(self.backend.leaf, config, selection)?
         val arena = _xray_align8_v1(self.arena_raw)
+        if arena == 0: return Err(TraceFailureV1.ResourceExhausted)
         self.arena = 0
         val status = unsafe(capabilities: [ffi]):
             trace_native_channel_initialize_v1(arena, bytes, self.capacity, prepared.incarnation, 1)
@@ -209,9 +219,10 @@ impl XraySpyV1:
         if self.arena == 0 or self.poll_raw == 0: return 0
         self.backend.edges.drain()
         val output = _xray_align8_v1(self.poll_raw)
+        if output == 0: return 0
         var n = 0
         unsafe(capabilities: [ffi]):
-            while trace_native_channel_poll_into_v1(self.arena, output, 96) == TRACE_NATIVE_CHANNEL_OK_V1:
+            while n < _XRAY_MAX_COLLECT_BATCH_V1 and trace_native_channel_poll_into_v1(self.arena, output, 96) == TRACE_NATIVE_CHANNEL_OK_V1:
                 val w0 = rt_ptr_read_i64(output, 0) as u64
                 val w1 = rt_ptr_read_i64(output, 8) as u64
                 val w2 = rt_ptr_read_i64(output, 16) as u64
@@ -236,7 +247,7 @@ impl XraySpyV1:
                             case None:
                                 self.context_last_seq[ckey] = event.sequence
                         if event.kind == TraceEventKindV1.Loss:
-                            self._stored_loss = self._stored_loss + event.payload0
+                            self._stored_loss = _xray_sat_add_u64(self._stored_loss, event.payload0)
                         n = n + 1
                     case Err(_): ()
         n
@@ -264,12 +275,12 @@ impl XraySpyV1:
                         case None: ()
             batch_last[ckey] = event.sequence
             if event.kind == TraceEventKindV1.Loss:
-                batch_loss = batch_loss + event.payload0
+                batch_loss = _xray_sat_add_u64(batch_loss, event.payload0)
         for event in events:
             self.events.push(event)
         for ckey in batch_last.keys():
             self.context_last_seq[ckey] = batch_last[ckey]
-        self._stored_loss = self._stored_loss + batch_loss
+        self._stored_loss = _xray_sat_add_u64(self._stored_loss, batch_loss)
         Ok(events.len())
 
     # Lost events of this generation: the Loss control events in the store
@@ -281,7 +292,7 @@ impl XraySpyV1:
         var n: u64 = self._stored_loss
         if self.arena != 0:
             val channel = unsafe(capabilities: [ffi]): trace_native_channel_lost_v1(self.arena)
-            n = n + channel
+            n = _xray_sat_add_u64(n, channel)
         n
 
     # Collect what is pending, then quiescent stop through the adapter.

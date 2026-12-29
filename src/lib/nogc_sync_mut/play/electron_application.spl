@@ -12,6 +12,7 @@ use std.play.types.*
 
 use std.io_runtime.{process_is_running}
 extern fn rt_process_kill(pid: i64) -> bool
+use std.nogc_sync_mut.sffi.system.{sleep_ms}
 use std.io_runtime.{time_now_unix_micros}
 
 class ElectronApplication:
@@ -22,8 +23,21 @@ class ElectronApplication:
 
     static fn launch(opts: LaunchOptions) -> Result<ElectronApplication, PlayError>:
         val sess = launcher_launch(opts)?
-        val client = CdpClient.connect(sess.ws_url, opts.timeout_ms)?
-        cdp_target_set_discover(client, true)?
+        val client_res = CdpClient.connect(sess.ws_url, opts.timeout_ms)
+        var client: CdpClient = match client_res:
+            case Ok(c): c
+            case Err(e):
+                if sess.pid > 0:
+                    rt_process_kill(sess.pid)
+                return Err(e)
+        val disc_res = cdp_target_set_discover(client, true)
+        match disc_res:
+            case Ok(_): pass_do_nothing
+            case Err(e):
+                val _c = client.close()
+                if sess.pid > 0:
+                    rt_process_kill(sess.pid)
+                return Err(e)
         val app = ElectronApplication(
             session: sess,
             client: client,
@@ -48,6 +62,7 @@ class ElectronApplication:
                 val page = Page.from_cdp(cdp_sess, target_id, self.session.artifacts_dir)
                 self.pages.push(page)
                 return Ok(page)
+            sleep_ms(50)
         Err(play_error(ERR_TIMEOUT, "first_window: no page target found"))
 
     me windows() -> Result<[Page], PlayError>:
