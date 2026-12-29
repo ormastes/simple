@@ -1,0 +1,227 @@
+# Unit tests for nogc_async_mut sffi/env/driver/hardware/game3d/benchmark/platform/linalg/buffer/smtp hardening.
+
+use std.spec.*
+use std.nogc_async_mut.driver.loader.{decode_manifest, encode_manifest, read_ascii, write_u16_le, write_u32_le, write_ascii}
+use std.nogc_async_mut.driver.manifest.{DriverManifest, DRVS_MAGIC, DRVS_ABI_REV}
+use std.nogc_async_mut.driver.error.{DriverError}
+use std.nogc_async_mut.driver.types.{DriverClass}
+use std.nogc_async_mut.smtp.connect.{smtp_command_helo, smtp_command_ehlo, smtp_command_mail_from, smtp_command_rcpt_to, smtp_command_vrfy}
+use std.nogc_async_mut.smtp.auth.{auth_plain_encode}
+use std.nogc_async_mut.smtp.send.{email_validate, email_format_address, email_list_to_recipients, email_sanitize_body, header_fold_line, message_build_forward, message_id_generate}
+use std.nogc_async_mut.smtp.mime.{mime_boundary_start, mime_boundary_end, mime_encode_header_value}
+use std.nogc_async_mut.smtp.utilities.{base64_char, base64_encode_bytes, base64_encode_with_line_breaks, qp_needs_encoding, qp_encode_char, qp_encode}
+use std.nogc_async_mut.buffer.types.{Buffer}
+use std.nogc_async_mut.buffer.create.{buffer_create, buffer_allocate}
+use std.nogc_async_mut.buffer.seek.{buffer_fill_range, buffer_skip, buffer_rewind}
+use std.nogc_async_mut.buffer.read.{buffer_read_i16_be, buffer_read_i16_le, buffer_read_i32_be, buffer_read_i32_le, buffer_read_i64_be, buffer_read_i64_le}
+use std.nogc_async_mut.buffer.utilities.{slice_bytes, bytes_to_i32_be, bytes_to_i32_le}
+use std.nogc_async_mut.platform.config.{network_config}
+use std.nogc_async_mut.platform.wire.{wire_writer_network, wire_reader_new}
+use std.nogc_async_mut.env.config.{export_bash, export_fish, export_powershell, export_dotenv, escape_dotenv_value, unquote_dotenv_value}
+use std.nogc_async_mut.env.paths.{search_path, path_find_all, path_insert}
+use std.nogc_async_mut.linalg.torch_ndarray_helpers.{torch_arange_count}
+use std.nogc_async_mut.linalg.linalg_core.{matrix_from_rows}
+use std.nogc_async_mut.hardware.rv64.pipeline.decoder.{sign_extend}
+use std.nogc_async_mut.hardware.rv64.pipeline.types.{create_rv64_memory}
+use std.nogc_async_mut.game3d.event.{EventQueue, GameEvent, GameEventType}
+use std.nogc_async_mut.game3d.math.{Quat}
+use std.nogc_async_mut.sffi.guest_dlopen.{guest_dlopen, guest_dlsym, guest_dlclose}
+use std.ndarray.{Float64, Index}
+
+describe "driver loader hardening":
+    it "round-trips valid manifest bytes":
+        val m = DriverManifest.for_driver("ahci", "1.0", DriverClass.Block, 0x8086, [0x2922])
+        val raw = encode_manifest(m)
+        match decode_manifest(raw, 0):
+            case Ok(decoded):
+                expect(decoded.name).to_equal("ahci")
+                expect(decoded.version).to_equal("1.0")
+                expect(decoded.device_ids.len()).to_equal(1)
+                expect(decoded.device_ids[0]).to_equal(0x2922)
+            case Err(_):
+                expect(false).to_equal(true)
+
+    it "rejects negative offset and truncated device table":
+        val m = DriverManifest.for_driver("ahci", "1.0", DriverClass.Block, 0x8086, [0x2922])
+        var raw = encode_manifest(m)
+        expect(decode_manifest(raw, -4).is_err()).to_equal(true)
+        # Claim 100 devices while only 1 device slot exists in buffer
+        write_u32_le(raw, 12, 100)
+        expect(decode_manifest(raw, 0).is_err()).to_equal(true)
+        # Claim huge negative device_count
+        write_u32_le(raw, 12, -1)
+        expect(decode_manifest(raw, 0).is_err()).to_equal(true)
+
+    it "bounds-checks read_ascii and write helpers":
+        var buf: [u8] = [65u8, 66u8, 0u8, 67u8]
+        expect(read_ascii(buf, -1, 4)).to_equal("")
+        expect(read_ascii(buf, 0, -2)).to_equal("")
+        expect(read_ascii(buf, 10, 4)).to_equal("")
+        expect(read_ascii(buf, 0, 100)).to_equal("AB")
+        write_u16_le(buf, 3, 0x1234)
+        write_u32_le(buf, -1, 0x12345678)
+        write_ascii(buf, -1, 4, "ZZ")
+        write_ascii(buf, 3, 10, "XY")
+        expect(buf[3]).to_equal(88u8)
+
+describe "smtp hardening":
+    it "strips CRLF and NUL from SMTP commands":
+        expect(smtp_command_helo("example.com\r\nQUIT\0")).to_equal("HELO example.comQUIT\r\n")
+        expect(smtp_command_ehlo("example.com\nRSET")).to_equal("EHLO example.comRSET\r\n")
+        expect(smtp_command_mail_from("a@b.com>\r\nDATA\0")).to_equal("MAIL FROM:<a@b.com>DATA>\r\n")
+        expect(smtp_command_rcpt_to("a@b.com\r\nQUIT")).to_equal("RCPT TO:<a@b.comQUIT>\r\n")
+        expect(smtp_command_vrfy("user\r\nNOOP")).to_equal("VRFY userNOOP\r\n")
+
+    it "strips NUL from AUTH PLAIN credentials":
+        val encoded = auth_plain_encode("alice\0admin", "pw\0extra")
+        val expected = base64_encode_bytes("\0aliceadmin\0pwextra")
+        expect(encoded).to_equal(expected)
+
+    it "validates email addresses strictly against control bytes and malformed domains":
+        expect(email_validate("alice@example.com")).to_equal(true)
+        expect(email_validate("alice@example.com\r\nBcc: x@y.com")).to_equal(false)
+        expect(email_validate("alice@example.com\0")).to_equal(false)
+        expect(email_validate("alice@.example.com")).to_equal(false)
+        expect(email_validate("alice@example.com.")).to_equal(false)
+        expect(email_validate("alice@example..com")).to_equal(false)
+        expect(email_validate("alice <a@b.com>")).to_equal(false)
+        expect(email_validate("")).to_equal(false)
+
+    it "sanitizes formatted addresses, message ids, forward headers, and leading dot bodies":
+        expect(email_format_address("a@b.com\r\n", "Alice\nBcc:")).to_equal("AliceBcc: <a@b.com>")
+        expect(message_id_generate("example.com\r\nBcc: x")).to_end_with("@example.comBcc: x")
+        val fwd = message_build_forward("a@b.com\r\nBcc: mallory@x.com", "me@b.com", "you@b.com", "Fwd", "hi", "pre")
+        expect(fwd).to_contain("From: a@b.comBcc: mallory@x.com\r\n")
+        expect(email_sanitize_body(".\r\nend")).to_start_with("..\r\n")
+        expect(email_sanitize_body(".")).to_equal("..")
+        expect(header_fold_line("Subject: hello world", 0)).to_equal("Subject: hello world")
+
+    it "caps recipient list length":
+        var parts: [text] = []
+        var i = 0
+        while i < 1050:
+            parts.push("u{i}@example.com")
+            i = i + 1
+        val recips = email_list_to_recipients(parts.join(","))
+        expect(recips.length()).to_equal(1000)
+
+    it "strips CRLF and NUL from MIME boundaries and handles non-positive line lengths":
+        expect(mime_boundary_start("bnd\r\nX-Evil: 1\0")).to_equal("--bndX-Evil: 1\r\n")
+        expect(mime_boundary_end("bnd\r\nX-Evil: 1")).to_equal("--bndX-Evil: 1--\r\n")
+        expect(mime_encode_header_value("ascii")).to_equal("ascii")
+        expect(base64_char(-5)).to_equal("=")
+        expect(base64_encode_with_line_breaks("hello", 0)).to_equal(base64_encode_bytes("hello"))
+        expect(base64_encode_with_line_breaks("hello", -4)).to_equal(base64_encode_bytes("hello"))
+        expect(qp_needs_encoding("")).to_equal(false)
+        expect(qp_encode_char("")).to_equal("")
+        expect(qp_encode("hello", 0)).to_equal("hello")
+
+describe "buffer hardening":
+    it "clamps negative capacity and masks allocate fill byte":
+        val b0 = buffer_create(-10)
+        expect(b0.capacity()).to_equal(0)
+        val b1 = buffer_allocate(-5, 0x1FF)
+        expect(b1.capacity()).to_equal(0)
+        val b2 = buffer_allocate(2, 0x141)
+        expect(b2.to_array()).to_equal([0x41, 0x41])
+
+    it "clamps negative slice/fill indices and ignores non-positive skip/rewind":
+        var buf = buffer_allocate(4, 1)
+        expect(buf.slice(-3, 2)).to_equal([1, 1])
+        buffer_fill_range(buf, -2, 2, 9)
+        expect(buf.slice(0, 2)).to_equal([9, 9])
+        buffer_skip(buf, -5)
+        expect(buf.get_read_pos()).to_equal(0)
+        buffer_skip(buf, 2)
+        buffer_rewind(buf, -5)
+        expect(buf.get_read_pos()).to_equal(2)
+
+    it "returns 0 instead of corrupted -1 bits on short integer reads":
+        var buf = buffer_create(8)
+        buf.write_byte(0xAA)
+        expect(buffer_read_i16_be(buf)).to_equal(0)
+        expect(buffer_read_i16_le(buf)).to_equal(0)
+        expect(buffer_read_i32_be(buf)).to_equal(0)
+        expect(buffer_read_i32_le(buf)).to_equal(0)
+        expect(buffer_read_i64_be(buf)).to_equal(0)
+        expect(buffer_read_i64_le(buf)).to_equal(0)
+        expect(buf.get_read_pos()).to_equal(0)
+
+    it "clamps negative start in slice_bytes and masks bytes in decode helpers":
+        expect(slice_bytes([10, 20, 30], -2, 2)).to_equal([10, 20])
+        expect(bytes_to_i32_be([0, 0, 1, -1])).to_equal(0x01FF)
+        expect(bytes_to_i32_le([-1, 1, 0, 0])).to_equal(0x01FF)
+
+describe "platform wire hardening":
+    it "returns defaults on truncated or oversized wire frames":
+        val net = network_config()
+        var writer = wire_writer_network()
+        writer.write_text("ok")
+        var reader = wire_reader_new(writer.to_bytes(), net)
+        expect(reader.read_text()).to_equal("ok")
+        expect(reader.read_u32()).to_equal(0)
+        # Crafted oversized text length header (1000 bytes, empty tail)
+        var bad = wire_reader_new([0, 0, 3, 232], net)
+        expect(bad.read_text()).to_equal("")
+
+describe "env hardening":
+    it "filters invalid variable names in shell and dotenv exports":
+        val vars = [("GOOD_VAR", "ok"), ("BAD;rm -rf /", "x"), ("1INVALID", "y"), ("A\nB", "z")]
+        expect(export_bash(vars)).to_equal("export GOOD_VAR=\"ok\"")
+        expect(export_fish(vars)).to_equal("set -gx GOOD_VAR \"ok\"")
+        expect(export_powershell(vars)).to_equal("$env:GOOD_VAR = \"ok\"")
+        expect(export_dotenv(vars)).to_equal("GOOD_VAR=ok")
+
+    it "escapes control characters and quotes in dotenv values":
+        expect(escape_dotenv_value("a\nb")).to_equal("\"a\\nb\"")
+        expect(escape_dotenv_value("a\rb")).to_equal("\"a\\rb\"")
+        expect(escape_dotenv_value("a\\b")).to_equal("\"a\\\\b\"")
+        expect(unquote_dotenv_value("\"hi\"")).to_equal("hi")
+
+    it "guards empty search_path executable and clamps negative path_insert index":
+        expect(search_path("")).to_equal("")
+        expect(path_find_all("").len()).to_equal(0)
+        val inserted = path_insert("/a:/b", "/c", -5)
+        expect(inserted).to_start_with("/c")
+
+describe "linalg, hardware, game3d, and sffi hardening":
+    it "terminates torch_arange_count on zero step and valid ranges":
+        expect(torch_arange_count(0.0, 5.0, 1.0)).to_equal(5)
+        expect(torch_arange_count(5.0, 0.0, -1.0)).to_equal(5)
+        expect(torch_arange_count(5.0, 0.0, 0.0)).to_equal(0)
+        expect(torch_arange_count(0.0, 5.0, 0.0)).to_equal(0)
+
+    it "handles ragged rows in matrix_from_rows without panicking":
+        val m = matrix_from_rows([[Float64.new(1.0), Float64.new(2.0)], [Float64.new(3.0)]])
+        expect(m.get_f64_at([Index.new(1), Index.new(0)]).value).to_equal(3.0)
+        expect(m.get_f64_at([Index.new(1), Index.new(1)]).value).to_equal(0.0)
+
+    it "guards sign_extend bit width and negative rv64 memory size":
+        expect(sign_extend(42, 0)).to_equal(42)
+        expect(sign_extend(42, 64)).to_equal(42)
+        expect(sign_extend(0xFF, 8)).to_equal(-1)
+        val mem = create_rv64_memory(-16)
+        expect(mem.size).to_equal(0)
+
+    it "clamps negative EventQueue capacity and guards Quat slerp":
+        var q = EventQueue.create(-3)
+        q.push(GameEvent.simple(GameEventType.Custom))
+        expect(q.count()).to_equal(0)
+        val zero = Quat(w: 0.0, x: 0.0, y: 0.0, z: 0.0)
+        val res = zero.slerp(zero, 0.5)
+        expect(res.w).to_equal(0.0)
+        val id = Quat.identity()
+        val same = id.slerp(id, 0.5)
+        expect(same.w).to_equal(1.0)
+
+    it "rejects empty path, dead handles, and empty symbols in guest_dlopen":
+        expect(guest_dlopen("").is_some).to_equal(false)
+        val h1 = guest_dlopen("test_hardening_a.dll")
+        expect(h1.is_some).to_equal(true)
+        expect(guest_dlsym(h1.value, "")).to_equal(0)
+        expect(guest_dlsym(h1.value, "sym_a")).to_be_greater_than(0)
+        expect(guest_dlclose(h1.value)).to_equal(true)
+        expect(guest_dlsym(h1.value, "sym_a")).to_equal(0)
+        val h2 = guest_dlopen("test_hardening_b.dll")
+        expect(h2.is_some).to_equal(true)
+        expect(guest_dlclose(h2.value)).to_equal(true)
