@@ -30,7 +30,8 @@ use std.io_runtime.{file_copy}
 use std.io_runtime.{get_args}
 use std.io_runtime.{getpid}
 
-use std.io_runtime.{shell, shell_output, file_write, file_delete, file_size}
+use std.io_runtime.{file_write, file_delete, file_size}
+use std.nogc_sync_mut.io.process_ops.{process_run}
 use std.log.{error, warn, info, debug}
 use compiler.driver.driver.{aot_c_file}
 use compiler.driver.driver_public_compile_backends.{aot_llvm_native_file, aot_native_file_with_backend}
@@ -56,8 +57,29 @@ export compile_native_source_with_preset, compile_native_linked_with_preset, com
 # Platform Detection
 # ============================================================================
 
+fn _native_has_ctl(s: text) -> bool:
+    s.contains("\0") or s.contains("\r") or s.contains("\n")
+
+fn _native_split_ws_flags(raw: text) -> [text]:
+    var out: [text] = []
+    for part in raw.split(" "):
+        val trimmed = part.trim()
+        if trimmed != "":
+            out.push(trimmed)
+    out
+
+fn _native_mold_argv(mold_path: text) -> [text]:
+    if mold_path == "":
+        return []
+    var mold_dir = "."
+    val last_slash = mold_path.last_index_of("/")
+    if last_slash >= 0:
+        mold_dir = mold_path.substring(0, last_slash)
+    ["-fuse-ld=mold", "-B", mold_dir + "/"]
+
 fn detect_platform() -> text:
-    val uname = shell_output("uname -s 2>/dev/null")
+    val (uname_out, _uname_err, uname_code) = process_run("uname", ["-s"])
+    val uname = if uname_code == 0 then uname_out.trim() else: ""
     if uname.starts_with("Linux"):
         return "linux"
     if uname.starts_with("Darwin"):
@@ -70,8 +92,8 @@ fn detect_platform() -> text:
         return "windows"
     if uname == "":
         # uname failed - likely Windows without MSYS
-        val win_check = shell_output("cmd /c ver")
-        if win_check.contains("Windows"):
+        val (win_check, _win_err, win_code) = process_run("cmd", ["/c", "ver"])
+        if win_code == 0 and win_check.contains("Windows"):
             return "windows"
     "unknown"
 
@@ -82,16 +104,16 @@ fn detect_platform() -> text:
 fn find_c_compiler() -> text:
     val compilers: [text] = ["clang", "clang-cl"]
     for compiler in compilers:
-        val check = shell_output("which {compiler} 2>/dev/null")
-        if check.len() > 0:
+        val (check, _err, code) = process_run("which", [compiler])
+        if code == 0 and check.trim().len() > 0:
             return compiler
     ""
 
 fn find_cpp_compiler() -> text:
     val compilers: [text] = ["clang++", "clang-cl"]
     for compiler in compilers:
-        val check = shell_output("which {compiler} 2>/dev/null")
-        if check.len() > 0:
+        val (check, _err, code) = process_run("which", [compiler])
+        if code == 0 and check.trim().len() > 0:
             return compiler
     ""
 
@@ -104,58 +126,65 @@ fn find_mold_for_native() -> text:
     val platform = detect_platform()
     if platform != "linux":
         return ""
-    val current_dir = shell_output("pwd")
-    val local_mold = current_dir + "/bin/mold/mold"
-    if file_exists(local_mold):
-        return local_mold
-    val which_result = shell_output("which mold 2>/dev/null")
-    if which_result.len() > 0:
+    val (pwd_out, _pwd_err, pwd_code) = process_run("pwd", [])
+    val current_dir = if pwd_code == 0 then pwd_out.trim() else: ""
+    if current_dir != "":
+        val local_mold = current_dir + "/bin/mold/mold"
+        if file_exists(local_mold):
+            return local_mold
+    val (which_out, _which_err, which_code) = process_run("which", ["mold"])
+    val which_result = which_out.trim()
+    if which_code == 0 and which_result.len() > 0:
         return which_result
     ""
 
 fn find_objcopy_for_native_archive() -> text:
     val tools = ["llvm-objcopy-18", "llvm-objcopy-17", "llvm-objcopy", "objcopy"]
     for tool in tools:
-        val found = shell_output("which {tool} 2>/dev/null")
-        if found != "":
+        val (found, _err, code) = process_run("which", [tool])
+        if code == 0 and found.trim() != "":
             return tool
     ""
 
 fn find_ar_for_native_archive() -> text:
     val tools = ["llvm-ar-18", "llvm-ar-17", "llvm-ar", "ar"]
     for tool in tools:
-        val found = shell_output("which {tool} 2>/dev/null")
-        if found != "":
+        val (found, _err, code) = process_run("which", [tool])
+        if code == 0 and found.trim() != "":
             return tool
     ""
 
 fn strip_duplicate_memory_owner_members(archive_path: text, verbose: bool):
+    if _native_has_ctl(archive_path):
+        warn("compile", "[MEMORY-OWNER] invalid control character in archive path")
+        return
     val ar_tool = find_ar_for_native_archive()
     if ar_tool == "":
         _cli_eprint("warning: [MEMORY-OWNER] no llvm-ar/ar found; native_all may carry duplicate runtime_memory objects")
         warn("compile", "[MEMORY-OWNER] ar not found; runtime_memory members unstripped")
         return
-    val members_raw = shell_output("{ar_tool} t '{archive_path}' 2>/dev/null")
-    if members_raw == "":
+    val (members_raw, _members_err, members_code) = process_run(ar_tool, ["t", archive_path])
+    if members_code != 0 or members_raw == "":
         return
-    var memory_members = ""
+    var memory_members: [text] = []
     for raw_line in members_raw.split("\n"):
         val member = raw_line.trim()
         if member != "" and member.contains("runtime_memory"):
-            memory_members = "{memory_members} '{member}'"
-    if memory_members == "":
+            memory_members.push(member)
+    if memory_members.len() == 0:
         return
-    val del_out_r = shell("{ar_tool} d '{archive_path}'{memory_members} 2>&1")
-    val del_out = del_out_r.stdout
-    val del_err = del_out_r.stderr
-    val del_exit = del_out_r.exit_code
+    var del_args: [text] = ["d", archive_path]
+    for member in memory_members:
+        del_args.push(member)
+    val (del_out, del_err, del_exit) = process_run(ar_tool, del_args)
     if del_exit != 0:
         _cli_eprint("warning: [MEMORY-OWNER] stripping runtime_memory from {archive_path} failed (exit {del_exit}): {del_out}{del_err}")
         warn("compile", "[MEMORY-OWNER] failed stripping runtime_memory from archive: {del_out}{del_err}")
         return
-    shell("{ar_tool} s '{archive_path}' 2>&1")
+    process_run(ar_tool, ["s", archive_path])
     if verbose:
-        debug("compile", "Stripped duplicate runtime_memory members from native_all: {memory_members}")
+        val joined = memory_members.join(" ")
+        debug("compile", "Stripped duplicate runtime_memory members from native_all: {joined}")
 
 # LIM-010: falling back to the UNSTRIPPED native_all archive re-registers LLVM's
 # CLI options at load time and segfaults Stage 3 with exit 139. The fallback is
@@ -177,11 +206,15 @@ fn strip_native_all_constructors(native_lib_path: text, platform: text, verbose:
             _cli_eprint("warning: [LIM-010] no llvm-objcopy/objcopy found; linking native_all UNSTRIPPED. LLVM static constructors remain, which can segfault Stage 3 (exit 139). Install LLVM binutils or put objcopy on PATH.")
             warn("compile", "[LIM-010] objcopy not found; native_all linked unstripped")
         else:
-            val cmd = "{objcopy} --remove-section=.init_array --remove-section=.ctors --remove-section=.fini_array --remove-section=.dtors '{native_lib_path}' '{filtered}' 2>&1"
-            val out_r = shell(cmd)
-            val out = out_r.stdout
-            val err = out_r.stderr
-            val exit_code = out_r.exit_code
+            val objcopy_args: [text] = [
+                "--remove-section=.init_array",
+                "--remove-section=.ctors",
+                "--remove-section=.fini_array",
+                "--remove-section=.dtors",
+                native_lib_path,
+                filtered
+            ]
+            val (out, err, exit_code) = process_run(objcopy, objcopy_args)
             if exit_code == 0 and file_exists(filtered):
                 prepared = true
                 if verbose:
@@ -323,7 +356,8 @@ fn resolve_module_file(module_path: text, base_dir: text) -> text:
 
 fn collect_all_sources(source_file: text, source: text, verbose: bool) -> text:
     val base_dir = get_dir_of_file(source_file)
-    var visited: [text] = [source_file]
+    var visited: Dict<text, bool> = {}
+    visited[source_file] = true
     var dep_sources: [text] = []
     var queue: [text] = []
 
@@ -332,7 +366,7 @@ fn collect_all_sources(source_file: text, source: text, verbose: bool) -> text:
     for mod_path in main_modules:
         val file_path = resolve_module_file(mod_path, base_dir)
         if file_path != "" and not visited.contains(file_path):
-            visited.push(file_path)
+            visited[file_path] = true
             queue.push(file_path)
 
     # BFS over dependency files
@@ -362,16 +396,13 @@ fn collect_all_sources(source_file: text, source: text, verbose: bool) -> text:
         for sub_mod in sub_modules:
             val sub_file = resolve_module_file(sub_mod, dep_dir)
             if sub_file != "" and not visited.contains(sub_file):
-                visited.push(sub_file)
+                visited[sub_file] = true
                 queue.push(sub_file)
 
     if dep_sources.len() == 0:
         return source
 
-    var combined = ""
-    for dep_src in dep_sources:
-        combined = combined + dep_src + "\n"
-    combined + source
+    dep_sources.join("\n") + "\n" + source
 
 # ============================================================================
 # Compilation Pipeline
@@ -402,6 +433,11 @@ fn compile_native_source(source_file: text, output_file: text, verbose: bool, co
     compile_native_source_with_preset(source_file, output_file, verbose, compiler_override, sanitize, backend, release, opt_level, use_lto, march_target, "")
 
 fn compile_native_source_with_preset(source_file: text, output_file: text, verbose: bool, compiler_override: text, sanitize: bool, backend: text, release: bool, opt_level: i64, use_lto: bool, march_target: text, preset: text) -> i64:
+    if (_native_has_ctl(source_file) or _native_has_ctl(output_file) or
+        _native_has_ctl(compiler_override) or _native_has_ctl(march_target) or
+        _native_has_ctl(preset)):
+        error("compile", "invalid control character in compile option or path")
+        return 1
     # LLVM backends: MIR -> LLVM -> .o -> linker (all handled by driver)
     if backend == "llvm" or backend == "llvm-lib":
         if verbose:
@@ -506,10 +542,9 @@ fn compile_native_source_with_preset(source_file: text, output_file: text, verbo
     val detected_rt_dir = find_runtime_source_dir()
     val rt_dir = if detected_rt_dir != "": detected_rt_dir else: "src/runtime"
     val rt_sources_res = runtime_resolve_native_cpp_sources_v1(rt_dir)
-    val rt_sources = match rt_sources_res:
+    val rt_paths = match rt_sources_res:
         case Ok(paths):
-            val joined = paths.join(" ")
-            "-x c {joined}"
+            paths
         case Err(msg):
             error("compile", msg)
             file_delete(temp_cpp)
@@ -517,14 +552,35 @@ fn compile_native_source_with_preset(source_file: text, output_file: text, verbo
                 file_delete(linked_native_lib_path)
             return 1
 
-    val clang_cmd = "{cc} {c_source_flags}{mold_link}-I {rt_dir}/ -I {rt_dir}/platform/ -x c '{temp_cpp}' {rt_sources}{native_lib_flags}{hardening_flags} -o '{output_file}' -lpthread -ldl -lm 2>&1"
+    var clang_args: [text] = _native_split_ws_flags(c_source_flags)
+    for ma in _native_mold_argv(mold_path):
+        clang_args.push(ma)
+    clang_args.push("-I")
+    clang_args.push(rt_dir + "/")
+    clang_args.push("-I")
+    clang_args.push(rt_dir + "/platform/")
+    clang_args.push("-x")
+    clang_args.push("c")
+    clang_args.push(temp_cpp)
+    clang_args.push("-x")
+    clang_args.push("c")
+    for rt_path in rt_paths:
+        clang_args.push(rt_path)
+    if native_lib_flags != "":
+        clang_args.push(linked_native_lib_path)
+        clang_args.push("-lstdc++")
+        clang_args.push("-lm")
+    for hf in _native_split_ws_flags(hardening_flags):
+        clang_args.push(hf)
+    clang_args.push("-o")
+    clang_args.push(output_file)
+    clang_args.push("-lpthread")
+    clang_args.push("-ldl")
+    clang_args.push("-lm")
     if verbose:
         debug("compile", "Compiling: {cc} -std=c++20 ...")
 
-    val clang_out_r = shell(clang_cmd)
-    val clang_out = clang_out_r.stdout
-    val clang_err = clang_out_r.stderr
-    val clang_exit = clang_out_r.exit_code
+    val (clang_out, clang_err, clang_exit) = process_run(cc, clang_args)
     # Step 4: Cleanup temp file
     file_delete(temp_cpp)
     if linked_native_lib_path != native_lib_path and file_exists(linked_native_lib_path):
@@ -533,8 +589,8 @@ fn compile_native_source_with_preset(source_file: text, output_file: text, verbo
     # Step 5: Report results
     if clang_exit != 0:
         error("compile", "Compilation failed (exit code {clang_exit})")
-        if clang_out != "":
-            error("compile", clang_out)
+        if clang_out != "" or clang_err != "":
+            error("compile", clang_out + clang_err)
         return 1
 
     if file_exists(output_file):
@@ -557,15 +613,18 @@ fn compile_c_to_object(c_file: text, obj_file: text, verbose: bool, cc: text, sa
     compile_c_to_object_for_preset(c_file, obj_file, verbose, cc, sanitize, "hosted")
 
 fn compile_c_to_object_for_preset(c_file: text, obj_file: text, verbose: bool, cc: text, sanitize: bool, preset: text) -> bool:
+    if _native_has_ctl(c_file) or _native_has_ctl(obj_file) or _native_has_ctl(cc):
+        error("compile", "invalid control character in compile path or compiler")
+        return false
     val resolved_preset = native_hardening_preset_for_target("", preset)
     val compile_flags = native_c_object_compile_flags_for_preset(detect_platform(), sanitize, resolved_preset)
-    val cmd = "{cc} {compile_flags} -o '{obj_file}' '{c_file}'"
+    var args: [text] = _native_split_ws_flags(compile_flags)
+    args.push("-o")
+    args.push(obj_file)
+    args.push(c_file)
     if verbose:
         debug("compile", "{cc} -c: {c_file} -> {obj_file}")
-    val out_r = shell(cmd)
-    val out = out_r.stdout
-    val err = out_r.stderr
-    val exit_code = out_r.exit_code
+    val (_out, err, exit_code) = process_run(cc, args)
     if exit_code != 0:
         error("compile", "compile failed for {c_file}")
         if err != "":
@@ -574,15 +633,15 @@ fn compile_c_to_object_for_preset(c_file: text, obj_file: text, verbose: bool, c
     true
 
 fn link_objects(obj_files: [text], output_file: text, verbose: bool, cc: text) -> bool:
-    # Build link command: use mold if available, else system linker
+    if _native_has_ctl(output_file) or _native_has_ctl(cc):
+        error("compile", "invalid control character in link path or compiler")
+        return false
+    # Build link argv directly: use mold if available, else system linker
     val mold_path = find_mold_for_native()
-    var link_cmd = cc
+    var link_args: [text] = []
     if mold_path != "":
-        var mold_dir = "."
-        val last_slash = mold_path.last_index_of("/")
-        if last_slash >= 0:
-            mold_dir = mold_path.substring(0, last_slash)
-        link_cmd = "{cc} -fuse-ld=mold -B {mold_dir}/"
+        for ma in _native_mold_argv(mold_path):
+            link_args.push(ma)
         if verbose:
             debug("compile", "Using mold linker at: {mold_path}")
     else:
@@ -591,16 +650,17 @@ fn link_objects(obj_files: [text], output_file: text, verbose: bool, cc: text) -
 
     # Add object files
     for obj in obj_files:
-        link_cmd = link_cmd + " '{obj}'"
-    link_cmd = link_cmd + " -o '{output_file}'"
+        if _native_has_ctl(obj):
+            error("compile", "invalid control character in object path")
+            return false
+        link_args.push(obj)
+    link_args.push("-o")
+    link_args.push(output_file)
 
     if verbose:
-        debug("compile", "Link: {link_cmd}")
+        debug("compile", "Link: {cc} -> {output_file}")
 
-    val out_r = shell(link_cmd)
-    val out = out_r.stdout
-    val err = out_r.stderr
-    val exit_code = out_r.exit_code
+    val (_out, err, exit_code) = process_run(cc, link_args)
     if exit_code != 0:
         error("compile", "Linking failed (exit code {exit_code})")
         if err != "":
@@ -628,7 +688,8 @@ fn compile_gen_c_only(source_file: text, output_file: text, verbose: bool) -> i6
     val use_stdout = output_file == "-"
     var actual_output = output_file
     if use_stdout:
-        actual_output = shell_output("mktemp /tmp/simple_gen_c_XXXXXX.cpp")
+        val (mk_out, _mk_err, mk_code) = process_run("mktemp", [_get_temp_dir() + "/simple_gen_c_XXXXXX.cpp"])
+        actual_output = if mk_code == 0 then mk_out.trim() else: ""
         if actual_output == "":
             error("compile", "Failed to create temp file")
             return 1

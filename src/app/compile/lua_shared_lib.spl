@@ -20,19 +20,29 @@
 use std.io_runtime.{get_args}
 use std.io_runtime.{getpid}
 
-use std.io_runtime.{shell, file_exists, file_delete, env_get, host_os}
+use std.io_runtime.{file_exists, file_delete, env_get, host_os}
+use std.nogc_sync_mut.io.process_ops.{process_run}
 use std.string_builder.{StringBuilder}
 use compiler.driver.driver.{aot_c_file}
 use compiler.driver.driver_types.{CompileResult}
 use compiler.backend.linker._LinkerWrapper.shared_linking.{link_to_shared}
 use compiler.backend.linker._LinkerWrapper.native_linking.{NativeLinkConfig, find_runtime_lib_dir}
 
+fn _lua_has_ctl(s: text) -> bool:
+    s.contains("\0") or s.contains("\r") or s.contains("\n")
+
+fn _lua_temp_dir() -> text:
+    val td = (env_get("TMPDIR") ?? "").trim()
+    if td != "" and not _lua_has_ctl(td):
+        return td
+    "/tmp"
+
 fn find_c_compiler() -> text:
     """Find an available clang (clang-only toolchain; gcc is never a fallback)."""
     val candidates = ["clang", "clang-23", "clang-22", "clang-21", "clang-20", "clang-19", "clang-18", "clang-17", "clang-16"]
     for cc in candidates:
-        val res = shell("which {cc} 2>/dev/null")
-        if res.exit_code == 0 and res.stdout.len() > 0:
+        val (stdout, _stderr, exit_code) = process_run("which", [cc])
+        if exit_code == 0 and stdout.trim().len() > 0:
             return cc
     ""
 
@@ -45,6 +55,9 @@ fn main() -> i64:
 
     val source_file = args[2]
     val output_file = args[3]
+    if _lua_has_ctl(source_file) or _lua_has_ctl(output_file):
+        print "[lua-shared] ERROR: invalid control character in path argument"
+        return 1
     var verbose = false
     var i = 4
     while i < args.len():
@@ -56,7 +69,8 @@ fn main() -> i64:
     # Step 1: Generate C source via the MIR C backend
     # -------------------------------------------------------------------------
     val pid = getpid()
-    val temp_c = "/tmp/spl_lua_{pid}.c"
+    val tmp_dir = _lua_temp_dir()
+    val temp_c = "{tmp_dir}/spl_lua_{pid}.c"
 
     if verbose:
         print "[lua-shared] Step 1: Generating C from {source_file} -> {temp_c}"
@@ -69,6 +83,8 @@ fn main() -> i64:
             val errors = c_result.get_errors()
             for err in errors:
                 print "[lua-shared] ERROR: {err}"
+            if file_exists(temp_c):
+                file_delete(temp_c)
             return 1
 
     if verbose:
@@ -77,7 +93,7 @@ fn main() -> i64:
     # -------------------------------------------------------------------------
     # Step 2: Compile C source to a position-independent object file
     # -------------------------------------------------------------------------
-    val temp_obj = "/tmp/spl_lua_{pid}.o"
+    val temp_obj = "{tmp_dir}/spl_lua_{pid}.o"
     val cc = find_c_compiler()
     if cc == "":
         print "[lua-shared] ERROR: No clang found (clang-only toolchain, gcc is never used; source scripts/setup/llvm-toolchain-env.shs)"
@@ -86,15 +102,17 @@ fn main() -> i64:
 
     # -fPIC required for shared libraries; -DSPL_SHARED_LIBRARY activates the
     # auto-init constructor preamble emitted by _CBackendTranslate/instruction_lowering.spl
-    val compile_cmd = "{cc} -std=gnu11 -fPIC -DSPL_SHARED_LIBRARY -I src/runtime/ -c '{temp_c}' -o '{temp_obj}' 2>&1"
+    val compile_args: [text] = ["-std=gnu11", "-fPIC", "-DSPL_SHARED_LIBRARY", "-I", "src/runtime/", "-c", temp_c, "-o", temp_obj]
     if verbose:
-        print "[lua-shared] Step 2: {compile_cmd}"
+        print "[lua-shared] Step 2: {cc} -std=gnu11 -fPIC -DSPL_SHARED_LIBRARY -I src/runtime/ -c {temp_c} -o {temp_obj}"
 
-    val compile_res = shell(compile_cmd)
-    if compile_res.exit_code != 0:
+    val (compile_out, compile_err, compile_exit) = process_run(cc, compile_args)
+    if compile_exit != 0:
         print "[lua-shared] ERROR: C compilation failed"
-        print compile_res.stdout
+        print compile_out + compile_err
         file_delete(temp_c)
+        if file_exists(temp_obj):
+            file_delete(temp_obj)
         return 1
 
     file_delete(temp_c)
