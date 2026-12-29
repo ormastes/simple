@@ -24,17 +24,22 @@ pub(crate) fn install() {
         _app: *mut AnyObject,
         urls: *mut NSArray<NSURL>,
     ) {
-        let Some(urls) = (unsafe { urls.as_ref() }) else {
-            return;
-        };
-        for url in urls.iter() {
-            if let Some(path) = unsafe { url.path() } {
-                push(path.to_string());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(urls) = (unsafe { urls.as_ref() }) else {
+                return;
+            };
+            for url in urls.iter() {
+                if !unsafe { url.isFileURL() } {
+                    continue;
+                }
+                if let Some(path) = unsafe { url.path() } {
+                    push(path.to_string());
+                }
             }
-        }
+        }));
     }
 
-    unsafe {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         let delegate: *mut AnyObject = msg_send![app, delegate];
         if delegate.is_null() {
@@ -50,13 +55,23 @@ pub(crate) fn install() {
             Some(std::mem::transmute(imp)),
             c"v@:@@".as_ptr(),
         );
-    }
+    }));
 }
 
 #[cfg(any(target_os = "macos", test))]
+const MAX_OPENED: usize = 1024;
+#[cfg(any(target_os = "macos", test))]
+const MAX_PATH_BYTES: usize = 65536;
+
+#[cfg(any(target_os = "macos", test))]
 fn push(path: String) {
-    if !path.is_empty() {
-        OPENED.with(|q| q.borrow_mut().push_back(path));
+    if !path.is_empty() && path.len() <= MAX_PATH_BYTES {
+        OPENED.with(|q| {
+            let mut q = q.borrow_mut();
+            if q.len() < MAX_OPENED {
+                q.push_back(path);
+            }
+        });
     }
 }
 
