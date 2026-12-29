@@ -1,0 +1,40 @@
+# @cover src/lib/nogc_sync_mut/text_layout/font_renderer.spl 1%
+"""
+A registered-bytes-only consumer without one registered face (a kernel whose
+disk carries no fonts) gets a refusal for every text. The refusal is kept per
+family and language; it must go away as soon as a face is registered.
+"""
+use std.spec.*
+use std.nogc_sync_mut.text_layout.font_renderer.{
+    _no_face_metrics_slot,
+    font_renderer_register_selected_bytes,
+    font_renderer_use_registered_selected_bytes_only,
+    resolve_font_metrics_with_language
+}
+use std.common.encoding.font_registry.{simpleos_default_font_asset_candidate}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+
+describe "font metrics without a registered face":
+    it "keeps one refusal per family and language until a face is registered":
+        val face = simpleos_default_font_asset_candidate()
+        font_renderer_use_registered_selected_bytes_only()
+        expect(_no_face_metrics_slot(face.family, "abc", 12, "und")).to_equal(-1)
+        val first = resolve_font_metrics_with_language(face.family, "abc", 12, "und")
+        expect(first.valid).to_equal(false)
+        expect(first.reason).to_equal("font-runtime-unavailable")
+
+        # Any other ASCII text and size gets the kept answer, another language does not.
+        expect(_no_face_metrics_slot(face.family, "other text", 20, "und")).to_equal(0)
+        expect(_no_face_metrics_slot(face.family, "abc", 12, "en")).to_equal(-1)
+        expect(_no_face_metrics_slot(face.family, "né", 12, "und")).to_equal(-1)
+        expect(_no_face_metrics_slot(face.family, "abc", 0, "und")).to_equal(-1)
+        val second = resolve_font_metrics_with_language(face.family, "other text", 20, "und")
+        expect(second.family).to_equal(first.family)
+        expect(second.reason).to_equal(first.reason)
+        expect(second.shaping_required).to_equal(first.shaping_required)
+
+        expect(font_renderer_register_selected_bytes(face.local_path, file_read_bytes(face.local_path))).to_equal(true)
+        expect(_no_face_metrics_slot(face.family, "abc", 12, "und")).to_equal(-1)
+        val drawn = resolve_font_metrics_with_language(face.family, "abc", 12, "und")
+        expect(drawn.valid).to_equal(true)
+        expect(drawn.advances.len()).to_equal(3)
