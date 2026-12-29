@@ -7658,6 +7658,20 @@ impl<'a> MirLowerer<'a> {
                 self.block_array_release.then_some(&self.stored_array_copies),
                 self.block_array_release.then_some(&self.borrow_summary),
             );
+        if self.block_array_release {
+            super::array_move::populate_snapshot_transfer_sites(
+                func,
+                self.type_registry,
+                &self.type_value_kinds,
+                &self.inject_functions,
+                &self.stored_array_copies,
+                &self.struct_array_copies,
+                &self.hir_functions_by_name,
+                &self.private_dup_overloads,
+                &self.borrow_summary,
+                &mut self.array_move_sites,
+            );
+        }
         // Capture lifetimes are local to a closure and do not require the
         // JIT-only block release pass for ordinary parent array locals.
         self.capture_snapshot_release = !func.has_suspension
