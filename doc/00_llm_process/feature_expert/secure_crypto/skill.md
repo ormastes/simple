@@ -75,3 +75,10 @@ one developer guide (`doc/07_guide/crypto/secure_coding.md`) govern every choice
 text; its hashes come from `std.common.crypto`, never from a local copy. Vectors:
 `test/01_unit/lib/nogc_sync_mut/tls/tls12_key_derivation_spec.spl`.
 History: `doc/08_tracking/bug/tls12_helpers_wrong_or_aborting_2026-12-23.md`.
+
+## Array parameters and wipes in `src/lib/common/crypto` (2026-12-29)
+
+- A function that fills or wipes an array for its caller declares that parameter `mut`. Without it `simple run`
+  changes a copy and native code changes the caller's array, so a known-answer test passes natively and fails under
+  `run`, and a wipe helper silently clears nothing. The compiler names every such site: `W-PARAM-WRITE-NO-MUT`.
+  Record: `doc/08_tracking/bug/crypto_plain_array_param_writes_lost_under_run_2026-12-29.md`.
