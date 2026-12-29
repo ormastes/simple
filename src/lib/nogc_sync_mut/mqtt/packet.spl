@@ -9,6 +9,8 @@ use std.common.encoding.utf8.{utf8_decode_all, text_from_codepoints}
 
 fn mqtt_encode_remaining_length(length: i64) -> [i64]:
     """Encode remaining length using variable byte integer format."""
+    if length < 0 or length > 268435455:
+        return []
     var result = []
     var value = length
 
@@ -40,9 +42,11 @@ fn mqtt_decode_remaining_length(bytes: [i64]) -> (i64, i64)?:
             return None
 
         val encoded_byte = bytes[index]
+        if encoded_byte < 0 or encoded_byte > 255:
+            return None
         value = value + (encoded_byte & 127) * multiplier
 
-        if multiplier > 128 * 128 * 128:
+        if (encoded_byte & 128) != 0 and multiplier >= 128 * 128 * 128:
             return None
 
         multiplier = multiplier * 128
@@ -58,6 +62,8 @@ fn mqtt_encode_string(text: text) -> [i64]:
     # MQTT strings carry a 2-byte UTF-8 BYTE length prefix followed by raw UTF-8 bytes.
     val text_bytes = text.bytes()
     val length = text_bytes.len()
+    if length > 65535:
+        return []
     val high_byte = length / 256
     val low_byte = length % 256
 
@@ -71,17 +77,19 @@ fn mqtt_encode_string(text: text) -> [i64]:
 
 fn mqtt_decode_string(bytes: [i64], offset: i64) -> (text, i64)?:
     """Decode UTF-8 string with 2-byte length prefix.
-    Returns (string, bytes_consumed) or nil on error."""
+    Returns (string, bytes_consumed) or None on error."""
     if offset < 0:
         return None
-    if offset + 2 > bytes.length():
+    if offset > bytes.length() - 2:
         return None
 
     val high_byte = bytes[offset]
     val low_byte = bytes[offset + 1]
+    if high_byte < 0 or high_byte > 255 or low_byte < 0 or low_byte > 255:
+        return None
     val length = high_byte * 256 + low_byte
 
-    if offset + 2 + length > bytes.length():
+    if length > bytes.length() - offset - 2:
         return None
 
     # Collect the raw wire bytes and UTF-8-decode them as a whole, not
@@ -97,7 +105,10 @@ fn mqtt_decode_string(bytes: [i64], offset: i64) -> (text, i64)?:
     var raw_bytes: [i64] = []
     var i = 0
     while i < length:
-        raw_bytes.push(bytes[offset + 2 + i])
+        val b = bytes[offset + 2 + i]
+        if b < 0 or b > 255:
+            return None
+        raw_bytes.push(b)
         i = i + 1
 
     val result = text_from_codepoints(utf8_decode_all(raw_bytes))
@@ -106,6 +117,8 @@ fn mqtt_decode_string(bytes: [i64], offset: i64) -> (text, i64)?:
 fn mqtt_encode_binary(data: [i64]) -> [i64]:
     """Encode binary data with 2-byte length prefix."""
     val length = data.length()
+    if length > 65535:
+        return []
     val high_byte = length / 256
     val low_byte = length % 256
 
@@ -113,70 +126,79 @@ fn mqtt_encode_binary(data: [i64]) -> [i64]:
 
 fn mqtt_decode_binary(bytes: [i64], offset: i64) -> ([i64], i64)?:
     """Decode binary data with 2-byte length prefix.
-    Returns (data, bytes_consumed) or nil on error."""
+    Returns (data, bytes_consumed) or None on error."""
     if offset < 0:
         return None
-    if offset + 2 > bytes.length():
+    if offset > bytes.length() - 2:
         return None
 
     val high_byte = bytes[offset]
     val low_byte = bytes[offset + 1]
+    if high_byte < 0 or high_byte > 255 or low_byte < 0 or low_byte > 255:
+        return None
     val length = high_byte * 256 + low_byte
 
-    if offset + 2 + length > bytes.length():
+    if length > bytes.length() - offset - 2:
         return None
 
     var data = []
     var i = 0
     while i < length:
-        data.push(bytes[offset + 2 + i])
+        val b = bytes[offset + 2 + i]
+        if b < 0 or b > 255:
+            return None
+        data.push(b)
         i = i + 1
 
     (data, 2 + length)
 
 fn mqtt_encode_two_byte_int(value: i64) -> [i64]:
     """Encode 2-byte integer (MSB first)."""
-    val high_byte = value / 256
-    val low_byte = value % 256
+    val v = value & 0xFFFF
+    val high_byte = v / 256
+    val low_byte = v % 256
     [high_byte, low_byte]
 
 fn mqtt_decode_two_byte_int(bytes: [i64], offset: i64) -> (i64, i64)?:
     """Decode 2-byte integer (MSB first).
-    Returns (value, bytes_consumed) or nil on error."""
+    Returns (value, bytes_consumed) or None on error."""
     if offset < 0:
         return None
-    if offset + 2 > bytes.length():
+    if offset > bytes.length() - 2:
         return None
 
     val high_byte = bytes[offset]
     val low_byte = bytes[offset + 1]
+    if high_byte < 0 or high_byte > 255 or low_byte < 0 or low_byte > 255:
+        return None
     val value = high_byte * 256 + low_byte
 
     (value, 2)
 
 fn mqtt_encode_four_byte_int(value: i64) -> [i64]:
     """Encode 4-byte integer (MSB first)."""
-    val byte3 = value / (256 * 256 * 256)
-    val remainder = value % (256 * 256 * 256)
-    val byte2 = remainder / (256 * 256)
-    val remainder2 = remainder % (256 * 256)
-    val byte1 = remainder2 / 256
-    val byte0 = remainder2 % 256
+    val v = value & 0xFFFFFFFF
+    val byte3 = (v >> 24) & 255
+    val byte2 = (v >> 16) & 255
+    val byte1 = (v >> 8) & 255
+    val byte0 = v & 255
 
     [byte3, byte2, byte1, byte0]
 
 fn mqtt_decode_four_byte_int(bytes: [i64], offset: i64) -> (i64, i64)?:
     """Decode 4-byte integer (MSB first).
-    Returns (value, bytes_consumed) or nil on error."""
+    Returns (value, bytes_consumed) or None on error."""
     if offset < 0:
         return None
-    if offset + 4 > bytes.length():
+    if offset > bytes.length() - 4:
         return None
 
     val byte3 = bytes[offset]
     val byte2 = bytes[offset + 1]
     val byte1 = bytes[offset + 2]
     val byte0 = bytes[offset + 3]
+    if byte3 < 0 or byte3 > 255 or byte2 < 0 or byte2 > 255 or byte1 < 0 or byte1 > 255 or byte0 < 0 or byte0 > 255:
+        return None
 
     val value = byte3 * 256 * 256 * 256 + byte2 * 256 * 256 + byte1 * 256 + byte0
 
@@ -188,15 +210,19 @@ fn mqtt_encode_variable_byte_int(value: i64) -> [i64]:
 
 fn mqtt_decode_variable_byte_int(bytes: [i64], offset: i64) -> (i64, i64)?:
     """Decode variable byte integer (MQTT v5.0).
-    Returns (value, bytes_consumed) or nil on error."""
+    Returns (value, bytes_consumed) or None on error."""
     if offset < 0:
         return None
     if offset >= bytes.length():
         return None
 
-    var slice = []
+    # MQTT variable byte integers are at most 4 bytes.
+    var end = offset + 4
+    if end > bytes.length():
+        end = bytes.length()
+    var slice: [i64] = []
     var i = offset
-    while i < bytes.length():
+    while i < end:
         slice.push(bytes[i])
         i = i + 1
 
@@ -219,13 +245,14 @@ fn mqtt_decode_variable_byte_int(bytes: [i64], offset: i64) -> (i64, i64)?:
 
 fn mqtt_create_fixed_header(packet_type: i64, flags: i64) -> i64:
     """Create MQTT fixed header byte."""
-    (packet_type * 16) | flags
+    ((packet_type & 15) * 16) | (flags & 15)
 
 fn mqtt_parse_fixed_header(byte: i64) -> (i64, i64):
     """Parse MQTT fixed header byte.
     Returns (packet_type, flags)."""
-    val packet_type = byte / 16
-    val flags = byte % 16
+    val b = byte & 255
+    val packet_type = b / 16
+    val flags = b % 16
     (packet_type, flags)
 
 fn mqtt_get_qos_from_flags(flags: i64) -> i64:
@@ -235,7 +262,8 @@ fn mqtt_get_qos_from_flags(flags: i64) -> i64:
 fn mqtt_set_qos_in_flags(flags: i64, qos: i64) -> i64:
     """Set QoS level in flags."""
     val masked = flags & 249
-    masked | (qos * 2)
+    val clamped = if qos == 1 or qos == 2: qos else: 0
+    masked | (clamped * 2)
 
 fn mqtt_has_dup_flag(flags: i64) -> bool:
     """Check if DUP flag is set."""

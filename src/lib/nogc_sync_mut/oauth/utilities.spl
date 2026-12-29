@@ -18,34 +18,54 @@ val OAUTH_RANDOM_SPAN = 1152921504606846976
 # Random values
 # ============================================================================
 
+fn _oauth_hex_nibble(byte: i64) -> i64:
+    if byte >= 48 and byte <= 57:
+        return byte - 48
+    if byte >= 97 and byte <= 102:
+        return byte - 87
+    if byte >= 65 and byte <= 70:
+        return byte - 55
+    -1
+
 # A number from `min` to `max`, each equally probable, from the system's secure
 # source. The state, the PKCE verifier and every random text come from here, so
 # a source that fails is an error and never a value.
 fn random_int(min: i64, max: i64) -> Result<i64, text>:
-    val range = max - min + 1
-    if max < min or range < 1 or range > OAUTH_RANDOM_SPAN:
+    if max < min:
         return Err("OAuth random range is invalid")
+    # Guard against signed i64 overflow in (max - min + 1).
+    if min < 0 and max > 9223372036854775807 + min:
+        return Err("OAuth random range is invalid")
+    val diff = max - min
+    if diff >= OAUTH_RANDOM_SPAN:
+        return Err("OAuth random range is invalid")
+    val range = diff + 1
     # Values above the last whole multiple of `range` would favour small results.
     val limit = OAUTH_RANDOM_SPAN - OAUTH_RANDOM_SPAN % range
     while true:
         val hex = match random_hex(8):
             Some(value): value
             None: return Err("OAuth CSPRNG did not return entropy")
+        if hex.byte_len() < 15:
+            return Err("OAuth CSPRNG returned truncated entropy")
         var value: i64 = 0
         for index in 0..15:
-            val byte = hex.byte_at(index)
-            value = value * 16 + (if byte < 58: byte - 48 else: byte - 87)
+            val nibble = _oauth_hex_nibble(hex.byte_at(index))
+            if nibble < 0:
+                return Err("OAuth CSPRNG returned invalid hex")
+            value = value * 16 + nibble
         if value < limit:
             return Ok(min + value % range)
     Err("OAuth random range is invalid")
 
 # `length` characters, each drawn from `alphabet` (ASCII, without repetitions).
 fn random_text(length: i64, alphabet: text) -> Result<text, text>:
-    if length < 1:
+    val alpha_len = alphabet.byte_len()
+    if length < 1 or alpha_len < 1:
         return Err("OAuth random text length is invalid")
     var parts: [text] = []
     for _ in 0..length:
-        val index = random_int(0, alphabet.byte_len() - 1)?
+        val index = random_int(0, alpha_len - 1)?
         parts.push(alphabet.char_at(index))
     Ok(parts.join(""))
 
@@ -66,7 +86,10 @@ fn parse_query_params(url: text) -> [(text, text)]:
     val start = url.index_of("?")
     if start < 0:
         return []
-    parse_query_string(url.substring(start + 1, url.byte_len()))
+    val after_q = url.substring(start + 1, url.byte_len())
+    val frag = after_q.index_of("#")
+    val query = if frag < 0: after_q else: after_q.substring(0, frag)
+    parse_query_string(query)
 
 # The value of a parameter, "" without one
 fn get_param_value(params: [(text, text)], key: text) -> text:
@@ -115,6 +138,8 @@ fn text_to_i64(value: text) -> i64:
     if negative: 0 - number else: number
 
 fn digit_to_char(digit: i64) -> text:
+    if digit < 0 or digit > 9:
+        return ""
     OAUTH_DIGITS.char_at(digit)
 
 fn char_to_digit(char: text) -> i64:
