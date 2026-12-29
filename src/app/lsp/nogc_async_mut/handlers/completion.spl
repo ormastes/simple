@@ -8,6 +8,9 @@ use compiler.treesitter.{TreeSitter, OutlineModule, ParseError}
 use app.lsp.nogc_sync_mut.handlers.tree_walk.{tree_node_ids}
 # LIMITATION: Awaiting tree-sitter satellite SFFI
 
+val _COMPLETION_MAX_TREE_DEPTH: i64 = 512
+val _COMPLETION_MAX_ITEMS: i64 = 1000
+
 # Completion item kinds (LSP standard)
 enum CompletionItemKind:
     Text = 1
@@ -328,7 +331,9 @@ fn find_node_at_cursor(tree: Tree, line: Int, column: Int) -> Option<Node>:
             return false
         true
 
-    fn traverse(node_id: NodeId, best: Option<Node>) -> Option<Node>:
+    fn traverse(node_id: NodeId, best: Option<Node>, depth: i64) -> Option<Node>:
+        if depth > _COMPLETION_MAX_TREE_DEPTH:
+            return best
         match tree.arena.get(node_id):
             nil:
                 best
@@ -337,14 +342,16 @@ fn find_node_at_cursor(tree: Tree, line: Int, column: Int) -> Option<Node>:
                     return best
                 var new_best = Some(node)
                 for child_id in node.children:
-                    new_best = traverse(child_id, new_best)
+                    new_best = traverse(child_id, new_best, depth + 1)
                 new_best
 
-    traverse(tree.root_node, nil)
+    traverse(tree.root_node, nil, 0)
 
 # Find parent node (helper for context detection)
 fn find_parent_node(tree: Tree, target_id: NodeId) -> Option<NodeId>:
-    fn search(node_id: NodeId) -> Option<NodeId>:
+    fn search(node_id: NodeId, depth: i64) -> Option<NodeId>:
+        if depth > _COMPLETION_MAX_TREE_DEPTH:
+            return None
         match tree.arena.get(node_id):
             nil:
                 nil
@@ -353,14 +360,14 @@ fn find_parent_node(tree: Tree, target_id: NodeId) -> Option<NodeId>:
                     if child_id == target_id:
                         return Some(node_id)
                 for child_id in node.children:
-                    match search(child_id):
+                    match search(child_id, depth + 1):
                         Some(parent):
                             return Some(parent)
                         nil:
                             continue
                 nil
 
-    search(tree.root_node)
+    search(tree.root_node, 0)
 
 # Generate completions based on context
 fn generate_completions(tree: Tree, context: String) -> [CompletionItem]:
@@ -423,6 +430,9 @@ fn filter_by_prefix(completions: [CompletionItem], prefix: String) -> [Completio
 
     filtered
 
+fn _is_identifier_byte(b: i64) -> bool:
+    (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
+
 # Extract the word prefix at cursor position for filtering completions
 fn extract_prefix_at_cursor(source: String, line: Int, column: Int) -> String:
     # Split source into lines
@@ -433,24 +443,24 @@ fn extract_prefix_at_cursor(source: String, line: Int, column: Int) -> String:
         return ""
 
     val current_line = lines[line]
+    val line_bytes = current_line.byte_len()
 
     # Validate column number
-    if column < 0 or column > current_line.len():
+    if column < 0 or column > line_bytes:
         return ""
 
     # Walk backwards from cursor to find start of identifier
     var start = column
     while start > 0:
-        val char = current_line[start - 1]
-        # Check if character is part of an identifier (alphanumeric or underscore)
-        if is_identifier_char(char):
+        val b = current_line.byte_at(start - 1)
+        if _is_identifier_byte(b):
             start = start - 1
         else:
             break
 
     # Extract the prefix
     if start < column:
-        current_line.slice(start, column)
+        current_line.substring(start, column)
     else:
         ""
 
@@ -482,6 +492,8 @@ fn handle_completion(tree: Tree, source: String, line: Int, column: Int) -> Resu
     # Convert to JSON
     var items: [Dict] = []
     for completion in filtered:
+        if items.len() >= _COMPLETION_MAX_ITEMS:
+            break
         items.push(completion.to_json())
 
     Ok(Some(items))
