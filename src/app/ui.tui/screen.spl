@@ -98,7 +98,7 @@ fn _empty_sgr_state() -> _SgrState:
 
 fn _sgr_int(value: text) -> i32:
     val trimmed = value.trim()
-    if trimmed == "":
+    if trimmed == "" or trimmed.byte_len() > 5:
         return -1
     for ch in trimmed:
         if ch < "0" or ch > "9":
@@ -167,7 +167,7 @@ fn _apply_sgr_params(param_str: text, current: _SgrState) -> (_SgrState, bool):
                 val sub = _sgr_int(parts[i + 1])
                 if sub == 5 and i + 2 < parts.len():
                     val n_val = _sgr_int(parts[i + 2])
-                    if n_val >= 0:
+                    if n_val >= 0 and n_val <= 255:
                         if code == 38:
                             fg = "38;5;{n_val}"
                         else:
@@ -177,7 +177,7 @@ fn _apply_sgr_params(param_str: text, current: _SgrState) -> (_SgrState, bool):
                     val r_val = _sgr_int(parts[i + 2])
                     val g_val = _sgr_int(parts[i + 3])
                     val b_val = _sgr_int(parts[i + 4])
-                    if r_val >= 0 and g_val >= 0 and b_val >= 0:
+                    if r_val >= 0 and r_val <= 255 and g_val >= 0 and g_val <= 255 and b_val >= 0 and b_val <= 255:
                         if code == 38:
                             fg = "38;2;{r_val};{g_val};{b_val}"
                         else:
@@ -229,21 +229,21 @@ fn _parse_sgr_string(s: text, initial: _SgrState) -> (_SgrState, bool):
     while pi < parts.len():
         val body = parts[pi]
         if body.starts_with("["):
-            var param_str = ""
+            var param_parts: [text] = []
             var final_ch = ""
             var found = false
             val cs = _to_chars(body)
             var ci = 1
-            while ci < cs.len() and not found:
+            while ci < cs.len() and not found and param_parts.len() < 64:
                 val c = cs[ci]
                 if "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".contains(c):
                     final_ch = c
                     found = true
                 else:
-                    param_str = "{param_str}{c}"
+                    param_parts.push(c)
                 ci = ci + 1
             if found and final_ch == "m":
-                val (next_st, did_reset) = _apply_sgr_params(param_str, st)
+                val (next_st, did_reset) = _apply_sgr_params(param_parts.join(""), st)
                 st = next_st
                 if did_reset:
                     had_reset = true
@@ -292,21 +292,25 @@ fn _split_visible(s: text) -> [text]:
     """
     val chars = _to_chars(s)
     var result: [text] = []
-    var pending_esc = ""
+    var pending_parts: [text] = []
     var in_esc = false
     for ch in chars:
         if ch == "\u{001b}":
             in_esc = true
-            pending_esc = "{pending_esc}{ch}"
+            pending_parts.push(ch)
         elif in_esc:
-            pending_esc = "{pending_esc}{ch}"
+            pending_parts.push(ch)
             if "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".contains(ch):
                 in_esc = false
         else:
-            result = result.push("{pending_esc}{ch}")
-            pending_esc = ""
-    if pending_esc != "":
-        result = result.push(pending_esc)
+            if pending_parts.len() > 0:
+                pending_parts.push(ch)
+                result.push(pending_parts.join(""))
+                pending_parts = []
+            else:
+                result.push(ch)
+    if pending_parts.len() > 0:
+        result.push(pending_parts.join(""))
     return result
 
 fn _take_visible(s: text, max_cols: i32) -> text:
@@ -314,18 +318,18 @@ fn _take_visible(s: text, max_cols: i32) -> text:
     if max_cols <= 0:
         return ""
     val tokens = _split_visible(s)
-    var result = ""
+    var parts: [text] = []
     var used = 0
     for tok in tokens:
         val tok_w = _visible_width(tok)
         if tok_w == 0:
-            result = "{result}{tok}"
+            parts.push(tok)
         elif used < max_cols:
-            result = "{result}{tok}"
+            parts.push(tok)
             used = used + tok_w
         else:
             break
-    return result
+    return parts.join("")
 
 fn _put_glass_text(screen: Screen, row: i32, col: i32, text_content: text, style: text) -> Screen:
     """Write text with style, emitting no RESET when style is empty (NO_COLOR safe)."""
@@ -368,6 +372,8 @@ fn _splice_row(line: text, width: i32, col: i32, content: text) -> text:
     This is put_text's row logic with no buffer involvement, so a batched
     drawer can apply it repeatedly to a local line and publish once.
     """
+    if col < 0 or col >= width:
+        return line
     val line_tokens = _split_visible(line)
     val available_width = width - col
     val clipped_text = _take_visible(content, available_width)
@@ -375,25 +381,27 @@ fn _splice_row(line: text, width: i32, col: i32, content: text) -> text:
     val text_vis_width = _visible_width(clipped_text)
 
     # Build prefix: first `col` visible columns from old line
-    var prefix = ""
+    var prefix_parts: [text] = []
     var i = 0
     while i < col:
         if i < line_tokens.len():
-            prefix = "{prefix}{line_tokens[i]}"
+            prefix_parts.push(line_tokens[i])
         else:
-            prefix = "{prefix} "
+            prefix_parts.push(" ")
         i = i + 1
+    val prefix = prefix_parts.join("")
 
     # Build suffix: visible columns after the inserted text
     val after_col = col + text_vis_width
-    var suffix = ""
+    var suffix_parts: [text] = []
     var j = after_col
     while j < width:
         if j < line_tokens.len():
-            suffix = "{suffix}{line_tokens[j]}"
+            suffix_parts.push(line_tokens[j])
         else:
-            suffix = "{suffix} "
+            suffix_parts.push(" ")
         j = j + 1
+    val suffix = suffix_parts.join("")
 
     # Style management across the splice boundary.
     # Scan the old line to determine:
@@ -470,12 +478,11 @@ class Screen:
     buffer: [text]
 
     static fn new(width: i32, height: i32) -> Screen:
-        var line = ""
-        var i = 0
-        while i < width:
-            line = "{line} "
-            i = i + 1
-        return Screen(width: width, height: height, buffer: [line; height])
+        val safe_w = if width > 0: width else: 0
+        val safe_h = if height > 0: height else: 0
+        val line = if safe_w > 0: " ".repeat(safe_w) else: ""
+        val buf: [text] = if safe_h > 0: [line; safe_h] else: []
+        return Screen(width: safe_w, height: safe_h, buffer: buf)
 
     fn clear() -> Screen:
         return Screen.new(self.width, self.height)
@@ -507,24 +514,22 @@ class Screen:
             return self
         if col < 0 or col >= self.width:
             return self
-        var fill = "{bg_color}"
-        var i = 0
-        val actual_width = if col + width > self.width: self.width - col else: width
-        while i < actual_width:
-            fill = "{fill} "
-            i = i + 1
-        fill = "{fill}{RESET}"
+        val actual_width = if width <= 0:
+            0
+        elif width > self.width - col:
+            self.width - col
+        else:
+            width
+        if actual_width <= 0:
+            return self
+        val fill = "{bg_color}" + " ".repeat(actual_width) + "{RESET}"
         return self.put_text(row, col, fill)
 
     fn fill_row(row: i32, ch: text) -> Screen:
         """Fill an entire row with a character."""
         if row < 0 or row >= self.height:
             return self
-        var line = ""
-        var i = 0
-        while i < self.width:
-            line = "{line}{ch}"
-            i = i + 1
+        val line = if self.width > 0: ch.repeat(self.width) else: ""
         var new_buffer = self.buffer
         new_buffer = _screen_replace_row(new_buffer, row, line)
         return Screen(width: self.width, height: self.height, buffer: new_buffer)
@@ -554,13 +559,11 @@ class Screen:
                     s = s.put_text(row, fc, ch)
                 fi = fi + 1
             return s
-        var line = self.buffer[row]
-        var i = 0
-        while i < length:
-            val c = col + i
-            if c < self.width:
-                line = _splice_row(line, self.width, c, ch)
-            i = i + 1
+        if col >= self.width:
+            return self
+        val max_span = self.width - col
+        val actual_len = if length > max_span: max_span else: length
+        val line = _splice_row(self.buffer[row], self.width, col, ch.repeat(actual_len))
         val new_buffer = _screen_replace_row(self.buffer, row, line)
         return Screen(width: self.width, height: self.height, buffer: new_buffer)
 
@@ -581,12 +584,7 @@ class Screen:
         if w < 2 or h < 2:
             return s
         # Top border: ┌───┐
-        var top = "\u{250c}"
-        var i = 0
-        while i < w - 2:
-            top = "{top}\u{2500}"
-            i = i + 1
-        top = "{top}\u{2510}"
+        val top = "\u{250c}" + "\u{2500}".repeat(w - 2) + "\u{2510}"
         s = s.put_text(row, col, top)
 
         # Title overlay if provided
@@ -595,19 +593,14 @@ class Screen:
             s = s.put_styled(row, col + 2, title_str, BOLD)
 
         # Sides: │  │
-        i = 1
+        var i = 1
         while i < h - 1:
             s = s.put_text(row + i, col, "\u{2502}")
             s = s.put_text(row + i, col + w - 1, "\u{2502}")
             i = i + 1
 
         # Bottom border: └───┘
-        var bottom = "\u{2514}"
-        i = 0
-        while i < w - 2:
-            bottom = "{bottom}\u{2500}"
-            i = i + 1
-        bottom = "{bottom}\u{2518}"
+        val bottom = "\u{2514}" + "\u{2500}".repeat(w - 2) + "\u{2518}"
         s = s.put_text(row + h - 1, col, bottom)
 
         return s
@@ -618,12 +611,7 @@ class Screen:
         if w < 2 or h < 2:
             return s
         # Top border: ╔═══╗
-        var top = "\u{2554}"
-        var i = 0
-        while i < w - 2:
-            top = "{top}\u{2550}"
-            i = i + 1
-        top = "{top}\u{2557}"
+        val top = "\u{2554}" + "\u{2550}".repeat(w - 2) + "\u{2557}"
         s = s.put_text(row, col, top)
 
         # Title overlay
@@ -632,19 +620,14 @@ class Screen:
             s = s.put_styled(row, col + 2, title_str, BOLD)
 
         # Sides: ║  ║
-        i = 1
+        var i = 1
         while i < h - 1:
             s = s.put_text(row + i, col, "\u{2551}")
             s = s.put_text(row + i, col + w - 1, "\u{2551}")
             i = i + 1
 
         # Bottom border: ╚═══╝
-        var bottom = "\u{255a}"
-        i = 0
-        while i < w - 2:
-            bottom = "{bottom}\u{2550}"
-            i = i + 1
-        bottom = "{bottom}\u{255d}"
+        val bottom = "\u{255a}" + "\u{2550}".repeat(w - 2) + "\u{255d}"
         s = s.put_text(row + h - 1, col, bottom)
 
         return s
@@ -655,12 +638,7 @@ class Screen:
         if w < 2 or h < 2:
             return s
         # Top border: ╭───╮
-        var top = "\u{256d}"
-        var i = 0
-        while i < w - 2:
-            top = "{top}\u{2500}"
-            i = i + 1
-        top = "{top}\u{256e}"
+        val top = "\u{256d}" + "\u{2500}".repeat(w - 2) + "\u{256e}"
         s = s.put_text(row, col, top)
 
         if title != "":
@@ -668,19 +646,14 @@ class Screen:
             s = s.put_styled(row, col + 2, title_str, BOLD)
 
         # Sides: │  │
-        i = 1
+        var i = 1
         while i < h - 1:
             s = s.put_text(row + i, col, "\u{2502}")
             s = s.put_text(row + i, col + w - 1, "\u{2502}")
             i = i + 1
 
         # Bottom border: ╰───╯
-        var bottom = "\u{2570}"
-        i = 0
-        while i < w - 2:
-            bottom = "{bottom}\u{2500}"
-            i = i + 1
-        bottom = "{bottom}\u{256f}"
+        val bottom = "\u{2570}" + "\u{2500}".repeat(w - 2) + "\u{256f}"
         s = s.put_text(row + h - 1, col, bottom)
 
         return s
@@ -768,15 +741,14 @@ class Screen:
 
 fn screen_render(screen: Screen) -> text:
     """Render the screen buffer to a string for output."""
-    var output = ansi_hide_cursor()
-    output = "{output}{ansi_cursor_home()}"
+    var parts: [text] = [ansi_hide_cursor(), ansi_cursor_home()]
 
     var row = 0
     while row < screen.height:
-        output = "{output}{ansi_cursor_move(row + 1, 1)}{ansi_clear_line()}{screen.buffer[row]}"
+        parts.push("{ansi_cursor_move(row + 1, 1)}{ansi_clear_line()}{screen.buffer[row]}")
         row = row + 1
 
-    return output
+    return parts.join("")
 
 # =========================================================================
 # Terminal Size Detection
@@ -786,12 +758,15 @@ use std.io_runtime.{platform_name}
 
 fn terminal_size_int_or_zero(value: text) -> i32:
     val trimmed = value.trim()
-    if trimmed == "":
+    if trimmed == "" or trimmed.byte_len() > 6:
         return 0
     for ch in trimmed:
         if ch < "0" or ch > "9":
             return 0
-    trimmed.to_int() ?? 0
+    val parsed = trimmed.to_int() ?? 0
+    if parsed > 10000:
+        return 10000
+    parsed
 
 pub fn get_terminal_size() -> (i32, i32):
     """Get terminal width and height. Returns (width, height).
@@ -817,8 +792,8 @@ pub fn get_terminal_size() -> (i32, i32):
             if parsed_h > 0:
                 h = parsed_h
     else:
-        # Unix: Try stty fallback
-        val (stdout, stderr, code) = process_run("/bin/sh", ["-c", "stty size 2>/dev/null"])
+        # Unix: Try stty fallback directly without spawning a shell
+        val (stdout, stderr, code) = process_run("stty", ["size"])
         if code == 0 and stdout.trim() != "":
             val parts = stdout.trim().split(" ")
             if parts.len() == 2:

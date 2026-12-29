@@ -1,0 +1,95 @@
+# Targeted hardening unit spec for src/app/{ui,ui.chromium,ui.tui}.
+
+use std.spec.{describe, it, expect}
+use app.ui.build.{generate_gui_entry, build_gui_binary, build_gui_for_platform}
+use app.ui.backend_entry_args.{parse_ui_port_or_default}
+use app.ui.backend_loader.{mint_handoff_session_token, verify_handoff_session_token}
+use app.ui.access_cli.{ui_access_cli_parse_request, ui_access_cli_route}
+use app.ui.native_gui_control.{save_argb_png, NativeWindowRequestReader, NativeWindowRequest}
+use app.ui.chrome_showcase.frame.{chrome_frame_ppm_bytes}
+use app.ui.renderdoc_diff.jsonflat.{json_flatten}
+use app.ui.tui.screen.{Screen}
+use app.ui.tui.input.{parse_raw_key}
+use common.ui.widget.{UIEvent}
+
+describe "app ui hardening":
+    it "escapes generated GUI entry paths and rejects invalid build inputs":
+        val generated = generate_gui_entry("a\"b\\c{d}\n#inject", "web", 3000)
+        expect(generated).to_contain("a\\\"b\\\\c{{d}}\\n#inject")
+        expect(generated.contains("\n#inject")).to_equal(false)
+
+        val nul_res = build_gui_binary("bad\0.ui.sdn", "build/out", "web", 3000)
+        expect(nul_res.success).to_equal(false)
+
+        val plat_res = build_gui_for_platform("a.ui.sdn", "build", "web", 3000, "../linux")
+        expect(plat_res.success).to_equal(false)
+
+    it "validates TCP port bounds and rejects oversized numeric strings":
+        expect(parse_ui_port_or_default("3000", 8080)).to_equal(3000)
+        expect(parse_ui_port_or_default("0", 8080)).to_equal(8080)
+        expect(parse_ui_port_or_default("65536", 8080)).to_equal(8080)
+        expect(parse_ui_port_or_default("99999999999", 8080)).to_equal(8080)
+        expect(parse_ui_port_or_default("abc", 8080)).to_equal(8080)
+
+    it "rejects handoff delimiter injection and generation overflow":
+        val secret = "hardening-test-secret"
+        expect(mint_handoff_session_token("a|b", "owner", 1, "tui", secret)).to_equal("")
+        expect(mint_handoff_session_token("sess", "own\ner", 1, "tui", secret)).to_equal("")
+        val forged = "sess.owner.99999999999999999999999.tui.deadbeef"
+        expect(verify_handoff_session_token(forged, "sess", "owner", 1, "tui", secret)).to_equal(false)
+
+    it "percent-encodes CRLF and NUL in UI access routes":
+        val req = ui_access_cli_parse_request(["surface", "main\r\nX-Injected:1\0"])?
+        val route = ui_access_cli_route(req)?
+        expect(route).to_contain("%0D%0A")
+        expect(route).to_contain("%00")
+
+    it "guards save_argb_png and NativeWindowRequestReader.feed bounds":
+        val px: [u32] = [0xFF000000u32]
+        expect(save_argb_png("out\0.png", px, 1, 1)).to_equal(false)
+        expect(save_argb_png("out.png", px, 2, 2)).to_equal(false)
+
+        var reader = NativeWindowRequestReader.empty()
+        val huge: [u8] = [65u8; 98305]
+        val fed = reader.feed(huge)
+        var was_refused = false
+        match fed:
+            case NativeWindowRequest.Refused:
+                was_refused = true
+            case _:
+                was_refused = false
+        expect(was_refused).to_equal(true)
+
+    it "handles degenerate PPM dimensions, malformed JSON escapes, and deep nesting":
+        val px: [u32] = [0xFF010203u32]
+        expect(chrome_frame_ppm_bytes(px, -1, 1).len()).to_equal(0)
+        expect(chrome_frame_ppm_bytes(px, 1, 0).len()).to_equal(0)
+
+        val pairs = json_flatten("{\"k\":\"trailing\\")
+        expect(pairs.len()).to_equal(1)
+        expect(pairs[0].value).to_equal("trailing")
+
+        val deep = json_flatten("[".repeat(200) + "1" + "]".repeat(200))
+        expect(deep.len()).to_equal(0)
+
+    it "guards negative Screen dimensions and UTF-8 raw key parsing":
+        val s = Screen.new(-3, -2)
+        expect(s.width).to_equal(0)
+        expect(s.height).to_equal(0)
+        expect(s.buffer.len()).to_equal(0)
+
+        var esc_is_normal = false
+        match parse_raw_key("\u{001b}"):
+            UIEvent.NormalMode:
+                esc_is_normal = true
+            _:
+                esc_is_normal = false
+        expect(esc_is_normal).to_equal(true)
+
+        var utf8_key = ""
+        match parse_raw_key("é"):
+            UIEvent.KeyPress(key):
+                utf8_key = key
+            _:
+                utf8_key = ""
+        expect(utf8_key).to_equal("é")

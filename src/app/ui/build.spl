@@ -10,7 +10,7 @@
 # Supported platforms: macOS (Darwin), Linux, Windows
 
 use std.nogc_async_mut.io.dir_ops.{dir_create_all}
-use std.nogc_async_mut.io.env_ops.{env_get, host_os}
+use std.nogc_async_mut.io.env_ops.{cwd, env_get, env_set, env_unset, host_os}
 use std.nogc_async_mut.io.file_ops.{file_exists, file_write}
 use std.nogc_async_mut.io.process_ops.{process_run}
 
@@ -39,47 +39,79 @@ fn platform_display_name(platform: text) -> text:
 # Entry Point Generation
 # =========================================================================
 
+fn _sanitize_comment_line(raw: text) -> text:
+    raw.replace("\r", " ").replace("\n", " ").replace("\0", "")
+
+fn _escape_spl_string(raw: text) -> text:
+    var out = raw.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("{", "{{")
+    out = out.replace("}", "}}")
+    out = out.replace("\r", "\\r")
+    out = out.replace("\n", "\\n")
+    out = out.replace("\t", "\\t")
+    out = out.replace("\0", "")
+    out
+
+fn _has_nul(value: text) -> bool:
+    value.contains("\0")
+
+fn _is_safe_path_segment(seg: text) -> bool:
+    seg != "" and seg != "." and seg != ".." and not seg.contains("/") and not seg.contains("\\") and not seg.contains("\0")
+
 fn generate_gui_entry(ui_file: text, backend: text, port: i32) -> text:
     """Generate a Simple entry point .spl that launches the GUI app."""
-    var src = "# Auto-generated GUI entry point\n"
-    src = "{src}# UI file: {ui_file}\n"
-    src = "{src}# Backend: {backend}\n\n"
+    val safe_comment_file = _sanitize_comment_line(ui_file)
+    val safe_comment_backend = _sanitize_comment_line(backend)
+    val safe_file = _escape_spl_string(ui_file)
+    var lines: [text] = [
+        "# Auto-generated GUI entry point",
+        "# UI file: {safe_comment_file}",
+        "# Backend: {safe_comment_backend}",
+        ""
+    ]
 
     if backend == "web":
-        src = "{src}use app.ui.web.server.{{run_web}}\n\n"
-        src = "{src}fn main() -> i64:\n"
-        src = "{src}    return run_web(\"{ui_file}\", {port})\n"
+        lines.push("use app.ui.web.server.{{run_web}}")
+        lines.push("")
+        lines.push("fn main() -> i64:")
+        lines.push("    return run_web(\"{safe_file}\", {port})")
     elif backend == "tui":
-        src = "{src}use app.ui.tui.screen.{{ansi_enable_alt_screen, ansi_disable_alt_screen, ansi_hide_cursor, ansi_show_cursor}}\n\n"
-        src = "{src}fn main() -> i64:\n"
-        src = "{src}    print ansi_enable_alt_screen()\n"
-        src = "{src}    print ansi_hide_cursor()\n"
-        src = "{src}    print \"Simple TUI\"\n"
-        src = "{src}    print ansi_show_cursor()\n"
-        src = "{src}    print ansi_disable_alt_screen()\n"
-        src = "{src}    print \"UI closed.\"\n"
-        src = "{src}    return 0\n"
+        lines.push("use app.ui.tui.screen.{{ansi_enable_alt_screen, ansi_disable_alt_screen, ansi_hide_cursor, ansi_show_cursor}}")
+        lines.push("")
+        lines.push("fn main() -> i64:")
+        lines.push("    print ansi_enable_alt_screen()")
+        lines.push("    print ansi_hide_cursor()")
+        lines.push("    print \"Simple TUI\"")
+        lines.push("    print ansi_show_cursor()")
+        lines.push("    print ansi_disable_alt_screen()")
+        lines.push("    print \"UI closed.\"")
+        lines.push("    return 0")
     elif backend == "tauri":
-        src = "{src}use app.ui.tauri.app.{{run_tauri}}\n\n"
-        src = "{src}fn main() -> i64:\n"
-        src = "{src}    return run_tauri(\"{ui_file}\", {port})\n"
+        lines.push("use app.ui.tauri.app.{{run_tauri}}")
+        lines.push("")
+        lines.push("fn main() -> i64:")
+        lines.push("    return run_tauri(\"{safe_file}\", {port})")
     elif backend == "electron":
-        src = "{src}use app.ui.electron.app.{{run_electron}}\n\n"
-        src = "{src}fn main() -> i64:\n"
-        src = "{src}    return run_electron(\"{ui_file}\", {port})\n"
+        lines.push("use app.ui.electron.app.{{run_electron}}")
+        lines.push("")
+        lines.push("fn main() -> i64:")
+        lines.push("    return run_electron(\"{safe_file}\", {port})")
     elif backend == "headless":
-        src = "{src}use app.ui.none.app.{{run_headless}}\n\n"
-        src = "{src}fn main() -> i64:\n"
-        src = "{src}    return run_headless(\"{ui_file}\")\n"
+        lines.push("use app.ui.none.app.{{run_headless}}")
+        lines.push("")
+        lines.push("fn main() -> i64:")
+        lines.push("    return run_headless(\"{safe_file}\")")
     else:
         # Default: auto-detect at runtime
-        src = "{src}use app.ui.detect.{{detect_gui_backend}}\n"
-        src = "{src}use app.ui.main.{{run_detected_backend}}\n\n"
-        src = "{src}fn main() -> i64:\n"
-        src = "{src}    val backend = detect_gui_backend()\n"
-        src = "{src}    return run_detected_backend(backend, \"{ui_file}\", {port})\n"
+        lines.push("use app.ui.detect.{{detect_gui_backend}}")
+        lines.push("use app.ui.main.{{run_detected_backend}}")
+        lines.push("")
+        lines.push("fn main() -> i64:")
+        lines.push("    val backend = detect_gui_backend()")
+        lines.push("    return run_detected_backend(backend, \"{safe_file}\", {port})")
 
-    return src
+    lines.join("\n") + "\n"
 
 # =========================================================================
 # Build
@@ -107,6 +139,14 @@ fn build_gui_binary(ui_file: text, output: text, backend: text, port: i32) -> Gu
     val platform = detect_platform()
 
     # Validate input
+    if _has_nul(ui_file) or _has_nul(output):
+        return GuiBuildResult(
+            success: false,
+            binary_path: "",
+            platform: platform,
+            backend: backend,
+            error: "Invalid path containing NUL byte"
+        )
     if not file_exists(ui_file):
         return GuiBuildResult(
             success: false,
@@ -119,35 +159,52 @@ fn build_gui_binary(ui_file: text, output: text, backend: text, port: i32) -> Gu
     # Create output directory
     val parts = output.split("/")
     if parts.len() > 1:
-        var dir = ""
+        var dir_parts: [text] = []
         var i = 0
         while i < parts.len() - 1:
-            if i > 0:
-                dir = "{dir}/"
-            dir = "{dir}{parts[i]}"
+            dir_parts.push(parts[i])
             i = i + 1
-        dir_create_all(dir)
+        dir_create_all(dir_parts.join("/"))
 
     # Generate entry point
     val entry_src = generate_gui_entry(ui_file, backend, port)
     val entry_path = "{output}_gui_entry.spl"
 
     # Write entry point file
-    file_write(entry_path, entry_src)
+    if not file_write(entry_path, entry_src):
+        return GuiBuildResult(
+            success: false,
+            binary_path: output,
+            platform: platform,
+            backend: backend,
+            error: "Failed to write entry point: {entry_path}"
+        )
 
-    # Build native binary through the narrow app lane.
+    # Build native binary through the narrow app lane using direct argv (no shell).
     # Generated UI apps do not need compiler entry services, so avoid
     # `src/compiler` and temporarily pin standalone UI generation to the
     # bootstrap core lane until the TUI/native UI path is validated on
     # `simple-core`. This still avoids any silent escalation to hosted runtime lanes.
     val simple_bin = _find_simple_binary()
-    val is_win = host_os() == "windows"
-    val result = if is_win:
-        val build_cmd = "set SIMPLE_LIB=%cd%\\src&& {simple_bin} native-build --runtime-bundle core-c-bootstrap --source src/lib --source src/app --entry-closure --entry {entry_path} -o {output} --strip --opt-level=aggressive 2>&1"
-        process_run("cmd", ["/c", build_cmd])
+    val saved_simple_lib = env_get("SIMPLE_LIB")
+    val had_simple_lib = saved_simple_lib != ""
+    val lib_sep = if host_os() == "windows": "\\" else: "/"
+    env_set("SIMPLE_LIB", cwd() + lib_sep + "src")
+    val result = process_run(simple_bin, [
+        "native-build",
+        "--runtime-bundle", "core-c-bootstrap",
+        "--source", "src/lib",
+        "--source", "src/app",
+        "--entry-closure",
+        "--entry", entry_path,
+        "-o", output,
+        "--strip",
+        "--opt-level=aggressive"
+    ])
+    if had_simple_lib:
+        env_set("SIMPLE_LIB", saved_simple_lib)
     else:
-        val build_cmd = "SIMPLE_LIB=$(pwd)/src {simple_bin} native-build --runtime-bundle core-c-bootstrap --source src/lib --source src/app --entry-closure --entry {entry_path} -o {output} --strip --opt-level=aggressive 2>&1"
-        process_run("/bin/sh", ["-c", build_cmd])
+        env_unset("SIMPLE_LIB")
 
     if result.2 != 0:
         return GuiBuildResult(
@@ -192,9 +249,25 @@ fn build_gui_for_platform(ui_file: text, output_dir: text, backend: text, port: 
         )
 
     # Extract name from ui_file
+    if not _is_safe_path_segment(platform):
+        return GuiBuildResult(
+            success: false,
+            binary_path: "",
+            platform: platform,
+            backend: backend,
+            error: "Invalid target platform name: {platform}"
+        )
     val filename_parts = ui_file.split("/")
     var name = filename_parts[filename_parts.len() - 1]
     name = name.replace(".ui.sdn", "")
+    if not _is_safe_path_segment(name):
+        return GuiBuildResult(
+            success: false,
+            binary_path: "",
+            platform: platform,
+            backend: backend,
+            error: "Invalid UI file name for output binary: {ui_file}"
+        )
     val output = "{output_dir}/{name}_{platform}"
     return build_gui_binary(ui_file, output, backend, port)
 
@@ -280,10 +353,8 @@ fn _find_simple_binary() -> text:
     return "bin/simple{ext}"
 
 fn _run_version_check(binary: text, is_win: bool) -> bool:
-    """Run a --version check on a binary, returns true if it succeeds."""
-    if is_win:
-        val result = process_run("cmd", ["/c", "{binary} --version 2>nul"])
-        return result.2 == 0
-    else:
-        val result = process_run("/bin/sh", ["-c", "{binary} --version 2>/dev/null"])
-        return result.2 == 0
+    """Run a --version check on a binary directly without a shell, returns true if it succeeds."""
+    if binary == "" or _has_nul(binary):
+        return false
+    val result = process_run(binary, ["--version"])
+    return result.2 == 0

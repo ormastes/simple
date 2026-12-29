@@ -278,24 +278,33 @@ pub fn calc_value_ok(value: CalcValue) -> bool:
 pub fn calc_value_pixels(value: CalcValue) -> i32:
     value.pixels
 
-# Fold two operands by an integer operator code. Division by zero
-# returns a failed `CalcValue`.
+fn _calc_checked_i32(value: i64) -> CalcValue:
+    if value < -2147483648 or value > 2147483647:
+        return CalcValue.failed()
+    CalcValue.from_px(value.to_i32())
+
+# Fold two operands by an integer operator code. Division by zero and
+# 32-bit overflow return a failed `CalcValue`.
 pub fn calc_apply(op: i32, lhs: i32, rhs: i32) -> CalcValue:
     """Apply a single calc() operator to two pixel operands.
 
     CSS Values 4 §10.9 specifies that division by zero is a parse
     error; we surface that by returning `CalcValue.failed()`.
     """
+    val l: i64 = lhs.to_i64()
+    val r: i64 = rhs.to_i64()
     if op == CALC_OP_ADD:
-        return CalcValue.from_px(lhs + rhs)
+        return _calc_checked_i32(l + r)
     if op == CALC_OP_SUB:
-        return CalcValue.from_px(lhs - rhs)
+        return _calc_checked_i32(l - r)
     if op == CALC_OP_MUL:
-        return CalcValue.from_px(lhs * rhs)
+        if r != 0 and (l > 2147483647 or l < -2147483648):
+            return CalcValue.failed()
+        return _calc_checked_i32(l * r)
     if op == CALC_OP_DIV:
         if rhs == 0:
             return CalcValue.failed()
-        return CalcValue.from_px(lhs / rhs)
+        return _calc_checked_i32(l / r)
     CalcValue.failed()
 
 # A tiny in-memory calc() evaluator over pre-parsed operand / operator
@@ -331,14 +340,8 @@ pub fn calc_resolve(values: [i32], ops: [i32]) -> CalcValue:
             val folded = calc_apply(op, lhs, rhs)
             if not folded.ok:
                 return CalcValue.failed()
-            # Replace the tail element with the folded result.
-            var rebuilt: [i32] = []
-            var j: i32 = 0
-            while j < last_idx:
-                rebuilt.push(cur_vals[j])
-                j = j + 1
-            rebuilt.push(folded.pixels)
-            cur_vals = rebuilt
+            # Replace the tail element with the folded result in place.
+            cur_vals[last_idx] = folded.pixels
         else:
             cur_vals.push(rhs)
             cur_ops.push(op)
