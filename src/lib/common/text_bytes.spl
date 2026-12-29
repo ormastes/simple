@@ -12,9 +12,12 @@ extern fn rt_atomic_int_new(initial: i64) -> i64
 @unsafe(reason: "raw runtime ABI for rt_atomic_int_free; contract: total handle teardown, no result", capabilities: [ffi])
 extern fn rt_atomic_int_free(handle: i64)
 
+# 0 = unprobed, 1 = native/seed, 2 = bare interpreter (probe == nil),
+# 3 = self-hosted HIR interpreter (INTERP_ATOMIC_HANDLE_BASE range;
+#     binds rt_utf8_validate and rt_array_concat in interpreter_run_abi.spl).
 var _text_bytes_runtime_mode: i64 = 0
 
-fn _text_bytes_is_pure_hir_interpreter() -> bool:
+fn _text_bytes_probe_runtime_mode() -> i64:
     if _text_bytes_runtime_mode == 0:
         val probe = unsafe(capabilities: [ffi]):
             rt_atomic_int_new(0)
@@ -22,13 +25,19 @@ fn _text_bytes_is_pure_hir_interpreter() -> bool:
             probe == nil
         if probe_missing:
             _text_bytes_runtime_mode = 2
-            return true
+            return 2
         val is_hir = probe >= 2097152 and probe < 3145728
         if probe != 0:
             unsafe(capabilities: [ffi]):
                 rt_atomic_int_free(probe)
-        _text_bytes_runtime_mode = if is_hir: 2 else: 1
-    _text_bytes_runtime_mode == 2
+        _text_bytes_runtime_mode = if is_hir: 3 else: 1
+    _text_bytes_runtime_mode
+
+fn _text_bytes_is_pure_hir_interpreter() -> bool:
+    _text_bytes_probe_runtime_mode() != 1
+
+fn _text_bytes_has_bulk_rt() -> bool:
+    _text_bytes_probe_runtime_mode() != 2
 
 fn _utf8_bytes_valid_pure(bytes: [u8]) -> bool:
     val n = bytes.len()
@@ -193,7 +202,7 @@ pub fn utf8_bytes_valid(bytes: [u8]) -> bool:
     # same accessor, so an array whose storage they cannot read as plain bytes
     # (e.g. boxed u8 elements from the seed JIT splice) is refused here and the
     # caller falls back to the per-byte path; it is never misread as valid.
-    if _text_bytes_is_pure_hir_interpreter():
+    if not _text_bytes_has_bulk_rt():
         return _utf8_bytes_valid_pure(bytes)
     rt_utf8_validate(bytes)
 
@@ -205,7 +214,7 @@ pub fn text_bytes_concat_checked(head: [u8], tail: [u8]) -> Result<[u8], TextByt
     """
     if tail.len() == 0: return Ok(head)
     if head.len() > 9223372036854775767 - tail.len(): return Err(TextByteBufferError.CapacityOverflow)
-    if _text_bytes_is_pure_hir_interpreter():
+    if not _text_bytes_has_bulk_rt():
         var out: [u8] = []
         for b in head:
             out.push(b)
