@@ -48,14 +48,34 @@ fn _capture_simple_lib_candidate(simple_lib: text) -> text:
         return root + "/build/sffi/libspl_metal.dylib"
     ""
 
+val _METAL_GLYPH_OUTLINE_MAX_DIM: i64 = 16384
+val _METAL_GLYPH_OUTLINE_MAX_EDGES: i64 = 65536
+val _METAL_GLYPH_OUTLINE_MAX_OUT_BYTES: i64 = 67108864
+val _METAL_CAPTURE_MAX_PATH_BYTES: i64 = 4096
+
+fn _capture_bytes_have_nul(bytes: [u8]) -> bool:
+    for b in bytes:
+        if b == 0u8:
+            return true
+    false
+
+fn _capture_env_path_safe(path: text) -> bool:
+    if path == "":
+        return false
+    val bytes = unsafe(capabilities: [ffi]):
+        rt_text_to_bytes(path)
+    if bytes.len() <= 0 or bytes.len().to_i64() > _METAL_CAPTURE_MAX_PATH_BYTES:
+        return false
+    not _capture_bytes_have_nul(bytes)
+
 fn _capture_open() -> i64:
     # Keep top-level `use` imports unchanged so simple_gc_async_mut's pack interface digest stays stable.
     var candidates: [text] = []
     val spl_path = env_get("SIMPLE_SPL_METAL_PATH") ?? ""
-    if spl_path != "":
+    if _capture_env_path_safe(spl_path):
         candidates.push(spl_path)
     val provider_path = env_get("SIMPLE_METAL_PROVIDER_PATH") ?? ""
-    if provider_path != "":
+    if _capture_env_path_safe(provider_path):
         candidates.push(provider_path)
     candidates.push("build/sffi/libspl_metal.dylib")
     val lib_candidate = _capture_simple_lib_candidate(env_get("SIMPLE_LIB") ?? "")
@@ -73,6 +93,13 @@ fn _capture_open() -> i64:
     0
 
 fn _capture_begin(device: i64, out_path: text) -> bool:
+    if device <= 0 or out_path == "":
+        return false
+    val bytes = unsafe(capabilities: [ffi]):
+        rt_text_to_bytes(out_path)
+    val n = bytes.len().to_i64()
+    if n <= 0 or n > _METAL_CAPTURE_MAX_PATH_BYTES or _capture_bytes_have_nul(bytes):
+        return false
     val h = _capture_open()
     if h <= 0:
         return false
@@ -84,9 +111,6 @@ fn _capture_begin(device: i64, out_path: text) -> bool:
         unsafe(capabilities: [ffi]):
             spl_dlclose(h)
         return false
-    val bytes = unsafe(capabilities: [ffi]):
-        rt_text_to_bytes(out_path)
-    val n = bytes.len()
     val ptr = unsafe(capabilities: [ffi]):
         rt_alloc(n + 1)
     if ptr == 0:
@@ -98,6 +122,8 @@ fn _capture_begin(device: i64, out_path: text) -> bool:
         unsafe(capabilities: [ffi, raw_ptr]):
             rt_ptr_write_u8(ptr, i, bytes[i].to_i64())
         i = i + 1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_write_u8(ptr, n, 0)
     val rc = unsafe(capabilities: [ffi, raw_ptr]):
         spl_wffi_call_i64(fp, [device, ptr, n], 3)
     unsafe(capabilities: [ffi]):
@@ -253,7 +279,17 @@ fn _fail(stage: text) -> GlyphOutlineRasterResult:
 # falls back to the CPU: a failure returns ok=false with the failing stage.
 # capture_path != "": wrap the glyph dispatch in an Xcode .gputrace capture.
 fn metal_rasterize_glyph_outline(edges: [i32], glyph_w: i32, glyph_h: i32, width: i32, height: i32, capture_path: text = "") -> GlyphOutlineRasterResult:
-    if width <= 0 or height <= 0 or edges.len() < 4:
+    if (width <= 0 or height <= 0 or glyph_w <= 0 or glyph_h <= 0 or
+        edges.len() < 4 or (edges.len() % 4) != 0):
+        return _fail("bad_input")
+    val width64 = width as i64
+    val height64 = height as i64
+    val edge_count64 = (edges.len().to_i64()) / 4
+    if (width64 > _METAL_GLYPH_OUTLINE_MAX_DIM or height64 > _METAL_GLYPH_OUTLINE_MAX_DIM or
+        edge_count64 <= 0 or edge_count64 > _METAL_GLYPH_OUTLINE_MAX_EDGES or
+        width64 > (_METAL_GLYPH_OUTLINE_MAX_OUT_BYTES / 4) / height64):
+        return _fail("bad_input")
+    if capture_path != "" and not _capture_env_path_safe(capture_path):
         return _fail("bad_input")
     if not metal_sffi_init() or not metal_sffi_is_available() or metal_sffi_device_count() <= 0:
         return _fail("no_metal_device")

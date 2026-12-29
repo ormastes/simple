@@ -81,12 +81,12 @@ class VulkanSessionBackend:
         """Create Vulkan device and detect shader mode. Returns "" on success."""
         # This adapter owns its live handle until cleanup. Reinitializing must
         # not replace that handle and orphan the existing device/session.
-        if self.initialized and self.handle != 0:
+        if self.initialized and self.handle > 0:
             self.last_error = ""
             return ""
         val h = backend_vulkan_session_create_device()
-        if h == 0:
-            self.last_error = "backend_vulkan_session_create_device returned null handle"
+        if h <= 0:
+            self.last_error = "backend_vulkan_session_create_device returned invalid handle"
             return self.last_error
         self.handle = h
         self.shader_mode = self.detect_shader_mode()
@@ -96,7 +96,7 @@ class VulkanSessionBackend:
 
     me detect_shader_mode() -> text:
         """Returns "spirv_precompiled", "glslc_feature_gated", or "unavailable"."""
-        if self.handle == 0:
+        if self.handle <= 0:
             return "unavailable"
         if backend_vulkan_session_has_spirv_support(self.handle):
             return "spirv_precompiled"
@@ -106,7 +106,7 @@ class VulkanSessionBackend:
 
     me clear(r: i64, g: i64, b: i64, a: i64) -> text:
         """Submit a clear command. Returns "" on success, error message on failure."""
-        if self.initialized == false:
+        if self.initialized == false or self.handle <= 0:
             return "not initialized"
         val err = backend_vulkan_session_clear(self.handle, r, g, b, a)
         if err == "":
@@ -117,8 +117,11 @@ class VulkanSessionBackend:
 
     me draw_rect(x: i64, y: i64, w: i64, h: i64, color: i64) -> text:
         """Submit a filled-rect draw command. Returns "" on success."""
-        if self.initialized == false:
+        if self.initialized == false or self.handle <= 0:
             return "not initialized"
+        if w <= 0 or h <= 0 or w > 2147483647 / h:
+            self.last_error = "invalid draw_rect dimensions"
+            return self.last_error
         val err = backend_vulkan_session_draw_rect(self.handle, x, y, w, h, color)
         if err == "":
             self.rect_count = self.rect_count + 1
@@ -128,8 +131,11 @@ class VulkanSessionBackend:
 
     me readback(x: i64, y: i64, w: i64, h: i64) -> text:
         """Read pixels from the framebuffer region. Returns "" or error."""
-        if self.initialized == false:
+        if self.initialized == false or self.handle <= 0:
             return "not initialized"
+        if w <= 0 or h <= 0 or w > 2147483647 / h:
+            self.last_error = "invalid readback dimensions"
+            return self.last_error
         val err = backend_vulkan_session_readback(self.handle, x, y, w, h)
         if err == "":
             self.readback_count = self.readback_count + 1
@@ -139,8 +145,11 @@ class VulkanSessionBackend:
 
     me submit() -> text:
         """Flush pending commands. Returns "" on success."""
-        if self.initialized == false:
+        if self.initialized == false or self.handle <= 0:
             return "not initialized"
+        if self.clear_count < 0 or self.rect_count < 0 or self.clear_count > 9223372036854775807 - self.rect_count:
+            self.last_error = "command count overflow"
+            return self.last_error
         val total = self.clear_count + self.rect_count
         val err = backend_vulkan_session_submit(self.handle, total)
         if err != "":
@@ -149,7 +158,7 @@ class VulkanSessionBackend:
 
     me present() -> text:
         """Present the rendered frame. Returns "" on success."""
-        if self.initialized == false:
+        if self.initialized == false or self.handle <= 0:
             return "not initialized"
         val err = backend_vulkan_session_present(self.handle)
         if err != "":
@@ -168,7 +177,9 @@ class VulkanSessionBackend:
 
     me cleanup() -> text:
         """Destroy the Vulkan device handle. Returns "" on success."""
-        if self.initialized == false:
+        if self.initialized == false or self.handle <= 0:
+            self.handle = 0
+            self.initialized = false
             return ""
         val rc = backend_vulkan_session_cleanup(self.handle)
         self.handle = 0
