@@ -945,18 +945,52 @@ impl MirLowering:
                 self.remember_local_hir_type(pairs.id, HirType(kind: HirTypeKind.Array(pair_hir, None), span: option_hir.span), 0, 0)
             return Some(pairs)
 
-        if not self.builtin_elem_mir_is_primitive(elem_type):
-            return Some(self.builtin_extra_fail_closed("unsupported in stage2: array.{method}() over a non-primitive element type (only integer, float, bool and text elements are lowered); write the loop", Some(receiver.span)))
-
         if method == "find":
             if elem_hir == None:
                 return Some(self.builtin_extra_fail_closed("unsupported in stage2: array.find() needs the declared element type to build its Option result; annotate the array type", Some(receiver.span)))
+            val find_elem_hir: HirType = elem_hir ?? HirType(kind: HirTypeKind.Error, span: receiver.span)
+            var find_is_optional_elem = false
+            match find_elem_hir.kind:
+                case HirTypeKind.Optional(_): find_is_optional_elem = true
+                case _: ()
+            var find_supported_elem = false
+            if not find_is_optional_elem:
+                if self.builtin_elem_mir_is_primitive(elem_type) or elem_type.kind == MirTypeKind.Char:
+                    find_supported_elem = true
+                else:
+                    match find_elem_hir.kind:
+                        case HirTypeKind.Named(find_elem_sym, _):
+                            val optional_find_info: HirSymbol? = self.symbols.get_symbol_raw(find_elem_sym.id)
+                            if val present_find_info = optional_find_info:
+                                val find_info: HirSymbol = present_find_info
+                                match find_info.kind:
+                                    case SymbolKind.Struct | SymbolKind.Class | SymbolKind.Enum:
+                                        find_supported_elem = true
+                                    case SymbolKind.TypeAlias:
+                                        match elem_type.kind:
+                                            case MirTypeKind.Struct(_) | MirTypeKind.Enum(_):
+                                                find_supported_elem = true
+                                            case _: ()
+                                    case _: ()
+                            else:
+                                match elem_type.kind:
+                                    case MirTypeKind.Struct(_) | MirTypeKind.Enum(_):
+                                        find_supported_elem = true
+                                    case _: ()
+                        case _: ()
+                    if not find_supported_elem and self.array_hof_element_record_owner(arr) != "":
+                        find_supported_elem = true
+            if not find_supported_elem:
+                return Some(self.builtin_extra_fail_closed("unsupported in stage2: array.find() over a non-primitive element type (only integer, float, bool, char, text, struct, class and enum elements are lowered); write the loop", Some(receiver.span)))
             match args[0].value.kind:
                 case Lambda(find_params, find_body, _):
                     if find_params.len() == 1:
-                        return Some(self.lower_array_find_inline(receiver, arr, elem_type, elem_hir ?? HirType(kind: HirTypeKind.Error, span: receiver.span), find_params, find_body))
+                        return Some(self.lower_array_find_inline(receiver, arr, elem_type, find_elem_hir, find_params, find_body))
                 case _: ()
             return Some(self.builtin_extra_fail_closed("unsupported in stage2: array.find(predicate) with a predicate that is not a one-parameter lambda literal; pass `\\x: ...` or write the loop", Some(receiver.span)))
+
+        if not self.builtin_elem_mir_is_primitive(elem_type):
+            return Some(self.builtin_extra_fail_closed("unsupported in stage2: array.{method}() over a non-primitive element type (only integer, float, bool and text elements are lowered); write the loop", Some(receiver.span)))
 
         self.lower_array_reduce(receiver, arr, elem_type, elem_hir, args[0].value, args[1].value)
 
@@ -1113,11 +1147,30 @@ impl MirLowering:
     me lower_array_find_inline(receiver: HirExpr, arr: LocalId, elem_type: MirType, elem_hir: HirType, params: [HirParam], body: HirExpr) -> LocalId:
         """`arr.find(\\x: pred)` -> Option<T>: the FIRST element whose
         predicate holds, None on a miss or an empty array. The element is
-        decoded by its own type before the predicate sees it, the predicate is
-        inlined (so its operand keeps that type), and the loop stops at the
-        first hit -- the interpreter's short-circuit order."""
+        decoded by its own type before the predicate sees it (preserving raw
+        pointer words for struct/class/enum elements without
+        rt_value_as_int_wide shifting), the predicate is inlined (so its
+        operand keeps that type), and the loop stops at the first hit -- the
+        interpreter's short-circuit order."""
+        self.note_array_hof_receiver_hir_v1(receiver, arr)
         val loop_ty = MirType.i64()
         val option_type = HirType(kind: HirTypeKind.Optional(elem_hir), span: receiver.span)
+        var elem_owner = self.array_hof_element_record_owner(arr)
+        if elem_owner == "":
+            match elem_hir.kind:
+                case HirTypeKind.Named(element_symbol, _):
+                    val optional_element_info: HirSymbol? = self.symbols.get_symbol_raw(element_symbol.id)
+                    if val present_element_info = optional_element_info:
+                        val element_info: HirSymbol = present_element_info
+                        if element_info.kind == SymbolKind.Struct or element_info.kind == SymbolKind.Class:
+                            self.provider_layout_demand_v1(element_info.name)
+                        if element_info.kind == SymbolKind.Struct:
+                            elem_owner = self.struct_value_provenance_key(element_info)
+                        elif element_info.kind == SymbolKind.Class:
+                            val cls_key = mir_class_identity_raw(self.symbols, element_symbol.id)
+                            elem_owner = if cls_key != "": cls_key else: element_info.name
+                case _: ()
+        val is_pointer_elem = (elem_owner != "" and not self.layout_is_unit_v1(elem_owner)) or self.hof_element_is_pointer_word_v1(arr, elem_type)
 
         var b_len = self.builder
         val len_local = b_len.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(arr)], MirType.i64())
@@ -1161,10 +1214,15 @@ impl MirLowering:
             var b_elem = self.builder
             val elem_tagged = b_elem.emit_call_value(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
             self.builder = b_elem
-            if val optional_element = self.scalar_optional_element_type(arr):
+            if is_pointer_elem:
+                self.mark_runtime_value_local(elem_tagged.id)
+                elem_tagged
+            elif val optional_element = self.scalar_optional_element_type(arr):
                 self.optional_slot_value_v1(elem_tagged, optional_element)
             else:
                 self.decode_runtime_value(elem_tagged, if self.mir_type_is_str(elem_type): MirType(kind: MirTypeKind.Opaque("__validated_text_slot__")) else: elem_type)
+        if elem_owner != "":
+            self.struct_value_syms[elem_raw.id] = elem_owner
         self.remember_local_hir_type(elem_raw.id, elem_hir, 0, 0)
         val pred_local = self.lower_inline_predicate_with_locals(params, body, [elem_raw])
 
@@ -1177,7 +1235,7 @@ impl MirLowering:
         b_pred.switch_to_block(hit_block)
         self.builder = b_pred
 
-        val some_handle = self.ensure_option_handle(elem_raw, option_type)
+        val some_handle = self.emit_option_handle_with_disc(elem_raw, option_type, 0)
         var b_hit = self.builder
         b_hit.emit_copy(result_local, some_handle)
         b_hit.terminate_goto(exit_block)

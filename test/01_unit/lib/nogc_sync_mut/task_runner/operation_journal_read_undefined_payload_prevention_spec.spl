@@ -1,0 +1,78 @@
+# @cover src/lib/nogc_sync_mut/task_runner/distributed_operation_journal_v2.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Distributed operation journal read bounds and path validation prevention
+
+Prevention spec for `operation_journal_read_tests_undefined_payload_2026-12-30`.
+Verifies that `operation_read_held_v3` derives its size bound strictly from
+`maximum` (not a copied `payload` check), rejects invalid relative paths before
+storage access, and works across both owned and legacy path-lock journal
+openers.
+"""
+
+use std.spec.{describe, it, expect, fail}
+use std.nogc_sync_mut.task_runner.distributed_operation_journal_v2.{
+    DistributedOperationJournalV2,
+    DistributedOperationJournalOpenV2,
+    distributed_operation_journal_open_v2,
+    distributed_operation_journal_close_v2,
+    distributed_operation_journal_open_owned_v2,
+    distributed_operation_journal_open_cleanup_v2,
+    distributed_operation_journal_close_owned_v2,
+    distributed_operation_journal_publish_v3,
+    distributed_operation_journal_read_v3,
+    distributed_operation_journal_read_required_v3
+}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io_runtime.{dir_remove}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val PREV_TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn prev_open_owned(root: text, nonce: text) -> DistributedOperationJournalV2:
+    match distributed_operation_journal_open_owned_v2(root, "a".repeat(64), nonce, 50):
+        case DistributedOperationJournalOpenV2.Ready(owner): owner
+        case DistributedOperationJournalOpenV2.CleanupRequired(cleanup, reason):
+            val closed = distributed_operation_journal_open_cleanup_v2(cleanup)
+            expect(closed.closed).to_equal(true)
+            fail(reason)
+        case DistributedOperationJournalOpenV2.Rejected(reason):
+            fail(reason)
+
+fn prev_close_owned(owner: DistributedOperationJournalV2):
+    val closed = distributed_operation_journal_close_owned_v2(owner)
+    expect(closed.closed).to_equal(true)
+    expect(closed.error).to_equal("")
+    expect(closed.cleanup.is_none()).to_equal(true)
+
+describe "operation_journal_read_tests_undefined_payload_2026-12-30 prevention":
+    it "enforces maximum read bound and rejects invalid relative paths":
+        val root = secure_temp_dir(PREV_TMP_ROOT, "op-journal-read-prev-bound").unwrap()
+        val owner = prev_open_owned(root, "d".repeat(64))
+        val body = "abcdefgh".repeat(8)
+        expect(distributed_operation_journal_publish_v3(owner, "records/bounded", body).unwrap()).to_equal(true)
+        val too_small = distributed_operation_journal_read_v3(owner, "records/bounded", 16)
+        expect(too_small.is_err()).to_equal(true)
+        val exact = distributed_operation_journal_read_v3(owner, "records/bounded", 64).unwrap()
+        expect(exact.is_some()).to_equal(true)
+        expect(exact.unwrap()).to_equal(body)
+        val bad_parent = distributed_operation_journal_read_v3(owner, "../escape", 64)
+        expect(bad_parent.is_err()).to_equal(true)
+        expect(bad_parent.unwrap_err()).to_equal("OPERATION_JOURNAL_RECORD_PATH")
+        val bad_empty = distributed_operation_journal_read_v3(owner, "", 64)
+        expect(bad_empty.is_err()).to_equal(true)
+        expect(bad_empty.unwrap_err()).to_equal("OPERATION_JOURNAL_RECORD_PATH")
+        prev_close_owned(owner)
+        expect(dir_remove(root, true)).to_equal(true)
+
+    it "supports publish and read across the legacy path-lock journal surface":
+        val root = secure_temp_dir(PREV_TMP_ROOT, "op-journal-read-prev-legacy").unwrap()
+        val owner = distributed_operation_journal_open_v2(root, "a".repeat(64), "e".repeat(64), 50).unwrap()
+        val miss = distributed_operation_journal_read_v3(owner, "records/legacy", 1024).unwrap()
+        expect(miss.is_none()).to_equal(true)
+        val body = "legacy-record-v3"
+        expect(distributed_operation_journal_publish_v3(owner, "records/legacy", body).unwrap()).to_equal(true)
+        val got = distributed_operation_journal_read_required_v3(owner, "records/legacy", 1024).unwrap()
+        expect(got).to_equal(body)
+        expect(distributed_operation_journal_close_v2(owner).unwrap()).to_equal(true)
+        expect(dir_remove(root, true)).to_equal(true)
