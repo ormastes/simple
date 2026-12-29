@@ -352,6 +352,22 @@ unset SIMPLE_BOOTSTRAP_REASON_RECEIPT || true
 SIMPLE_BOOTSTRAP_COMPOSITION="$composition"
 export SIMPLE_BOOTSTRAP_COMPOSITION
 
+p2_bls_helper="$script_dir/bootstrap-local-scheduler.shs"
+if [ -n "${SIMPLE_LOCAL_SCHEDULER_DIR:-}" ] && [ -r "$p2_bls_helper" ]; then
+  . "$p2_bls_helper"
+  p2_est_ram_mib=$((max_rss_kib / 1024))
+  bls_acquire_phase_grant "$repo_root" phase2 bootstrap_coarse "${jobs:-4}" "$p2_est_ram_mib" \
+    "${p2_resolved_output:-}" "${p2_resolved_output:+$p2_resolved_output/phase2-scheduler-grant.sdn}" 60000 || exit $?
+  if [ "${BLS_GRANT_HELD:-0}" -eq 1 ]; then
+    if [ -z "$jobs" ] || [ "$BLS_ADMITTED_JOBS" -lt "$jobs" ]; then
+      jobs=$BLS_ADMITTED_JOBS
+    fi
+    trap 'bls_release_phase_grant 129 signal 0; exit 129' HUP
+    trap 'bls_release_phase_grant 130 cancelled 0; exit 130' INT
+    trap 'bls_release_phase_grant 143 cancelled 0; exit 143' TERM
+  fi
+fi
+
 if [ -z "${SIMPLE_BOOTSTRAP_SESSION_ID+x}${SIMPLE_BOOTSTRAP_SESSION_EXEC+x}" ] &&
    [ -n "$p2_resolved_output" ] &&
    [ -f "$repo_root/scripts/resource/process-tree-rss-watchdog.pl" ] &&
@@ -374,6 +390,12 @@ if [ -z "${SIMPLE_BOOTSTRAP_SESSION_ID+x}${SIMPLE_BOOTSTRAP_SESSION_EXEC+x}" ] &
 else
   build_stage2_args sh "$script_dir/bootstrap-from-scratch.sh"
   rc=$?
+fi
+if [ "${BLS_GRANT_HELD:-0}" -eq 1 ]; then
+  trap - HUP INT TERM
+  _p2_term=exited
+  [ "$rc" -eq 0 ] || _p2_term=error
+  bls_release_phase_grant "$rc" "$_p2_term" 0
 fi
 [ "$rc" -eq 0 ] || exit "$rc"
 

@@ -1,0 +1,163 @@
+# Test Runner Local Scheduler Bridge (v1)
+#
+# Zero-cycle leaf module connecting the parallel test runner to the shared
+# BuildRunner local scheduler daemon over std.daemon_sdk. Imports ONLY
+# std.daemon_sdk, std.io_runtime, and app.buildrunner.local_scheduler_types_v1
+# (never local_scheduler_daemon_v1, which imports resource_governor).
+
+use std.daemon_sdk.types.{DaemonConfig, DaemonResponse, daemon_request_new}
+use std.daemon_sdk.client.{daemon_submit_and_wait}
+use std.io_runtime.{env_get, getpid}
+use app.buildrunner.local_scheduler_types_v1.{
+    SCHED_PROTOCOL_VERSION_V1,
+    SCHED_REQ_REGISTER_SESSION, SCHED_REQ_SUBMIT_ACTION,
+    SCHED_REQ_COMPLETE_ACTION, SCHED_REQ_QUERY_STATUS,
+    SCHED_REQ_CLOSE_SESSION,
+    ACTION_CLASS_TEST,
+    PRESSURE_DRAIN, PRESSURE_EMERGENCY, PRESSURE_NORMAL,
+    ADMIT_GRANTED
+}
+
+fn _bridge_daemon_config_v1(sched_dir: text) -> DaemonConfig:
+    DaemonConfig(
+        lock_path: sched_dir + "/scheduler.lock",
+        request_dir: sched_dir + "/requests",
+        response_dir: sched_dir + "/responses",
+        poll_interval_ms: 100,
+        request_timeout_ms: 60000,
+        max_concurrent: 64
+    )
+
+# Resolve opt-in local scheduler daemon directory for parallel test workers.
+@allow(primitive_api) # reason: env facade helper returning directory path text
+pub fn test_runner_local_scheduler_dir_v1() -> text:
+    val raw = env_get("SIMPLE_LOCAL_SCHEDULER_DIR") ?? ""
+    raw.trim()
+
+# Pure cap computation from a scheduler status response.
+@allow(primitive_api) # reason: integer worker cap arithmetic over KiB/slot telemetry
+pub fn test_runner_local_scheduler_cap_from_status_v1(requested_workers: i64,
+        worker_mb: i64, pressure_state: text, avail_cpu_slots: i64,
+        residual_ram_kib: i64, active_grant_count: i64) -> i64:
+    val req = if requested_workers > 0: requested_workers else: 1
+    if pressure_state == PRESSURE_DRAIN or pressure_state == PRESSURE_EMERGENCY:
+        return 0
+    var cap = req
+    if avail_cpu_slots >= 0 and avail_cpu_slots < cap:
+        cap = avail_cpu_slots
+    val est_kib = if worker_mb > 0: worker_mb * 1024 else: 2355200
+    if residual_ram_kib >= 0 and est_kib > 0:
+        val ram_fit = residual_ram_kib / est_kib
+        if ram_fit < cap:
+            cap = ram_fit
+    if cap < 1 and pressure_state == PRESSURE_NORMAL and active_grant_count == 0:
+        cap = 1
+    if cap < 0: 0 else: cap
+
+# Register a test-runner client session with the shared local scheduler daemon.
+@allow(primitive_api) # reason: worker cap integer and timeout ms returning success bool
+pub fn test_runner_local_scheduler_register_v1(sched_dir: text,
+        session_id: text, max_workers: i64, timeout_ms: i64 = 2000) -> bool:
+    if sched_dir == "" or session_id == "":
+        return false
+    var req = daemon_request_new(SCHED_REQ_REGISTER_SESSION)
+    req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+    req.set_field("session_id", session_id)
+    req.set_field("client_pid", "{getpid()}")
+    req.set_field("worktree_root", "")
+    req.set_field("output_root", "")
+    req.set_field("producer_id", "test_runner")
+    req.set_field("weight_x100", "100")
+    req.set_field("threads_cap", "{if max_workers > 0: max_workers else: 0}")
+    val resp = daemon_submit_and_wait(req, _bridge_daemon_config_v1(sched_dir), timeout_ms)
+    resp.request_id != "" and resp.status == 0
+
+# Query live scheduler capacity and return an admissible worker cap.
+# Falls back to requested_workers if the daemon is unreachable.
+@allow(primitive_api) # reason: worker count, MiB estimate, and timeout ms returning cap
+pub fn test_runner_local_scheduler_worker_cap_v1(sched_dir: text,
+        requested_workers: i64, worker_mb: i64, timeout_ms: i64 = 1000) -> i64:
+    if sched_dir == "":
+        return requested_workers
+    var req = daemon_request_new(SCHED_REQ_QUERY_STATUS)
+    req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+    val resp = daemon_submit_and_wait(req, _bridge_daemon_config_v1(sched_dir), timeout_ms)
+    if resp.request_id == "":
+        return requested_workers
+    val pressure = resp.get_field("pressure_state")
+    val avail_cpu = resp.get_field("available_cpu_slots").to_int() ?? -1
+    val residual_kib = resp.get_field("residual_ram_kib").to_int() ?? -1
+    val active_cnt = resp.get_field("active_grant_count").to_int() ?? 0
+    test_runner_local_scheduler_cap_from_status_v1(
+        requested_workers, worker_mb, pressure, avail_cpu, residual_kib, active_cnt)
+
+# Request one ACTION_CLASS_TEST worker grant from the shared daemon.
+# Returns (admitted, generation, grant_id, reason). Unreachable daemon falls
+# back gracefully so standalone test runs never wedge.
+@allow(primitive_api) # reason: returns (admitted, generation, grant_id, reason) tuple
+pub fn test_runner_local_scheduler_admit_worker_v1(sched_dir: text,
+        session_id: text, action_id: text, worker_mb: i64,
+        timeout_ms: i64 = 2000) -> (bool, i64, text, text):
+    if sched_dir == "" or session_id == "":
+        return (true, 0, "", "disabled")
+    val est_kib = if worker_mb > 0: worker_mb * 1024 else: 2355200
+    var req = daemon_request_new(SCHED_REQ_SUBMIT_ACTION)
+    req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+    req.set_field("session_id", session_id)
+    req.set_field("action_id", action_id)
+    req.set_field("idempotency_key", "{session_id}:{action_id}")
+    req.set_field("action_class", ACTION_CLASS_TEST)
+    req.set_field("min_cpu_slots", "1")
+    req.set_field("max_cpu_slots", "1")
+    req.set_field("est_ram_kib", "{est_kib}")
+    req.set_field("has_estimate", "true")
+    req.set_field("replayable", "true")
+    req.set_field("producer_id", "test_runner")
+    val resp = daemon_submit_and_wait(req, _bridge_daemon_config_v1(sched_dir), timeout_ms)
+    if resp.request_id == "":
+        return (true, 0, "", "unreachable")
+    val outcome = resp.get_field("outcome")
+    if outcome == ADMIT_GRANTED:
+        val gen = resp.get_field("daemon_generation").to_int() ?? 1
+        val gid = resp.get_field("grant_id")
+        return (true, gen, gid, "granted")
+    val reason = resp.get_field("reason")
+    (false, 0, "", if reason != "": reason else: outcome)
+
+# Release a completed or failed test-worker grant.
+@allow(primitive_api) # reason: generation, exit code, MiB peak, duration ms receipt
+pub fn test_runner_local_scheduler_release_worker_v1(sched_dir: text,
+        generation: i64, grant_id: text, exit_code: i64,
+        peak_mb: i64, duration_ms: i64, timeout_ms: i64 = 2000) -> bool:
+    if sched_dir == "" or grant_id == "" or generation <= 0:
+        return false
+    var req = daemon_request_new(SCHED_REQ_COMPLETE_ACTION)
+    req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+    req.set_field("daemon_generation", "{generation}")
+    req.set_field("grant_id", grant_id)
+    req.set_field("exit_code", "{exit_code}")
+    req.set_field("termination_cause", if exit_code == 0: "exited" else: "error")
+    req.set_field("peak_ram_kib", "{if peak_mb > 0: peak_mb * 1024 else: 0}")
+    req.set_field("duration_ms", "{if duration_ms > 0: duration_ms else: 0}")
+    val resp = daemon_submit_and_wait(req, _bridge_daemon_config_v1(sched_dir), timeout_ms)
+    resp.request_id != "" and resp.status == 0
+
+# Close the test-runner session on exit.
+@allow(primitive_api) # reason: timeout ms returning close success bool
+pub fn test_runner_local_scheduler_close_v1(sched_dir: text,
+        session_id: text, timeout_ms: i64 = 2000) -> bool:
+    if sched_dir == "" or session_id == "":
+        return false
+    var req = daemon_request_new(SCHED_REQ_CLOSE_SESSION)
+    req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+    req.set_field("session_id", session_id)
+    val resp = daemon_submit_and_wait(req, _bridge_daemon_config_v1(sched_dir), timeout_ms)
+    resp.request_id != "" and resp.status == 0
+
+export test_runner_local_scheduler_dir_v1
+export test_runner_local_scheduler_cap_from_status_v1
+export test_runner_local_scheduler_register_v1
+export test_runner_local_scheduler_worker_cap_v1
+export test_runner_local_scheduler_admit_worker_v1
+export test_runner_local_scheduler_release_worker_v1
+export test_runner_local_scheduler_close_v1
