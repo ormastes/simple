@@ -109,6 +109,21 @@ fn _verify_embedded_closure(
         return Err("Missing offline dependency closure before activation: {joined}")
     Ok(verified_closure)
 
+fn _bundle_safe_component(value: text) -> bool:
+    if value == "" or value == "." or value == ".." or value.byte_len() > 128:
+        return false
+    if value.contains("/") or value.contains("\\") or value.contains(".."):
+        return false
+    for idx in 0..value.byte_len():
+        val b = value.byte_at(idx) as i64
+        if b < 32 or b == 127:
+            return false
+    if value.byte_len() >= 2 and value.byte_at(1) == 58:
+        val first = value.byte_at(0) as i64
+        if (first >= 65 and first <= 90) or (first >= 97 and first <= 122):
+            return false
+    true
+
 fn _stage_and_activate_archive_members(
     prefix_dir: text,
     archive_bytes: [u8],
@@ -121,6 +136,8 @@ fn _stage_and_activate_archive_members(
     val _digests = verified_package_payload_digests(members)?
 
     val pkg_slug = req.expected_package.replace("@", "").replace("/", "_")
+    if not _bundle_safe_component(pkg_slug) or not _bundle_safe_component(req.meta.version):
+        return Err("Refusing unsafe package slug or version for bundle store path")
     val slot_dir = "{prefix_dir}/store/{pkg_slug}"
     val generation_id = "gen-{req.meta.version}-{inner_dual.sha512_hex.substring(0, 16)}"
     val payload_root = "{slot_dir}/{generation_id}"
@@ -165,9 +182,13 @@ fn _stage_and_activate_archive_members(
                     case _: ()
             case Err(_): ()
 
-    dir_create_all(slot_dir)
+    if not dir_is_real_no_follow(slot_dir):
+        if not dir_create_all(slot_dir) or not dir_is_real_no_follow(slot_dir):
+            return Err("Refusing non-real bundle store slot directory: {slot_dir}")
     val stage_dir = "{slot_dir}/.stage-{generation_id}"
-    dir_create_all(stage_dir)
+    if not dir_is_real_no_follow(stage_dir):
+        if not dir_create_all(stage_dir) or not dir_is_real_no_follow(stage_dir):
+            return Err("Refusing non-real bundle staging directory: {stage_dir}")
 
     var member_records: [SdnValue] = []
     for member in members:
@@ -317,6 +338,11 @@ pub fn install_verified_canonical_archive_v2(
     )?
     if not constant_time_compare(inner_dual.sha512_hex, meta.inner_digest.hex):
         return Err("Canonical archive SHA-512 mismatch against signed release metadata")
+    if inner_dual.byte_length != meta.inner_length:
+        return Err("Canonical archive length mismatch")
+    if val alias = meta.inner_sha256_alias:
+        if not constant_time_compare(alias, inner_dual.sha256_hex):
+            return Err("policy_sha256_alias_mismatch")
     val req = BundleInstallRequest(
         installer_path: archive_path,
         prefix_dir: prefix_dir,

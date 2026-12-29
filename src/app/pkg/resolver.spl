@@ -101,8 +101,36 @@ fn _dependency_manifest_version(path: text) -> Result<text, text>:
         Ok(manifest.version)
 
 
+fn _validate_git_url(url: text) -> Result<(), text>:
+    if url == "" or url.starts_with("-"):
+        return Err("Invalid Git URL: must be non-empty and must not start with '-'")
+    for idx in 0..url.byte_len():
+        val b = url.byte_at(idx) as i64
+        if b < 32 or b == 127:
+            return Err("Invalid Git URL: contains control character")
+    val slash_at = url.index_of("/")
+    val dbl_colon_at = url.index_of("::")
+    if dbl_colon_at >= 0 and (slash_at < 0 or dbl_colon_at < slash_at):
+        return Err("Invalid Git URL: remote-helper syntax is disallowed")
+    Ok(())
+
+fn _validate_git_ref_input(ref_text: text, label: text) -> Result<(), text>:
+    if ref_text == "":
+        return Ok(())
+    for idx in 0..ref_text.byte_len():
+        val b = ref_text.byte_at(idx) as i64
+        if b < 32 or b == 127:
+            return Err("Invalid Git {label}: contains control character")
+    if ref_text.starts_with("-"):
+        return Err("Invalid Git {label}: must not start with '-'")
+    Ok(())
+
 # Clone or fetch a git repository to the cache
 fn git_clone_or_fetch(dep: Dependency, cache_dir: text, quiet: bool = false) -> Result<ResolvedDep, text>:
+    _validate_git_url(dep.git_url)?
+    _validate_git_ref_input(dep.git_tag, "tag")?
+    _validate_git_ref_input(dep.git_branch, "branch")?
+    _validate_git_ref_input(dep.git_rev, "revision")?
     val cache_key = dep.cache_key()
     val destination = resolve_package_storage(cache_key)?
     val dest = destination.path.value
@@ -112,7 +140,11 @@ fn git_clone_or_fetch(dep: Dependency, cache_dir: text, quiet: bool = false) -> 
         # Already cloned, fetch latest
         if not quiet:
             print "  Fetching {dep.name}..."
-        val (_, fetch_err, fetch_code) = process_run("git", ["-C", dest, "fetch", "--quiet", "origin"])
+        val (_, fetch_err, fetch_code) = process_run("git", [
+            "-c", "protocol.ext.allow=never",
+            "-c", "core.fsmonitor=false",
+            "-C", dest, "fetch", "--quiet", "origin"
+        ])
         if fetch_code != 0:
             return Err("Failed to fetch {dep.name}: {fetch_err}")
 
@@ -121,8 +153,11 @@ fn git_clone_or_fetch(dep: Dependency, cache_dir: text, quiet: bool = false) -> 
         if not quiet:
             print "  Cloning {dep.name}..."
 
-        val (_, clone_err, clone_code) = process_run("git", ["clone", "--quiet",
-            "--no-checkout", "--", dep.git_url, dest])
+        val (_, clone_err, clone_code) = process_run("git", [
+            "-c", "protocol.ext.allow=never",
+            "-c", "core.fsmonitor=false",
+            "clone", "--quiet", "--no-checkout", "--", dep.git_url, dest
+        ])
         if clone_code != 0:
             return Err("Failed to clone {dep.name}: {clone_err}")
 
@@ -135,8 +170,10 @@ fn git_clone_or_fetch(dep: Dependency, cache_dir: text, quiet: bool = false) -> 
     else:
         "refs/remotes/origin/HEAD"
     val expected = git_commit_at(dest, checkout_ref)?
-    val (_, checkout_error, checkout_status) = process_run("git", ["-C", dest,
-        "checkout", "--quiet", "--detach", expected, "--"])
+    val (_, checkout_error, checkout_status) = process_run("git", [
+        "-c", "core.fsmonitor=false",
+        "-C", dest, "checkout", "--quiet", "--detach", expected, "--"
+    ])
     if checkout_status != 0:
         return Err("Failed to checkout {checkout_ref} for {dep.name}: {checkout_error}")
     val commit = git_commit_at(dest, "HEAD")?
