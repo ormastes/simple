@@ -2,6 +2,10 @@
 use std.nogc_sync_mut.replay.adapters.remote_replay.{RemoteReplayAdapter, RemoteReplayMode, RemoteCheckpoint}
 use std.nogc_sync_mut.debug.remote.replay.memory_snapshot.{MemorySnapshot, WatchRegion}
 
+val REPLAY_MAX_WATCH_REGIONS: i64 = 256
+val REPLAY_MAX_CHECKPOINTS: i64 = 1024
+val REPLAY_MAX_REGION_BYTES: i64 = 16777216
+
 class HardwareReplayController:
     adapter: RemoteReplayAdapter
     gp_reg_count: i32
@@ -34,9 +38,15 @@ class HardwareReplayController:
         self.adapter.mode = mode
 
     me fn add_watch_region(addr: i64, size: i64):
+        if size <= 0 or size > REPLAY_MAX_REGION_BYTES:
+            return
+        if self.watch_regions.len() >= REPLAY_MAX_WATCH_REGIONS:
+            return
         self.watch_regions.push(WatchRegion.of(addr, size))
 
     me fn save_checkpoint(name: text) -> Result<i32, text>:
+        if self.checkpoints.len() >= REPLAY_MAX_CHECKPOINTS:
+            return Err("checkpoint capacity reached")
         # Capture all GP registers
         var registers: [i64] = []
         var i = 0
@@ -50,7 +60,7 @@ class HardwareReplayController:
         # Capture watched memory regions
         var memory: [MemorySnapshot] = []
         for region in self.watch_regions:
-            if region.size < 0 or region.size > 2147483647:
+            if region.size <= 0 or region.size > REPLAY_MAX_REGION_BYTES:
                 return Err("invalid watch region size")
             val data_result = (self.read_code_fn)(region.addr, region.size as i32)
             match data_result:
