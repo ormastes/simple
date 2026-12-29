@@ -9,16 +9,30 @@ fn spipe_codebase_simple_ignore_profile() -> text:
     ".git/**,.cache/**,target/**,release/**,var/**,gh-cli-cache/**,build/**"
 
 fn spipe_codebase_validate_patterns(patterns: text) -> text:
-    val bad = [";", "|", "&&", "`", "$(", ">", "<"]
+    val n = patterns.byte_len()
+    var i = 0
+    while i < n:
+        val b = patterns.byte_at(i)
+        if b < 32 or b == 127:
+            return "invalid: control byte in pattern"
+        i = i + 1
+    val bad = [";", "|", "&", "`", "$", ">", "<", "\\", "\"", "'"]
     for item in bad:
         if patterns.contains(item):
             return "invalid: shell metacharacter " + item
+    for part in patterns.split(","):
+        val p = part.trim()
+        if p.starts_with("-"):
+            return "invalid: pattern cannot start with '-'"
     "ok"
 
 fn spipe_codebase_pack_args(root: text, include_patterns: text, ignore_patterns: text, remote: bool) -> [text]:
+    val safe_root = root.replace("\0", "").replace("\r", "").replace("\n", "")
     if remote:
-        return ["-y", "repomix", "--remote", root, "--stdout", "--style", "markdown", "--include", include_patterns, "--ignore", ignore_patterns]
-    ["-y", "repomix", root, "--stdout", "--style", "markdown", "--include", include_patterns, "--ignore", ignore_patterns]
+        return ["-y", "repomix", "--remote", safe_root, "--stdout", "--style", "markdown", "--include", include_patterns, "--ignore", ignore_patterns]
+    if safe_root.starts_with("-"):
+        return ["-y", "repomix", "--stdout", "--style", "markdown", "--include", include_patterns, "--ignore", ignore_patterns, "--", safe_root]
+    ["-y", "repomix", safe_root, "--stdout", "--style", "markdown", "--include", include_patterns, "--ignore", ignore_patterns]
 
 fn spipe_codebase_ingest(store: ContextStore, source_id: text, packed_text: text) -> ContextStore:
     spipe_context_put(store, spipe_source_blob(source_id, "repomix", "codebase ingest", packed_text))
@@ -32,6 +46,37 @@ fn spipe_codebase_search(store: ContextStore, query: text) -> text:
 fn spipe_codebase_profile() -> text:
     "@codebase_profile v=1 name=simple-mcp-focused\n@include " + spipe_codebase_simple_include_profile() + "\n@ignore " + spipe_codebase_simple_ignore_profile()
 
+fn _spipe_escape_attr(s: text) -> text:
+    val n = s.byte_len()
+    var parts: [text] = []
+    var span_start = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 92:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            parts.push("\\\\")
+            i = i + 1
+            span_start = i
+        elif b == 34:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            parts.push("\\\"")
+            i = i + 1
+            span_start = i
+        elif b < 32 or b == 127:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            i = i + 1
+            span_start = i
+        else:
+            i = i + 1
+    if span_start < n:
+        parts.push(s.slice(span_start, n))
+    parts.join("")
+
 fn spipe_codebase_save_text(source_id: text, packed_text: text) -> text:
     # Text-only helper: the app layer owns filesystem writes through its facade.
-    "@codebase_save v=1 source_id=\"{source_id}\" bytes={packed_text.len()}"
+    val safe_id = _spipe_escape_attr(source_id)
+    "@codebase_save v=1 source_id=\"{safe_id}\" bytes={packed_text.byte_len()}"

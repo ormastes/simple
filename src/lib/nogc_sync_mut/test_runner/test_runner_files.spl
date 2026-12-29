@@ -233,8 +233,11 @@ fn is_symlink_placeholder(path: text) -> bool:
     # walk stays cheap.
     if name.contains(".") and not name.ends_with(".spl"):
         return false
+    val sz = file_size(path)
+    if sz <= 0 or sz >= SYMLINK_PLACEHOLDER_MAX_BYTES:
+        return false
     val content = file_read(path) ?? ""
-    if content == "" or content.len() >= SYMLINK_PLACEHOLDER_MAX_BYTES:
+    if content == "" or content.byte_len() >= SYMLINK_PLACEHOLDER_MAX_BYTES:
         return false
     if content.contains("\n") or content.contains("\r") or content.contains(" ") or content.contains("\t"):
         return false
@@ -876,27 +879,17 @@ pub fn discover_test_files_slow(base_path: text, options: TestOptions) -> [text]
 # =========================================================================
 
 pub fn simple_hash(s: text, seed: i64) -> i64:
-    # Simple hash using small multipliers to avoid overflow
-    var hash = seed * 31 + 7
+    # Deterministic FNV/polynomial hash over raw UTF-8 bytes, bounded to [0, 1000000006]
+    val modulus: i64 = 1000000007
+    var safe_seed = seed % modulus
+    if safe_seed < 0:
+        safe_seed = safe_seed + modulus
+    var hash = (safe_seed * 31 + 7) % modulus
+    val n = s.byte_len()
     var i = 0
-    while i < s.len():
-        val ch = s[i:i + 1]
-        var byte_val = 0
-        if ch >= "a" and ch <= "z":
-            byte_val = 97
-        elif ch >= "A" and ch <= "Z":
-            byte_val = 65
-        elif ch >= "0" and ch <= "9":
-            byte_val = 48
-        elif ch == "/":
-            byte_val = 47
-        elif ch == "_":
-            byte_val = 95
-        elif ch == ".":
-            byte_val = 46
-        else:
-            byte_val = 42
-        hash = (hash * 31 + byte_val) % 1000000007
+    while i < n:
+        val byte_val = s.byte_at(i)
+        hash = (hash * 31 + byte_val) % modulus
         i = i + 1
     hash
 
@@ -1019,11 +1012,14 @@ pub fn order_tests_by_duration(files: [text], entries: {text: TestCacheEntry}) -
     var i = 0
     while i < files.len():
         val path = files[i]
-        val entry: TestCacheEntry? = entries[path]
-        if entry.?:
-            val dur = entry.duration_ms
-            durations.push(dur)
-            known_durations.push(dur)
+        if entries.contains_key(path):
+            val entry: TestCacheEntry? = entries[path]
+            if entry.? and entry.duration_ms >= 0:
+                val dur = entry.duration_ms
+                durations.push(dur)
+                known_durations.push(dur)
+            else:
+                durations.push(-1)
         else:
             durations.push(-1)
         i = i + 1

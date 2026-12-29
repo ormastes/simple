@@ -6,7 +6,7 @@
 # Format: line-based text file at .simple/test-manifest.idx
 
 use std.io_runtime.{read_file_text}
-use std.io_runtime.{file_write}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.io_runtime.{file_exists}
 use std.io_runtime.{mkdir_p}
 use std.io_runtime.{time_now_unix_micros}
@@ -78,16 +78,14 @@ fn manifest_new() -> TestManifest:
 # ============================================================================
 
 fn manifest_is_fresh(manifest: TestManifest) -> bool:
-    if manifest.scan_timestamp == 0:
-        return false
-    val now = time_now_unix_micros()
-    val age = now - manifest.scan_timestamp
-    age < MANIFEST_TTL_MICROS
+    manifest_is_fresh_with_ttl(manifest, MANIFEST_TTL_MICROS)
 
 fn manifest_is_fresh_with_ttl(manifest: TestManifest, ttl_micros: i64) -> bool:
-    if manifest.scan_timestamp == 0:
+    if manifest.scan_timestamp <= 0 or ttl_micros <= 0:
         return false
     val now = time_now_unix_micros()
+    if now < manifest.scan_timestamp:
+        return false
     val age = now - manifest.scan_timestamp
     age < ttl_micros
 
@@ -170,16 +168,22 @@ fn manifest_merge_roots(old_roots: [text], new_dirs: [text]) -> [text]:
 # Serialization — Save
 # ============================================================================
 
+fn _manifest_sanitize_field(s: text) -> text:
+    s.replace("|", "").replace("\n", "").replace("\r", "").replace("\0", "")
+
 fn manifest_save(manifest: TestManifest, path: text) -> bool:
     # Ensure parent directory exists
     val last_slash = path.last_index_of("/")
     if last_slash > 0:
-        val parent = path[0:last_slash]
+        val parent = path.substring(0, last_slash)
         mkdir_p(parent)
 
     var lines: [text] = []
     lines.push("# test-manifest v{manifest.version}")
-    val roots_line = manifest.roots.join(",")
+    var safe_roots: [text] = []
+    for r in manifest.roots:
+        safe_roots.push(_manifest_sanitize_field(r).replace(",", ""))
+    val roots_line = safe_roots.join(",")
     lines.push("scan_timestamp={manifest.scan_timestamp}")
     lines.push("roots={roots_line}")
     lines.push("entry_count={manifest.entries.len()}")
@@ -198,16 +202,20 @@ fn manifest_save(manifest: TestManifest, path: text) -> bool:
         val deploy = if entry.is_deploy: "1" else: "0"
         val security = if entry.is_security: "1" else: "0"
         val bare = if entry.is_baremetal: "1" else: "0"
-        lines.push("{entry.path}|{entry.file_size}|{entry.file_mtime}|{entry.test_level}|{slow}|{skip}|{pending}|{entry.tags}|{entry.platform_tags}|{fuzz}|{chaos}|{deploy}|{security}|{bare}|{entry.last_duration_ms}")
+        val p = _manifest_sanitize_field(entry.path)
+        val tg = _manifest_sanitize_field(entry.tags)
+        val pt = _manifest_sanitize_field(entry.platform_tags)
+        lines.push("{p}|{entry.file_size}|{entry.file_mtime}|{entry.test_level}|{slow}|{skip}|{pending}|{tg}|{pt}|{fuzz}|{chaos}|{deploy}|{security}|{bare}|{entry.last_duration_ms}")
 
     lines.push("")
     lines.push("# sdoctest (path|size|mtime|blocks)")
 
     for sd in manifest.sdoctest_entries:
-        lines.push("{sd.path}|{sd.file_size}|{sd.file_mtime}|{sd.block_count}")
+        val sp = _manifest_sanitize_field(sd.path)
+        lines.push("{sp}|{sd.file_size}|{sd.file_mtime}|{sd.block_count}")
 
     val content = lines.join("\n") + "\n"
-    file_write(path, content)
+    file_atomic_write(path, content)
 
 # ============================================================================
 # Serialization — Load

@@ -50,23 +50,35 @@ fn stm32h7_disconnect(pid: i64):
         shell("sleep 0.1")
         shell("kill -9 {pid} >/dev/null 2>&1 || true")
 
+val _STM32H7_MAX_READ_BYTES: i64 = 524288
+val _I64_MAX: i64 = 9223372036854775807
+
 fn stm32h7_write_code(addr: i64, bytes: [i32]) -> Result<text, text>:
+    if addr < 0:
+        return Err("invalid negative address")
+    val n = bytes.len()
+    if n > _I64_MAX - addr:
+        return Err("address range overflow")
     var offset = 0
-    while offset < bytes.len():
-        val b0 = bytes[offset]
-        val b1 = if offset + 1 < bytes.len(): bytes[offset + 1] else: 0
-        val b2 = if offset + 2 < bytes.len(): bytes[offset + 2] else: 0
-        val b3 = if offset + 3 < bytes.len(): bytes[offset + 3] else: 0
-        val word = (b3 << 24) + (b2 << 16) + (b1 << 8) + b0
-        val out = stm32h7_ocd_cmd("mww {hex_0x_i64(addr + offset)} {hex_i32(word)}")
+    while offset < n:
+        val b0: i64 = (bytes[offset] as i64) & 0xFF
+        val b1: i64 = if offset + 1 < n: (bytes[offset + 1] as i64) & 0xFF else: 0
+        val b2: i64 = if offset + 2 < n: (bytes[offset + 2] as i64) & 0xFF else: 0
+        val b3: i64 = if offset + 3 < n: (bytes[offset + 3] as i64) & 0xFF else: 0
+        val word = (b3 << 24) | (b2 << 16) | (b1 << 8) | b0
+        val out = stm32h7_ocd_cmd("mww {hex_0x_i64(addr + offset)} {hex_i32(word as i32)}")
         if out.lower().contains("error"):
             return Err(out.trim())
         offset = offset + 4
-    Ok("wrote {bytes.len()} bytes")
+    Ok("wrote {n} bytes")
 
 fn stm32h7_read_code(addr: i64, size: i64) -> Result<[i32], text>:
     if is_interpreter():
         return Err("stm32h7_read_code: skipped in interpreter mode (no OpenOCD telnet)")
+    if addr < 0:
+        return Err("invalid negative address")
+    if size <= 0 or size > _STM32H7_MAX_READ_BYTES:
+        return Err("invalid read size: {size}")
     var words = size / 4
     if (size % 4) != 0:
         words = words + 1
@@ -79,12 +91,16 @@ fn stm32h7_read_code(addr: i64, size: i64) -> Result<[i32], text>:
     Ok(bytes)
 
 fn stm32h7_write_register(reg: i64, value: i64) -> Result<text, text>:
+    if reg < 0 or reg > 15:
+        return Err("invalid register index: {reg}")
     val out = stm32h7_ocd_cmd("reg {arm_reg_name(reg)} {hex_0x_i64(value)}")
     if out.lower().contains("error"):
         return Err(out.trim())
     Ok(out)
 
 fn stm32h7_read_register(reg: i64) -> Result<i64, text>:
+    if reg < 0 or reg > 15:
+        return Err("invalid register index: {reg}")
     val name = arm_reg_name(reg)
     val out = stm32h7_ocd_cmd("reg {name}")
     val value = extract_reg_value(out)
@@ -116,7 +132,23 @@ fn arm_reg_name(reg: i64) -> text:
         15: "pc"
         _: "r0"
 
+fn _shell_single_quote(s: text) -> text:
+    "'" + s.replace("'", "'\\''") + "'"
+
+fn _has_control_bytes(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
 fn stm32h7_ocd_cmd(cmd: text) -> text:
-    val result = shell("echo '{cmd}' | nc -q 1 localhost {stm32h7_ocd_telnet_port()} 2>/dev/null")
+    if cmd == "" or _has_control_bytes(cmd):
+        return ""
+    val quoted = _shell_single_quote(cmd)
+    val result = shell("printf '%s\\n' {quoted} | nc -q 1 localhost {stm32h7_ocd_telnet_port()} 2>/dev/null")
     result.stdout
 

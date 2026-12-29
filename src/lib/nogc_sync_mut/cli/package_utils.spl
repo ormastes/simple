@@ -10,6 +10,25 @@ fn _strip_prefix_once(s: text, prefix: text) -> text:
         s
 
 
+fn _sanitize_sdn_field(s: text) -> text:
+    val n = s.byte_len()
+    var parts: [text] = []
+    var span_start = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        val is_bad = b < 32 or b == 127 or b == 44 or b == 124
+        if is_bad:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            i = i + 1
+            span_start = i
+            continue
+        i = i + 1
+    if span_start < n:
+        parts.push(s.slice(span_start, n))
+    parts.join("")
+
 # Generate lockfile content from dependency list
 fn generate_lockfile_content(deps: [(text, text)]) -> text:
     var parts = [
@@ -22,8 +41,11 @@ fn generate_lockfile_content(deps: [(text, text)]) -> text:
         "packages |name, version, source, checksum, deps|"
     ]
     for (name, version) in deps:
-        val ver = if version == "*": "0.0.0" else: _strip_prefix_once(_strip_prefix_once(_strip_prefix_once(version, "^"), "~"), ">=")
-        parts.push("  {name}, {ver}, registry, sha256:0000000000000000000000000000000000000000000000000000000000000000, []")
+        val safe_name = _sanitize_sdn_field(name.trim())
+        val raw_ver = if version == "*": "0.0.0" else: _strip_prefix_once(_strip_prefix_once(_strip_prefix_once(version, "^"), "~"), ">=")
+        val safe_ver = _sanitize_sdn_field(raw_ver.trim())
+        if safe_name != "":
+            parts.push("  {safe_name}, {safe_ver}, registry, sha256:0000000000000000000000000000000000000000000000000000000000000000, []")
     parts.join("\n") + "\n"
 
 # Parse dependencies from SDN manifest content
@@ -34,16 +56,18 @@ fn parse_deps_from_sdn(content: text) -> [(text, text)]:
 
     for line in lines:
         val trimmed = line.trim()
+        if trimmed.starts_with("#"):
+            continue
         if trimmed == "dependencies:" or trimmed == "dev_dependencies:":
             in_deps = true
         elif in_deps:
             if trimmed == "" or (not line.starts_with("  ") and not line.starts_with("\t")):
                 in_deps = false
-            elif trimmed.contains(":"):
-                val parts = trimmed.split(":")
-                if parts.len() >= 2:
-                    val name = parts[0].trim()
-                    val version = parts[1].trim()
+            else:
+                val colon = trimmed.index_of(":")
+                if colon > 0:
+                    val name = _sanitize_sdn_field(trimmed.slice(0, colon).trim())
+                    val version = trimmed.slice(colon + 1, trimmed.byte_len()).trim()
                     if name != "" and not name.contains(" "):
                         deps.push((name, version))
     deps
