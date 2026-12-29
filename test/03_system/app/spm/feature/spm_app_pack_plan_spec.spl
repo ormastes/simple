@@ -1,10 +1,10 @@
 # @manual_section: primary
 # @req REQ-SPM-APP-PACK-001
 # @cover src/app/package/mobile_cli.spl 80%
-"""Plan a mobile application from its descriptor without starting a build."""
+"""Plan a mobile application from its descriptor and build it through its shell project."""
 
 use std.spec.*
-use std.io_runtime.{file_exists}
+use std.io_runtime.{dir_create_all, dir_remove_all, env_get, env_remove_process, env_set, file_exists, file_read, file_write}
 use app.package.mobile_cli.{parse_mobile_package_args, run_mobile_package_cli}
 
 val fixture = "test/03_system/app/spm/feature/fixtures/app_pack"
@@ -38,7 +38,7 @@ describe "SPM mobile app packaging":
         val format = run_mobile_package_cli(["--target=android", "--renderer=tauri", "--format=ipa",
             "--manifest={fixture}/mobile.sdn", "--dry-run"], true)
         expect(build.exit_code).to_equal(1)
-        expect(build.summary).to_contain("requires --dry-run")
+        expect(build.summary).to_contain("requires --dry-run for an app without gui.project")
         expect(renderer.exit_code).to_equal(1)
         expect(renderer.summary).to_contain("no SPM mobile packaging adapter")
         expect(format.exit_code).to_equal(1)
@@ -52,3 +52,80 @@ describe "SPM mobile app packaging":
         expect(missing.summary).to_contain("Mobile manifest not found")
         val legacy = parse_mobile_package_args(["--target", "ios", "--gui", "native", "--dry-run"])
         expect(legacy.is_ok()).to_equal(true)
+
+    it "builds a release through the app's own shell project":
+        step("Package the descriptor that names a shell project; the project's script makes the artifact")
+        val out_dir = "build/test/spm_app_pack"
+        val built = run_mobile_package_cli(["--target=android", "--renderer=tauri", "--release", "--allow-unsigned-dev",
+            "--manifest={fixture}/shell.sdn", "--out-dir={out_dir}"], true)
+        expect(built.summary).to_contain("mobile-package (build): target=android")
+        expect(built.exit_code).to_equal(0)
+        expect(built.output_artifact).to_equal("{out_dir}/android/com.simple.apppack-1.2.3-release.aab")
+        step("The script received the identity, format and output, and that the build is unsigned")
+        expect(file_read(built.output_artifact).trim()).to_equal("--target android --format aab --id com.simple.apppack --version 1.2.3 --out {built.output_artifact} --unsigned")
+
+    it "refuses a build that is unsigned by accident, fails or leaves nothing":
+        dir_remove_all("build/test/spm_app_pack_unsigned")
+        val prev_apple = env_get("APPLE_DEVELOPMENT_TEAM")
+        val prev_android = env_get("SIMPLE_ANDROID_KEYSTORE_PROPERTIES")
+        env_remove_process("APPLE_DEVELOPMENT_TEAM")
+        env_remove_process("SIMPLE_ANDROID_KEYSTORE_PROPERTIES")
+        val common = ["--target=ios", "--renderer=tauri", "--release", "--manifest={fixture}/shell.sdn"]
+        val unsigned = run_mobile_package_cli(common + ["--out-dir=build/test/spm_app_pack_unsigned"], true)
+        expect(unsigned.exit_code).to_equal(1)
+        expect(unsigned.summary).to_contain("requires ios.development_team")
+        expect(file_exists("build/test/spm_app_pack_unsigned/ios/com.simple.apppack-1.2.3-release.ipa")).to_equal(false)
+        env_set("APPLE_DEVELOPMENT_TEAM", "   ")
+        val ws_ios = run_mobile_package_cli(common + ["--out-dir=build/test/spm_app_pack_unsigned"], true)
+        expect(ws_ios.exit_code).to_equal(1)
+        expect(ws_ios.summary).to_contain("requires ios.development_team")
+        env_remove_process("APPLE_DEVELOPMENT_TEAM")
+        val failed = run_mobile_package_cli(common + ["--allow-unsigned-dev", "--out-dir=build/test/refused"], true)
+        expect(failed.exit_code).to_equal(1)
+        expect(failed.summary).to_contain("(exit=3): toolchain is missing")
+        val stale_artifact = "build/test/nothing/ios/com.simple.apppack-1.2.3-release.ipa"
+        dir_create_all("build/test/nothing/ios")
+        file_write(stale_artifact, "stale")
+        val empty = run_mobile_package_cli(common + ["--allow-unsigned-dev", "--out-dir=build/test/nothing"], true)
+        expect(empty.exit_code).to_equal(1)
+        expect(empty.summary).to_contain("left no artifact")
+        expect(file_exists(stale_artifact)).to_equal(false)
+        val debug = run_mobile_package_cli(["--target=ios", "--renderer=tauri", "--manifest={fixture}/shell.sdn"], true)
+        expect(debug.summary).to_contain("only with --release")
+        val staged = run_mobile_package_cli(["--target=ios", "--release", "--stage-only", "--manifest={fixture}/shell.sdn"], false)
+        expect(staged.exit_code).to_equal(1)
+        expect(staged.summary).to_contain("--stage-only is not supported")
+        if prev_apple != "":
+            env_set("APPLE_DEVELOPMENT_TEAM", prev_apple)
+        if prev_android != "":
+            env_set("SIMPLE_ANDROID_KEYSTORE_PROPERTIES", prev_android)
+
+    it "accepts environment signing and manifest gui.renderer for shell projects":
+        val prev_apple = env_get("APPLE_DEVELOPMENT_TEAM")
+        val prev_android = env_get("SIMPLE_ANDROID_KEYSTORE_PROPERTIES")
+        env_remove_process("APPLE_DEVELOPMENT_TEAM")
+        env_remove_process("SIMPLE_ANDROID_KEYSTORE_PROPERTIES")
+        val key_dir = "build/test/spm_app_pack_signed"
+        dir_remove_all(key_dir)
+        dir_create_all(key_dir)
+        val key_file = "{key_dir}/keystore.properties"
+        file_write(key_file, "storeFile=dummy.jks\n")
+        env_set("SIMPLE_ANDROID_KEYSTORE_PROPERTIES", key_file)
+        val android_signed = run_mobile_package_cli(["--target=android", "--release",
+            "--manifest={fixture}/shell.sdn", "--out-dir={key_dir}/android_out"], false)
+        expect(android_signed.exit_code).to_equal(0)
+        expect(android_signed.backend_label).to_equal("tauri-webview")
+        expect(file_read(android_signed.output_artifact).trim()).to_equal("--target android --format aab --id com.simple.apppack --version 1.2.3 --out {android_signed.output_artifact}")
+        env_set("APPLE_DEVELOPMENT_TEAM", "TEAMID1234")
+        val ios_signed = run_mobile_package_cli(["--target=ios", "--renderer=tauri", "--release",
+            "--manifest={fixture}/shell.sdn", "--out-dir={key_dir}/ios_out"], true)
+        expect(ios_signed.exit_code).to_equal(0)
+        expect(file_read(ios_signed.output_artifact).trim()).to_equal("--target ios --format ipa --id com.simple.apppack --version 1.2.3 --out {ios_signed.output_artifact}")
+        if prev_apple != "":
+            env_set("APPLE_DEVELOPMENT_TEAM", prev_apple)
+        else:
+            env_remove_process("APPLE_DEVELOPMENT_TEAM")
+        if prev_android != "":
+            env_set("SIMPLE_ANDROID_KEYSTORE_PROPERTIES", prev_android)
+        else:
+            env_remove_process("SIMPLE_ANDROID_KEYSTORE_PROPERTIES")
