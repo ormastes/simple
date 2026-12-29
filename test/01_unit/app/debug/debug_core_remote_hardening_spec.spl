@@ -1,0 +1,170 @@
+# Focused unit regression spec for Batch 73 S42 debug-core/remote hardening.
+# Exercises real production modules without spawning live GDB/Trace32/OpenOCD/QEMU.
+
+use std.spec.*
+use std.common.debug.capability.{CapLevel}
+use std.common.debug.contracts_v1.{
+    DebugCapabilityV1, DebugVerificationV1, DebugPerturbationV1,
+    DebugTargetNodeV1, debug_policy_development_v1, debug_wire_v1,
+}
+use std.nogc_sync_mut.debug.remote.types.{DebugConfig, Architecture}
+use app.debug.remote.protocol.gdb_mi.{GdbMiClient}
+use app.debug.remote.protocol.gdb_mi_parser.{GdbMiParser}
+use app.debug.remote.protocol.trace32.{Trace32Client, Trace32Parser}
+use app.debug.remote.feature.emulation.{emulate_flash_program}
+use app.debug.remote.frame_inspector.{FrameInspector}
+use app.debug.remote.test.qemu_runner.{build_rv32_test}
+use app.debug.common.service_v1.{
+    central_debug_service_v1_open, central_debug_service_v1_add_target,
+    central_debug_service_v1_close,
+}
+use app.debug.common.wire_execute_v1.{execute_debug_wire_v1}
+use app.debug.browser.cdp_debug_service_adapter_v1.{browser_cdp_targets_v1}
+
+fn _make_config(host: text, port: i32, program: text) -> DebugConfig:
+    DebugConfig(host: host, port: port, target: Architecture.X86_64, program: program, options: {})
+
+fn _make_wire_session(build_id: text):
+    val session_id = central_debug_service_v1_open(build_id, debug_policy_development_v1())!
+    central_debug_service_v1_add_target(
+        session_id,
+        DebugTargetNodeV1(target_id: "host", parent_target_id: "", kind: "host", label: "Host"),
+        DebugCapabilityV1(
+            target_id: "host",
+            support: CapLevel.Native,
+            verification: DebugVerificationV1.FixtureVerified,
+            perturbation: DebugPerturbationV1.Cooperative,
+            reason: "hardening fixture",
+        ),
+    )!
+    session_id
+
+fn _make_dummy_gdb() -> GdbMiClient:
+    GdbMiClient(
+        pid: -1,
+        token_counter: 1,
+        connected: false,
+        program: "",
+        read_buf: "",
+        pending_results: [],
+        last_stop_data: {},
+        saw_prompt: false,
+        breakpoints: [],
+    )
+
+describe "GDB MI hardening":
+    it "escapes special characters and strips NUL in MI arguments":
+        expect(GdbMiClient.quote_mi_argument("a\\b\"c\nd\re\tf\0g")).to_equal("\"a\\\\b\\\"c\\nd\\re\\tfg\"")
+
+    it "rejects invalid host, port, and control characters on connect":
+        expect(GdbMiClient.connect(_make_config("", 1234, "")).is_err()).to_equal(true)
+        expect(GdbMiClient.connect(_make_config("127.0.0.1 evil", 1234, "")).is_err()).to_equal(true)
+        expect(GdbMiClient.connect(_make_config("127.0.0.1\n", 1234, "")).is_err()).to_equal(true)
+        expect(GdbMiClient.connect(_make_config("127.0.0.1", 0, "")).is_err()).to_equal(true)
+        expect(GdbMiClient.connect(_make_config("127.0.0.1", 65536, "")).is_err()).to_equal(true)
+        expect(GdbMiClient.connect(_make_config("127.0.0.1", 1234, "a\nb")).is_err()).to_equal(true)
+
+    it "rejects control characters in send_command and out-of-range read_memory":
+        var gdb = _make_dummy_gdb()
+        expect(gdb.send_command("exec-continue\n-gdb-exit").is_err()).to_equal(true)
+        expect(gdb.read_memory(0, -1).is_err()).to_equal(true)
+        expect(gdb.read_memory(0, 16777217).is_err()).to_equal(true)
+        expect(gdb.write_memory(0, [256]).is_err()).to_equal(true)
+        expect(gdb.set_watchpoint("x\n-gdb-exit", "write").is_err()).to_equal(true)
+
+    it "handles malformed unbalanced MI tuples and kv pairs without crashing":
+        val tuples = GdbMiParser.parse_tuple_records("[{")
+        expect(tuples.len()).to_equal(0)
+        val kv1 = GdbMiParser.parse_kv_pairs("a={")
+        expect(kv1.get("a") ?? "").to_equal("{")
+        val kv2 = GdbMiParser.parse_kv_pairs("a=\"unterminated")
+        expect(kv2.get("a") ?? "").to_equal("unterminated")
+        val kv3 = GdbMiParser.parse_kv_pairs("a=[")
+        expect(kv3.get("a") ?? "").to_equal("[")
+
+describe "Trace32 hardening":
+    it "rejects invalid host, control characters, and port on connect and run_command":
+        expect(Trace32Client.connect(_make_config("", 20000, "")).is_err()).to_equal(true)
+        expect(Trace32Client.connect(_make_config("localhost\n", 20000, "")).is_err()).to_equal(true)
+        expect(Trace32Client.connect(_make_config("localhost", 0, "")).is_err()).to_equal(true)
+        expect(Trace32Client.connect(_make_config("localhost", 70000, "")).is_err()).to_equal(true)
+        val client = Trace32Client(
+            host: "127.0.0.1",
+            port: 20000,
+            t32rem_path: "/bin/false",
+            backend: "remote_cmd",
+            connected: false,
+            program: "",
+            bp_counter: 0,
+        )
+        expect(client.run_command("PING\nBreak").is_err()).to_equal(true)
+        val bad_port_client = Trace32Client(
+            host: "127.0.0.1",
+            port: 99999,
+            t32rem_path: "/bin/false",
+            backend: "remote_cmd",
+            connected: false,
+            program: "",
+            bp_counter: 0,
+        )
+        expect(bad_port_client.run_command("PING").is_err()).to_equal(true)
+
+    it "parses ASCII lowercase, memory dumps, and rejects bare 0x register values":
+        expect(Trace32Parser.to_lower_ascii("ErRoR: Connection REFUSED")).to_equal("error: connection refused")
+        val bytes = Trace32Parser.parse_memory_dump("0x20000000: 0A 0B FF")
+        expect(bytes.len()).to_equal(3)
+        expect(bytes[0]).to_equal(10)
+        expect(bytes[2]).to_equal(255)
+        expect(Trace32Parser.parse_register_value("0x").is_err()).to_equal(true)
+        expect(Trace32Parser.parse_register_value("0x1a").unwrap()).to_equal(26)
+
+describe "Emulation, FrameInspector, and QemuRunner hardening":
+    it "rejects unsafe ELF paths in emulate_flash_program":
+        expect(emulate_flash_program([]).is_err()).to_equal(true)
+        expect(emulate_flash_program(["-bad.elf"]).is_err()).to_equal(true)
+        expect(emulate_flash_program(["a;rm -rf /.elf"]).is_err()).to_equal(true)
+        expect(emulate_flash_program(["a'b.elf"]).is_err()).to_equal(true)
+        expect(emulate_flash_program(["a\"b.elf"]).is_err()).to_equal(true)
+        expect(emulate_flash_program(["a\nb.elf"]).is_err()).to_equal(true)
+        expect(emulate_flash_program(["$(id).elf"]).is_err()).to_equal(true)
+
+    it "rejects negative frame indices in FrameInspector":
+        var insp = FrameInspector.create(_make_dummy_gdb())
+        expect(insp.select_frame(-1).is_err()).to_equal(true)
+        expect(insp.get_frame_locals(-1).is_err()).to_equal(true)
+        expect(insp.get_frame_arguments(-1).is_err()).to_equal(true)
+        expect(insp.eval_expression("x", -1).is_err()).to_equal(true)
+        expect(insp.set_variable("x", "1", -1).is_err()).to_equal(true)
+
+    it "rejects unsafe paths in build_rv32_test":
+        expect(build_rv32_test("", "out.elf").is_err()).to_equal(true)
+        expect(build_rv32_test("-evil.s", "out.elf").is_err()).to_equal(true)
+        expect(build_rv32_test("a.s", "-out.elf").is_err()).to_equal(true)
+        expect(build_rv32_test("a\nb.s", "out.elf").is_err()).to_equal(true)
+
+describe "DebugWireV1 and Browser CDP hardening":
+    it "rejects traversal, absolute, and control-character artifact paths":
+        val session_id = _make_wire_session("wire-hardening-build")
+        for bad_path in ["../secret", "raw/../../etc/passwd", "/etc/passwd", "raw\\..\\x", "raw/a\nb"]:
+            val res = execute_debug_wire_v1(debug_wire_v1(
+                "req-bad", session_id.value, "evidence", "evidence", "inspect",
+                "debug-wire-command-v1",
+                bad_path + "|application/x-core|sha256:abc123|true|restricted",
+            ))
+            expect(res.is_err()).to_equal(true)
+        val ok_res = execute_debug_wire_v1(debug_wire_v1(
+            "req-ok", session_id.value, "evidence", "evidence", "inspect",
+            "debug-wire-command-v1",
+            "raw/core|application/x-core|sha256:abc123|true|restricted",
+        ))
+        expect(ok_res.is_ok()).to_equal(true)
+        central_debug_service_v1_close(session_id)
+
+    it "filters unsafe CDP target ids and sanitizes unsafe target kinds":
+        val body = "{\"targetInfos\":[{\"targetId\":\"good-1\",\"type\":\"page\"},{\"targetId\":\"../evil\",\"type\":\"page\"},{\"targetId\":\"a/b\",\"type\":\"page\"},{\"targetId\":\"ok-2\",\"type\":\"bad/kind\"}]}"
+        val targets = browser_cdp_targets_v1(body)
+        expect(targets.len()).to_equal(2)
+        expect(targets[0].target_id).to_equal("good-1")
+        expect(targets[0].kind).to_equal("page")
+        expect(targets[1].target_id).to_equal("ok-2")
+        expect(targets[1].kind).to_equal("unknown")

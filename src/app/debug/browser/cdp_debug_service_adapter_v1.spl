@@ -30,17 +30,29 @@ pub struct BrowserCdpDebugSliceV1:
     boundary_frames: [BoundaryFrameV1]
     source_mapping_reason: text
 
+val BROWSER_CDP_MAX_TARGETS_V1: i64 = 1024
+
+fn _safe_cdp_token_v1(value: text) -> bool:
+    if value == "":
+        return false
+    for bad in ["\0", "\r", "\n", "/", "\\", ".."]:
+        if value.contains(bad):
+            return false
+    true
+
 pub fn browser_cdp_targets_v1(body: text) -> [BrowserCdpTargetV1]:
     var out: [BrowserCdpTargetV1] = []
     val segments = body.split("\"targetId\":\"")
     var i = 1
-    while i < segments.len():
+    while i < segments.len() and out.len() < BROWSER_CDP_MAX_TARGETS_V1:
         val segment = segments[i]
         val target_id = segment.split("\"")[0]
         var kind = "unknown"
         if segment.contains("\"type\":\""):
-            kind = segment.split("\"type\":\"")[1].split("\"")[0]
-        if target_id != "":
+            val raw_kind = segment.split("\"type\":\"")[1].split("\"")[0]
+            if _safe_cdp_token_v1(raw_kind):
+                kind = raw_kind
+        if _safe_cdp_token_v1(target_id):
             out.push(BrowserCdpTargetV1(target_id: target_id, kind: kind))
         i = i + 1
     out
@@ -91,16 +103,24 @@ pub fn browser_cdp_discover_v1(client: CdpClient, build_id: text, policy: DebugP
             return Err("CDP Target.getTargets failed: " + error.message)
         case Ok(value): value
     val targets = browser_cdp_targets_v1(body)
-    central_debug_service_v1_add_target(session_id,
+    match central_debug_service_v1_add_target(session_id,
         DebugTargetNodeV1("browser://root", "", "browser.cdp", "CDP browser"),
         _capability("browser://root", CapLevel.Native, DebugVerificationV1.LiveVerified,
-            DebugPerturbationV1.Passive, "Target.getTargets completed on the existing CDP connection"))?
+            DebugPerturbationV1.Passive, "Target.getTargets completed on the existing CDP connection")):
+        case Err(reason):
+            central_debug_service_v1_close(session_id)
+            return Err(reason)
+        case Ok(_): ()
     for target in targets:
         val id = "browser://target/" + target.target_id
-        central_debug_service_v1_add_target(session_id,
+        match central_debug_service_v1_add_target(session_id,
             DebugTargetNodeV1(id, "browser://root", "browser." + target.kind, target.kind),
             _capability(id, CapLevel.Native, DebugVerificationV1.LiveVerified,
-                DebugPerturbationV1.Passive, "returned by live Target.getTargets"))?
+                DebugPerturbationV1.Passive, "returned by live Target.getTargets")):
+            case Err(reason):
+                central_debug_service_v1_close(session_id)
+                return Err(reason)
+            case Ok(_): ()
     central_debug_service_v1_record(session_id, DebugRootOperationV1.Observe,
         DebugPerturbationV1.Passive, "browser.cdp.target-discovery.outcome", true, false,
         "targets=" + str(targets.len()) + "; urls redacted")
@@ -112,21 +132,34 @@ pub fn browser_cdp_discover_v1(client: CdpClient, build_id: text, policy: DebugP
             match client.wait_for_event("Target.attachedToTarget", worker_timeout_ms):
                 case Err(_): worker_verified = false
                 case Ok(event): worker_verified = browser_cdp_worker_event_v1(event.method, event.params_json)
-    if worker_verified:
+    val worker_add = if worker_verified:
         _add_feature_node(session_id, "browser://feature/worker-auto-attach", "browser.worker-auto-attach",
             CapLevel.Native, DebugVerificationV1.LiveVerified, DebugPerturbationV1.Cooperative,
-            "observed Target.attachedToTarget for a real worker")?
+            "observed Target.attachedToTarget for a real worker")
     else:
         _add_feature_node(session_id, "browser://feature/worker-auto-attach", "browser.worker-auto-attach",
             CapLevel.Unavailable, DebugVerificationV1.Blocked, DebugPerturbationV1.Cooperative,
-            "Target.setAutoAttach alone is insufficient; no worker attach event observed")?
+            "Target.setAutoAttach alone is insufficient; no worker attach event observed")
+    match worker_add:
+        case Err(reason):
+            central_debug_service_v1_close(session_id)
+            return Err(reason)
+        case Ok(_): ()
 
-    _add_feature_node(session_id, "browser://feature/source-mapping", "browser.source-mapping",
+    match _add_feature_node(session_id, "browser://feature/source-mapping", "browser.source-mapping",
         CapLevel.Unavailable, DebugVerificationV1.Blocked, DebugPerturbationV1.Passive,
-        "existing CDP adapter has no Debugger.scriptParsed/source-map consumer")?
-    _add_feature_node(session_id, "browser://feature/boundary-frames", "browser.boundary-frames",
+        "existing CDP adapter has no Debugger.scriptParsed/source-map consumer"):
+        case Err(reason):
+            central_debug_service_v1_close(session_id)
+            return Err(reason)
+        case Ok(_): ()
+    match _add_feature_node(session_id, "browser://feature/boundary-frames", "browser.boundary-frames",
         CapLevel.Unavailable, DebugVerificationV1.Blocked, DebugPerturbationV1.Passive,
-        "no verified JS/Wasm/Simple logical-stack assembler is wired")?
+        "no verified JS/Wasm/Simple logical-stack assembler is wired"):
+        case Err(reason):
+            central_debug_service_v1_close(session_id)
+            return Err(reason)
+        case Ok(_): ()
 
     Ok(BrowserCdpDebugSliceV1(session_id, targets, worker_verified, [],
         "blocked: Debugger.scriptParsed/source-map and Wasm DWARF integration are not wired"))
@@ -134,18 +167,34 @@ pub fn browser_cdp_discover_v1(client: CdpClient, build_id: text, policy: DebugP
 pub fn browser_cdp_blocked_v1(build_id: text, policy: DebugPolicyV1, reason: text) -> Result<BrowserCdpDebugSliceV1, text>:
     if reason.trim() == "": return Err("blocked browser capability requires a reason")
     val session_id = central_debug_service_v1_open(build_id, policy)?
-    central_debug_service_v1_add_target(session_id,
+    match central_debug_service_v1_add_target(session_id,
         DebugTargetNodeV1("browser://root", "", "browser.cdp", "CDP browser"),
         _capability("browser://root", CapLevel.Unavailable, DebugVerificationV1.Blocked,
-            DebugPerturbationV1.Passive, reason))?
-    _add_feature_node(session_id, "browser://feature/worker-auto-attach", "browser.worker-auto-attach",
-        CapLevel.Unavailable, DebugVerificationV1.Blocked, DebugPerturbationV1.Cooperative, reason)?
-    _add_feature_node(session_id, "browser://feature/source-mapping", "browser.source-mapping",
+            DebugPerturbationV1.Passive, reason)):
+        case Err(err):
+            central_debug_service_v1_close(session_id)
+            return Err(err)
+        case Ok(_): ()
+    match _add_feature_node(session_id, "browser://feature/worker-auto-attach", "browser.worker-auto-attach",
+        CapLevel.Unavailable, DebugVerificationV1.Blocked, DebugPerturbationV1.Cooperative, reason):
+        case Err(err):
+            central_debug_service_v1_close(session_id)
+            return Err(err)
+        case Ok(_): ()
+    match _add_feature_node(session_id, "browser://feature/source-mapping", "browser.source-mapping",
         CapLevel.Unavailable, DebugVerificationV1.Blocked, DebugPerturbationV1.Passive,
-        "existing CDP adapter has no Debugger.scriptParsed/source-map consumer")?
-    _add_feature_node(session_id, "browser://feature/boundary-frames", "browser.boundary-frames",
+        "existing CDP adapter has no Debugger.scriptParsed/source-map consumer"):
+        case Err(err):
+            central_debug_service_v1_close(session_id)
+            return Err(err)
+        case Ok(_): ()
+    match _add_feature_node(session_id, "browser://feature/boundary-frames", "browser.boundary-frames",
         CapLevel.Unavailable, DebugVerificationV1.Blocked, DebugPerturbationV1.Passive,
-        "no verified JS/Wasm/Simple logical-stack assembler is wired")?
+        "no verified JS/Wasm/Simple logical-stack assembler is wired"):
+        case Err(err):
+            central_debug_service_v1_close(session_id)
+            return Err(err)
+        case Ok(_): ()
     central_debug_service_v1_record(session_id, DebugRootOperationV1.Observe,
         DebugPerturbationV1.Passive, "browser.cdp.target-discovery.outcome", false, false,
         "blocked; endpoint and page URLs redacted")

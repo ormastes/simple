@@ -8,7 +8,21 @@ use app.debug.remote.feature.registry.{FeatureHandler, FeatureRegistry}
 use app.debug.remote.protocol.gdb_mi.GdbMiClient
 use app.debug.remote.target.riscv32.RiscV32Target
 use app.debug.coordinator.VarInfo
-use std.nogc_sync_mut.io.process_ops.{shell, ProcessResult}
+use std.io.{thread_sleep_ms}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+val EMULATION_MAX_SAMPLES: i32 = 10000
+val EMULATION_MAX_DELAY_MS: i64 = 60000
+val EMULATION_MAX_DURATION_MS: i64 = 600000
+
+fn _emu_valid_elf_path(path: text) -> bool:
+    val trimmed = path.trim()
+    if trimmed == "" or trimmed.starts_with("-"):
+        return false
+    for bad in ["\0", "\r", "\n", "'", "\"", ";", "[", "]", "{", "}", "\\", "$"]:
+        if path.contains(bad):
+            return false
+    true
 
 # Register all emulation fallback features
 fn register_emulation_features(registry: FeatureRegistry, gdb: GdbMiClient, target: RiscV32Target):
@@ -195,15 +209,19 @@ fn emulate_read_stack_trace(gdb: GdbMiClient, target: RiscV32Target) -> Result<t
         frames.push("{depth}:0x{saved_ra}::0")
         depth = depth + 1
 
-        # Move to previous frame
+        # Move to previous frame; stop on self-loop or non-progressing cycle
+        if saved_fp == fp:
+            break
         fp = saved_fp
 
     Ok(frames.join(";"))
 
 # Emulate profiling via PC sampling
 fn emulate_profile_sample(gdb: GdbMiClient, args: [text]) -> Result<text, text>:
-    val sample_count = if args.len() > 0: args[0].parse_int() ?? 100 else: 100
-    val delay_ms = if args.len() > 1: args[1].parse_int() ?? 10 else: 10
+    val raw_samples = if args.len() > 0: args[0].parse_int() ?? 100 else: 100
+    val sample_count = if raw_samples <= 0: 1 else: (if raw_samples > EMULATION_MAX_SAMPLES: EMULATION_MAX_SAMPLES else: raw_samples)
+    val raw_delay = if args.len() > 1: (args[1].parse_int() ?? 10) as i64 else: 10
+    val delay_ms = if raw_delay < 0: 0 else: (if raw_delay > EMULATION_MAX_DELAY_MS: EMULATION_MAX_DELAY_MS else: raw_delay)
 
     var pc_counts: Dict<text, i32> = {}
 
@@ -221,7 +239,8 @@ fn emulate_profile_sample(gdb: GdbMiClient, args: [text]) -> Result<text, text>:
 
         # Resume and wait
         gdb.resume()?
-        shell("sleep 0.{delay_ms}")
+        if delay_ms > 0:
+            thread_sleep_ms(delay_ms)
 
     # Halt at the end
     gdb.halt()?
@@ -241,16 +260,21 @@ fn emulate_flash_program(args: [text]) -> Result<text, text>:
         return Err("FlashProgram requires [elf_path]")
 
     val elf_path = args[0]
+    if not _emu_valid_elf_path(elf_path):
+        return Err("invalid ELF path for flash programming")
 
     # Check if OpenOCD is available
-    val check = shell("which openocd 2>/dev/null")
-    if check.exit_code != 0:
+    val (_, _, check_exit) = process_run("which", ["openocd"])
+    if check_exit != 0:
         return Err("OpenOCD not found - install with: apt install openocd")
 
-    # Use OpenOCD to flash
-    val flash_result = shell("openocd -f interface/ftdi/olimex-arm-usb-ocd-h.cfg -f target/riscv32.cfg -c 'program {elf_path} verify reset exit'")
-    if flash_result.exit_code != 0:
-        return Err("flash failed: {flash_result.stderr}")
+    # Use OpenOCD directly via argv (no shell)
+    val (_, stderr, flash_exit) = process_run(
+        "openocd",
+        ["-f", "interface/ftdi/olimex-arm-usb-ocd-h.cfg", "-f", "target/riscv32.cfg", "-c", "program {elf_path} verify reset exit"]
+    )
+    if flash_exit != 0:
+        return Err("flash failed: {stderr}")
 
     Ok("flashed {elf_path}")
 
@@ -262,8 +286,9 @@ fn emulate_system_reset(gdb: GdbMiClient) -> Result<text, text>:
 
 # Emulate trace capture via PC sampling (similar to ProfileSample but time-bounded)
 fn emulate_trace_capture(gdb: GdbMiClient, args: [text]) -> Result<text, text>:
-    val duration_ms = if args.len() > 0: args[0].parse_int() ?? 1000 else: 1000
-    val sample_interval_ms = 10
+    val raw_duration = if args.len() > 0: (args[0].parse_int() ?? 1000) as i64 else: 1000
+    val duration_ms = if raw_duration < 0: 0 else: (if raw_duration > EMULATION_MAX_DURATION_MS: EMULATION_MAX_DURATION_MS else: raw_duration)
+    val sample_interval_ms: i64 = 10
     val sample_count = duration_ms / sample_interval_ms
 
     var pc_samples: [text] = []
@@ -272,7 +297,7 @@ fn emulate_trace_capture(gdb: GdbMiClient, args: [text]) -> Result<text, text>:
         val pc = gdb.read_register("pc")?
         pc_samples.push("0x{pc}")
         gdb.resume()?
-        shell("sleep 0.{sample_interval_ms}")
+        thread_sleep_ms(sample_interval_ms)
 
     gdb.halt()?
     Ok(pc_samples.join("\n"))

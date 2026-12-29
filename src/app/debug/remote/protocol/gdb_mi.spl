@@ -5,13 +5,41 @@
 # GDB handles the TCP connection to QEMU's GDB stub.
 
 use std.io.{thread_sleep_ms}
+use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.io.process_ops.{
-    shell_bool, shell_output_trimmed,
+    process_run,
     process_spawn_piped, process_write_stdin, process_read_stdout, process_close_piped
 }
 use app.debug.coordinator.{VarInfo, FrameInfo, LocationInfo}
 use app.debug.remote.protocol.gdb_mi_parser.{GdbMiParser, GdbMiRecord, GdbVariable, GdbBreakpoint, parse_hex_value, parse_hex_byte, hex_char_value}
 use std.nogc_sync_mut.debug.remote.types.{DebugConfig, DebugError, Architecture}
+
+val GDB_MI_MAX_READ_BUF: i64 = 16777216
+val GDB_MI_MAX_PENDING_RESULTS: i64 = 1024
+val GDB_MI_MAX_MEMORY_READ: i32 = 16777216
+val GDB_MI_MAX_BREAKPOINTS: i64 = 4096
+
+fn _gdb_has_ctrl(value: text) -> bool:
+    value.contains("\0") or value.contains("\r") or value.contains("\n")
+
+fn _gdb_valid_host(host: text) -> bool:
+    if host.trim() == "":
+        return false
+    if _gdb_has_ctrl(host) or host.contains(" ") or host.contains("\t"):
+        return false
+    true
+
+fn _gdb_which(binary: text) -> text:
+    val (stdout, _, exit_code) = process_run("which", [binary])
+    if exit_code == 0:
+        return stdout.trim()
+    ""
+
+fn _gdb_is_executable(path: text) -> bool:
+    if path == "" or _gdb_has_ctrl(path):
+        return false
+    val (_, _, exit_code) = process_run("test", ["-x", path])
+    exit_code == 0
 
 # A single decoded MI result record, keyed by its command token. Filled in
 # by the streaming reader as lines arrive and drained by whichever
@@ -36,6 +64,13 @@ class GdbMiClient:
     breakpoints: [GdbBreakpoint]            # rich breakpoint models (cond/hit/location kept)
 
     static fn connect(config: DebugConfig) -> Result<GdbMiClient, text>:
+        if not _gdb_valid_host(config.host):
+            return Err("invalid GDB remote host")
+        if config.port <= 0 or config.port > 65535:
+            return Err("invalid GDB remote port: {config.port}")
+        if _gdb_has_ctrl(config.program):
+            return Err("invalid GDB program path")
+
         # Determine GDB binary. RISC-V targets require a target-aware GDB.
         val gdb_bin_result = GdbMiClient.find_gdb_binary(config)
         var gdb_bin = ""
@@ -89,33 +124,28 @@ class GdbMiClient:
 
         Ok(client)
 
-    # Find the best GDB binary available.
-    # Uses shell_output_trimmed/shell_bool rather than shell(...).exit_code
-    # — under `bin/simple test`'s interpreter module graph a `shell(...)`
-    # ProcessResult field access can resolve to the wrong same-named
-    # `shell` overload elsewhere in the tree and throw at runtime; the
-    # single-purpose helpers below don't expose struct field access so
-    # they sidestep that collision entirely (see gdb_mi_transport_spec.spl).
+    # Find the best GDB binary available using direct argv and env_get
+    # instead of shell command strings.
     static fn find_gdb_binary(config: DebugConfig) -> Result<text, text>:
         # Try riscv-specific first
-        val rv32 = shell_output_trimmed("which riscv32-unknown-elf-gdb 2>/dev/null", "")
+        val rv32 = _gdb_which("riscv32-unknown-elf-gdb")
         if rv32.len() > 0:
             return Ok(rv32)
 
-        val rvelf = shell_output_trimmed("which riscv64-unknown-elf-gdb 2>/dev/null", "")
+        val rvelf = _gdb_which("riscv64-unknown-elf-gdb")
         if rvelf.len() > 0:
             return Ok(rvelf)
 
         # Fall back to gdb-multiarch
-        val multi = shell_output_trimmed("which gdb-multiarch 2>/dev/null", "")
+        val multi = _gdb_which("gdb-multiarch")
         if multi.len() > 0:
             return Ok(multi)
 
         # Also check user-local installs that may not be on PATH
-        val home = shell_output_trimmed("echo $HOME", "").trim()
-        if home.len() > 0:
+        val home = (env_get("HOME") ?? "").trim()
+        if home.len() > 0 and not _gdb_has_ctrl(home):
             val local_multi = "{home}/.local/bin/gdb-multiarch"
-            if shell_bool("test -x '{local_multi}'"):
+            if _gdb_is_executable(local_multi):
                 return Ok(local_multi)
 
         match config.target:
@@ -128,6 +158,8 @@ class GdbMiClient:
 
     # Send a GDB MI command and wait for result
     me send_command(cmd: text) -> Result<Dict<text, text>, text>:
+        if _gdb_has_ctrl(cmd):
+            return Err("rejected GDB MI command containing control characters")
         val token = self.token_counter
         self.token_counter = self.token_counter + 1
 
@@ -152,6 +184,9 @@ class GdbMiClient:
         val chunk = process_read_stdout(self.pid)
         if chunk.len() == 0:
             return
+        if self.read_buf.len() + chunk.len() > GDB_MI_MAX_READ_BUF:
+            self.read_buf = ""
+            return
         self.read_buf = self.read_buf + chunk
         val parts = self.read_buf.split("\n")
         val n = parts.len()
@@ -166,7 +201,8 @@ class GdbMiClient:
         val record = GdbMiParser.parse_line(raw_line)
         match record:
             GdbMiRecord.Result(token, cls, data):
-                self.pending_results.push(GdbMiPendingResult(token: token, cls: cls, data: data))
+                if self.pending_results.len() < GDB_MI_MAX_PENDING_RESULTS:
+                    self.pending_results.push(GdbMiPendingResult(token: token, cls: cls, data: data))
             GdbMiRecord.Async(cls, data):
                 if cls == "stopped":
                     self.last_stop_data = data
@@ -272,7 +308,8 @@ class GdbMiClient:
         Ok("reverse finished")
 
     fn console_exec(command: text) -> Result<text, text>:
-        self.send_command("interpreter-exec console \"{command}\"")?
+        val arg = GdbMiClient.quote_mi_argument(command)
+        self.send_command("interpreter-exec console {arg}")?
         Ok(command)
 
     fn set_qemu_physical_memory_mode(enabled: bool) -> Result<text, text>:
@@ -330,13 +367,15 @@ class GdbMiClient:
         Ok(result)
 
     fn evaluate(expr: text) -> Result<text, text>:
-        val data = self.send_command("data-evaluate-expression \"{expr}\"")?
+        val arg = GdbMiClient.quote_mi_argument(expr)
+        val data = self.send_command("data-evaluate-expression {arg}")?
         val value = data.get("value") ?? ""
         Ok(value)
 
     # Create a GDB variable object for structured inspection
     fn create_variable(expr: text) -> Result<GdbVariable, text>:
-        val data = self.send_command("var-create - * \"{expr}\"")?
+        val arg = GdbMiClient.quote_mi_argument(expr)
+        val data = self.send_command("var-create - * {arg}")?
         Ok(GdbVariable(
             name: data.get("name") ?? "",
             value: data.get("value") ?? "",
@@ -347,7 +386,8 @@ class GdbMiClient:
 
     # List children of a variable object
     fn list_children(var_name: text) -> Result<[GdbVariable], text>:
-        val data = self.send_command("var-list-children --all-values \"{var_name}\"")?
+        val arg = GdbMiClient.quote_mi_argument(var_name)
+        val data = self.send_command("var-list-children --all-values {arg}")?
         val children_raw = data.get("children") ?? "[]"
         val tuples = GdbMiParser.parse_tuple_records(children_raw)
         var result: [GdbVariable] = []
@@ -366,7 +406,8 @@ class GdbMiClient:
 
     # Delete a variable object
     fn delete_variable(var_name: text) -> Result<text, text>:
-        self.send_command("var-delete \"{var_name}\"")?
+        val arg = GdbMiClient.quote_mi_argument(var_name)
+        self.send_command("var-delete {arg}")?
         Ok("deleted")
 
     # --- Stack ---
@@ -396,6 +437,10 @@ class GdbMiClient:
     # --- Memory ---
 
     fn read_memory(addr: i64, size: i32) -> Result<[i32], text>:
+        if size < 0 or size > GDB_MI_MAX_MEMORY_READ:
+            return Err("invalid memory read size: {size}")
+        if size == 0:
+            return Ok([])
         val hex_addr = GdbMiClient.to_hex_i64(addr)
         val data = self.send_command("data-read-memory-bytes {hex_addr} {size}")?
         val memory_raw = data.get("memory") ?? "[]"
@@ -417,6 +462,8 @@ class GdbMiClient:
         # Convert bytes to hex string
         var hex_parts: [text] = []
         for byte in data:
+            if byte < 0 or byte > 255:
+                return Err("memory byte value out of range: {byte}")
             val hi = GdbMiClient.hex_digit(byte / 16)
             val lo = GdbMiClient.hex_digit(byte % 16)
             hex_parts.push(hi)
@@ -513,6 +560,8 @@ class GdbMiClient:
     # the numeric id. Pass condition: "" / ignore_count: -1 to omit either
     # flag. This is additive — it does not change any existing signature.
     me set_breakpoint_full(location: text, condition: text, ignore_count: i32) -> Result<GdbBreakpoint, text>:
+        if self.breakpoints.len() >= GDB_MI_MAX_BREAKPOINTS:
+            return Err("GDB breakpoint table capacity reached")
         var cmd = "break-insert"
         if condition.len() > 0:
             val condition_arg = GdbMiClient.quote_mi_argument(condition)
@@ -567,7 +616,8 @@ class GdbMiClient:
     # backslashes first so expression escapes survive one MI decode and
     # physical newlines cannot introduce another MI command.
     static fn quote_mi_argument(value: text) -> text:
-        var escaped = value.replace("\\", "\\\\")
+        var escaped = value.replace("\0", "")
+        escaped = escaped.replace("\\", "\\\\")
         escaped = escaped.replace("\"", "\\\"")
         escaped = escaped.replace("\n", "\\n")
         escaped = escaped.replace("\r", "\\r")
@@ -599,12 +649,15 @@ class GdbMiClient:
         Ok("breakpoint {id} deleted")
 
     fn set_watchpoint(expr: text, access: text) -> Result<i32, text>:
+        if _gdb_has_ctrl(expr):
+            return Err("invalid watchpoint expression")
         # access: "read", "write", "access"
         val flag = match access:
-            "read": "-r"
-            "access": "-a"
+            "read": "-r "
+            "access": "-a "
             _: ""  # write is default
-        val data = self.send_command("break-watch {flag} {expr}")?
+        val expr_arg = GdbMiClient.quote_mi_argument(expr)
+        val data = self.send_command("break-watch {flag}{expr_arg}")?
         val wpt_raw = data.get("wpt") ?? data.get("hw-rwpt") ?? data.get("hw-awpt") ?? "{}"
         val wpt = GdbMiParser.parse_kv_pairs(wpt_raw)
         val id = (wpt.get("number") ?? "0").parse_int() ?? 0
