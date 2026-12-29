@@ -1,0 +1,247 @@
+# Engine2D Vulkan & Metal Hardening Spec (device-free)
+# @req REQ-SSPEC-UNIT
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_session.{VulkanSessionBackend}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_spirv.{vulkan_sffi_load_spirv}
+use std.gc_async_mut.gpu.engine2d.vulkan_glyph_outline_raster.{vulkan_rasterize_glyph_outline}
+use std.gc_async_mut.gpu.engine2d.metal_glyph_outline_raster.{metal_rasterize_glyph_outline}
+use std.gc_async_mut.gpu.engine2d.backend_metal_runtime_ops.{
+    gpu_lut_dense_byte_len, gpu_lut_free,
+    metal_buffer_upload_ptr, metal_set_bytes_ptr, metal_write_u32s_to_ptr
+}
+use std.gc_async_mut.gpu.engine2d.metal_session.{MetalSession}
+use std.gc_async_mut.gpu.engine2d.backend_metal_font.{
+    METAL_FONT_PACKED_POOL_BYTES, MetalFontBackendState, metal_font_packed_params
+}
+use std.gc_async_mut.gpu.engine2d.metal_resident_2d.{
+    ENGINE2D_METAL_MAX_SCENE_PAYLOAD_BYTES,
+    metal_raw_alloc, metal_raw_read_i32,
+    metal_upload_u32s_to_buffer, metal_readback_i32_from_buffer
+}
+use std.gc_async_mut.gpu.engine2d.vulkan_resident_2d.{engine2d_vulkan_resident_request}
+use std.gc_async_mut.gpu.engine2d.backend_metal.{
+    make_metal_backend, metal_host_alloc, metal_host_free, metal_host_read_i64,
+    _hires_glyph_coverage
+}
+use std.gc_async_mut.gpu.engine2d.vulkan_session.{
+    VulkanSession,
+    vulkan_init_error_create_device_result,
+    vk_create_device_retry_delay_ms,
+    vk_create_device_retry_within_limits,
+    vulkan_shared_session_park_image_source
+}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_helpers.{
+    vulkan_clear_dispatch_groups_x, vulkan_clear_dispatch_groups_y, _pixels_to_bytes
+}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{
+    vulkan_font_gpu_resource_bytes, vulkan_font_gpu_resource_bytes_for_params,
+    vulkan_bitmap_font_atlas_width, vulkan_bitmap_font_atlas_height,
+    vulkan_font_packed_params_lcd, vulkan_font_partition_quads
+}
+use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, FontAtlasPixels, FontRenderQuad}
+
+fn _make_test_batch(aw: i32, ah: i32, qw: i32, qh: i32, pixels: [u32]) -> FontRenderBatch:
+    FontRenderBatch(
+        program_version: 1, font_identity: "hardening-test", face_generation: 1,
+        valid: true, atlas_width: aw, atlas_height: ah,
+        atlas: FontAtlasPixels(pixels: pixels),
+        quads: [FontRenderQuad(codepoint: 65, byte_offset: 0, dst_x: 0, dst_y: 0,
+            width: qw, height: qh, atlas_x: 0, atlas_y: 0, color: 0xFFFFFFFFu32)],
+        atlas_generation: 1, dirty_rects: []
+    )
+
+describe "Engine2D Vulkan & Metal hardening":
+    it "guards VulkanSessionBackend against invalid handles, dimensions, and count overflow":
+        step("reject negative handle and invalid dimensions without hitting runtime")
+        var b = VulkanSessionBackend.create("test")
+        b.initialized = true
+        b.handle = -7
+        expect(b.detect_shader_mode()).to_equal("unavailable")
+        expect(b.clear(0, 0, 0, 255)).to_equal("not initialized")
+        expect(b.draw_rect(0, 0, 10, 10, 0xFF0000FF)).to_equal("not initialized")
+        expect(b.readback(0, 0, 10, 10)).to_equal("not initialized")
+        expect(b.submit()).to_equal("not initialized")
+        expect(b.present()).to_equal("not initialized")
+        expect(b.cleanup()).to_equal("")
+        expect(b.handle).to_equal(0)
+        expect(b.initialized).to_equal(false)
+
+        b.initialized = true
+        b.handle = 42
+        expect(b.draw_rect(0, 0, 0, 10, 0xFF0000FF)).to_equal("invalid draw_rect dimensions")
+        expect(b.draw_rect(0, 0, 50000, 50000, 0xFF0000FF)).to_equal("invalid draw_rect dimensions")
+        expect(b.readback(0, 0, -1, 10)).to_equal("invalid readback dimensions")
+        expect(b.readback(0, 0, 50000, 50000)).to_equal("invalid readback dimensions")
+        b.clear_count = 9223372036854775807
+        b.rect_count = 1
+        expect(b.submit()).to_equal("command count overflow")
+
+    it "validates SPIR-V size, alignment, and magic before compiling":
+        step("reject empty, short, unaligned, and bad-magic SPIR-V blobs")
+        val empty: [u8] = []
+        expect(vulkan_sffi_load_spirv(empty)).to_equal(0)
+        val short_blob: [u8] = [0x03u8, 0x02u8, 0x23u8, 0x07u8, 0u8, 0u8, 0u8, 0u8]
+        expect(vulkan_sffi_load_spirv(short_blob)).to_equal(0)
+        var unaligned: [u8] = [0u8; 21]
+        unaligned[0] = 0x03u8
+        unaligned[1] = 0x02u8
+        unaligned[2] = 0x23u8
+        unaligned[3] = 0x07u8
+        expect(vulkan_sffi_load_spirv(unaligned)).to_equal(0)
+        var bad_magic: [u8] = [0u8; 20]
+        bad_magic[0] = 0xDEu8
+        bad_magic[1] = 0xADu8
+        expect(vulkan_sffi_load_spirv(bad_magic)).to_equal(0)
+
+    it "validates Vulkan and Metal glyph outline rasterizer inputs and capture path":
+        step("reject zero glyph box, unaligned edges, oversized dims, and NUL capture path")
+        val edges: [i32] = [0, 0, 1, 0]
+        val bad_edges: [i32] = [0, 0, 1, 0, 2]
+        expect(vulkan_rasterize_glyph_outline(edges, 0, 8, 8, 8).source).to_equal("bad_input")
+        expect(vulkan_rasterize_glyph_outline(edges, 8, -1, 8, 8).source).to_equal("bad_input")
+        expect(vulkan_rasterize_glyph_outline(bad_edges, 8, 8, 8, 8).source).to_equal("bad_input")
+        expect(vulkan_rasterize_glyph_outline(edges, 8, 8, 16385, 8).source).to_equal("bad_input")
+        expect(vulkan_rasterize_glyph_outline(edges, 8, 8, 8000, 8000).source).to_equal("bad_input")
+
+        expect(metal_rasterize_glyph_outline(edges, 0, 8, 8, 8).source).to_equal("bad_input")
+        expect(metal_rasterize_glyph_outline(edges, 8, 0, 8, 8).source).to_equal("bad_input")
+        expect(metal_rasterize_glyph_outline(bad_edges, 8, 8, 8, 8).source).to_equal("bad_input")
+        expect(metal_rasterize_glyph_outline(edges, 8, 8, 16385, 8).source).to_equal("bad_input")
+        expect(metal_rasterize_glyph_outline(edges, 8, 8, 8000, 8000).source).to_equal("bad_input")
+        expect(metal_rasterize_glyph_outline(edges, 8, 8, 8, 8, "bad\0path.gputrace").source).to_equal("bad_input")
+
+    it "prevents overflow and invalid handle calls in Metal runtime ops and session":
+        step("verify gpu_lut_dense_byte_len overflow safety and handle guards")
+        expect(gpu_lut_dense_byte_len(-1)).to_equal(0)
+        expect(gpu_lut_dense_byte_len(2147483647)).to_equal(8589934604)
+        expect(gpu_lut_free(0)).to_equal(0)
+        expect(metal_buffer_upload_ptr(0, 1234, 8)).to_equal(0)
+        expect(metal_buffer_upload_ptr(-1, 1234, 8)).to_equal(0)
+        expect(metal_buffer_upload_ptr(1, 0, 8)).to_equal(0)
+        expect(metal_buffer_upload_ptr(1, 1234, -4)).to_equal(0)
+        expect(metal_set_bytes_ptr(0, 1234, 8, 0)).to_equal(0)
+        expect(metal_set_bytes_ptr(1, 1234, 8, -1)).to_equal(0)
+        expect(metal_write_u32s_to_ptr(0, [1u32])).to_equal(0)
+
+        var s = MetalSession.create("test")
+        s.is_initialized = true
+        s.device = -1
+        s.command_queue = 1
+        expect(s.is_valid()).to_equal(false)
+        s.device = 1
+        s.command_queue = -2
+        expect(s.is_valid()).to_equal(false)
+        s.command_queue = 1
+        s.pipe_font_atlas_composite = -3
+        expect(s.dispatch_font_atlas_composite(1, 2, [0u8; 52], 64)).to_equal(false)
+
+    it "bounds Metal font params, staging, and resident 2D helpers":
+        step("reject negative-times-negative dims, oversized staging, and bad raw ptr args")
+        val neg_batch = _make_test_batch(-4, -4, 1, 1, [0xFFFFFFFFu32; 16])
+        expect(metal_font_packed_params(neg_batch, 0, 0, 8, 8).len()).to_equal(0)
+        val ok_batch = _make_test_batch(2, 2, 1, 1, [0xFFFFFFFFu32; 4])
+        expect(metal_font_packed_params(ok_batch, 0, 0, -8, -8).len()).to_equal(0)
+
+        var font_state = MetalFontBackendState.create()
+        expect(font_state._ensure_staging(0)).to_equal(false)
+        expect(font_state._ensure_staging(METAL_FONT_PACKED_POOL_BYTES + 4)).to_equal(false)
+
+        expect(metal_raw_alloc(0)).to_equal(0)
+        expect(metal_raw_alloc(-16)).to_equal(0)
+        expect(metal_raw_alloc(ENGINE2D_METAL_MAX_SCENE_PAYLOAD_BYTES + 1)).to_equal(0)
+        expect(metal_raw_read_i32(0, 0)).to_equal(0)
+        expect(metal_raw_read_i32(1234, -4)).to_equal(0)
+        expect(metal_upload_u32s_to_buffer(-1, 1234, [1u32])).to_equal(false)
+        expect(metal_readback_i32_from_buffer(1, 1234, ENGINE2D_METAL_MAX_SCENE_PAYLOAD_BYTES + 1)).to_equal(false)
+
+        val bad_req = engine2d_vulkan_resident_request("test", 1u64, 1u64, -5)
+        expect(bad_req.packet_bytes).to_equal(0)
+        expect(bad_req.command_count).to_equal(0)
+
+    it "hardens MetalBackend init, double-init, host alloc, and glyph coverage":
+        step("reject invalid/overflowing dims and double-init cleanly")
+        var b = make_metal_backend()
+        expect(b.init(0, 64)).to_equal(false)
+        expect(b.last_error).to_contain("dimensions")
+        expect(b.init(-1, 64)).to_equal(false)
+        expect(b.init(50000, 50000)).to_equal(false)
+        expect(b.last_error).to_contain("32-bit pixel limit")
+
+        var b2 = make_metal_backend()
+        b2.initialized = true
+        expect(b2.init(64, 64)).to_equal(false)
+        expect(b2.last_error).to_contain("already initialized")
+
+        var ms = MetalSession.create("test")
+        ms.is_initialized = true
+        ms.device = 1
+        ms.command_queue = 2
+        var b3 = make_metal_backend()
+        expect(b3.init_with_session(50000, 50000, ms)).to_equal(false)
+        expect(b3.last_error).to_contain("32-bit pixel limit")
+
+        expect(metal_host_alloc(0)).to_equal(0)
+        expect(metal_host_alloc(-8)).to_equal(0)
+        expect(metal_host_free(0)).to_equal(0)
+        expect(metal_host_read_i64(0, 0)).to_equal(0)
+        expect(metal_host_read_i64(1234, -4)).to_equal(0)
+        expect(_hires_glyph_coverage([0u8; 16], 0, 0, 0, 8)).to_equal(0)
+        expect(_hires_glyph_coverage([0u8; 16], 0, 0, 8, -1)).to_equal(0)
+
+    it "guards VulkanSession retry math, error parsing, and parked image limits":
+        step("check overflow-safe retry math and malformed vkCreateDevice error text")
+        expect(vulkan_init_error_create_device_result("runtime-init: vkCreateDevice(x) (-)")).to_equal(0)
+        expect(vk_create_device_retry_delay_ms(-3, 1, -1)).to_equal(-1)
+        expect(vk_create_device_retry_delay_ms(-3, 1, 9223372036854775807)).to_equal(-1)
+        expect(vk_create_device_retry_within_limits(-1, 0, 50)).to_equal(false)
+        expect(vk_create_device_retry_within_limits(1, 9223372036854775807, 50)).to_equal(false)
+        expect(vulkan_shared_session_park_image_source(1, 1, 1, 64, 1, 0)).to_equal(false)
+
+    it "guards VulkanBackend present init, NaN affine args, round clip, and helper overflow":
+        step("check invalid dimensions, NaN/Inf floats, unaligned round clip, and workgroup overflow")
+        var vb = VulkanBackend.create()
+        expect(vb.init_headless_present(0, 64, false)).to_equal(false)
+        expect(vb.init_window_present(50000, 50000, false)).to_equal(false)
+        expect(vb.init_external_window_present(0, 0, 0, -1, 64, false)).to_equal(false)
+
+        expect(vb.init_cpu_fallback_surface(16, 16, "hardening")).to_equal(true)
+        vb.draw_circle_filled(8, 8, 70000, 0xFFFFFFFFu32)
+        expect(vb.round_clip_begin_device([0, 0, 4], [1u32])).to_equal(0)
+        val nan = 0.0 / 0.0
+        val inf = 1.0 / 0.0
+        expect(vb.draw_affine_rect_coverage(0, 0, 4, 4, nan, 4.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0xFFFFFFFFu32)).to_equal(false)
+        expect(vb.draw_affine_rect_coverage(0, 0, 4, 4, 4.0, 4.0, inf, 0.0, 0.0, 1.0, 0.0, 0.0, 0xFFFFFFFFu32)).to_equal(false)
+        expect(vb.draw_affine_rect_coverage(0, 0, 4, 4, 0.0, 4.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0xFFFFFFFFu32)).to_equal(false)
+        vb.shutdown()
+
+        expect(vulkan_clear_dispatch_groups_x(9223372036854775807)).to_equal(32768)
+        expect(vulkan_clear_dispatch_groups_y(9223372036854775807)).to_be_greater_than(0)
+        expect(_pixels_to_bytes([1u32], 0).len()).to_equal(0)
+        expect(_pixels_to_bytes([1u32], 2).len()).to_equal(0)
+
+    it "guards Vulkan font arithmetic and overlap grid against overflow":
+        step("check resource-byte overflow, atlas dim overflow, and extreme quad coordinates")
+        expect(vulkan_font_gpu_resource_bytes(9223372036854775807, 16, true)).to_equal(0)
+        expect(vulkan_font_gpu_resource_bytes_for_params(100, 100, 9223372036854775807)).to_equal(0)
+        expect(vulkan_bitmap_font_atlas_width(10000000)).to_equal(0)
+        expect(vulkan_bitmap_font_atlas_height(100000, 100000)).to_equal(0)
+
+        val no_chains: [i64] = []
+        val neg_batch = _make_test_batch(-4, -4, 1, 1, [0xFFFFFFFFu32; 16])
+        expect(vulkan_font_packed_params_lcd(neg_batch, 0, 0, 8, 8, false, no_chains).len()).to_equal(0)
+        val zero_quad_batch = _make_test_batch(2, 2, 0, 1, [0xFFFFFFFFu32; 4])
+        expect(vulkan_font_packed_params_lcd(zero_quad_batch, 0, 0, 8, 8, false, no_chains).len()).to_equal(0)
+
+        val extreme_quads: [FontRenderQuad] = [
+            FontRenderQuad(codepoint: 65, byte_offset: 0, dst_x: -2147483648, dst_y: -2147483648,
+                width: 4, height: 4, atlas_x: 0, atlas_y: 0, color: 0xFFFFFFFFu32),
+            FontRenderQuad(codepoint: 66, byte_offset: 1, dst_x: 2147483640, dst_y: 2147483640,
+                width: 4, height: 4, atlas_x: 0, atlas_y: 0, color: 0xFFFFFFFFu32)
+        ]
+        val buckets = vulkan_font_partition_quads(extreme_quads)
+        expect(buckets.len()).to_equal(2)
+        expect(buckets[0]).to_equal(0)
+        expect(buckets[1]).to_equal(0)
