@@ -17,6 +17,7 @@ use std::path::Path;
 
 /// Create directory (with optional recursive creation)
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_dir_create(path_ptr: *const u8, path_len: u64, recursive: bool) -> bool {
     if path_ptr.is_null() {
         return false;
@@ -209,6 +210,7 @@ pub unsafe extern "C" fn rt_dir_glob(
 /// Create directory with all parent directories
 /// Equivalent to mkdir -p
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub unsafe extern "C" fn rt_dir_create_all(path_ptr: *const u8, path_len: u64) -> bool {
     rt_dir_create(path_ptr, path_len, true)
 }
