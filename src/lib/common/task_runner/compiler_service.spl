@@ -157,8 +157,14 @@ pub fn compiler_service_request_digest_v1(req: CompilerServiceRequestV1) -> text
         parts.push(str(unit.source_path.len()) + ":" + unit.source_path)
         parts.push(unit.source_digest + ":" + unit.iface_digest)
         parts.push(str(unit.scc_id.len()) + ":" + unit.scc_id + ":" + macro_flag + aop_flag)
-        parts.push("D:" + unit.dependencies.join(","))
-        parts.push("O:" + unit.outputs.join(","))
+        var dep_parts: [text] = []
+        for dep in unit.dependencies:
+            dep_parts.push(str(dep.byte_len()) + ":" + dep)
+        var out_parts: [text] = []
+        for outp in unit.outputs:
+            out_parts.push(str(outp.byte_len()) + ":" + outp)
+        parts.push("D:" + str(unit.dependencies.len()) + ":" + dep_parts.join(","))
+        parts.push("O:" + str(unit.outputs.len()) + ":" + out_parts.join(","))
     sha256_text(parts.join("\n"))
 
 @allow(primitive_api) # reason: boolean exact-repeat digest match predicate prior to graph/journal initialization
@@ -198,13 +204,14 @@ pub fn compiler_service_coalesce_units_v1(
     var cur_bytes: i64 = 0
     var batch_idx: i64 = 0
     for unit in units:
+        val est_bytes = if unit.est_bytes > 0: unit.est_bytes else: 0
         val eligible = (
             cap_bytes > 0 and
             cap_tasks > 1 and
             not unit.has_macro_barrier and
             not unit.has_aop_barrier and
             unit.dependencies.len() == 0 and
-            unit.est_bytes <= cap_bytes
+            est_bytes <= cap_bytes
         )
         if not eligible:
             if cur_ids.len() > 0:
@@ -219,16 +226,16 @@ pub fn compiler_service_coalesce_units_v1(
             batches = batches.push(CompilerServiceBatchV1(
                 batch_id: "batch-" + str(batch_idx),
                 unit_ids: [unit.unit_id],
-                total_bytes: unit.est_bytes,
+                total_bytes: est_bytes,
                 coalesced: false))
             batch_idx = batch_idx + 1
         else:
-            val fits_bytes = cur_bytes + unit.est_bytes <= cap_bytes
+            val fits_bytes = est_bytes <= cap_bytes - cur_bytes
             val fits_count = cur_ids.len() < cap_tasks
             val no_conflict = not _cs_unit_depends_on_any(unit.dependencies, cur_ids)
             if cur_ids.len() > 0 and fits_bytes and fits_count and no_conflict:
                 cur_ids = cur_ids.push(unit.unit_id)
-                cur_bytes = cur_bytes + unit.est_bytes
+                cur_bytes = cur_bytes + est_bytes
             else:
                 if cur_ids.len() > 0:
                     batches = batches.push(CompilerServiceBatchV1(
@@ -238,7 +245,7 @@ pub fn compiler_service_coalesce_units_v1(
                         coalesced: cur_ids.len() > 1))
                     batch_idx = batch_idx + 1
                 cur_ids = [unit.unit_id]
-                cur_bytes = unit.est_bytes
+                cur_bytes = est_bytes
     if cur_ids.len() > 0:
         batches = batches.push(CompilerServiceBatchV1(
             batch_id: "batch-" + str(batch_idx),

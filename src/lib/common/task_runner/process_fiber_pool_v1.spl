@@ -508,9 +508,18 @@ pub fn process_fiber_pool_poll_dispatch_v1(pool: ProcessFiberPoolV1) -> ProcessF
         next_reserved_arr[item_idx] = need_bytes
         next_attempts[item_idx] = next_attempts[item_idx] + 1
         val next_mem = task_memory_add_v1(pool.memory_reserved_bytes, need_bytes)
-        val eff_mem = if next_mem >= 0: next_mem else: pool.memory_reserved_bytes + need_bytes
+        if next_mem < 0:
+            return ProcessFiberDispatchResultV1(
+                pool: _pfp_with_backpressure(pool),
+                assignment: _pfp_empty_assignment())
+        val eff_mem = next_mem
         val next_mem_peak = _pfp_max_i64(pool.memory_peak_bytes, eff_mem)
-        val next_tok = pool.byte_tokens_inflight + need_bytes
+        val next_tok_sum = task_memory_add_v1(pool.byte_tokens_inflight, need_bytes)
+        if next_tok_sum < 0:
+            return ProcessFiberDispatchResultV1(
+                pool: _pfp_with_backpressure(pool),
+                assignment: _pfp_empty_assignment())
+        val next_tok = next_tok_sum
         val next_tok_peak = _pfp_max_i64(pool.byte_tokens_peak, next_tok)
         val updated = ProcessFiberPoolV1(
             cfg: pool.cfg,
@@ -602,10 +611,21 @@ pub fn process_fiber_pool_poll_dispatch_v1(pool: ProcessFiberPoolV1) -> ProcessF
         fiber_indices = fiber_indices.push(f_idx)
         val b = _pfp_item_bytes(pool.items[orig_idx])
         val sum_b = task_memory_add_v1(batch_bytes, b)
-        batch_bytes = if sum_b >= 0: sum_b else: batch_bytes + b
+        if sum_b < 0:
+            return ProcessFiberDispatchResultV1(
+                pool: _pfp_with_backpressure(pool),
+                assignment: _pfp_empty_assignment())
+        batch_bytes = sum_b
         f_idx = f_idx + 1
 
     if not _pfp_can_admit(pool, batch_bytes, batch_bytes):
+        return ProcessFiberDispatchResultV1(
+            pool: _pfp_with_backpressure(pool),
+            assignment: _pfp_empty_assignment())
+
+    val next_mem = task_memory_add_v1(pool.memory_reserved_bytes, batch_bytes)
+    val next_tok_sum = task_memory_add_v1(pool.byte_tokens_inflight, batch_bytes)
+    if next_mem < 0 or next_tok_sum < 0:
         return ProcessFiberDispatchResultV1(
             pool: _pfp_with_backpressure(pool),
             assignment: _pfp_empty_assignment())
@@ -616,10 +636,9 @@ pub fn process_fiber_pool_poll_dispatch_v1(pool: ProcessFiberPoolV1) -> ProcessF
         next_reserved_arr[orig_idx] = _pfp_item_bytes(pool.items[orig_idx])
         next_attempts[orig_idx] = next_attempts[orig_idx] + 1
 
-    val next_mem = task_memory_add_v1(pool.memory_reserved_bytes, batch_bytes)
-    val eff_mem = if next_mem >= 0: next_mem else: pool.memory_reserved_bytes + batch_bytes
+    val eff_mem = next_mem
     val next_mem_peak = _pfp_max_i64(pool.memory_peak_bytes, eff_mem)
-    val next_tok = pool.byte_tokens_inflight + batch_bytes
+    val next_tok = next_tok_sum
     val next_tok_peak = _pfp_max_i64(pool.byte_tokens_peak, next_tok)
     val gen = if d.slot >= 0 and d.slot < pool.slot_generations.len():
         pool.slot_generations[d.slot]
@@ -678,6 +697,19 @@ pub fn process_fiber_pool_commit_item_v1(
         return pool
     if pool.item_committed[item_index]:
         return pool
+
+    val p_idx_check = pool.item_to_pooled[item_index]
+    if p_idx_check >= 0:
+        val st = pool.carbon_pool.item_state[p_idx_check]
+        if st != CARBON_ITEM_IN_POOL and st != CARBON_ITEM_IN_DEDICATED:
+            return pool
+    else:
+        var iso_found = false
+        for aid in pool.isolated_active:
+            if aid == item_index:
+                iso_found = true
+        if not iso_found:
+            return pool
 
     val rel_bytes = pool.item_reserved_bytes[item_index]
     var next_reserved_arr = pool.item_reserved_bytes
@@ -778,7 +810,8 @@ pub fn process_fiber_pool_process_crashed_v1(
             if not next_quarantined[orig_idx]:
                 next_quarantined[orig_idx] = true
                 q_added = q_added + 1
-            retries_added = retries_added + 1
+            if pool.item_attempts[orig_idx] < pool.cfg.max_item_retries + 1:
+                retries_added = retries_added + 1
 
     val next_cp = carbon_pool_process_crashed(pool.carbon_pool, slot_index, reason)
     ProcessFiberPoolV1(
@@ -815,6 +848,19 @@ pub fn process_fiber_pool_dedicated_crashed_v1(
     """Handle a crash on a dedicated or isolated single-fiber process."""
     if item_index < 0 or item_index >= pool.items.len():
         return pool
+    if pool.item_committed[item_index]:
+        return pool
+    val p_idx_guard = pool.item_to_pooled[item_index]
+    if p_idx_guard >= 0:
+        if pool.carbon_pool.item_state[p_idx_guard] != CARBON_ITEM_IN_DEDICATED:
+            return pool
+    else:
+        var iso_active_found = false
+        for aid in pool.isolated_active:
+            if aid == item_index:
+                iso_active_found = true
+        if not iso_active_found:
+            return pool
     val rel = pool.item_reserved_bytes[item_index]
     var next_reserved_arr = pool.item_reserved_bytes
     next_reserved_arr[item_index] = 0
@@ -955,7 +1001,8 @@ pub fn process_fiber_pool_receipt_sdn_v1(pool: ProcessFiberPoolV1) -> text:
     ]
     for rec in ordered:
         val ok_txt = if rec.ok: "true" else: "false"
-        lines = lines.push("    {rec.item_index}, {rec.item_id}, {rec.commit_seq}, {rec.mode}, {ok_txt}, {rec.attempt}, {rec.payload_digest}")
+        val safe_id = rec.item_id.replace("\\", "\\\\").replace(",", "\\,").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        lines = lines.push("    {rec.item_index}, {safe_id}, {rec.commit_seq}, {rec.mode}, {ok_txt}, {rec.attempt}, {rec.payload_digest}")
     lines.join("\n") + "\n"
 
 export FIBER_SIZING_DEFAULT, FIBER_SIZING_EXPLICIT, FIBER_SIZING_AUTO

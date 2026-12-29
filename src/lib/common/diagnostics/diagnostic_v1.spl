@@ -100,8 +100,10 @@ impl DiagnosticFix:
             applicability: FixApplicability.for_confidence(confidence, true),
             preconditions: [])
 
-    # Safe/Likely fixes are eligible for the legacy single `fix` alias.
+    # Safe/Likely enabled fixes are eligible for the legacy single `fix` alias.
     fn is_alias_eligible() -> bool:
+        if self.applicability == FixApplicability.Unavailable:
+            return false
         match self.confidence:
             DiagnosticFixConfidence.Safe: true
             DiagnosticFixConfidence.Likely: true
@@ -256,7 +258,7 @@ impl DiagnosticV1:
     fn with_fixes(fixes: [DiagnosticFix]) -> DiagnosticV1:
         var result = self
         result.fixes = fixes
-        result.fix = nil
+        result.fix = None
         for f in fixes:
             if f.is_alias_eligible():
                 result.fix = Some(f)
@@ -276,7 +278,7 @@ impl DiagnosticV1:
     fn has_fix() -> bool:
         match self.fix:
             Some(_): true
-            nil: false
+            None: false
 
     # === Display ===
 
@@ -399,7 +401,12 @@ fn render_macro_frame_json(frame: MacroFrame) -> text:
         json_pair("file", json_string(frame.file))
     ])
 
+val MAX_DIAGNOSTIC_CHILD_DEPTH: i64 = 64
+
 fn render_diagnostic_v1_json(d: DiagnosticV1) -> text:
+    render_diagnostic_v1_json_depth(d, 0)
+
+fn render_diagnostic_v1_json_depth(d: DiagnosticV1, depth: i64) -> text:
     var pairs: [text] = []
     pairs.push(json_pair("severity", json_string(d.severity.name())))
     pairs.push(json_pair("code", json_string(d.code)))
@@ -408,13 +415,13 @@ fn render_diagnostic_v1_json(d: DiagnosticV1) -> text:
     match d.file:
         Some(file):
             pairs.push(json_pair("file", json_string(file)))
-        nil:
+        None:
             pairs.push(json_pair("file", "null"))
 
     match d.span:
         Some(span):
             pairs.push(json_pair("span", render_span_json(span)))
-        nil:
+        None:
             pairs.push(json_pair("span", "null"))
 
     var label_items: [text] = []
@@ -433,8 +440,9 @@ fn render_diagnostic_v1_json(d: DiagnosticV1) -> text:
     pairs.push(json_pair("help", json_array(help_items)))
 
     var child_items: [text] = []
-    for c in d.children:
-        child_items.push(render_diagnostic_v1_json(c))
+    if depth < MAX_DIAGNOSTIC_CHILD_DEPTH:
+        for c in d.children:
+            child_items.push(render_diagnostic_v1_json_depth(c, depth + 1))
     pairs.push(json_pair("children", json_array(child_items)))
 
     var frame_items: [text] = []
@@ -445,7 +453,7 @@ fn render_diagnostic_v1_json(d: DiagnosticV1) -> text:
     match d.fix:
         Some(fix):
             pairs.push(json_pair("fix", render_fix_json(fix)))
-        nil:
+        None:
             pairs.push(json_pair("fix", "null"))
 
     # Additive keys are emitted only when used, so legacy output is byte-identical.
@@ -457,7 +465,7 @@ fn render_diagnostic_v1_json(d: DiagnosticV1) -> text:
     match d.lifecycle:
         Some(l):
             pairs.push(json_pair("lifecycle", render_lifecycle_json(l)))
-        nil:
+        None:
             pass
 
     json_object(pairs)

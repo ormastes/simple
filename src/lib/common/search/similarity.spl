@@ -32,48 +32,154 @@ fn isqrt(value: i64) -> i64:
     if value <= 0:
         return 0
     var x = value
-    var y = (x + 1) / 2
+    var y = value / 2 + 1
     while y < x:
         x = y
         y = (x + value / x) / 2
     x
+
+val _BIG_BASE: i64 = 1073741824
+
+fn _big_from_i64(n: i64) -> [i64]:
+    if n <= 0:
+        return [0]
+    var out: [i64] = []
+    var rem = n
+    while rem > 0:
+        out.push(rem % _BIG_BASE)
+        rem = rem / _BIG_BASE
+    out
+
+fn _big_mul_word(a: [i64], w: i64) -> [i64]:
+    if w <= 0:
+        return [0]
+    var out: [i64] = []
+    var carry: i64 = 0
+    var i = 0
+    while i < a.len():
+        val prod = a[i] * w + carry
+        out.push(prod % _BIG_BASE)
+        carry = prod / _BIG_BASE
+        i = i + 1
+    while carry > 0:
+        out.push(carry % _BIG_BASE)
+        carry = carry / _BIG_BASE
+    out
+
+fn _big_mul_i64(a: [i64], b: i64) -> [i64]:
+    if b <= 0:
+        return [0]
+    var b_limbs = _big_from_i64(b)
+    var out: [i64] = [0]
+    var j = 0
+    while j < b_limbs.len():
+        val partial = _big_mul_word(a, b_limbs[j])
+        if partial.len() > 0 and not (partial.len() == 1 and partial[0] == 0):
+            var carry: i64 = 0
+            var k = 0
+            val need = j + partial.len()
+            while out.len() < need:
+                out.push(0)
+            while k < partial.len() or carry > 0:
+                val pos = j + k
+                if pos >= out.len():
+                    out.push(0)
+                val p = if k < partial.len(): partial[k] else: 0
+                val s = out[pos] + p + carry
+                out[pos] = s % _BIG_BASE
+                carry = s / _BIG_BASE
+                k = k + 1
+        j = j + 1
+    out
+
+fn _big_le(a: [i64], b: [i64]) -> bool:
+    var al = a.len()
+    while al > 1 and a[al - 1] == 0:
+        al = al - 1
+    var bl = b.len()
+    while bl > 1 and b[bl - 1] == 0:
+        bl = bl - 1
+    if al != bl:
+        return al < bl
+    var i = al - 1
+    while i >= 0:
+        if a[i] != b[i]:
+            return a[i] < b[i]
+        i = i - 1
+    true
 
 pub fn cosine_similarity_fixed(a: SparseTermVectorV1, b: SparseTermVectorV1) -> i64:
     """Cosine similarity between two sparse frequency vectors, fixed-point
     scaled by SIMILARITY_SCALE. Returns 0 for an empty vector on either side."""
     if a.total == 0 or b.total == 0:
         return 0
+    val max_i64: i64 = 9223372036854775807
     var dot: i64 = 0
     var sum_sq_a: i64 = 0
     var sum_sq_b: i64 = 0
+    var overflow = false
     val a_keys = a.terms.keys()
     var i = 0
     while i < a_keys.len():
         val key = a_keys[i]
         val fa = a.terms[key]
-        sum_sq_a = sum_sq_a + fa * fa
+        if fa < 0 or (fa > 0 and fa > max_i64 / fa):
+            overflow = true
+            break
+        val sq = fa * fa
+        if sum_sq_a > max_i64 - sq:
+            overflow = true
+            break
+        sum_sq_a = sum_sq_a + sq
         i = i + 1
     val b_keys = b.terms.keys()
     var j = 0
-    while j < b_keys.len():
+    while not overflow and j < b_keys.len():
         val key = b_keys[j]
         val fb = b.terms[key]
-        sum_sq_b = sum_sq_b + fb * fb
+        if fb < 0 or (fb > 0 and fb > max_i64 / fb):
+            overflow = true
+            break
+        val sq = fb * fb
+        if sum_sq_b > max_i64 - sq:
+            overflow = true
+            break
+        sum_sq_b = sum_sq_b + sq
         j = j + 1
     var k = 0
-    while k < a_keys.len():
+    while not overflow and k < a_keys.len():
         val key = a_keys[k]
         if b.terms.has(key):
-            dot = dot + a.terms[key] * b.terms[key]
+            val fa = a.terms[key]
+            val fb = b.terms[key]
+            if fa > 0 and fb > max_i64 / fa:
+                overflow = true
+                break
+            val prod = fa * fb
+            if dot > max_i64 - prod:
+                overflow = true
+                break
+            dot = dot + prod
         k = k + 1
-    if sum_sq_a == 0 or sum_sq_b == 0:
+    if overflow or sum_sq_a == 0 or sum_sq_b == 0 or dot == 0:
         return 0
-    # Avoid taking isqrt(sum_sq_a) and isqrt(sum_sq_b) independently — their
-    # product loses precision whenever either magnitude isn't a perfect
-    # square (e.g. self-similarity of a vector with sum_sq=6 would compute as
-    # isqrt(6)*isqrt(6) = 2*2 = 4, not 6). Instead take the isqrt once, on the
-    # already-squared-and-scaled ratio, so an exact self-comparison
-    # (dot*dot == sum_sq_a*sum_sq_b) yields exactly SIMILARITY_SCALE.
-    val numerator = dot * dot * SIMILARITY_SCALE * SIMILARITY_SCALE
-    val denominator = sum_sq_a * sum_sq_b
-    isqrt(numerator / denominator)
+    # Fast path when (dot * SIMILARITY_SCALE)^2 and sum_sq_a * sum_sq_b both fit in i64.
+    if dot <= 3037 and sum_sq_a <= 3037000499 and sum_sq_b <= 3037000499:
+        val numerator = dot * dot * SIMILARITY_SCALE * SIMILARITY_SCALE
+        val denominator = sum_sq_a * sum_sq_b
+        return isqrt(numerator / denominator)
+    # Exact overflow-free path using base-2^30 limbs: find largest r in 0..=SIMILARITY_SCALE
+    # such that r^2 * sum_sq_a * sum_sq_b <= (dot * SIMILARITY_SCALE)^2.
+    val lhs_base = _big_mul_i64(_big_from_i64(sum_sq_a), sum_sq_b)
+    val rhs_base = _big_mul_i64(_big_mul_i64(_big_from_i64(dot), dot), SIMILARITY_SCALE)
+    val rhs = _big_mul_i64(rhs_base, SIMILARITY_SCALE)
+    var lo: i64 = 0
+    var hi: i64 = SIMILARITY_SCALE
+    while lo < hi:
+        val mid = lo + (hi - lo + 1) / 2
+        val lhs = _big_mul_i64(_big_mul_i64(lhs_base, mid), mid)
+        if _big_le(lhs, rhs):
+            lo = mid
+        else:
+            hi = mid - 1
+    lo

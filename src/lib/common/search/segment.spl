@@ -14,6 +14,7 @@
 # point 4's explicitly sanctioned interim).
 
 use std.common.crypto.sha256.{sha256_text}
+use std.common.string_core.{string_from_byte_array}
 use std.common.search.document.{ScopedSearchDocumentV1, ScopedFieldV1, ScopedFacetV1}
 
 # Ascending unsigned-UTF8-byte comparator, replicated locally (mirrors the
@@ -35,16 +36,26 @@ pub fn unsigned_utf8_lt(a: text, b: text) -> bool:
 
 # Escapes `\` and the delimiter `|` so a value cannot forge a field boundary.
 fn _escape(value: text) -> text:
-    var out = ""
-    var i = 0
     val bytes = value.bytes()
+    var has_special = false
+    var i = 0
     while i < bytes.len():
         val b = bytes[i]
         if b == 92u8 or b == 124u8:
-            out = out + "\\"
-        out = out + value.substring(i, i + 1)
+            has_special = true
+            break
         i = i + 1
-    out
+    if not has_special:
+        return value
+    var out: [u8] = []
+    i = 0
+    while i < bytes.len():
+        val b = bytes[i]
+        if b == 92u8 or b == 124u8:
+            out.push(92u8)
+        out.push(b)
+        i = i + 1
+    string_from_byte_array(out)
 
 fn _sorted_field_names(fields: [ScopedFieldV1]) -> [text]:
     var names: [text] = []
@@ -144,23 +155,30 @@ impl Segment:
                 k = k - 1
             sorted[k + 1] = key
             j = j + 1
-        var digest_input = ""
+        var digest_parts: [text] = []
         var d = 0
         while d < sorted.len():
-            digest_input = digest_input + document_digest_input(sorted[d]) + "\n"
+            digest_parts.push(document_digest_input(sorted[d]))
+            digest_parts.push("\n")
             d = d + 1
-        Segment(documents: sorted, logical_root: sha256_text(digest_input))
+        Segment(documents: sorted, logical_root: sha256_text(digest_parts.join("")))
 
     fn document_count() -> i64:
         self.documents.len()
 
     fn find(document_id: text) -> ScopedSearchDocumentV1?:
-        var i = 0
-        while i < self.documents.len():
-            if self.documents[i].document_id == document_id:
-                return self.documents[i]
-            i = i + 1
-        nil
+        var lo: i64 = 0
+        var hi: i64 = self.documents.len() - 1
+        while lo <= hi:
+            val mid = lo + (hi - lo) / 2
+            val mid_id = self.documents[mid].document_id
+            if mid_id == document_id:
+                return self.documents[mid]
+            if unsigned_utf8_lt(mid_id, document_id):
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        None
 
     fn contains(document_id: text) -> bool:
         self.find(document_id).is_some()
