@@ -20,7 +20,8 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_sel
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_rule_index.{build_rule_buckets}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css_rules.{
-    css_root_attrs, extract_css_vw, filter_rules_for_dom, simple_web_current_media_preferences
+    css_root_attrs, extract_css_vw, filter_rules_for_dom, simple_web_current_media_preferences,
+    simple_web_media_query_matches
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{simple_web_prune_unmatched_rule_css_vars}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
@@ -65,7 +66,10 @@ pub class KeptPageRules:
     buckets: RuleBuckets
 
 var _kept_sheets: [KeptSheet] = []
+var _kept_sheet_media_preludes: [[text]] = []
+var _kept_sheet_media_exact: [bool] = []
 var _kept_page_rules: [KeptPageRules] = []
+var _kept_page_media_masks: [text] = []
 var _kept_sheet_last_number: i64 = 0
 # Sheets that are not whole, so that a page with one is not checked for every picture.
 var _refused_css: [text] = []
@@ -234,10 +238,15 @@ pub fn web_sheet_split(html: text) -> WebSheetSplit:
     if not _plain_head(head.lower()):
         return _no_split()
     val rest_start = css_end + 8
-    if size - rest_start > 4096 and not _plain_part(html.substring(rest_start, rest_start + 4096).lower()):
-        return _no_split()
+    val rest_len = size - rest_start
+    if rest_len > 4096:
+        if not _plain_part(html.substring(rest_start, rest_start + 4096).lower()):
+            return _no_split()
+        val tail_start = rest_start + 4096 - 12
+        if not _plain_part(html.substring(tail_start, size).lower()):
+            return _no_split()
     val rest = html.substring(rest_start, size)
-    if not _plain_part(rest.lower()):
+    if rest_len <= 4096 and not _plain_part(rest.lower()):
         return _no_split()
     var at = _kept_sheet_at(html, css_start, css_end)
     if at < 0:
@@ -254,7 +263,7 @@ pub fn web_sheet_split(html: text) -> WebSheetSplit:
         _keep_sheet(css)
         at = (_kept_sheets.len() as i32) - 1
     WebSheetSplit(
-        found: true, root_attrs: css_root_attrs(html), page: [head, "<style></style>", rest].join(""),
+        found: true, root_attrs: css_root_attrs(head), page: [head, "<style></style>", rest].join(""),
         sheet: _kept_sheets[at])
 
 # Probe the tail first (appended rules differ there), then verify the full sheet in place.
@@ -288,6 +297,52 @@ fn _kept_sheet_at(html: text, css_start: i32, css_end: i32) -> i32:
         i = i + 1
     -1
 
+fn _extract_media_preludes(css: text) -> ([text], bool):
+    var preludes: [text] = []
+    val n = css.byte_len() as i32
+    var pos: i32 = 0
+    while true:  # cpu-lane-loop-ok: jumps between `@` occurrences via web_find_from
+        val m = web_find_from(css, "@", pos)
+        if m < 0:
+            break
+        val c_open = web_find_from(css, "/*", pos)
+        if c_open >= 0 and c_open < m:
+            val c_close = web_find_from(css, "*/", c_open + 2)
+            if c_close < 0:
+                return ([], true)
+            pos = c_close + 2
+            continue
+        if not _starts_word_ci_at(css, n, m, "@media"):
+            pos = m + 1
+            continue
+        val brace = web_find_from(css, "{", m + 6)
+        if brace < 0 or brace > n:
+            return ([], true)
+        val prelude = css.substring(m + 6, brace).trim()
+        if web_find_from(prelude, "/*", 0) >= 0 or web_find_from(prelude, "var(", 0) >= 0:
+            return ([], true)
+        preludes.push(prelude)
+        pos = brace + 1
+    (preludes, false)
+
+fn _sheet_media_mask(sheet_number: i64, viewport_w: i32, viewport_h: i32) -> text:
+    if viewport_w < 0:
+        return "legacy"
+    var idx: i32 = 0
+    while idx < (_kept_sheets.len() as i32):  # cpu-lane-loop-ok: at most KEPT_SHEETS
+        if _kept_sheets[idx].number == sheet_number:
+            if idx >= (_kept_sheet_media_exact.len() as i32) or _kept_sheet_media_exact[idx]:
+                return "{viewport_w}x{viewport_h}"
+            var bits: [text] = []
+            for prelude in _kept_sheet_media_preludes[idx]:
+                if simple_web_media_query_matches(prelude, viewport_w, viewport_h):
+                    bits.push("1")
+                else:
+                    bits.push("0")
+            return bits.join("")
+        idx = idx + 1
+    "{viewport_w}x{viewport_h}"
+
 fn _keep_sheet(css: text):
     var selection: [SelectionCssRule] = []
     if _has_selection_rule(css):
@@ -297,24 +352,40 @@ fn _keep_sheet(css: text):
         selection_css_rules_use(before)
     if (_kept_sheets.len() as i32) >= KEPT_SHEETS:
         _drop_oldest_sheet()
+    val (media_preludes, media_exact) = _extract_media_preludes(css)
     _kept_sheet_last_number = _kept_sheet_last_number + 1
     _kept_sheet_reads = _kept_sheet_reads + 1
     _kept_sheets.push(KeptSheet(
         number: _kept_sheet_last_number, css: css, generated: html_generated_rules(css),
         keyframes: extract_keyframes(css), selection: selection))
+    _kept_sheet_media_preludes.push(media_preludes)
+    _kept_sheet_media_exact.push(media_exact)
 
 fn _drop_oldest_sheet():
     val gone = _kept_sheets[0].number
     var sheets: [KeptSheet] = []
-    for sheet in _kept_sheets:  # cpu-lane-loop-ok: at most KEPT_SHEETS
-        if sheet.number != gone:
-            sheets.push(sheet)
+    var preludes: [[text]] = []
+    var exacts: [bool] = []
+    var si: i32 = 0
+    while si < (_kept_sheets.len() as i32):  # cpu-lane-loop-ok: at most KEPT_SHEETS
+        if _kept_sheets[si].number != gone:
+            sheets.push(_kept_sheets[si])
+            preludes.push(_kept_sheet_media_preludes[si])
+            exacts.push(_kept_sheet_media_exact[si])
+        si = si + 1
     _kept_sheets = sheets
+    _kept_sheet_media_preludes = preludes
+    _kept_sheet_media_exact = exacts
     var pages: [KeptPageRules] = []
-    for page in _kept_page_rules:  # cpu-lane-loop-ok: at most KEPT_PAGE_RULES
-        if page.sheet != gone:
-            pages.push(page)
+    var masks: [text] = []
+    var pi: i32 = 0
+    while pi < (_kept_page_rules.len() as i32):  # cpu-lane-loop-ok: at most KEPT_PAGE_RULES
+        if _kept_page_rules[pi].sheet != gone:
+            pages.push(_kept_page_rules[pi])
+            masks.push(_kept_page_media_masks[pi])
+        pi = pi + 1
     _kept_page_rules = pages
+    _kept_page_media_masks = masks
 
 # Every tag, id and class text of the page once, in the order of the page, each
 # with its length in front, so no name can pass for two others.
@@ -368,11 +439,15 @@ pub fn web_no_page_rules() -> KeptPageRules:
 pub fn web_kept_page_rules(html: text, split: WebSheetSplit, nodes: [HNode], viewport_w: i32, viewport_h: i32) -> KeptPageRules:
     """The rules of a page with a kept sheet: the kept ones, or read and kept."""
     val media = simple_web_current_media_preferences()
+    val media_sig = _sheet_media_mask(split.sheet.number, viewport_w, viewport_h)
     val names = _names_of(nodes)
-    for kept in _kept_page_rules:  # cpu-lane-loop-ok: at most KEPT_PAGE_RULES
-        if (kept.sheet == split.sheet.number and kept.viewport_w == viewport_w and kept.viewport_h == viewport_h and
+    var ki: i32 = 0
+    while ki < (_kept_page_rules.len() as i32):  # cpu-lane-loop-ok: at most KEPT_PAGE_RULES
+        val kept = _kept_page_rules[ki]
+        if (kept.sheet == split.sheet.number and _kept_page_media_masks[ki] == media_sig and
             kept.media == media and kept.root_attrs == split.root_attrs and kept.names == names):
             return kept
+        ki = ki + 1
     # With its own small cache: a page that only has another name, one that the sheet
     # does not mention, comes here and reads nothing again.
     val rules = extract_css_vw(simple_web_prune_unmatched_rule_css_vars(html, nodes), viewport_w, false, viewport_h)
@@ -384,21 +459,25 @@ pub fn web_kept_page_rules(html: text, split: WebSheetSplit, nodes: [HNode], vie
         buckets: build_rule_buckets(filtered, false))
     _kept_page_rule_reads = _kept_page_rule_reads + 1
     if bytes <= KEPT_PAGE_RULES_BYTES:
-        _keep_page_rules(found)
+        _keep_page_rules(found, media_sig)
     found
 
-fn _keep_page_rules(newest: KeptPageRules):
+fn _keep_page_rules(newest: KeptPageRules, media_sig: text):
     var sizes: [i64] = []
     for page in _kept_page_rules:  # cpu-lane-loop-ok: at most KEPT_PAGE_RULES
         sizes.push(page.bytes)
     val first = _first_that_stays(sizes, newest.bytes)
     var pages: [KeptPageRules] = []
+    var masks: [text] = []
     var i: i32 = first
     while i < (_kept_page_rules.len() as i32):  # cpu-lane-loop-ok: at most KEPT_PAGE_RULES
         pages.push(_kept_page_rules[i])
+        masks.push(_kept_page_media_masks[i])
         i = i + 1
     pages.push(newest)
+    masks.push(media_sig)
     _kept_page_rules = pages
+    _kept_page_media_masks = masks
 
 # Which of the kept sets, oldest first, is the first that stays beside a new one of
 # `newest` bytes: the youngest stay, up to both limits.
@@ -417,7 +496,10 @@ pub fn web_kept_sheets_drop():
     """Forget every kept sheet. For the owner of the theme, when the theme changes:
     an old sheet is never used for a new page, but it is held until then."""
     _kept_sheets = []
+    _kept_sheet_media_preludes = []
+    _kept_sheet_media_exact = []
     _kept_page_rules = []
+    _kept_page_media_masks = []
     _refused_css = []
 
 # reason: a count for tests

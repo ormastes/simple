@@ -10213,9 +10213,17 @@ int64_t rt_engine2d_simd_fill_span_u32(int64_t dst, int64_t offset, int64_t coun
 
 int64_t rt_engine2d_simd_fill_row_u32(int64_t count, int64_t color)
 {
-    if (count < 0) count = 0;
-    g_arm64_neon_simd_hits++;
-    return (int64_t)rt_array_repeat(ENCODE_INT((uint32_t)color), (RuntimeValue)count);
+    if (count <= 0) {
+        g_arm64_neon_simd_hits++;
+        return (int64_t)rt_array_new((RuntimeValue)1);
+    }
+    RuntimeArray *da = _arm64_array_alloc((size_t)count);
+    if (!da || !_arm64_arr_has_items(da) || (uint64_t)da->cap < (uint64_t)count) {
+        g_arm64_neon_simd_hits++;
+        return (int64_t)rt_array_repeat(ENCODE_INT((uint32_t)color), (RuntimeValue)count);
+    }
+    da->len = (uint64_t)count;
+    return rt_engine2d_simd_fill_span_u32((int64_t)ENCODE_PTR(da), 0, count, color);
 }
 
 int64_t rt_engine2d_simd_copy_row_u32(int64_t src)
@@ -10241,10 +10249,18 @@ int64_t rt_engine2d_simd_blend_span_u32(int64_t dst, int64_t dst_off, int64_t sr
     uint64_t avail_src = (uint64_t)sa->len - (uint64_t)src_off;
     if (n > avail_dst) n = avail_dst;
     if (n > avail_src) n = avail_src;
+    RuntimeValue *dp_ptr = da->items + (uint64_t)dst_off;
+    const RuntimeValue *sp_ptr = sa->items + (uint64_t)src_off;
     for (uint64_t i = 0; i < n; i++) {
-        uint32_t dp = _arm64_unbox_pixel(da->items[(uint64_t)dst_off + i]);
-        uint32_t sp = _arm64_unbox_pixel(sa->items[(uint64_t)src_off + i]);
-        da->items[(uint64_t)dst_off + i] = ENCODE_INT(_arm64_blend_argb_u32(dp, sp));
+        uint32_t sp = _arm64_unbox_pixel(sp_ptr[i]);
+        uint32_t sa_ch = sp >> 24;
+        if (sa_ch == 0u) continue;
+        if (sa_ch == 255u) {
+            dp_ptr[i] = ENCODE_INT(sp);
+            continue;
+        }
+        uint32_t dp = _arm64_unbox_pixel(dp_ptr[i]);
+        dp_ptr[i] = ENCODE_INT(_arm64_blend_argb_u32(dp, sp));
     }
     g_arm64_neon_simd_hits++;
     return dst;
@@ -10269,9 +10285,24 @@ int64_t rt_engine2d_simd_blend_const_span_u32(int64_t dst, int64_t offset, int64
     uint32_t a = (sp >> 24) & 0xFFu;
     if (a == 0u) return dst;
     if (a == 255u) return rt_engine2d_simd_fill_span_u32(dst, offset, (int64_t)n, const_color);
+    uint32_t inv = 255u - a;
+    uint32_t sr_a = ((sp >> 16) & 0xFFu) * a + 128u;
+    uint32_t sg_a = ((sp >> 8) & 0xFFu) * a + 128u;
+    uint32_t sb_a = (sp & 0xFFu) * a + 128u;
+    RuntimeValue *dp_ptr = da->items + (uint64_t)offset;
     for (uint64_t i = 0; i < n; i++) {
-        uint32_t dp = _arm64_unbox_pixel(da->items[(uint64_t)offset + i]);
-        da->items[(uint64_t)offset + i] = ENCODE_INT(_arm64_blend_argb_u32(dp, sp));
+        uint32_t dp = _arm64_unbox_pixel(dp_ptr[i]);
+        if ((dp >> 24) == 255u) {
+            uint32_t tr = sr_a + ((dp >> 16) & 0xFFu) * inv;
+            uint32_t tg = sg_a + ((dp >> 8) & 0xFFu) * inv;
+            uint32_t tb = sb_a + (dp & 0xFFu) * inv;
+            uint32_t r = (tr + (tr >> 8)) >> 8;
+            uint32_t g = (tg + (tg >> 8)) >> 8;
+            uint32_t b = (tb + (tb >> 8)) >> 8;
+            dp_ptr[i] = ENCODE_INT(0xFF000000u | (r << 16) | (g << 8) | b);
+        } else {
+            dp_ptr[i] = ENCODE_INT(_arm64_blend_argb_u32(dp, sp));
+        }
     }
     g_arm64_neon_simd_hits++;
     return dst;
