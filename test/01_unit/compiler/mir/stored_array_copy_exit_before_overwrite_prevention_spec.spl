@@ -1,0 +1,539 @@
+# @bug stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17
+# @req REQ-COMPILER-MIR
+# @cover src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/array_move.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/80.driver/driver_mir_target.spl
+"""
+# Stored-array early exit before overwrite prevention spec
+
+Prevents regressions and unsound frees introduced around the early-exit
+snapshot copy and transfer-free fix:
+1. Self-hosted MIR Pass 3b MUST NOT emit `rt_array_free` / `rt_free` when:
+   - the value struct is returned (`return acc`),
+   - its array field escapes through a non-borrowing call or external handle,
+   - its array field holds non-scalar nested arrays (`[[i64]]`), or
+   - the target disables hosted RC (baremetal/freestanding).
+2. Adversarial live JIT shapes (`me` method early `return`, `defer` reading
+   old holder, self-assignment `acc = acc`, and dead-after-exit `return`)
+   match interpreter semantics under strict JIT.
+3. Rust planner and transfer-free helpers retain Fable decision 2026-12-23 #8
+   guards (`exit_leaves_source_dead`, `populate_snapshot_transfer_sites`,
+   `emit_replaced_value_struct_free`).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_async_mut.io.env_ops.{env_get}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileMode, SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options}
+
+val ADVERSARIAL_MIR_SRC = """extern fn ext_shared_arr() -> [i64]
+extern fn ext_sink(xs: [i64])
+
+struct Acc:
+    items: [i64]
+    n: i64
+
+struct Nested:
+    rows: [[i64]]
+    n: i64
+
+fn return_acc(limit: i64) -> Acc:
+    var acc = Acc(items: [], n: 0)
+    var j = 0
+    while j < limit:
+        var nx = Acc(items: acc.items, n: j)
+        nx.items.push(j)
+        acc = nx
+        j = j + 1
+    acc
+
+fn escaped_field(limit: i64) -> i64:
+    var acc = Acc(items: [], n: 0)
+    var j = 0
+    while j < limit:
+        var nx = Acc(items: acc.items, n: j)
+        nx.items.push(j)
+        ext_sink(acc.items)
+        acc = nx
+        j = j + 1
+    acc.items.len()
+
+fn extern_field_source() -> i64:
+    var acc = Acc(items: ext_shared_arr(), n: 0)
+    acc = Acc(items: [1, 2], n: 1)
+    acc.items.len()
+
+fn nested_array_field(limit: i64) -> i64:
+    var acc = Nested(rows: [], n: 0)
+    var j = 0
+    while j < limit:
+        var nx = Nested(rows: acc.rows, n: j)
+        nx.rows.push([j])
+        if j == 2:
+            break
+        acc = nx
+        j = j + 1
+    acc.rows.len()
+
+class Sink:
+    var held: Any
+
+fn capture_and_pack(sink: Sink, x: Any, n: i64) -> Acc:
+    sink.held = x
+    Acc(items: [n], n: n)
+
+fn escaped_via_fresh_struct_callee() -> i64:
+    val sink = Sink(held: 0)
+    var acc = Acc(items: [777], n: 1)
+    acc = capture_and_pack(sink, acc.items, 2)
+    acc.items.len()
+
+fn borrow_arr(mut a: [i64]) -> [i64]:
+    a
+
+fn make_acc_mut_param(mut a: [i64], n: i64) -> Acc:
+    Acc(items: borrow_arr(a), n: n)
+
+fn fresh_struct_call_var_param_source() -> i64:
+    var shared: [i64] = [100, 200, 300]
+    var acc = make_acc_mut_param(shared, 1)
+    acc = Acc(items: [9], n: 2)
+    shared[0] + acc.items.len()
+
+fn make_acc_ext(n: i64) -> Acc:
+    Acc(items: ext_shared_arr(), n: n)
+
+fn fresh_struct_call_extern_source() -> i64:
+    var acc = make_acc_ext(1)
+    acc = Acc(items: [9], n: 2)
+    acc.items.len()
+
+fn make_acc_pos_mut(mut a: [i64], n: i64) -> Acc:
+    Acc(borrow_arr(a), n)
+
+fn fresh_struct_call_positional_mut_source() -> i64:
+    var shared: [i64] = [100, 200, 300]
+    var acc = make_acc_pos_mut(shared, 1)
+    acc = Acc(items: [9], n: 2)
+    shared[0] + acc.items.len()
+
+fn make_acc_mixed_ext(n: i64) -> Acc:
+    Acc(n: n, ext_shared_arr())
+
+fn fresh_struct_call_mixed_extern_source() -> i64:
+    var acc = make_acc_mixed_ext(1)
+    acc = Acc(items: [9], n: 2)
+    acc.items.len()
+
+fn make_acc_spread(base: Acc, n: i64) -> Acc:
+    Acc(..base, n: n)
+
+fn fresh_struct_call_spread_source(base: Acc) -> i64:
+    var acc = make_acc_spread(base, 1)
+    acc = Acc(items: [9], n: 2)
+    acc.items.len()
+
+fn nx_before_acc_early_return(early: bool, cond2: bool) -> i64:
+    var nx = Acc(items: [1, 2], n: 1)
+    if early:
+        return 0
+    var acc = Acc(items: [3], n: 0)
+    if cond2:
+        acc = nx
+    acc.items.len()
+"""
+
+val ADVERSARIAL_LIVE_SRC = """struct Acc:
+    items: [i64]
+    n: i64
+
+fn pack(xs: [i64], n: i64) -> Acc:
+    Acc(items: xs, n: n)
+
+class Worker:
+    acc: Acc
+
+impl Worker:
+    me step(stop: i64) -> i64:
+        var j = 0
+        while j < 10:
+            var nx = pack(self.acc.items, j)
+            nx.items.push(j)
+            if nx.items.len() == stop + 1:
+                return self.acc.items.len()
+            self.acc = nx
+            j = j + 1
+        self.acc.items.len()
+
+fn self_assign_loop() -> i64:
+    var acc = Acc(items: [10, 20], n: 0)
+    var j = 0
+    while j < 5:
+        acc = acc
+        j = j + 1
+    acc.items.len() + acc.items[0] + acc.items[1]
+
+fn defer_observes_old() -> i64:
+    var seen = 0
+    var acc = Acc(items: [1, 2], n: 0)
+    defer:
+        seen = acc.items.len()
+    var nx = pack(acc.items, 1)
+    nx.items.push(99)
+    if nx.items.len() == 3:
+        return seen + acc.items.len()
+    acc = nx
+    acc.items.len()
+
+fn outer_holder_survives_break() -> i64:
+    var acc = Acc(items: [10], n: 0)
+    var nx = Acc(items: [], n: 0)
+    var j = 0
+    while j < 3:
+        j = j + 1
+        nx = pack(acc.items, j)
+        if j == 1:
+            break
+        acc = nx
+    nx.items.push(99)
+    acc.items.len()
+
+struct Holder:
+    items: [i64]
+
+class StashSink:
+    var saved: Acc
+
+impl Holder:
+    me try_take(stop: bool) -> Acc:
+        var nx = pack(self.items, 1)
+        if stop:
+            return nx
+        self.items = nx.items
+        nx
+
+    me try_stash(mut sink: StashSink, stop: bool):
+        var nx = pack(self.items, 1)
+        if stop:
+            sink.saved = nx
+            return
+        nx.items.push(1)
+        self.items = nx.items
+
+fn holder_return_escapes_before_write() -> i64:
+    var h = Holder(items: [10])
+    var out = h.try_take(true)
+    out.items.push(99)
+    h.items.len()
+
+fn holder_stash_escapes_before_write() -> i64:
+    var h = Holder(items: [10])
+    var sink = StashSink(saved: Acc(items: [], n: 0))
+    h.try_stash(sink, true)
+    sink.saved.items.push(99)
+    h.items.len()
+
+class Stasher:
+    var sink: StashSink
+    var acc: Acc
+
+impl Stasher:
+    me run():
+        self.sink.saved = self.acc
+
+fn runner_stash_escapes_before_write() -> i64:
+    var acc = Acc(items: [10], n: 0)
+    var sink = StashSink(saved: Acc(items: [], n: 0))
+    var j = 0
+    while j < 2:
+        var nx = pack(acc.items, j)
+        if j == 0:
+            Stasher(sink: sink, acc: nx).run()
+            break
+        nx.items.push(1)
+        acc = nx
+        j = j + 1
+    sink.saved.items.push(99)
+    acc.items.len()
+
+fn closure_observes_old_on_return() -> i64:
+    var acc = Acc(items: [1, 2, 3], n: 0)
+    val read_len = \: acc.items.len()
+    var nx = pack(acc.items, 1)
+    nx.items.push(99)
+    if nx.items.len() == 4:
+        return read_len()
+    acc = nx
+    acc.items.len()
+
+fn return_push_result_no_uaf() -> i64:
+    var acc = Acc(items: [10], n: 0)
+    var j = 0
+    var out: [i64] = []
+    while j < 4:
+        var nx = Acc(items: acc.items, n: j)
+        if j == 2:
+            out = nx.items.push(99)
+            break
+        nx.items.push(j)
+        acc = nx
+        j = j + 1
+    out.len() + out[out.len() - 1]
+
+fn match_continue_exit() -> i64:
+    var acc = Acc(items: [1, 2, 3], n: 0)
+    var j = 0
+    while j < 6:
+        j = j + 1
+        var nx = pack(acc.items, j)
+        nx.items.push(j)
+        val step = match j % 2:
+            case 1: continue
+            case _: 1
+        nx.n = nx.n + step
+        acc = nx
+    acc.items.len()
+
+fn main() -> i64:
+    var w = Worker(acc: Acc(items: [], n: 0))
+    val mw = w.step(3)
+    val sa = self_assign_loop()
+    val df = defer_observes_old()
+    val ob = outer_holder_survives_break()
+    val hr = holder_return_escapes_before_write()
+    val hs = holder_stash_escapes_before_write()
+    val sr = runner_stash_escapes_before_write()
+    val cl = closure_observes_old_on_return()
+    val rp = return_push_result_no_uaf()
+    val mc = match_continue_exit()
+    print "MW={mw} SA={sa} DF={df} OB={ob} HR={hr} HS={hs} SR={sr} CL={cl} RP={rp} MC={mc}"
+    0
+"""
+
+fn lower_mir_with_backend(src: text, backend_name: text) -> MirModule:
+    val ast: ParserModule = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    val ctx = mir_target_context_from("aarch64-apple-darwin", "aarch64", "macos", backend_name, 18)
+    var opts = native_program_options()
+    opts.backend = backend_name
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(opts))
+    ml.prescan_module_struct_names(providers, "app.main")
+    ml.lower_module(hir)
+
+fn callee_name_of_inst(inst: MirInst) -> text:
+    match inst.kind:
+        case Call(_, func_op, _):
+            match func_op.kind:
+                case Const(cv, _):
+                    match cv:
+                        case Str(name): name
+                        case _: ""
+                case _: ""
+        case _: ""
+
+fn find_mir_fn(mir: MirModule, fn_name: text) -> MirFunction?:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with("." + fn_name):
+            return Some(f)
+    None
+
+fn count_calls_in_fn(f: MirFunction, target: text) -> i64:
+    var count = 0
+    for bb in f.blocks:
+        for inst in bb.instructions:
+            if callee_name_of_inst(inst) == target:
+                count = count + 1
+    count
+
+describe "Stored-array early exit before overwrite prevention":
+    it "never frees returned structs, escaped array fields, extern arrays, or nested array fields":
+        step("Lower adversarial escape/aliasing functions under both LLVM and Cranelift passes")
+        for backend_name in ["llvm", "cranelift"]:
+            val mir = lower_mir_with_backend(ADVERSARIAL_MIR_SRC, backend_name)
+
+            val ret_fn = find_mir_fn(mir, "return_acc").unwrap()
+            expect(count_calls_in_fn(ret_fn, "rt_array_free")).to_equal(0)
+            expect(count_calls_in_fn(ret_fn, "rt_free")).to_equal(0)
+
+            val esc_fn = find_mir_fn(mir, "escaped_field").unwrap()
+            expect(count_calls_in_fn(esc_fn, "rt_array_free")).to_equal(0)
+
+            val ext_fn = find_mir_fn(mir, "extern_field_source").unwrap()
+            expect(count_calls_in_fn(ext_fn, "rt_array_free")).to_equal(0)
+
+            val nested_fn = find_mir_fn(mir, "nested_array_field").unwrap()
+            expect(count_calls_in_fn(nested_fn, "rt_array_free")).to_equal(0)
+
+            val cap_fn = find_mir_fn(mir, "escaped_via_fresh_struct_callee").unwrap()
+            expect(count_calls_in_fn(cap_fn, "rt_array_free")).to_equal(0)
+
+            val mutp_fn = find_mir_fn(mir, "fresh_struct_call_var_param_source").unwrap()
+            expect(count_calls_in_fn(mutp_fn, "rt_array_free")).to_equal(0)
+
+            val cext_fn = find_mir_fn(mir, "fresh_struct_call_extern_source").unwrap()
+            expect(count_calls_in_fn(cext_fn, "rt_array_free")).to_equal(0)
+
+            val pos_fn = find_mir_fn(mir, "fresh_struct_call_positional_mut_source").unwrap()
+            expect(count_calls_in_fn(pos_fn, "rt_array_free")).to_equal(0)
+
+            val mix_fn = find_mir_fn(mir, "fresh_struct_call_mixed_extern_source").unwrap()
+            expect(count_calls_in_fn(mix_fn, "rt_array_free")).to_equal(0)
+
+            val spr_fn = find_mir_fn(mir, "fresh_struct_call_spread_source").unwrap()
+            expect(count_calls_in_fn(spr_fn, "rt_array_free")).to_equal(0)
+
+            val nx_pre_fn = find_mir_fn(mir, "nx_before_acc_early_return").unwrap()
+            expect(count_calls_in_fn(nx_pre_fn, "rt_array_free")).to_equal(0)
+
+    it "does not clobber same-named local or imported struct field layout with foreign provider layout":
+        step("Prescan mod_a(a: [i64], b: [i64]) before mod_b(a: [[i64]], b: i64) with identical field names and lower mod_b + importer mod_c")
+        val mod_a_src = """struct State:
+    a: [i64]
+    b: [i64]
+
+fn touch_a() -> i64:
+    val s = State(a: [1], b: [2])
+    s.a.len() + s.b.len()
+"""
+        val mod_b_src = """pub struct State:
+    a: [[i64]]
+    b: i64
+
+fn run_b(limit: i64) -> i64:
+    var acc = State(a: [], b: 0)
+    var j = 0
+    while j < limit:
+        var nx = State(a: acc.a, b: j)
+        nx.a.push([j])
+        if j == 2:
+            break
+        acc = nx
+        j = j + 1
+    acc.a.len()
+"""
+        val mod_c_src = """use app.mod_b.{State}
+
+fn run_c(limit: i64) -> i64:
+    var acc = State(a: [], b: 0)
+    var j = 0
+    while j < limit:
+        var nx = State(a: acc.a, b: j)
+        nx.a.push([j])
+        if j == 2:
+            break
+        acc = nx
+        j = j + 1
+    acc.a.len()
+"""
+        val ast_a: ParserModule = parse_full_frontend(mod_a_src, "app/mod_a.spl", "app.mod_a", Logger(level: 0))
+        val ast_b: ParserModule = parse_full_frontend(mod_b_src, "app/mod_b.spl", "app.mod_b", Logger(level: 0))
+        val ast_c: ParserModule = parse_full_frontend(mod_c_src, "app/mod_c.spl", "app.mod_c", Logger(level: 0))
+        var modules: Dict<text, ParserModule> = {}
+        modules["app.mod_a"] = ast_a
+        modules["app.mod_b"] = ast_b
+        modules["app.mod_c"] = ast_c
+        val sources = [
+            SourceFile(path: "app/mod_a.spl", content: mod_a_src, module_name: "app.mod_a"),
+            SourceFile(path: "app/mod_b.spl", content: mod_b_src, module_name: "app.mod_b"),
+            SourceFile(path: "app/mod_c.spl", content: mod_c_src, module_name: "app.mod_c")
+        ]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var hl_a = hirlowering_for_module("app.mod_a", surfaces)
+        val hir_a = hl_a.lower_module(ast_a)
+        var hl_b = hirlowering_for_module("app.mod_b", surfaces)
+        val hir_b = hl_b.lower_module(ast_b)
+        var hl_c = hirlowering_for_module("app.mod_c", surfaces)
+        val hir_c = hl_c.lower_module(ast_c)
+        var providers: Dict<text, HirModule> = {}
+        providers["app.mod_a"] = hir_a
+        providers["app.mod_b"] = hir_b
+        providers["app.mod_c"] = hir_c
+        val ctx = mir_target_context_from("aarch64-apple-darwin", "aarch64", "macos", "llvm", 18)
+        var opts = native_program_options()
+        opts.backend = "llvm"
+        var ml = MirLowering.new_for_target(hir_c.symbols, ctx)
+        ml.use_release_passes(driver_mir_release_passes(opts))
+        ml.prescan_module_struct_names(providers, "app.mod_a")
+        ml.prescan_module_struct_names(providers, "app.mod_b")
+        ml.prescan_module_struct_names(providers, "app.mod_c")
+        val mir_c = ml.lower_module(hir_c)
+        val run_c_fn = find_mir_fn(mir_c, "run_c").unwrap()
+        expect(count_calls_in_fn(run_c_fn, "rt_array_free")).to_equal(0)
+
+    it "keeps value_ownership disabled on non-hosted and Cranelift JIT targets":
+        step("Check driver_mir_release_passes for baremetal/freestanding and JIT options")
+        var bm_opts = native_program_options()
+        bm_opts.backend = "llvm"
+        bm_opts.native_target = "x86_64-unknown-none"
+        val bm_passes = driver_mir_release_passes(bm_opts)
+        expect(bm_passes.value_ownership).to_equal(false)
+
+        var jit_opts = native_program_options()
+        jit_opts.mode = CompileMode.Jit
+        jit_opts.backend = "cranelift"
+        val jit_passes = driver_mir_release_passes(jit_opts)
+        expect(jit_passes.value_ownership).to_equal(false)
+
+    it "preserves value semantics on me-method early return, self-assignment, and defer under strict JIT":
+        step("Run adversarial live shapes on interpreter and strict Cranelift JIT")
+        val runner = self_exe_path() ?? ""
+        expect(runner).to_not_equal("")
+        val base = env_get("TMPDIR")
+        val root = if base != "": base else: "/tmp"
+        val dir = "{root}/stored_array_exit_prev_{getpid()}"
+        dir_create_all(dir)
+        file_write("{dir}/probe.spl", ADVERSARIAL_LIVE_SRC)
+
+        val interp_res = shell("SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" run " + dir + "/probe.spl --mode=interpreter 2>&1")
+        val jit_res = shell("SIMPLE_JIT_STRICT=1 SIMPLE_ENGINE_RECEIPT=1 SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" run " + dir + "/probe.spl --mode=jit 2>&1")
+        dir_remove_all(dir)
+
+        expect(interp_res.exit_code).to_equal(0)
+        expect(interp_res.stdout).to_contain("MW=3 SA=32 DF=2 OB=1 HR=1 HS=1 SR=1 CL=3 RP=103 MC=6")
+        expect(jit_res.exit_code).to_equal(0)
+        expect(jit_res.stdout).to_contain("MW=3 SA=32 DF=2 OB=1 HR=1 HS=1 SR=1 CL=3 RP=103 MC=6")
+        expect(jit_res.stdout).to_contain("[engine-receipt] engine=cranelift-jit requested=jit demoted=no")
+
+    it "retains Rust seed dead-exit planner, snapshot transfer-free, and transient-owner promotion guards":
+        step("Verify Rust seed planner, transfer analysis, lowering, transient-owner promotions, and unit tests stay in place")
+        val planner_src = file_read("src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs")
+        val move_src = file_read("src/compiler_rust/compiler/src/mir/lower/array_move.rs")
+        val stmt_src = file_read("src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs")
+        val test_src = file_read("src/compiler_rust/compiler/src/mir/lower/tests/stored_array_copy_tests.rs")
+        val transient_src = file_read("src/compiler/50.mir/_MirLowering/transient_owner.spl")
+
+        expect(planner_src.contains("fn exit_leaves_source_dead(")).to_equal(true)
+        expect(move_src.contains("pub(crate) fn populate_snapshot_transfer_sites(")).to_equal(true)
+        expect(stmt_src.contains("fn emit_replaced_value_struct_free(")).to_equal(true)
+        expect(test_src.contains("fn exit_before_overwrite_keeps_base_cost()")).to_equal(true)
+        expect(test_src.contains("fn source_overwritten_before_any_read_keeps_no_copy()")).to_equal(true)
+        expect(test_src.contains("fn transfer_exit_walk_frees_on_match_and_if_expr_continue()")).to_equal(true)
+        expect(transient_src.contains("promote_and_release_transient_owner_root(self.m6_fresh_struct_prim_fields)")).to_equal(true)
+        expect(transient_src.contains("promote_and_release_transient_owner_root(self.m6_struct_ctor_copy_params)")).to_equal(true)
