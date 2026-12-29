@@ -1,0 +1,103 @@
+# @cover src/lib/nogc_async_mut/game_net/peer_session.spl 80%
+# Two-peer cooperative session rules without sockets: datagrams are handed over
+# in memory, with loss and with a client that disappears.
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.game_net.peer_session.{PeerSessionHost, PeerSessionClient}
+use std.nogc_async_mut.game_net.wire.{InputFrame, TxnMsg, TXN_BEGIN, TXN_REJECT,
+    encode_input_frame, encode_txn_msg, decode_txn_msg}
+
+val TICK_MS: i64 = 50
+val TIMEOUT_MS: i64 = 500
+
+fn new_host() -> PeerSessionHost:
+    PeerSessionHost.new("p0", "p1", TIMEOUT_MS)
+
+# One round in both directions. `lose` drops every datagram of the round.
+fn exchange(host: PeerSessionHost, client: PeerSessionClient, now_ms: i64, lose: bool):
+    var to_host = client.step()
+    var to_client = host.step(now_ms)
+    if lose: return
+    for datagram in to_host:
+        for reply in host.handle(datagram, now_ms): to_client.push(reply)
+    for datagram in to_client:
+        for reply in client.handle(datagram):
+            for _more in host.handle(reply, now_ms): pass
+
+fn play(host: PeerSessionHost, client: PeerSessionClient, from_tick: i64, ticks: i64, loss_period: i64) -> i64:
+    var tick = from_tick
+    while tick < from_tick + ticks and not host.completion_acked:
+        exchange(host, client, tick * TICK_MS, loss_period > 0 and tick % loss_period == 0)
+        tick = tick + 1
+    tick
+
+describe "Two-peer cooperative session":
+    it "joins, exchanges inputs and ends once with the same state hash on both sides":
+        val host = new_host()
+        val client = PeerSessionClient.new("p1", 7u32)
+        play(host, client, 0, 80, 0)
+        expect(host.joins).to_equal(1)
+        expect(host.completions).to_equal(1)
+        expect(client.completions).to_equal(1)
+        expect(host.completion_acked).to_equal(true)
+        expect(host.completion_hash.len()).to_equal(64)
+        expect(client.state_hash()).to_equal(host.completion_hash)
+        expect(client.inputs_sent).to_be_greater_than(11)
+
+    it "reaches the same state when every third round is lost":
+        val host = new_host()
+        val client = PeerSessionClient.new("p1", 7u32)
+        play(host, client, 0, 120, 3)
+        expect(host.completions).to_equal(1)
+        expect(client.state_hash()).to_equal(host.completion_hash)
+
+    it "notices a silent peer, keeps the world still and lets a new process continue it":
+        val host = new_host()
+        val first = PeerSessionClient.new("p1", 7u32)
+        var tick = play(host, first, 0, 6, 0)
+        val before = host.server.snapshot_for(host.peer_client_id)
+        expect(before.ack_input_seq.to_i64()).to_be_greater_than(0)
+        # The first process is gone.
+        while host.connected and tick < 60:
+            val _out = host.step(tick * TICK_MS)
+            tick = tick + 1
+        expect(host.lost).to_equal(1)
+        expect(host.step(tick * TICK_MS).len()).to_equal(0)
+        val second = PeerSessionClient.new("p1", 8u32)
+        play(host, second, tick, 80, 0)
+        expect(host.rejoins).to_equal(1)
+        expect(second.resumed_from.to_i64()).to_be_greater_than(0)
+        expect(host.completions).to_equal(1)
+        expect(second.completions).to_equal(1)
+        expect(second.state_hash()).to_equal(host.completion_hash)
+
+    it "refuses an unlisted player and counts no join":
+        val host = new_host()
+        val stranger = PeerSessionClient.new("p9", 7u32)
+        play(host, stranger, 0, 5, 0)
+        expect(stranger.refused).to_equal(true)
+        expect(stranger.joined).to_equal(false)
+        expect(host.joins).to_equal(0)
+        expect(host.rejected).to_be_greater_than(0)
+
+    it "refuses the completion number as a join epoch":
+        val host = new_host()
+        val reply = host.handle(encode_txn_msg(TxnMsg(op_seq: 1u32, kind: TXN_BEGIN, payload: "p1".bytes())), 0)
+        expect(decode_txn_msg(reply[0]).unwrap().kind).to_equal(TXN_REJECT)
+        expect(host.joins).to_equal(0)
+
+    it "ignores inputs before a join, out of order, out of range and malformed datagrams":
+        val host = new_host()
+        val legal = encode_input_frame(InputFrame(seq: 1u32, tick: 1u32, move_x: 1.0, move_y: 0.0))
+        host.handle(legal, 0)
+        expect(host.expected_seq.to_i64()).to_equal(1)
+        host.handle(encode_txn_msg(TxnMsg(op_seq: 7u32, kind: TXN_BEGIN, payload: "p1".bytes())), 0)
+        host.handle(encode_input_frame(InputFrame(seq: 1u32, tick: 1u32, move_x: 50.0, move_y: 0.0)), 0)
+        host.handle(encode_input_frame(InputFrame(seq: 2u32, tick: 2u32, move_x: 1.0, move_y: 0.0)), 0)
+        host.handle([], 0)
+        host.handle([0u8, 1u8], 0)
+        host.handle([0u8, 1u8, 2u8, 9u8], 0)
+        host.handle([0u8, 1u8, 0u8, 9u8], 0)
+        expect(host.expected_seq.to_i64()).to_equal(1)
+        expect(host.rejected).to_equal(1)
+        host.handle(legal, 0)
+        expect(host.expected_seq.to_i64()).to_equal(2)

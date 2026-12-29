@@ -1,0 +1,91 @@
+# ============================================================================
+# net_service/udp_peer.spl — UDP socket for one configured peer. Low-level
+# sockets are opened only in net_service and io
+# (doc/03_plan/os/services/network_in_library_plan_2026-12-23.md). First user:
+# the networked game peer, src/app/game_suite/signal_relay_peer.spl.
+#
+# Same minimal surface the loopback harness exercises manually in specs —
+# `send(bytes)` / `poll() -> [[u8]]` (drain what is currently available) —
+# so client/server wiring code stays transport-agnostic between
+# `LoopbackChannel` (deterministic virtual-clock BDD default) and this real
+# socket. Real UDP has no virtual clock to advance — the OS delivers on its own
+# schedule — so `send`/`poll` drop the `now_ms` parameter of `LoopbackChannel`.
+#
+# The socket is `std.io.udp.UdpSocket`, whose calls have one contract in the
+# interpreter and in compiled code. The `native_udp_*` externs used before do
+# not: compiled, they return registers and fill caller buffers, and a program
+# that declared them fell back to the interpreter.
+# ============================================================================
+
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+
+val MAX_DATAGRAM: i64 = 65507
+val DEFAULT_POLL_TIMEOUT_MS: i64 = 5
+# One poll takes at most this many datagrams, so a flood cannot hold the
+# caller's tick loop inside poll().
+val MAX_DATAGRAMS_PER_POLL: i64 = 256
+
+class UdpTransport:
+    socket: UdpSocket
+    peer_addr: text
+
+# The number written the one way the OS prints it.
+fn _plain_number(part: text, low: i64, high: i64) -> bool:
+    val value = part.to_i64()
+    value.to_text() == part and value >= low and value <= high
+
+fn _canonical_ipv4_peer(addr: text) -> bool:
+    val parts = addr.split(":")
+    if parts.len() != 2 or not _plain_number(parts[1], 1, 65535): return false
+    val octets = parts[0].split(".")
+    if octets.len() != 4: return false
+    for octet in octets:
+        if not _plain_number(octet, 0, 255): return false
+    true
+
+impl UdpTransport:
+    static fn bind(local_addr: text, peer_addr: text) -> UdpTransport?:
+        """Bind a real UDP socket to `local_addr` for one peer. `peer_addr` is
+        the canonical IPv4 `ip:port` text; a host name, an IPv6 address or
+        another spelling would never equal a datagram's source, so it is
+        refused here. Returns None for that, and if the OS refuses the bind
+        (port in use, etc.) — callers must fail closed on it."""
+        if not _canonical_ipv4_peer(peer_addr): return None
+        match UdpSocket.bind(local_addr):
+            case Err(_):
+                None
+            case Ok(socket):
+                # Without a timeout poll() would block for ever.
+                if socket.set_read_timeout(Some(DEFAULT_POLL_TIMEOUT_MS)).is_err():
+                    val _ = socket.close()
+                    return None
+                Some(UdpTransport(socket: socket, peer_addr: peer_addr))
+
+    me send(payload: [u8]):
+        """Fire-and-forget send to the configured peer. UDP is unreliable by
+        design — same contract as `LoopbackChannel.send` (caller-level
+        ack/replay handles loss). A payload no datagram can hold is dropped."""
+        if payload.len() <= MAX_DATAGRAM:
+            val _ = self.socket.send_to(payload, self.peer_addr)
+
+    me poll() -> [[u8]]:
+        """Take the datagrams currently available. Each receive is bounded by
+        the read timeout set at bind time, so this never hangs.
+
+        A datagram whose source is not the configured peer is dropped: the
+        socket is unconnected, so the OS accepts one from any sender."""
+        var out: [[u8]] = []
+        var received: i64 = 0
+        while received < MAX_DATAGRAMS_PER_POLL:
+            received = received + 1
+            match self.socket.recv_from(MAX_DATAGRAM):
+                case Ok(datagram):
+                    if datagram.1 == self.peer_addr: out.push(datagram.0)
+                case Err(_):
+                    return out
+        out
+
+    me close():
+        val _ = self.socket.close()
+
+export UdpTransport
