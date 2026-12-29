@@ -74,6 +74,8 @@ fn _wm_theme_skip_ws(css: text, pos: i64) -> i64:
 fn _wm_theme_find_terminator(css: text, pos: i64) -> i64:
     # First of ';' or '}' at/after pos; end-of-text if neither appears.
     val css_len = css.byte_len()
+    if pos < 0 or pos >= css_len:
+        return css_len
     val rest = css.substring(pos, css_len)
     val semi = rest.index_of(";")
     val brace = rest.index_of("}")
@@ -87,15 +89,18 @@ fn _wm_theme_find_terminator(css: text, pos: i64) -> i64:
         return pos + semi
     pos + brace
 
+fn _wm_is_css_ident_byte(b: u8) -> bool:
+    (b >= 48u8 and b <= 57u8) or (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or b == 45u8 or b == 95u8
+
 fn _wm_theme_css_value(css: text, prop: text) -> text:
-    # Scans for `prop` followed (after optional whitespace) by ':'. This
-    # ordering also disambiguates prefix collisions for free — e.g. a scan
-    # for "--wm-surface" that lands on "--wm-surface-hover: ..." finds '-'
-    # (not ':') right after the name and keeps searching past it, so it
-    # never mismatches onto the longer property.
+    # Scans for `prop` followed (after optional whitespace) by ':'. Checks
+    # identifier boundaries on both sides so "--foo-wm-bg" never matches
+    # "--wm-bg" and "--wm-surface-hover" never matches "--wm-surface".
     var search_from = 0
     val css_len = css.byte_len()
     val prop_len = prop.byte_len()
+    if prop_len == 0:
+        return ""
     while search_from < css_len:
         val remaining = css.substring(search_from, css_len)
         val rel = remaining.index_of(prop)
@@ -103,8 +108,9 @@ fn _wm_theme_css_value(css: text, prop: text) -> text:
             return ""
         val name_start = search_from + rel
         val after_name = name_start + prop_len
+        val left_ok = name_start == 0 or not _wm_is_css_ident_byte(css.byte_at(name_start - 1))
         val colon_pos = _wm_theme_skip_ws(css, after_name)
-        if colon_pos < css_len and css.byte_at(colon_pos) == 58u8:
+        if left_ok and colon_pos < css_len and css.byte_at(colon_pos) == 58u8:
             val value_start = colon_pos + 1
             val term = _wm_theme_find_terminator(css, value_start)
             return css.substring(value_start, term).trim()
@@ -114,19 +120,28 @@ fn _wm_theme_css_value(css: text, prop: text) -> text:
 fn _wm_theme_strip_css_comments(css: text) -> text:
     # Comment-tolerant: `/* ... */` spans are dropped before scanning so a
     # commented-out `--wm-bg: #000;` never shadows the real declaration.
-    var out = ""
-    var rest = css
-    while true:
-        val start = rest.index_of("/*")
+    val n = css.byte_len()
+    var parts: [text] = []
+    var pos: i64 = 0
+    while pos < n:
+        val tail = css.substring(pos, n)
+        val start = tail.index_of("/*")
         if start < 0:
-            return out + rest
-        out = out + rest.substring(0, start)
-        val after = rest.substring(start + 2, rest.byte_len())
+            if pos == 0:
+                return css
+            parts.push(tail)
+            return parts.join("")
+        if start > 0:
+            parts.push(tail.substring(0, start))
+        val after_start = pos + start + 2
+        if after_start >= n:
+            return parts.join("")
+        val after = css.substring(after_start, n)
         val end = after.index_of("*/")
         if end < 0:
-            return out
-        rest = after.substring(end + 2, after.byte_len())
-    out
+            return parts.join("")
+        pos = after_start + end + 2
+    parts.join("")
 
 fn _wm_theme_resolve_var(css: text, raw: text) -> text:
     var current = raw.trim()
@@ -188,8 +203,12 @@ fn _wm_ascii_lower_byte(b: u8) -> u8:
 fn _wm_find_ascii_ci(haystack: text, needle: text, start: i64) -> i64:
     val hlen = haystack.byte_len()
     val nlen = needle.byte_len()
+    if start < 0 or start > hlen:
+        return -1
     if nlen == 0:
         return start
+    if nlen > hlen - start:
+        return -1
     val limit = hlen - nlen
     var i = start
     while i <= limit:
@@ -206,27 +225,47 @@ fn _wm_find_ascii_ci(haystack: text, needle: text, start: i64) -> i64:
         i = i + 1
     -1
 
+fn _wm_is_html_tag_delim(b: u8) -> bool:
+    b == 62u8 or b == 47u8 or b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8
+
 fn _wm_theme_extract_style_blocks(html: text) -> text:
     # Concatenates the contents of every <style>...</style> block using
     # byte-exact ASCII case-insensitive tag matching so non-ASCII UTF-8
     # characters (including Turkish I/i) never shift byte offsets.
     val n = html.byte_len()
-    var out = ""
+    var parts: [text] = []
     var search_from = 0
     while search_from < n:
         val open_abs = _wm_find_ascii_ci(html, "<style", search_from)
         if open_abs < 0:
-            return out
+            return parts.join("")
+        val after_open = open_abs + 6
+        if after_open < n and not _wm_is_html_tag_delim(html.byte_at(after_open)):
+            search_from = after_open
+            continue
         val gt_rel = html.substring(open_abs, n).index_of(">")
         if gt_rel < 0:
-            return out
+            return parts.join("")
         val content_start = open_abs + gt_rel + 1
-        val close_abs = _wm_find_ascii_ci(html, "</style", content_start)
+        var close_scan = content_start
+        var close_abs: i64 = -1
+        while close_scan < n and close_abs < 0:
+            val cand = _wm_find_ascii_ci(html, "</style", close_scan)
+            if cand < 0:
+                close_scan = n
+            else:
+                val after_close = cand + 7
+                if after_close < n and _wm_is_html_tag_delim(html.byte_at(after_close)):
+                    close_abs = cand
+                else:
+                    close_scan = after_close
         if close_abs < 0:
-            return out + html.substring(content_start, n)
-        out = out + html.substring(content_start, close_abs) + "\n"
+            parts.push(html.substring(content_start, n))
+            return parts.join("")
+        parts.push(html.substring(content_start, close_abs))
+        parts.push("\n")
         search_from = close_abs + 7
-    out
+    parts.join("")
 
 fn wm_theme_tokens_from_html(html: text) -> WmThemeCssTokens:
     """Extract <style> block contents and parse those as CSS. A file with no

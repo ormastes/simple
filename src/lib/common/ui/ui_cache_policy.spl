@@ -139,14 +139,15 @@ pub class UiLruCachePolicy:
     ) -> UiLruCachePolicy:
         """Create a Section 10 bounded LRU cache policy with target default byte cap."""
         val cap = default_ui_cache_cap_bytes(target)
+        val safe_free = if available_free_bytes >= 0: available_free_bytes else: 0
         val safe_reserved = if reserved_free_bytes >= 0: reserved_free_bytes else: 0
-        val low_space = available_free_bytes < safe_reserved
+        val low_space = safe_free < safe_reserved
         UiLruCachePolicy(
             target: target,
             schema_version: UI_CACHE_SCHEMA_VERSION,
             max_bytes: cap,
             reserved_free_bytes: safe_reserved,
-            available_free_bytes: available_free_bytes,
+            available_free_bytes: safe_free,
             writes_disabled_low_space: low_space,
             clock_tick: 0,
             index_generation: 1,
@@ -163,14 +164,15 @@ pub class UiLruCachePolicy:
     ) -> UiLruCachePolicy:
         """Create a cache policy with an explicit byte cap (useful for deterministic unit tests)."""
         val safe_cap = if max_bytes >= 0: max_bytes else: 0
+        val safe_free = if available_free_bytes >= 0: available_free_bytes else: 0
         val safe_reserved = if reserved_free_bytes >= 0: reserved_free_bytes else: 0
-        val low_space = available_free_bytes < safe_reserved
+        val low_space = safe_free < safe_reserved
         UiLruCachePolicy(
             target: target,
             schema_version: UI_CACHE_SCHEMA_VERSION,
             max_bytes: safe_cap,
             reserved_free_bytes: safe_reserved,
-            available_free_bytes: available_free_bytes,
+            available_free_bytes: safe_free,
             writes_disabled_low_space: low_space,
             clock_tick: 0,
             index_generation: 1,
@@ -184,7 +186,7 @@ pub class UiLruCachePolicy:
 
     fn trim_target_bytes() -> i64:
         """Return 75% of max_bytes (the target ceiling after an overflow eviction sweep)."""
-        (self.max_bytes * UI_CACHE_TRIM_TARGET_PERMILLE) / 1000
+        (self.max_bytes / 1000) * UI_CACHE_TRIM_TARGET_PERMILLE + ((self.max_bytes % 1000) * UI_CACHE_TRIM_TARGET_PERMILLE) / 1000
 
     fn total_bytes() -> i64:
         var sum: i64 = 0
@@ -290,7 +292,7 @@ pub class UiLruCachePolicy:
                 writes_disabled_low_space: self.writes_disabled_low_space,
                 index_generation: self.index_generation
             )
-        if self.available_free_bytes < self.reserved_free_bytes or (self.available_free_bytes - size_bytes) < self.reserved_free_bytes:
+        if self.available_free_bytes < self.reserved_free_bytes or size_bytes > (self.available_free_bytes - self.reserved_free_bytes):
             self.writes_disabled_low_space = true
             return UiCacheWriteResult(
                 stored: false,
@@ -316,12 +318,11 @@ pub class UiLruCachePolicy:
         self._remove_key_in_place(clean_key)
 
         var evicted: [text] = []
-        val projected = self.total_bytes() + size_bytes
-        if projected > self.max_bytes:
+        if size_bytes > (self.max_bytes - self.total_bytes()):
             # Overflow! Trim total occupancy (including new item) down to <= 75% of max_bytes
             # whenever the new item itself fits within trim_cap; otherwise evict all older entries.
             val target_total = if size_bytes <= trim_cap: trim_cap else: self.max_bytes
-            while self.entries.len() > 0 and (self.total_bytes() + size_bytes) > target_total:
+            while self.entries.len() > 0 and size_bytes > (target_total - self.total_bytes()):
                 if val Some(victim) = self._evict_oldest_one():
                     evicted.push(victim)
                 else:
@@ -430,9 +431,11 @@ pub class UiLruCachePolicy:
         lines.push("    used_bytes: {self.total_bytes()}")
         lines.push("entries:")
         for e in self.entries:
-            lines.push("    - key: {e.key}")
+            val safe_key = e.key.replace("\n", "").replace("\r", "")
+            val safe_ver = e.content_version.replace("\n", "").replace("\r", "")
+            lines.push("    - key: {safe_key}")
             lines.push("      kind: {ui_cache_kind_label(e.kind)}")
-            lines.push("      version: {e.content_version}")
+            lines.push("      version: {safe_ver}")
             lines.push("      size_bytes: {e.size_bytes}")
             lines.push("      tick: {e.last_access_tick}")
         lines.join("\n") + "\n"
