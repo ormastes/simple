@@ -1,0 +1,135 @@
+# Focused hardening regression spec for src/lib/common/sdn/**.
+
+use std.spec.{describe, it, expect}
+use std.common.sdn.parser.{parse, parse_untrusted}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.query.{sdn_query_tables, sdn_query_rows, file_inspect_render, FileInspectResult}
+use std.common.sdn.buffer_edit.{buffer_new, buffer_excerpt, buffer_excerpt_to_json}
+use std.common.sdn.lossless_patch_v1.{sdn_lossless_preview_v1, sdn_patch_set_scalar_v1, sdn_patch_insert_child_v1}
+use std.common.sdn.structural_inline_candidate_v2.{sdn_inline_parse_candidate_v2}
+use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
+use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
+use std.common.structural.parse.program_v1.{ParseProgramLimitsV1}
+
+fn _inline_limits() -> ParseProgramLimitsV1:
+    ParseProgramLimitsV1(max_program_words: 512, max_source_bytes: 4096,
+        max_tokens: 512, max_nodes: 1024, max_children: 1024,
+        max_diagnostics: 8, max_values: 8, max_calls: 64,
+        max_choices: 64, max_steps: 20000)
+
+describe "SDN parser hardening":
+    it "rejects single-line repeated mapping separator depth bomb in parse_untrusted":
+        var parts: [text] = []
+        var i = 0
+        while i < 80:
+            parts.push("a: ")
+            i = i + 1
+        parts.push("1")
+        val bomb = parts.join("")
+        expect(parse_untrusted(bomb).is_err()).to_equal(true)
+
+    it "propagates errors from malformed inline array and dict elements":
+        expect(parse("[99999999999999999999999999]").is_err()).to_equal(true)
+        expect(parse("{\"k\": \"unterminated}").is_err()).to_equal(true)
+
+    it "skips comments inside multiline collections":
+        val doc = "[\n# note with [ unmatched bracket\n1,\n2\n]"
+        val res = parse_untrusted(doc)
+        expect(res.is_ok()).to_equal(true)
+        match res.unwrap():
+            case SdnValue.Array(items):
+                expect(items.len()).to_equal(2)
+            case _:
+                expect(false).to_equal(true)
+
+describe "SDN encode and value hardening":
+    it "escapes table headers containing delimiters or newlines":
+        val tbl = SdnValue.Table(["a,b", "c|d\ne"], [[SdnValue.Int(1), SdnValue.Int(2)]])
+        val encoded = sdn_encode_canonical(tbl)
+        expect(encoded.starts_with("|\"a,b\", \"c|d\\ne\"|")).to_equal(true)
+
+    it "escapes quotes, newlines, and keywords in SdnValue.to_text":
+        expect(SdnValue.String("a\"b\nc: d").to_text()).to_equal("\"a\\\"b\\nc: d\"")
+        expect(SdnValue.String("true").to_text()).to_equal("\"true\"")
+        expect(SdnValue.String("plain").to_text()).to_equal("plain")
+
+describe "SDN query and buffer_edit hardening":
+    it "escapes control characters properly in query JSON output":
+        val doc = "msg: \"a\\rb\\tc\"\n"
+        val res = sdn_query_tables(doc, "test.sdn")
+        expect(res.status).to_equal("completed")
+        val bad_nul = "a: " + ("x".repeat(300)) + "\x00"
+        val nul_res = sdn_query_tables(bad_nul, "nul.sdn")
+        expect(nul_res.kind).to_equal("sdn.corrupt_binary")
+
+    it "quotes fields in file_inspect_render sdn output":
+        val fake = FileInspectResult(
+            status: "completed",
+            kind: "sdn",
+            operation: "rows",
+            path: "a.sdn",
+            snapshot: "abc",
+            columns: ["col1", "c,2"],
+            rows: [["v1", "v2\nadmin: true"]],
+            value_json: "",
+            returned: 1,
+            truncated: false,
+            next_cursor: "",
+            receipt_id: "r1",
+            original_exit_code: 0,
+            diagnostic: "ok\nfake: 1"
+        )
+        val rendered = file_inspect_render(fake, "sdn")
+        expect(rendered.contains("\nadmin: true")).to_equal(false)
+        expect(rendered.contains("\nfake: 1")).to_equal(false)
+
+    it "escapes control chars in buffer_excerpt_to_json":
+        val buf = buffer_new("test.sdn", "a\x01b\rc\td", "utf-8")
+        val ex = buffer_excerpt(buf, "", 1, 1)
+        val js = buffer_excerpt_to_json(ex)
+        expect(js.contains("\\u0001")).to_equal(true)
+        expect(js.contains("\\r")).to_equal(true)
+        expect(js.contains("\\t")).to_equal(true)
+
+describe "SDN lossless_patch_v1 hardening":
+    it "rejects injected key delimiters and unquoted comments/control chars in scalar":
+        val src = "app:\n  name: demo  # keep\n"
+        expect(sdn_lossless_preview_v1(src, [sdn_patch_insert_child_v1("app", "a=b", "1")]).is_err()).to_equal(true)
+        expect(sdn_lossless_preview_v1(src, [sdn_patch_set_scalar_v1("app.name", "x # overwrite")]).is_err()).to_equal(true)
+        expect(sdn_lossless_preview_v1(src, [sdn_patch_set_scalar_v1("app.name", "x\x01y")]).is_err()).to_equal(true)
+
+    it "preserves comments after single-quote apostrophes":
+        val src = "note: it's fine  # keep\n"
+        val patched = sdn_lossless_preview_v1(src, [sdn_patch_set_scalar_v1("note", "\"updated\"")])
+        expect(patched.is_ok()).to_equal(true)
+        expect(patched.unwrap().contains("# keep")).to_equal(true)
+
+describe "SDN structural_inline_candidate_v2 and strict_v1 hardening":
+    it "unescapes quoted dict keys and parses inline arrays linearly":
+        val lim = _inline_limits()
+        val ok = sdn_inline_parse_candidate_v2("{\"a\\nb\": 1}", lim)
+        expect(ok.is_ok()).to_equal(true)
+        match ok.unwrap().value:
+            case SdnValue.Dict(d):
+                expect(d.contains_key("a\nb")).to_equal(true)
+            case _:
+                expect(false).to_equal(true)
+        var arr_parts: [text] = []
+        var j = 0
+        while j < 100:
+            arr_parts.push(j.to_text())
+            j = j + 1
+        val big_arr = sdn_inline_parse_candidate_v2("[" + arr_parts.join(",") + "]", lim)
+        expect(big_arr.is_ok()).to_equal(true)
+        match big_arr.unwrap().value:
+            case SdnValue.Array(items):
+                expect(items.len()).to_equal(100)
+            case _:
+                expect(false).to_equal(true)
+
+    it "rejects oversized input in sdn_parse_strict_v1 before copying bytes":
+        val lim = sdn_strict_limits_v1()
+        var small_lim = lim
+        small_lim.max_source_bytes = 8
+        expect(sdn_parse_strict_v1("a: 1234567890", small_lim).is_err()).to_equal(true)

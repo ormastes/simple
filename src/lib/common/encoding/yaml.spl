@@ -180,36 +180,83 @@ fn yaml_get_list(entries: list, key: text) -> list:
         i = i + 1
     result
 
+fn _yaml_hex_digit(n: i64) -> text:
+    val d = n & 0xF
+    if d < 10:
+        d.to_string()
+    elif d == 10:
+        "a"
+    elif d == 11:
+        "b"
+    elif d == 12:
+        "c"
+    elif d == 13:
+        "d"
+    elif d == 14:
+        "e"
+    else:
+        "f"
+
+fn _yaml_has_control_byte(value: text) -> bool:
+    val blen = value.byte_len()
+    var i = 0
+    while i < blen:
+        val b = value.byte_at(i) & 0xFF
+        if b < 0x20 or b == 0x7F:
+            return true
+        i = i + 1
+    false
+
+fn _yaml_escape_double_quoted(value: text) -> text:
+    val blen = value.byte_len()
+    var parts: [text] = []
+    var i = 0
+    var run_start = 0
+    while i < blen:
+        val b = value.byte_at(i) & 0xFF
+        if b == 92 or b == 34 or b == 10 or b == 13 or b == 9 or b < 0x20 or b == 0x7F:
+            if i > run_start:
+                parts.push(value.substring(run_start, i))
+            if b == 92:
+                parts.push("\\\\")
+            elif b == 34:
+                parts.push("\\\"")
+            elif b == 10:
+                parts.push("\\n")
+            elif b == 13:
+                parts.push("\\r")
+            elif b == 9:
+                parts.push("\\t")
+            else:
+                parts.push("\\x" + _yaml_hex_digit((b >> 4) & 0xF) + _yaml_hex_digit(b & 0xF))
+            run_start = i + 1
+        i = i + 1
+    if blen > run_start:
+        parts.push(value.substring(run_start, blen))
+    parts.join("")
+
 fn yaml_encode_scalar(value: text) -> text:
     """Encode a scalar value, quoting with double quotes if needed.
-    Quotes if: empty, contains ':', '#', leading/trailing space, starts with
-    '-', '[', '{', or parses as bool/null keyword."""
-    var needs_q = false
-    if value.len() == 0:
-        needs_q = true
-    elif value.starts_with(" ") or value.ends_with(" "):
-        needs_q = true
-    elif value.starts_with("-") or value.starts_with("[") or value.starts_with("{"):
-        needs_q = true
-    elif value.contains(":") or value.contains("#"):
-        needs_q = true
-    elif value.contains("\n") or value.contains("\r") or value.contains("\t"):
-        needs_q = true
-    elif value.contains("\"") or value.contains("\\"):
-        needs_q = true
-    elif value == "true" or value == "false":
-        needs_q = true
-    elif value == "yes" or value == "no":
-        needs_q = true
-    elif value == "null" or value == "~":
-        needs_q = true
+    Quotes if: empty, contains indicator/control chars, leading/trailing space,
+    starts with YAML indicator, or parses as bool/null keyword."""
+    var needs_q = yaml_needs_quotes(value)
+    if not needs_q:
+        if value.byte_len() == 0:
+            needs_q = true
+        elif value.starts_with(" ") or value.ends_with(" "):
+            needs_q = true
+        elif value.starts_with("-") or value.starts_with("[") or value.starts_with("{") or value.starts_with("]") or value.starts_with("}") or value.starts_with(",") or value.starts_with("'") or value.starts_with("!") or value.starts_with("&") or value.starts_with("*") or value.starts_with("?") or value.starts_with("|") or value.starts_with(">") or value.starts_with("%") or value.starts_with("@") or value.starts_with("`"):
+            needs_q = true
+        elif value.contains(":") or value.contains("#") or value.contains("\"") or value.contains("\\"):
+            needs_q = true
+        elif _yaml_has_control_byte(value):
+            needs_q = true
+        else:
+            val lower = value.to_lower()
+            if lower == "true" or lower == "false" or lower == "yes" or lower == "no" or lower == "on" or lower == "off" or lower == "y" or lower == "n" or lower == "null" or value == "~":
+                needs_q = true
     if needs_q:
-        var escaped = value.replace("\\", "\\\\")
-        var escaped2 = escaped.replace("\"", "\\\"")
-        var escaped3 = escaped2.replace("\n", "\\n")
-        var escaped4 = escaped3.replace("\r", "\\r")
-        var escaped5 = escaped4.replace("\t", "\\t")
-        "\"" + escaped5 + "\""
+        "\"" + _yaml_escape_double_quoted(value) + "\""
     else:
         value
 
@@ -221,10 +268,9 @@ fn yaml_encode_mapping(entries: list) -> text:
     var i = 0
     while i < entries.len():
         var entry = entries.get(i)
-        var k = entry.0
-        var v = entry.1
-        var encoded_v = yaml_encode_scalar(v)
-        var line = k + ": " + encoded_v
+        var k = yaml_encode_scalar(entry.0)
+        var v = yaml_encode_scalar(entry.1)
+        var line = k + ": " + v
         parts.push(line)
         i = i + 1
     parts.join("\n")
