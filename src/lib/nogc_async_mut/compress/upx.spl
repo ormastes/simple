@@ -28,23 +28,35 @@
 
 use std.common.string_core.{char_from_code}
 
+fn _upx_path_safe(path: text) -> bool:
+    if path == "":
+        return false
+    val plen = path.byte_len()
+    var i = 0
+    while i < plen:
+        val b = path.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
+
 fn upx_path_bytes_to_text(bytes: [u8]) -> text:
-    var result = ""
+    var parts: [text] = []
     var i = 0
     while i < bytes.len():
         val b = bytes[i] as i64
         if b == 10:
-            result = result + "\n"
+            parts.push("\n")
         elif b == 13:
-            result = result + "\r"
+            parts.push("\r")
         elif b == 9:
-            result = result + "\t"
+            parts.push("\t")
         elif b >= 128:
-            result = result + "?"
+            parts.push("?")
         else:
-            result = result + char_from_code(b)
+            parts.push(char_from_code(b))
         i = i + 1
-    result
+    parts.join("")
 
 ## Check if UPX is available on the system (or can be auto-downloaded)
 ##
@@ -91,8 +103,8 @@ fn get_upx_path() -> text?:
     var buffer = [0u8; 4096]
     val result = upx_get_path(buffer, 4096)
 
-    if result < 0:
-        nil
+    if result < 0 or result > 4096:
+        None
     else:
         # Convert buffer to text
         val path_bytes = buffer[0..result]
@@ -119,8 +131,8 @@ fn get_upx_path() -> text?:
 fn compress(input: text, output: text? = None, level: text = "best") -> Result<text, text>:
     extern fn upx_compress_file(input: text, output: text, level: i32) -> i32
 
-    if not is_available():
-        return Err("UPX is not installed. Install with: sudo apt-get install upx")
+    if not _upx_path_safe(input):
+        return Err("Invalid input path")
 
     # Map level string to integer
     val level_code = match level:
@@ -134,7 +146,13 @@ fn compress(input: text, output: text? = None, level: text = "best") -> Result<t
     # Determine output path
     val actual_output = match output:
         Some(out): out
-        nil: input  # In-place compression
+        None: input  # In-place compression
+
+    if not _upx_path_safe(actual_output):
+        return Err("Invalid output path")
+
+    if not is_available():
+        return Err("UPX is not installed. Install with: sudo apt-get install upx")
 
     # Call SFFI function
     val result = upx_compress_file(input, actual_output, level_code)
@@ -156,6 +174,9 @@ fn compress(input: text, output: text? = None, level: text = "best") -> Result<t
 ##   upx.decompress("myapp.upx", "myapp.restored")
 fn decompress(input: text, output: text) -> Result<text, text>:
     extern fn upx_decompress_file(input: text, output: text) -> i32
+
+    if not _upx_path_safe(input) or not _upx_path_safe(output):
+        return Err("Invalid input or output path")
 
     if not is_available():
         return Err("UPX is not installed")
@@ -179,6 +200,8 @@ fn decompress(input: text, output: text) -> Result<text, text>:
 ##       print "File is compressed"
 fn is_compressed(file: text) -> bool:
     extern fn upx_is_compressed(file: text) -> i32
+    if not _upx_path_safe(file):
+        return false
     upx_is_compressed(file) == 1
 
 ## Get compression ratio of a file
@@ -193,8 +216,10 @@ fn is_compressed(file: text) -> bool:
 ##   print "Compression ratio: {ratio}x"
 fn get_ratio(file: text) -> f64:
     extern fn upx_get_ratio(file: text) -> f64
+    if not _upx_path_safe(file):
+        return 1.0
     val ratio = upx_get_ratio(file)
-    if ratio < 0.0:
+    if ratio <= 0.0 or not (ratio == ratio):
         1.0  # Return 1.0 on error (no compression)
     else:
         ratio
@@ -223,6 +248,10 @@ fn get_compression_pct(file: text) -> f64:
 ## Create a self-extracting executable
 fn create_self_extracting(input: text, output: text, level: i32 = 6) -> Result<(), text>:
     extern fn self_extract_create(input: text, output: text, level: i32) -> i32
+    if not _upx_path_safe(input) or not _upx_path_safe(output):
+        return Err("Invalid input or output path")
+    if level < 1 or level > 9:
+        return Err("Invalid compression level; expected 1..9")
     val result = self_extract_create(input, output, level)
     if result == 0:
         Ok(())
@@ -232,13 +261,17 @@ fn create_self_extracting(input: text, output: text, level: i32 = 6) -> Result<(
 ## Check if a file is a self-extracting executable
 fn is_self_extracting(file: text) -> bool:
     extern fn self_extract_is_compressed(file: text) -> i32
+    if not _upx_path_safe(file):
+        return false
     self_extract_is_compressed(file) == 1
 
 ## Get compression ratio of a self-extracting executable
 fn get_self_extract_ratio(file: text) -> f64:
     extern fn self_extract_get_ratio(file: text) -> f64
+    if not _upx_path_safe(file):
+        return 1.0
     val ratio = self_extract_get_ratio(file)
-    if ratio < 0.0:
+    if ratio <= 0.0 or not (ratio == ratio):
         1.0
     else:
         ratio
