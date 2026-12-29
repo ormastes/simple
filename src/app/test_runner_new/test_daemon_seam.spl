@@ -7,7 +7,7 @@
 
 use std.common.convert.{try_parse_int}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_atomic_write, file_remove}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_read_regular_no_follow_bounded, file_atomic_write, file_remove}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use std.io_runtime.{getpid}
@@ -84,6 +84,27 @@ fn _daemon_config_args(config: TestDaemonConfig) -> [text]:
         if config.session_daemon: "--session-daemon=true" else: "--session-daemon=false"
     ]
 
+val _DAEMON_LANE_MAX_TIMEOUT_MS: i64 = 86400000
+
+fn _daemon_wait_ms_from_ms(timeout_ms: i64) -> i64:
+    if timeout_ms <= 0:
+        return 60000
+    if timeout_ms > _DAEMON_LANE_MAX_TIMEOUT_MS:
+        return _DAEMON_LANE_MAX_TIMEOUT_MS + 35000
+    timeout_ms + 35000
+
+fn _daemon_wait_ms_from_secs(timeout_secs: i64) -> i64:
+    if timeout_secs <= 0:
+        return 60000
+    if timeout_secs > _DAEMON_LANE_MAX_TIMEOUT_MS / 1000:
+        return _DAEMON_LANE_MAX_TIMEOUT_MS + 35000
+    timeout_secs * 1000 + 35000
+
+fn _read_lane_response(path: text) -> text:
+    match file_read_regular_no_follow_bounded(path, TEST_OUTPUT_CAPTURE_BYTES):
+        case Ok(content): content
+        case Err(_): ""
+
 # reason: slim-core seam mirroring app.test_daemon.client.test_daemon_ensure_responsive
 @allow(primitive_api)
 pub fn test_daemon_ensure_responsive(config: TestDaemonConfig) -> bool:
@@ -142,9 +163,9 @@ pub fn test_submit_and_wait(path: text, config: TestDaemonConfig, clean: bool, t
     ]
     for a in _daemon_config_args(config):
         child_args.push(a)
-    val wait_ms = if timeout_ms > 0: timeout_ms + 35000 else: 60000
+    val wait_ms = _daemon_wait_ms_from_ms(timeout_ms)
     val (_stdout, _stderr, code) = process_run_bounded(find_simple_binary(), child_args, wait_ms, TEST_OUTPUT_CAPTURE_BYTES)
-    val raw = file_read(out_path) ?? ""
+    val raw = _read_lane_response(out_path)
     file_remove(out_path)
     if code != 0 or raw == "":
         return TestResult(test_path: path, status: -1, passed: 0, failed: 1, skipped: 0, duration_ms: 0, output: "test daemon lane failed (exit {code})", cached: false)
@@ -168,9 +189,9 @@ pub fn test_submit_native_and_wait(path: text, config: TestDaemonConfig, options
     ]
     for a in _daemon_config_args(config):
         child_args.push(a)
-    val wait_ms = if options.timeout > 0: options.timeout * 1000 + 35000 else: 60000
+    val wait_ms = _daemon_wait_ms_from_secs(options.timeout)
     val (_stdout, _stderr, code) = process_run_bounded(find_simple_binary(), child_args, wait_ms, TEST_OUTPUT_CAPTURE_BYTES)
-    val raw = file_read(out_path) ?? ""
+    val raw = _read_lane_response(out_path)
     file_remove(out_path)
     if code != 0 or raw == "":
         return TestResult(test_path: path, status: -1, passed: 0, failed: 1, skipped: 0, duration_ms: 0, output: "test daemon native lane failed (exit {code})", cached: false)
@@ -287,7 +308,7 @@ pub fn run_qemu_tests_all(files: [text], options: TestOptions) -> [TestFileResul
     if stderr != "":
         val clean_err = if stderr.ends_with("\n"): stderr[0:stderr.len() - 1] else: stderr
         eprint clean_err
-    val raw = file_read(out_path) ?? ""
+    val raw = _read_lane_response(out_path)
     file_remove(files_path)
     file_remove(out_path)
     if code != 0 or raw == "":

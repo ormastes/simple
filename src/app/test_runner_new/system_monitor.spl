@@ -2,14 +2,102 @@
 # Monitors CPU and memory usage across all processes (not just self)
 # Part of self-protecting test runner
 
-use std.nogc_sync_mut.io.process_ops.{shell_int, shell_bool}
-use std.nogc_sync_mut.io.process_ops.{shell_output_default}
+use std.nogc_sync_mut.io.process_ops.{shell_output_default, process_run_bounded}
 use app.io.env_ops.{host_os}
 use std.text.{to_int_or}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_delete, file_is_regular_no_follow, file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.sosix.host_process_launch.{sosix_launch_background_script}
 
 extern fn rt_thread_sleep(millis: i64)
+
+fn _parse_leading_int_i64(s: text, default_val: i64) -> i64:
+    val trimmed = s.trim()
+    val n = trimmed.byte_len()
+    if n == 0:
+        return default_val
+    var i = 0
+    var neg = false
+    if trimmed.byte_at(0) == 45:
+        neg = true
+        i = 1
+    elif trimmed.byte_at(0) == 43:
+        i = 1
+    var saw_digit = false
+    var acc: i64 = 0
+    while i < n:
+        val b = trimmed.byte_at(i)
+        if b < 48 or b > 57:
+            break
+        saw_digit = true
+        if acc <= 922337203685477580:
+            acc = acc * 10 + (b - 48)
+        i = i + 1
+    if not saw_digit:
+        return default_val
+    if neg: 0 - acc else: acc
+
+fn _parse_last_uint_i64(s: text, default_val: i64) -> i64:
+    val n = s.byte_len()
+    var i = 0
+    var in_num = false
+    var cur: i64 = 0
+    var last: i64 = default_val
+    var found = false
+    while i < n:
+        val b = s.byte_at(i)
+        if b >= 48 and b <= 57:
+            if not in_num:
+                cur = 0
+                in_num = true
+            if cur <= 922337203685477580:
+                cur = cur * 10 + (b - 48)
+        elif in_num:
+            last = cur
+            found = true
+            in_num = false
+        i = i + 1
+    if in_num:
+        last = cur
+        found = true
+    if found: last else: default_val
+
+fn _parse_strict_positive_pid(s: text) -> i64:
+    val trimmed = s.trim()
+    val n = trimmed.byte_len()
+    if n == 0 or n > 10:
+        return 0
+    var i = 0
+    var acc: i64 = 0
+    while i < n:
+        val b = trimmed.byte_at(i)
+        if b < 48 or b > 57:
+            return 0
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    if acc > 0 and acc <= 2147483647: acc else: 0
+
+fn _split_ascii_tokens(line: text) -> [text]:
+    var tokens: [text] = []
+    val parts = line.replace("\t", " ").split(" ")
+    for part in parts:
+        val trimmed = part.trim()
+        if trimmed != "":
+            tokens.push(trimmed)
+    tokens
+
+fn _sysctl_int(key: text, default_val: i64) -> i64:
+    val (out, _err, code) = process_run_bounded("sysctl", ["-n", key], 5000, 1024)
+    if code != 0:
+        return default_val
+    _parse_leading_int_i64(out, default_val)
+
+fn _is_safe_cgroup_rel(rel: text) -> bool:
+    if rel == "" or not rel.starts_with("/"):
+        return false
+    for seg in rel.split("/"):
+        if seg == "..":
+            return false
+    true
 
 # ============================================================================
 # Data Structures
@@ -190,6 +278,8 @@ pub fn parse_linux_cgroup_memory_limits(table: text, files: {text: text}) -> (i6
             var rel = line.substring(3).trim()
             while rel.byte_len() > 1 and rel.ends_with("/"):
                 rel = rel.substring(0, rel.byte_len() - 1)
+            if not _is_safe_cgroup_rel(rel):
+                continue
             while rel != "":
                 val dir = if rel == "/": "/sys/fs/cgroup" else: "/sys/fs/cgroup" + rel
                 val raw_max = (files[dir + "/memory.max"] ?? "").trim()
@@ -220,6 +310,8 @@ fn _read_live_cgroup_memory_limits() -> (i64, i64):
             var rel = line.substring(3).trim()
             while rel.byte_len() > 1 and rel.ends_with("/"):
                 rel = rel.substring(0, rel.byte_len() - 1)
+            if not _is_safe_cgroup_rel(rel):
+                continue
             while rel != "":
                 val dir = if rel == "/": "/sys/fs/cgroup" else: "/sys/fs/cgroup" + rel
                 val max_p = dir + "/memory.max"
@@ -381,7 +473,8 @@ fn get_macos_cpu_percent() -> f64:
         # saturated one. Idle is three fields before the end, whatever the
         # disk group's width. See the twin in
         # src/app/test_runner/nogc_sync_mut/system_monitor.spl.
-        val idle_val = shell_int("echo '{output}' | awk '{print $(NF-3)}' | cut -d. -f1", -1)
+        val tokens = _split_ascii_tokens(output)
+        val idle_val = if tokens.len() >= 4: _parse_leading_int_i64(tokens[tokens.len() - 4], -1) else: -1
         if idle_val >= 0 and idle_val <= 100:
             val used = 100 - idle_val
             return used * 1.0
@@ -411,7 +504,7 @@ fn get_macos_cpu_percent() -> f64:
     if idle_str == "":
         return 0.0
 
-    val idle_i = shell_int("echo {idle_str} | cut -d. -f1", 0)
+    val idle_i = _parse_leading_int_i64(idle_str, 0)
     val used = 100 - idle_i
 
     if used < 0:
@@ -430,7 +523,7 @@ fn get_macos_memory_percent() -> f64:
     percent * 1.0
 
 fn get_macos_memory_total_mb() -> i64:
-    val bytes_val = shell_int("sysctl -n hw.memsize", 0)
+    val bytes_val = _sysctl_int("hw.memsize", 0)
     bytes_val / (1024 * 1024)
 
 fn get_macos_memory_used_mb() -> i64:
@@ -438,22 +531,23 @@ fn get_macos_memory_used_mb() -> i64:
     Computes in MB to avoid i64 overflow on large-RAM Apple Silicon systems.
     Includes active + wired + compressed pages.
     """
-    val page_size = shell_int("sysctl -n hw.pagesize", 4096)
+    val page_size = _sysctl_int("hw.pagesize", 4096)
+    val safe_page_size = if page_size > 0: page_size else: 4096
     # Pages per MB — divide early to prevent overflow
-    val pages_per_mb = (1024 * 1024) / page_size
+    val pages_per_mb = (1024 * 1024) / safe_page_size
 
     # Single awk call to parse all three values from vm_stat
     val output = shell_output_default("vm_stat | awk '/Pages active/ {a=$3} /Pages wired down/ {w=$4} /Pages occupied by compressor/ {c=$5} END {gsub(/\\./,\"\",a); gsub(/\\./,\"\",w); gsub(/\\./,\"\",c); print a+0, w+0, c+0}'", "")
     if output == "":
         return 0
 
-    val parts = output.trim().split(" ")
+    val parts = _split_ascii_tokens(output)
     if parts.len() < 3:
         return 0
 
-    val active = shell_int("echo {parts[0]}", 0)
-    val wired = shell_int("echo {parts[1]}", 0)
-    val compressed = shell_int("echo {parts[2]}", 0)
+    val active = _parse_leading_int_i64(parts[0], 0)
+    val wired = _parse_leading_int_i64(parts[1], 0)
+    val compressed = _parse_leading_int_i64(parts[2], 0)
 
     val total_pages = active + wired + compressed
     if pages_per_mb > 0:
@@ -468,17 +562,14 @@ fn read_freebsd_cp_time() -> (i64, i64):
     """Read kern.cp_time and return (total_ticks, idle_ticks).
     Format: user nice sys intr idle
     """
-    val output = shell_output_default("sysctl -n kern.cp_time", "")
-    if output == "":
+    val (output, _err, code) = process_run_bounded("sysctl", ["-n", "kern.cp_time"], 5000, 1024)
+    if code != 0 or output == "":
         return (0, 0)
 
-    val parts = output.trim().split(" ")
+    val parts = _split_ascii_tokens(output)
     var values: [i64] = []
     for part in parts:
-        val trimmed = part.trim()
-        if trimmed != "":
-            val value = shell_int("echo {trimmed}", 0)
-            values.push(value)
+        values.push(_parse_leading_int_i64(part, 0))
 
     if values.len() < 5:
         return (0, 0)
@@ -515,20 +606,21 @@ fn get_freebsd_cpu_percent() -> f64:
 
 fn get_freebsd_memory_total_mb() -> i64:
     """Get total memory on FreeBSD using sysctl hw.physmem (returns bytes)"""
-    val bytes_val = shell_int("sysctl -n hw.physmem", 0)
+    val bytes_val = _sysctl_int("hw.physmem", 0)
     bytes_val / (1024 * 1024)
 
 fn get_freebsd_memory_used_mb() -> i64:
     """Get used memory on FreeBSD using vm page counts.
     Includes active + wired + laundry pages for accurate measurement.
     """
-    val page_size = shell_int("sysctl -n hw.pagesize", 4096)
-    val pages_per_mb = (1024 * 1024) / page_size
+    val page_size = _sysctl_int("hw.pagesize", 4096)
+    val safe_page_size = if page_size > 0: page_size else: 4096
+    val pages_per_mb = (1024 * 1024) / safe_page_size
 
-    val active = shell_int("sysctl -n vm.stats.vm.v_active_count", 0)
-    val wired = shell_int("sysctl -n vm.stats.vm.v_wire_count", 0)
+    val active = _sysctl_int("vm.stats.vm.v_active_count", 0)
+    val wired = _sysctl_int("vm.stats.vm.v_wire_count", 0)
     # v_laundry_count: pages being laundered (FreeBSD 11+), fallback 0
-    val laundry = shell_int("sysctl -n vm.stats.vm.v_laundry_count 2>/dev/null || echo 0", 0)
+    val laundry = _sysctl_int("vm.stats.vm.v_laundry_count", 0)
 
     val total_pages = active + wired + laundry
     if pages_per_mb > 0:
@@ -564,7 +656,7 @@ fn get_windows_cpu_percent() -> f64:
     if ps_output != "":
         val cleaned = strip_cr(ps_output).trim()
         if cleaned != "":
-            val cpu_i = shell_int("echo {cleaned}", 0)
+            val cpu_i = _parse_leading_int_i64(cleaned, 0)
             return cpu_i * 1.0
 
     # 2) wmic (deprecated but available on older Windows, also works in MinGW)
@@ -574,7 +666,7 @@ fn get_windows_cpu_percent() -> f64:
         if lines.len() >= 2:
             val value_line = lines[1].trim()
             if value_line != "":
-                val cpu_i = shell_int("echo {value_line}", 0)
+                val cpu_i = _parse_leading_int_i64(value_line, 0)
                 return cpu_i * 1.0
 
     # 3) typeperf (available in all Windows environments including MSVC dev shell)
@@ -588,7 +680,7 @@ fn get_windows_cpu_percent() -> f64:
             val val_part = parts[parts.len() - 1].trim()
             # Strip surrounding quotes
             val stripped = val_part.replace("\"", "")
-            val cpu_i = shell_int("echo {stripped} | cut -d. -f1", 0)
+            val cpu_i = _parse_leading_int_i64(stripped, -1)
             if cpu_i >= 0 and cpu_i <= 100:
                 return cpu_i * 1.0
 
@@ -612,7 +704,7 @@ fn get_windows_memory_total_mb() -> i64:
     val ps_output = shell_output_default("powershell -NoProfile -Command \"(Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize\" 2>nul", "")
     if ps_output != "":
         val cleaned = strip_cr(ps_output).trim()
-        val kb = shell_int("echo {cleaned}", 0)
+        val kb = _parse_leading_int_i64(cleaned, 0)
         if kb > 0:
             return kb / 1024
 
@@ -623,7 +715,7 @@ fn get_windows_memory_total_mb() -> i64:
         if lines.len() >= 2:
             val value_line = lines[1].trim()
             if value_line != "":
-                val kb = shell_int("echo {value_line}", 0)
+                val kb = _parse_leading_int_i64(value_line, 0)
                 if kb > 0:
                     return kb / 1024
 
@@ -634,7 +726,7 @@ fn get_windows_memory_total_mb() -> i64:
         val cleaned = strip_cr(si_output).trim()
         # Remove commas, extract number before MB
         val no_commas = cleaned.replace(",", "")
-        val mb = shell_int("echo '{no_commas}' | grep -oE '[0-9]+' | tail -1", 0)
+        val mb = _parse_last_uint_i64(no_commas, 0)
         if mb > 0:
             return mb
 
@@ -648,9 +740,9 @@ fn get_windows_memory_used_mb() -> i64:
     val ps_total = shell_output_default("powershell -NoProfile -Command \"(Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize\" 2>nul", "")
     val ps_free = shell_output_default("powershell -NoProfile -Command \"(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory\" 2>nul", "")
     if ps_total != "" and ps_free != "":
-        val total_kb = shell_int("echo {strip_cr(ps_total).trim()}", 0)
-        val free_kb = shell_int("echo {strip_cr(ps_free).trim()}", 0)
-        if total_kb > 0:
+        val total_kb = _parse_leading_int_i64(strip_cr(ps_total), 0)
+        val free_kb = _parse_leading_int_i64(strip_cr(ps_free), 0)
+        if total_kb > 0 and free_kb >= 0 and total_kb >= free_kb:
             return (total_kb - free_kb) / 1024
 
     # 2) wmic
@@ -660,18 +752,18 @@ fn get_windows_memory_used_mb() -> i64:
         val total_lines = strip_cr(wmic_total).split("\n")
         val free_lines = strip_cr(wmic_free).split("\n")
         if total_lines.len() >= 2 and free_lines.len() >= 2:
-            val total_kb = shell_int("echo {total_lines[1].trim()}", 0)
-            val free_kb = shell_int("echo {free_lines[1].trim()}", 0)
-            if total_kb > 0:
+            val total_kb = _parse_leading_int_i64(total_lines[1], 0)
+            val free_kb = _parse_leading_int_i64(free_lines[1], 0)
+            if total_kb > 0 and free_kb >= 0 and total_kb >= free_kb:
                 return (total_kb - free_kb) / 1024
 
     # 3) systeminfo — parse both Total and Available
     val si_total = shell_output_default("systeminfo 2>nul | findstr /C:\"Total Physical Memory\"", "")
     val si_avail = shell_output_default("systeminfo 2>nul | findstr /C:\"Available Physical Memory\"", "")
     if si_total != "" and si_avail != "":
-        val total_mb = shell_int("echo '{strip_cr(si_total).replace(\",\", \"\")}' | grep -oE '[0-9]+' | tail -1", 0)
-        val avail_mb = shell_int("echo '{strip_cr(si_avail).replace(\",\", \"\")}' | grep -oE '[0-9]+' | tail -1", 0)
-        if total_mb > 0:
+        val total_mb = _parse_last_uint_i64(strip_cr(si_total).replace(",", ""), 0)
+        val avail_mb = _parse_last_uint_i64(strip_cr(si_avail).replace(",", ""), 0)
+        if total_mb > 0 and avail_mb >= 0 and total_mb >= avail_mb:
             return total_mb - avail_mb
 
     0
@@ -708,14 +800,19 @@ fn ensure_kill_monitor_running():
         if pidfile_check.trim() == "alive":
             return
     else:
-        # Unix / MinGW / MSYS2: check PID file and validate process alive
-        val pid_str = shell_output_default("cat /tmp/kill_simple_monitor.pid 2>/dev/null", "")
-        if pid_str.trim() != "":
-            val alive = shell_output_default("kill -0 {pid_str.trim()} 2>/dev/null && echo alive || echo dead", "dead")
-            if alive.trim() == "alive":
-                return
-            # Stale PID file — process died, remove and re-launch
-            shell_output_default("rm -f /tmp/kill_simple_monitor.pid", "")
+        # Unix / MinGW / MSYS2: bounded no-follow PID file read and direct argv liveness check
+        val pid_path = "/tmp/kill_simple_monitor.pid"
+        if file_is_regular_no_follow(pid_path):
+            val pid_str = match file_read_regular_no_follow_bounded(pid_path, 64):
+                case Ok(content): content
+                case Err(_): ""
+            val pid_val = _parse_strict_positive_pid(pid_str)
+            if pid_val > 0:
+                val (_kout, _kerr, kcode) = process_run_bounded("kill", ["-0", "{pid_val}"], 2000, 256)
+                if kcode == 0:
+                    return
+            # Stale or invalid PID file — remove regular file and re-launch
+            val _ = file_delete(pid_path)
 
     # Launch the monitor through the provider that owns detached stdio.
     if is_windows() and not is_mingw_or_msys():

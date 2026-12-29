@@ -3,8 +3,8 @@
 # Extracts doc comments with code blocks from Simple source files
 # and Markdown files, then runs them as test cases.
 
-use std.nogc_sync_mut.io.file_ops.{file_read, file_exists, file_atomic_write, file_remove}
-use std.nogc_sync_mut.io.process_ops.{process_run_timeout, process_run}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists, file_create_exclusive, file_remove}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout, process_run_bounded}
 use std.nogc_sync_mut.io.dir_ops.{dir_walk}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
@@ -15,6 +15,26 @@ use app.io.env_ops.{env_get}
 use app.test_runner.nogc_async_mut.doctest_runner.{extract_doctests as canonical_source_doctests}
 
 var _app_dt_temp_seq: i64 = 0
+val _DOCTEST_MAX_OUTPUT_BYTES: i64 = 4194304
+val _DOCTEST_MAX_TIMEOUT_MS: i64 = 3600000
+
+fn _doctest_safe_timeout_ms(timeout_ms: i64) -> i64:
+    if timeout_ms <= 0:
+        return 60000
+    if timeout_ms > _DOCTEST_MAX_TIMEOUT_MS:
+        return _DOCTEST_MAX_TIMEOUT_MS
+    timeout_ms
+
+fn _app_dt_write_temp_spl(prefix: text, line_number: i64, code: text) -> text:
+    val dir = _app_dt_get_temp_dir()
+    var attempt = 0
+    while attempt < 16:
+        _app_dt_temp_seq = _app_dt_temp_seq + 1
+        val temp_path = "{dir}/{prefix}_{getpid()}_{time_now_unix_micros()}_{_app_dt_temp_seq}_{line_number}.spl"
+        if file_create_exclusive(temp_path, code):
+            return temp_path
+        attempt = attempt + 1
+    ""
 
 fn _app_dt_get_temp_dir() -> text:
     val tmpdir = env_get("TMPDIR")
@@ -138,12 +158,16 @@ fn run_doctests(file_path: text, timeout_ms: i64) -> TestFileResult:
     var total_duration = 0
 
     for dt in doctests:
-        # Write unique temp file per process/sequence so parallel runners never collide
-        _app_dt_temp_seq = _app_dt_temp_seq + 1
-        val temp_path = "{_app_dt_get_temp_dir()}/simple_doctest_{getpid()}_{_app_dt_temp_seq}_{dt.line_number}.spl"
-        file_atomic_write(temp_path, dt.code)
+        # Write unique temp file per process/sequence exclusively so symlinks are refused
+        val temp_path = _app_dt_write_temp_spl("simple_doctest", dt.line_number, dt.code)
+        if temp_path == "":
+            failed = failed + 1
+            continue
 
-        val result = process_run_timeout(binary, [temp_path], timeout_ms)
+        val start = time_now_unix_micros()
+        val result = process_run_timeout(binary, [temp_path], _doctest_safe_timeout_ms(timeout_ms))
+        val end = time_now_unix_micros()
+        total_duration = total_duration + (end - start) / 1000
         val exit_code = result.2
 
         if dt.should_fail:
@@ -194,11 +218,12 @@ fn run_md_doctests(file_path: text, timeout_ms: i64) -> TestFileResult:
     var failed = 0
 
     for dt in doctests:
-        _app_dt_temp_seq = _app_dt_temp_seq + 1
-        val temp_path = "{_app_dt_get_temp_dir()}/simple_md_doctest_{getpid()}_{_app_dt_temp_seq}_{dt.line_number}.spl"
-        file_atomic_write(temp_path, dt.code)
+        val temp_path = _app_dt_write_temp_spl("simple_md_doctest", dt.line_number, dt.code)
+        if temp_path == "":
+            failed = failed + 1
+            continue
 
-        val result = process_run_timeout(binary, [temp_path], timeout_ms)
+        val result = process_run_timeout(binary, [temp_path], _doctest_safe_timeout_ms(timeout_ms))
         val exit_code = result.2
 
         if dt.should_fail:
@@ -268,13 +293,13 @@ fn run_spl_doctests_same_file(file_path: text, timeout_ms: i64) -> SdoctestFileR
     for dt in doctests:
         # Build composite file: source + doctest code
         val composite_code = build_spl_doctest_code(source_content, dt)
-        _app_dt_temp_seq = _app_dt_temp_seq + 1
-        val temp_path = "{_app_dt_get_temp_dir()}/spl_doctest_{getpid()}_{_app_dt_temp_seq}_{dt.line_number}.spl"
-        file_atomic_write(temp_path, composite_code)
+        val temp_path = _app_dt_write_temp_spl("spl_doctest", dt.line_number, composite_code)
+        if temp_path == "":
+            errors = errors + 1
+            continue
 
         val start = time_now_unix_micros()
-        # Use process_run (not process_run_timeout — known arg-passing bug)
-        val result = process_run(binary, [temp_path])
+        val result = process_run_bounded(binary, [temp_path], _doctest_safe_timeout_ms(timeout_ms), _DOCTEST_MAX_OUTPUT_BYTES)
         val stdout = result.0
         val stderr = result.1
         val exit_code = result.2
