@@ -734,7 +734,34 @@ fn coerce_to_declared_signed_optional(value: Value, inner: &Type) -> Value {
     }
 }
 
+pub(crate) fn coerce_to_declared_signed_type(value: Value, ty: Option<&Type>) -> Value {
+    let resolved_ty = ty.map(super::resolve_declared_type_alias);
+    let mut ty = resolved_ty.as_ref();
+    while let Some(Type::Capability { inner, .. }) = ty {
+        ty = Some(inner.as_ref());
+    }
+    match ty {
+        Some(Type::Optional(inner)) if is_signed_int_type(inner) => {
+            coerce_to_declared_signed_optional(value, inner)
+        }
+        Some(Type::Generic { name, args })
+            if (name == "Option" || name == "Optional") && args.len() == 1 && is_signed_int_type(&args[0]) =>
+        {
+            coerce_to_declared_signed_optional(value, &args[0])
+        }
+        Some(Type::Simple(name)) if matches!(name.as_str(), "i8" | "i16" | "i32" | "i64") => {
+            coerce_to_declared_signed(value, name)
+        }
+        _ => value,
+    }
+}
+
 pub(crate) fn coerce_to_declared_unsigned(value: Value, ty: Option<&Type>) -> Value {
+    let resolved_ty = ty.map(super::resolve_declared_type_alias);
+    let mut ty = resolved_ty.as_ref();
+    while let Some(Type::Capability { inner, .. }) = ty {
+        ty = Some(inner.as_ref());
+    }
     let type_name = match ty {
         Some(Type::Optional(inner)) if is_unsigned_int_type(inner) => {
             return match value {
@@ -750,6 +777,24 @@ pub(crate) fn coerce_to_declared_unsigned(value: Value, ty: Option<&Type>) -> Va
                 },
                 Value::Enum { ref enum_name, .. } if enum_name == "Option" => value,
                 other => coerce_to_declared_unsigned(other, Some(inner)),
+            };
+        }
+        Some(Type::Generic { name, args })
+            if (name == "Option" || name == "Optional") && args.len() == 1 && is_unsigned_int_type(&args[0]) =>
+        {
+            return match value {
+                Value::Nil => Value::Nil,
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(payload),
+                } if enum_name == "Option" => Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(Box::new(coerce_to_declared_unsigned(*payload, Some(&args[0])))),
+                },
+                Value::Enum { ref enum_name, .. } if enum_name == "Option" => value,
+                other => coerce_to_declared_unsigned(other, Some(&args[0])),
             };
         }
         Some(Type::Simple(type_name)) => type_name,
