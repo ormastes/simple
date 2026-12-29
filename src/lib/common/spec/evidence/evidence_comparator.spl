@@ -57,6 +57,24 @@ fn is_alnum(c: text) -> bool:
         return true
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(c)
 
+fn parse_nonneg_decimal_i64(s: text) -> i64:
+    val n = s.byte_len()
+    if n == 0:
+        return -1
+    val max_div10: i64 = 922337203685477580
+    var acc: i64 = 0
+    var i = 0
+    while i < n:
+        val ch = s.slice(i, i + 1)
+        val d = "0123456789".index_of(ch)
+        if d < 0:
+            return -1
+        if acc > max_div10 or (acc == max_div10 and d > 7):
+            return -1
+        acc = acc * 10 + d
+        i = i + 1
+    acc
+
 # Patterns are class tokens ("hex:16", "digit:3", "alnum:*"), never regexes,
 # and always match the WHOLE selected scalar. A length of "*" means one or
 # more; an explicit count means exactly that many characters, so a value that
@@ -67,14 +85,15 @@ pub fn pattern_matches(pattern: text, value: text) -> bool:
         return false
     val class_name = pattern.slice(0, sep)
     val count_text = pattern.slice(sep + 1, pattern.byte_len())
-    if value.len() == 0:
+    val val_bytes = value.byte_len()
+    if val_bytes == 0:
         return false
     if count_text != "*":
-        val want = count_text.to_i64()
-        if value.len() != want:
+        val want = parse_nonneg_decimal_i64(count_text)
+        if want <= 0 or val_bytes != want:
             return false
     var i = 0
-    while i < value.len():
+    while i < val_bytes:
         val c = value.slice(i, i + 1)
         var ok = false
         if class_name == "hex":
@@ -155,24 +174,35 @@ fn abs_i64(v: i64) -> i64:
         return 0 - v
     v
 
-# A value is numeric only if every character is a digit, after an optional
-# leading sign. `.to_i64()` maps garbage to 0, so without this check a
-# tolerance oracle comparing "elephant" against "banana" reports PASS — two
-# unrelated words agreeing because neither is a number.
-fn is_numeric_text(value: text) -> bool:
-    if value.len() == 0:
-        return false
+# Parse a signed decimal integer with overflow detection (returns ok, value).
+fn parse_signed_i64_checked(value: text) -> (bool, i64):
+    val n = value.byte_len()
+    if n == 0:
+        return (false, 0)
     var i = 0
+    var neg = false
     val first = value.slice(0, 1)
-    if first == "-" or first == "+":
-        if value.len() == 1:
-            return false
+    if first == "-":
+        neg = true
         i = 1
-    while i < value.len():
-        if not is_decimal_digit(value.slice(i, i + 1)):
-            return false
+    elif first == "+":
+        i = 1
+    if i >= n:
+        return (false, 0)
+    val max_div10: i64 = 922337203685477580
+    val last_digit_max: i64 = if neg: 8 else: 7
+    var acc: i64 = 0
+    while i < n:
+        val d = "0123456789".index_of(value.slice(i, i + 1))
+        if d < 0:
+            return (false, 0)
+        if acc > max_div10 or (acc == max_div10 and d > last_digit_max):
+            return (false, 0)
+        if neg and acc == max_div10 and d == 8:
+            return (i + 1 == n, I64_MIN_SENTINEL)
+        acc = acc * 10 + d
         i = i + 1
-    true
+    (true, if neg: 0 - acc else: acc)
 
 # `|got - want| <= tolerance`, computed without a wrapping subtraction. A plain
 # `got - want` overflows for far-apart operands and wraps into a small value,
@@ -304,12 +334,12 @@ fn evaluate_check(
             else:
                 check_result(label, mode_name, join_values(check.expected_items), join_values(ordered), EvidenceStatus.failed, "sequence mismatch")
         case OracleMode.numeric_tolerance:
-            if not is_numeric_text(check.expected):
+            val (want_ok, want) = parse_signed_i64_checked(check.expected)
+            if not want_ok:
                 return check_result(label, mode_name, check.expected, actual, EvidenceStatus.failed, "expected value is not numeric")
-            if not is_numeric_text(actual):
+            val (got_ok, got) = parse_signed_i64_checked(actual)
+            if not got_ok:
                 return check_result(label, mode_name, check.expected, actual, EvidenceStatus.failed, "observed value is not numeric")
-            val want = check.expected.to_i64()
-            val got = actual.to_i64()
             if within_tolerance(got, want, check.tolerance):
                 check_result(label, mode_name, check.expected, actual, EvidenceStatus.passed, check.reason)
             else:

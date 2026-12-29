@@ -21,23 +21,42 @@ fn _curl_cleanup(private_dir: text) -> bool:
     val directory_removed = dir_remove(private_dir, false)
     headers_removed and body_removed and response_removed and directory_removed
 
+fn _curl_has_control_byte(s: text, allow_tab: bool) -> bool:
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b == 127 or (b < 32 and not (allow_tab and b == 9)):
+            return true
+        i = i + 1
+    false
+
+fn _curl_url_authority(url: text, start: i64) -> text:
+    var i = start
+    val n = url.byte_len()
+    while i < n:
+        val b = url.byte_at(i) as i64
+        if b == 47 or b == 63 or b == 35:
+            break
+        i = i + 1
+    url.substring(start, i)
+
 fn _curl_request_admission(method: text, url: text, headers: [text]) -> text:
     if method != "GET" and method != "POST" and method != "PUT" and method != "PATCH" and method != "DELETE" and method != "HEAD" and method != "OPTIONS":
         return "unsupported HTTP method"
     if not url.starts_with("http://") and not url.starts_with("https://"):
         return "HTTP URL must use http or https"
-    if url.contains("\r") or url.contains("\n") or url.contains("\u{0000}"):
+    if _curl_has_control_byte(url, false):
         return "HTTP URL contains a control delimiter"
     # Userinfo would expose credentials through argv even without verbose curl.
     val authority_start = if url.starts_with("https://"): 8 else: 7
-    val authority_tail = url[authority_start:]
-    val authority = authority_tail.split("/", 2)[0]
-    if authority == "" or authority.contains("@"):
+    val authority = _curl_url_authority(url, authority_start)
+    if authority == "" or authority.contains("@") or authority.contains("\\"):
         return "HTTP URL authority is empty or contains userinfo"
     for header in headers:
-        if header.contains("\r") or header.contains("\n") or header.contains("\u{0000}"):
+        if _curl_has_control_byte(header, true):
             return "HTTP header contains a control delimiter"
-        if not header.contains(":"):
+        if header.starts_with(":") or not header.contains(":"):
             return "HTTP header must contain a name and colon"
     ""
 
@@ -64,7 +83,8 @@ fn curl_request_bytes_with_program(program: text, method: text, url: text, heade
     status zero and a nonempty error. Requests are limited to 64 MiB, replies
     to 1 MiB, and execution to 35 seconds including curl's 30-second deadline.
     """
-    if program == "": return (0, "", "curl HTTP executable is empty")
+    if program == "" or _curl_has_control_byte(program, false):
+        return (0, "", "curl HTTP executable is empty or contains a control delimiter")
     val refused = _curl_request_admission(method, url, headers)
     if refused != "": return (0, "", refused)
     if body.len() > CURL_HTTP_MAX_BODY_BYTES:

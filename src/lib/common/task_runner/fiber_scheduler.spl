@@ -614,6 +614,8 @@ fn _fs_take_bottom(s: FiberSchedV1, w: i64) -> FiberSchedV1:
         peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
 
 fn _fs_take_top(s: FiberSchedV1, w: i64) -> FiberSchedV1:
+    if w < 0 or w >= s.queues.len():
+        return s
     var next_queues = s.queues
     var q: [i64] = []
     for i in 1..next_queues[w].len(): q = q.push(next_queues[w][i])
@@ -775,7 +777,8 @@ fn fiber_sched_wake(s: FiberSchedV1, token: i64) -> FiberSchedV1:
             next_state[id] = FIBER_STATE_READY
             next_token[id] = 0
             val w = s.fiber_worker[id]
-            next_queues[w] = next_queues[w].push(id)
+            if w >= 0 and w < next_queues.len():
+                next_queues[w] = next_queues[w].push(id)
     FiberSchedV1(
         budget: s.budget, reserved: s.reserved, overcommits: s.overcommits,
         worker_socket: s.worker_socket, queues: next_queues,
@@ -1449,7 +1452,7 @@ pub fn fiber_sched_acquire_byte_tokens(sched: FiberSchedV1, tokens: i64) -> Fibe
     val need = if tokens > 0: tokens else: 0
     if need == 0:
         return FiberTokenAcquireV1(sched: sched, acquired: true)
-    if sched.max_queued_bytes > 0 and sched.queued_bytes + need > sched.max_queued_bytes:
+    if sched.max_queued_bytes > 0 and (sched.queued_bytes >= sched.max_queued_bytes or need > sched.max_queued_bytes - sched.queued_bytes):
         val paused = _fs_add_backpressure_pauses(sched, 1)
         return FiberTokenAcquireV1(sched: paused, acquired: false)
     FiberTokenAcquireV1(sched: fiber_sched_queue_bytes_add(sched, need), acquired: true)
@@ -1465,8 +1468,8 @@ pub fn fiber_sched_adapt_lane_caps(sched: FiberSchedV1, base_workers: i64, base_
     High pressure throttles upstream prefetch/parse while keeping lower/write draining."""
     val w = if base_workers > 0: base_workers else: 1
     val io = if base_io > 0: base_io else: 1
-    val mem_high = sched.budget > 0 and (sched.reserved * 4 >= sched.budget * 3)
-    val tok_high = sched.max_queued_bytes > 0 and (sched.queued_bytes * 4 >= sched.max_queued_bytes * 3)
+    val mem_high = sched.budget > 0 and sched.reserved >= sched.budget - sched.budget / 4
+    val tok_high = sched.max_queued_bytes > 0 and sched.queued_bytes >= sched.max_queued_bytes - sched.max_queued_bytes / 4
     val heavy_cap = if w >= 4: w / 2 else: 1
     if mem_high or tok_high:
         return FiberLaneCapsV1(
@@ -1701,10 +1704,10 @@ pub fn pipeline_adapt_concurrency_v1(p: ByteTokenPipelineV1) -> ByteTokenPipelin
     """Adapt upstream vs downstream stage concurrency based on memory and token pressure."""
     if p.cancelled or p.error != "":
         return p
-    val mem_high = p.cfg.mem_budget > 0 and (p.sched.reserved * 4 >= p.cfg.mem_budget * 3)
-    val tok_high = p.cfg.max_total_byte_tokens > 0 and (p.used_total_tokens * 4 >= p.cfg.max_total_byte_tokens * 3)
-    val mem_low = p.sched.reserved * 2 <= p.cfg.mem_budget
-    val tok_low = p.used_total_tokens * 2 <= p.cfg.max_total_byte_tokens
+    val mem_high = p.cfg.mem_budget > 0 and p.sched.reserved >= p.cfg.mem_budget - p.cfg.mem_budget / 4
+    val tok_high = p.cfg.max_total_byte_tokens > 0 and p.used_total_tokens >= p.cfg.max_total_byte_tokens - p.cfg.max_total_byte_tokens / 4
+    val mem_low = p.cfg.mem_budget <= 0 or p.sched.reserved <= p.cfg.mem_budget / 2
+    val tok_low = p.cfg.max_total_byte_tokens <= 0 or p.used_total_tokens <= p.cfg.max_total_byte_tokens / 2
     var next_caps = _pl_clone_i64(p.stage_caps)
     var next_throttles = p.adaptive_throttles
     if mem_high or tok_high:
@@ -1764,9 +1767,9 @@ pub fn pipeline_poll_ready_v1(p0: ByteTokenPipelineV1) -> ByteTokenPipelineDispa
             val delta_global = if stage == PIPELINE_STAGE_READ: tok_req else: 0
             val delta_stage = if stage == PIPELINE_STAGE_ASYNC_WRITE: 0 else: tok_req
             val delta_mem = if stage == PIPELINE_STAGE_READ: (if u.est_bytes > 0: u.est_bytes else: 0) else: 0
-            val fits_global = p.used_total_tokens + delta_global <= p.cfg.max_total_byte_tokens
-            val fits_stage = p.stage_used_tokens[stage] + delta_stage <= p.cfg.stage_token_caps[stage]
-            val fits_mem = p.sched.reserved + delta_mem <= p.cfg.mem_budget
+            val fits_global = p.used_total_tokens <= p.cfg.max_total_byte_tokens and delta_global <= p.cfg.max_total_byte_tokens - p.used_total_tokens
+            val fits_stage = p.stage_used_tokens[stage] <= p.cfg.stage_token_caps[stage] and delta_stage <= p.cfg.stage_token_caps[stage] - p.stage_used_tokens[stage]
+            val fits_mem = p.sched.reserved <= p.cfg.mem_budget and delta_mem <= p.cfg.mem_budget - p.sched.reserved
             if fits_global and fits_stage and fits_mem:
                 return _pl_admit_unit(p, u_idx, stage, delta_global, delta_stage, delta_mem,
                     next_stalls, next_waits, false)

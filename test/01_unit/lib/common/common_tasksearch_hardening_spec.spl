@@ -1,0 +1,327 @@
+# Purpose and audience: unit regression coverage for hardening and correctness
+# invariants across src/lib/common/{build_manager,lint_kernel,diagnostics,search,task_runner}.
+# @req REQ-SSPEC-UNIT
+# @tag: unit, common, hardening
+
+use std.spec.*
+use std.common.build_manager.work_deadline.{builder_work_deadline_v1}
+use std.common.build_manager.contracts.{
+    BuildInputV1, BuildTaskV1, builder_relative_path_valid_v1
+}
+use std.common.build_manager.grouped_native_worker_request.{
+    native_group_worker_absolute_v1
+}
+use std.common.build_manager.remote_build_input_manifest_v3.{
+    RemoteBuildInputEntryV3, remote_build_input_manifest_entries_digest_v3
+}
+use std.common.build_manager.group_process_stream_protocol_v2.{
+    group_process_child_argv_digest_v2
+}
+use std.common.build_manager.group_process_protocol.{
+    GroupProcessRequestV1, GroupProcessLaunchV1, group_process_identity_v1
+}
+use std.common.kernel_plugin.ids.{KpfId128, KpfDigest256}
+use std.common.lint_kernel.model.{
+    ArtifactKeyV1, SourceSpanV1, DiagnosticV1 as LintDiagV1,
+    AnalysisCoverageV1, lint_coverage_complete, lint_sort_and_deduplicate
+}
+use std.common.diagnostics.span.{Span}
+use std.common.diagnostics.source_position.{
+    LineStartTable, Utf16Position, position_to_byte
+}
+use std.common.diagnostics.diagnostic_v1.{
+    DiagnosticV1, DiagnosticFix, DiagnosticFixConfidence, FixApplicability
+}
+use std.common.diagnostics.diagnostic_batch.{
+    DiagnosticBatchV1, BatchStatus, CoverageReceiptV1, FixCandidate
+}
+use std.common.diagnostics.fix_transaction.{
+    EditTransaction, DocumentSnapshot, ApplyStatus
+}
+use std.common.diagnostics.comment_finding_history_v1.{
+    FindingHistoryStoreV1, FindingDispositionV1
+}
+use std.common.search.fingerprint.{
+    SIMILARITY_SCALE, stable_hash64, hamming_distance64
+}
+use std.common.search.similarity.{build_sparse_vector, cosine_similarity_fixed}
+use std.common.search.candidate_lifecycle.{create_candidate}
+use std.common.search.query.{SearchQueryV1}
+use std.common.search.segment.{Segment, document_digest_input}
+use std.common.search.analyzer.{AnalyzerIdentity}
+use std.common.search.document.{
+    ScopedSearchDocumentV1, ScopedFieldV1, SearchDocument, SearchField
+}
+use std.common.search.snapshot.{SearchSnapshot, SearchIndexDelta}
+use std.common.search.ranking.{fx_div, tfidf_score}
+use std.common.search.roaring.{RoaringBitmap, Container}
+use std.common.string_core.{string_from_byte_array}
+use std.common.search.prefilter.{Prefilter}
+use std.common.search.types.{Pattern, Embedding}
+use std.common.search.ann.{IvfIndex, l2_sq_distance}
+use std.common.task_runner.ready_index.{
+    task_ready_index_v1, task_ready_index_update_v1, task_ready_index_select_v1
+}
+use std.common.task_runner.compiler_service.{
+    CompilerServiceUnitV1, CompilerServiceRequestV1,
+    compiler_concurrency_policy_default_v1,
+    compiler_service_request_digest_v1, compiler_service_coalesce_units_v1
+}
+use std.common.task_runner.task_data_region_v1.{
+    task_data_region_create_v1, task_data_region_handle_v1, task_data_region_put_v1
+}
+use std.common.task_runner.fiber_scheduler.{
+    fiber_sched_new, fiber_sched_acquire_byte_tokens
+}
+
+val TEST_DIGEST_A: text = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val TEST_DIGEST_B: text = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+fn _kpf_id(v: u64) -> KpfId128:
+    KpfId128(hi: 0u64, lo: v)
+
+fn _kpf_digest(v: u64) -> KpfDigest256:
+    KpfDigest256(w0: v, w1: 0u64, w2: 0u64, w3: 0u64)
+
+fn _scoped_doc(id: text, body: text) -> ScopedSearchDocumentV1:
+    ScopedSearchDocumentV1(
+        document_id: id,
+        revision: "1",
+        visibility_digest: "v",
+        scoped_content_hash: "h",
+        scope_digest: "s",
+        fields: [ScopedFieldV1(name: "body", value: body)],
+        facets: [],
+    )
+
+describe "common task/search/build/lint/diagnostics hardening":
+    it "saturates build deadlines and rejects negative timeouts":
+        val max_i64: i64 = 9223372036854775807
+        expect(builder_work_deadline_v1(100, -5)).to_equal(0)
+        expect(builder_work_deadline_v1(100, 0)).to_equal(0)
+        expect(builder_work_deadline_v1(max_i64 - 10, 50)).to_equal(max_i64)
+        expect(builder_work_deadline_v1(100, 250)).to_equal(350)
+
+    it "rejects control bytes, invalid drives, and traversal in build_manager paths":
+        val ctrl_01 = string_from_byte_array([1u8])
+        val ctrl_1b = string_from_byte_array([27u8])
+        val ctrl_7f = string_from_byte_array([127u8])
+        expect(builder_relative_path_valid_v1("src/main.spl")).to_equal(true)
+        expect(builder_relative_path_valid_v1("src/a" + ctrl_01 + "b.spl")).to_equal(false)
+        expect(builder_relative_path_valid_v1("src/a" + ctrl_7f + "b.spl")).to_equal(false)
+        expect(native_group_worker_absolute_v1("/work/src")).to_equal(true)
+        expect(native_group_worker_absolute_v1("/work/../etc")).to_equal(false)
+        expect(native_group_worker_absolute_v1("1:/work/src")).to_equal(false)
+        expect(native_group_worker_absolute_v1("C:/work/src")).to_equal(true)
+        expect(native_group_worker_absolute_v1("/work/a" + ctrl_1b + "b")).to_equal(false)
+        val bad_entry = RemoteBuildInputEntryV3(path: "src/a" + ctrl_01 + "b.spl", digest: TEST_DIGEST_A)
+        expect(remote_build_input_manifest_entries_digest_v3([bad_entry]).is_err()).to_equal(true)
+
+    it "returns empty identity for invalid group process launch and enforces per-field argv limit":
+        val invalid_req = GroupProcessRequestV1(
+            program: "", producer_digest: "", args: [], environment: [],
+            directory: "", inputs: [], stdout_path: "", stderr_path: "",
+            timeout_ms: 0, broker_program: "", broker_digest: ""
+        )
+        val invalid_launch = GroupProcessLaunchV1(
+            root: "", worker_id: "", generation: 0, snapshot_digest: "",
+            cache_identity: "", memory_limit_bytes: 0, request: invalid_req
+        )
+        expect(group_process_identity_v1(invalid_launch)).to_equal("")
+        var huge = "a"
+        var k = 0
+        while k < 17:
+            huge = huge + huge
+            k = k + 1
+        expect(group_process_child_argv_digest_v2("/bin/x", [huge])).to_equal("")
+
+    it "prevents u32 wraparound and interleaved dedup misses in lint_kernel":
+        val cov = AnalysisCoverageV1(
+            requested_unit_count: 1u32, admitted_unit_count: 1u32, completed_unit_count: 1u32,
+            partial_unit_count: 0u32, not_analyzed_unit_count: 0u32,
+            requested_rule_count: 1u32, completed_rule_count: 2u32, skipped_rule_count: 0u32,
+            requested_phase_bits: 1u64, completed_phase_bits: 1u64,
+            provider_receipt_digest: _kpf_digest(1u64), input_revision_digest: _kpf_digest(2u64),
+            exempted_rule_count: 4294967295u32
+        )
+        expect(lint_coverage_complete(cov)).to_equal(false)
+        val art = ArtifactKeyV1(
+            workspace_id: _kpf_id(1u64), language_id: _kpf_id(2u64),
+            path_id: _kpf_id(3u64), target_id: _kpf_id(4u64),
+            configuration_digest: _kpf_digest(5u64)
+        )
+        val sp = SourceSpanV1(artifact: art, revision: 1u64, start_byte: 0u64, end_byte: 1u64)
+        val d1 = LintDiagV1(rule_id: _kpf_id(1u64), provider_id: _kpf_id(1u64), severity: 1u32, category: 1u32, primary_span: sp, message_id: _kpf_id(1u64), fix_digest: _kpf_digest(1u64))
+        val d2 = LintDiagV1(rule_id: _kpf_id(1u64), provider_id: _kpf_id(1u64), severity: 1u32, category: 1u32, primary_span: sp, message_id: _kpf_id(1u64), fix_digest: _kpf_digest(2u64))
+        val deduped = lint_sort_and_deduplicate([d1, d2, d1])
+        expect(deduped.len()).to_equal(2)
+
+    it "fixes Span.to ordering, disabled fix alias, batch finalization, and edit transactions":
+        val a = Span.new(10, 15, 2, 5)
+        val b = Span.new(2, 6, 1, 3)
+        expect(a.to(b).col).to_equal(3)
+        val disabled = DiagnosticFix(
+            id: "f1", description: "d", replacements: [],
+            confidence: DiagnosticFixConfidence.Safe,
+            title: "d", rank: 1,
+            applicability: FixApplicability.Unavailable,
+            preconditions: []
+        )
+        val diag = DiagnosticV1.warning("W1", "msg").with_fixes([disabled])
+        expect(diag.has_fix()).to_equal(false)
+
+        val cov = CoverageReceiptV1.new(4, 0, 0, 0, 0, 0, false)
+        val bad_batch = DiagnosticBatchV1.new("p", "f", "u", 1, "h", 1).with_coverage(cov)
+        expect(bad_batch.verdict_name()).to_equal("incomplete")
+        expect(bad_batch.finalize().is_err()).to_equal(true)
+
+        val ok_cov = CoverageReceiptV1.new(2, 2, 0, 0, 0, 0, false)
+        val sealed = DiagnosticBatchV1.new("p", "f", "u", 1, "h", 1).with_coverage(ok_cov).finalize().unwrap()
+        expect(sealed.finalized).to_equal(true)
+        val mutated = sealed.with_related_file("x.spl")
+        expect(mutated.finalized).to_equal(false)
+
+        val cand = FixCandidate.new("c1", "insert+replace", "desc", DiagnosticFixConfidence.Safe, 1)
+            .with_replacement("/w/foo..bar.spl", Span.new(5, 5, 1, 6), "AAA", "")
+            .with_replacement("/w/foo..bar.spl", Span.new(5, 8, 1, 6), "B", "567")
+        val tx = EditTransaction.new("/w", "h1")
+            .with_document(DocumentSnapshot.new("/w/foo..bar.spl", 1, "h1", "0123456789"))
+        val res = tx.apply(cand)
+        expect(res.applied()).to_equal(true)
+        expect(res.text_of("/w/foo..bar.spl")).to_equal("01234AAAB89")
+
+        val empty_root_tx = EditTransaction.new("", "h1")
+            .with_document(DocumentSnapshot.new("/etc/passwd", 1, "h1", "x"))
+        val root_cand = FixCandidate.new("c2", "t", "d", DiagnosticFixConfidence.Safe, 1)
+            .with_replacement("/etc/passwd", Span.new(0, 1, 1, 1), "y", "x")
+        expect(empty_root_tx.apply(root_cand).status.name()).to_equal("path_denied")
+
+    it "guards finding history reconciliation and truncated UTF-8 positions":
+        var store = FindingHistoryStoreV1(records: [], seen_finish_keys: [])
+        store = store.record_disposition("R1", "a.spl", "L1", "fp1", FindingDispositionV1.RetainRationale, "r", "d", "v", "s1")
+        store = store.record_disposition("R1", "a.spl", "L2", "fp2", FindingDispositionV1.RetainRationale, "r", "d", "v", "s2")
+        val rec_res = store.reconcile_finding("R1", "a.spl", "L2-new", "fp2")
+        expect(rec_res.1).to_equal("preserved_cosmetic")
+        expect(rec_res.0.records[0].context_fingerprint).to_equal("fp1")
+        expect(rec_res.0.records[0].reopened_count).to_equal(0)
+
+        val trunc = string_from_byte_array([97u8, 195u8])
+        val tbl = LineStartTable.build(trunc)
+        expect(position_to_byte(trunc, tbl, Utf16Position(line: 0, character: 2)).is_none()).to_equal(true)
+
+    it "handles large search cosine, bit-63 hamming, byte limits, and bounds":
+        var many: [text] = []
+        var i = 0
+        while i < 3100:
+            many.push("tok_{i}")
+            i = i + 1
+        val big_v = build_sparse_vector(many)
+        expect(cosine_similarity_fixed(big_v, big_v)).to_equal(SIMILARITY_SCALE)
+
+        expect(stable_hash64("hello") >= 0).to_equal(true)
+        expect(hamming_distance64(-1, 0)).to_equal(64)
+
+        val max_i64: i64 = 9223372036854775807
+        val cand = create_candidate("u", "op", "ph", "r0", "r1", max_i64 - 5, 100)
+        expect(cand.expires_at_ms).to_equal(max_i64)
+        val neg_ttl = create_candidate("u2", "op", "ph", "r0", "r1", 100, -50)
+        expect(neg_ttl.expires_at_ms).to_equal(100)
+
+        var mb_query = ""
+        var q = 0
+        while q < 2000:
+            mb_query = mb_query + "éé"
+            q = q + 1
+        # 4000 code points, 8000 UTF-8 bytes > 4096
+        val qv = SearchQueryV1.of(mb_query, [], 10, None, false)
+        expect(qv.validate_bounds().is_err()).to_equal(true)
+
+        val seg = Segment.build([_scoped_doc("a|b", "hello"), _scoped_doc("é|x", "world")])
+        expect(seg.find("é|x").is_some()).to_equal(true)
+        expect(seg.find("missing").is_none()).to_equal(true)
+        expect(document_digest_input(_scoped_doc("é|x", "val\\|1")).contains("\\|")).to_equal(true)
+
+        expect(fx_div(100, 0)).to_equal(0)
+        expect(tfidf_score([1, 2], [1], 10).raw_value() >= 0).to_equal(true)
+
+        val bm = RoaringBitmap.new()
+        expect(bm.is_empty()).to_equal(true)
+        var c = Container.array()
+        c.promote_to_bitmap()
+        expect(c.bitmap_test(-1)).to_equal(false)
+        expect(c.bitmap_test(70000)).to_equal(false)
+
+        val pf = Prefilter.with_gram(Pattern.new("abcd".bytes()), 10, 5)
+        expect(pf.gram_len()).to_equal(0)
+
+        val ivf = IvfIndex.new(0, 0)
+        expect(ivf.nlist).to_equal(1)
+        expect(ivf.nprobe).to_equal(1)
+        expect(l2_sq_distance(Embedding.from_fixed([0]), Embedding.from_fixed([max_i64]))).to_equal(max_i64)
+
+        val snap = SearchSnapshot.of("s0", "r0", AnalyzerIdentity.spipe_v1(), [])
+        val applied = snap.apply(SearchIndexDelta(base_snapshot_id: "s0", upserts: [
+            SearchDocument.of("d1", "1", [SearchField.of("body", "old", 1000)], []),
+            SearchDocument.of("d1", "2", [SearchField.of("body", "new", 1000)], [])
+        ], deletes: []), "s1", "r1").unwrap()
+        expect(applied.documents.len()).to_equal(1)
+        expect(applied.documents[0].revision).to_equal("2")
+
+    it "keeps task_runner ready_index idempotent and prevents overflows and digest collisions":
+        val parents = [[], [], [0, 1]]
+        var statuses = ["PENDING", "PENDING", "PENDING"]
+        var idx = task_ready_index_v1(parents, statuses)
+        statuses[0] = "SUCCEEDED"
+        idx = task_ready_index_update_v1(idx, 0, statuses)
+        # Second update for same completed parent must not unlock task 2 while parent 1 is PENDING.
+        idx = task_ready_index_update_v1(idx, 0, statuses)
+        expect(task_ready_index_select_v1(idx, 10)).to_equal([1])
+        # Out-of-bounds task index must be a safe no-op.
+        idx = task_ready_index_update_v1(idx, 99, statuses)
+        expect(task_ready_index_select_v1(idx, 10)).to_equal([1])
+
+        val pol = compiler_concurrency_policy_default_v1("off", 1, 1, 1)
+        val u_joined = CompilerServiceUnitV1(
+            unit_id: "u1", source_path: "a.spl", source_digest: TEST_DIGEST_A,
+            iface_digest: TEST_DIGEST_B, est_bytes: 100, scc_id: "s",
+            has_macro_barrier: false, has_aop_barrier: false,
+            dependencies: ["a,b"], outputs: []
+        )
+        val u_split = CompilerServiceUnitV1(
+            unit_id: "u1", source_path: "a.spl", source_digest: TEST_DIGEST_A,
+            iface_digest: TEST_DIGEST_B, est_bytes: 100, scc_id: "s",
+            has_macro_barrier: false, has_aop_barrier: false,
+            dependencies: ["a", "b"], outputs: []
+        )
+        val r1 = CompilerServiceRequestV1(
+            target_triple: "x86_64", backend: "llvm", build_profile: "release",
+            producer_digest: TEST_DIGEST_A, toolchain_digest: TEST_DIGEST_B,
+            concurrency: pol, units: [u_joined], previous_verified_digest: ""
+        )
+        val r2 = CompilerServiceRequestV1(
+            target_triple: "x86_64", backend: "llvm", build_profile: "release",
+            producer_digest: TEST_DIGEST_A, toolchain_digest: TEST_DIGEST_B,
+            concurrency: pol, units: [u_split], previous_verified_digest: ""
+        )
+        expect(compiler_service_request_digest_v1(r1) == compiler_service_request_digest_v1(r2)).to_equal(false)
+
+        val max_i64: i64 = 9223372036854775807
+        var sched = fiber_sched_new([0, 0], 1024)
+        sched.max_queued_bytes = 100
+        val acq = fiber_sched_acquire_byte_tokens(sched, max_i64)
+        expect(acq.acquired).to_equal(false)
+
+        val big_u = CompilerServiceUnitV1(
+            unit_id: "b1", source_path: "a.spl", source_digest: TEST_DIGEST_A,
+            iface_digest: TEST_DIGEST_B, est_bytes: max_i64, scc_id: "s",
+            has_macro_barrier: false, has_aop_barrier: false,
+            dependencies: [], outputs: []
+        )
+        val batches = compiler_service_coalesce_units_v1([big_u, u_split], 16384, 8)
+        expect(batches.len()).to_equal(2)
+
+        val store = task_data_region_create_v1("r", "p", "tok", 1, 1, 4).unwrap()
+        val h = task_data_region_handle_v1(store)
+        val rec1 = task_data_region_put_v1(store, h, "tok", "a", "b\nc", true).unwrap()
+        val rec2 = task_data_region_put_v1(store, h, "tok", "a\nb", "c", true).unwrap()
+        expect(rec1.value_digest == rec2.value_digest).to_equal(false)

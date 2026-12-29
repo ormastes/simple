@@ -101,7 +101,7 @@ impl FindingHistoryStoreV1:
         snapshot_digest: text,
         policy_version: text = "v1"
     ) -> FindingHistoryStoreV1:
-        val dedup_key = context_fingerprint + "|" + snapshot_digest + "|" + disposition.name()
+        val dedup_key = "{rule_id.byte_len()}:{rule_id}|{source_owner.byte_len()}:{source_owner}|{policy_version.byte_len()}:{policy_version}|{context_fingerprint.byte_len()}:{context_fingerprint}|{snapshot_digest.byte_len()}:{snapshot_digest}|{disposition.name()}"
         if self.seen_finish_keys.contains(dedup_key):
             return self
         var next_keys = self.seen_finish_keys
@@ -158,12 +158,28 @@ impl FindingHistoryStoreV1:
     ) -> (FindingHistoryStoreV1, text):
         # Returns (updated_store, status) where status is "preserved_cosmetic",
         # "reopened", or "new".
+        # Match (rule_id, source_owner, context_fingerprint) first so multiple
+        # findings under the same owner never overwrite an unrelated record.
+        var exact_idx: i64 = -1
+        var owner_count: i64 = 0
+        var last_owner_idx: i64 = -1
+        var idx: i64 = 0
+        while idx < self.records.len():
+            val rec = self.records[idx]
+            if rec.rule_id == rule_id and rec.source_owner == source_owner:
+                owner_count = owner_count + 1
+                last_owner_idx = idx
+                if rec.context_fingerprint == new_fingerprint:
+                    exact_idx = idx
+            idx = idx + 1
+        val target_idx = if exact_idx >= 0: exact_idx elif owner_count == 1: last_owner_idx else: -1
+        if target_idx < 0:
+            return (self, "new")
         var updated: [CommentFindingRecordV1] = []
         var outcome = "new"
-        var matched = false
+        idx = 0
         for rec in self.records:
-            if not matched and rec.rule_id == rule_id and rec.source_owner == source_owner:
-                matched = true
+            if idx == target_idx:
                 if rec.context_fingerprint == new_fingerprint and rec.policy_version == current_policy_version:
                     updated.push(CommentFindingRecordV1(
                         rule_id: rec.rule_id,
@@ -200,6 +216,7 @@ impl FindingHistoryStoreV1:
                     outcome = "reopened"
             else:
                 updated.push(rec)
+            idx = idx + 1
         (FindingHistoryStoreV1(records: updated, seen_finish_keys: self.seen_finish_keys), outcome)
 
 fn encode_finding_history_sdn_v1(store: FindingHistoryStoreV1) -> text:

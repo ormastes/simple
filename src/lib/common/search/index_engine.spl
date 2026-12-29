@@ -62,14 +62,18 @@ impl IndexEngine:
 
     fn _apply_add(op: IndexOperationV1) -> Result<IndexEngine, text>:
         val after = op.after
-        if after == nil:
+        if after.is_none():
             return Err("invalid_precondition")
         val doc = after.unwrap()
+        if doc.document_id != op.document_id:
+            return Err("invalid_precondition")
         val existing = self.segment.find(op.document_id)
-        if existing != nil:
+        if existing.is_some():
             val current = existing.unwrap()
             if current.revision == doc.revision:
-                # Idempotent: identical (id, revision) already indexed.
+                if current.scoped_content_hash != doc.scoped_content_hash:
+                    return Err("id_exists")
+                # Idempotent: identical (id, revision, content) already indexed.
                 return Ok(self)
             return Err("id_exists")
         var next: [ScopedSearchDocumentV1] = []
@@ -82,20 +86,24 @@ impl IndexEngine:
 
     fn _apply_replace(op: IndexOperationV1) -> Result<IndexEngine, text>:
         val after = op.after
-        if after == nil:
+        if after.is_none():
             return Err("invalid_precondition")
         val doc = after.unwrap()
+        if doc.document_id != op.document_id:
+            return Err("invalid_precondition")
         val existing = self.segment.find(op.document_id)
-        if existing == nil:
+        if existing.is_none():
             return Err("not_found")
         val current = existing.unwrap()
         # Idempotent replace by (id, revision): replaying a replace whose
-        # target revision is already what's indexed is a no-op.
+        # target revision is already what's indexed is a no-op when content matches.
         if current.revision == doc.revision:
+            if current.scoped_content_hash != doc.scoped_content_hash:
+                return Err("precondition_mismatch")
             return Ok(self)
         val before_revision = op.before_revision
         val before_hash = op.before_hash
-        if before_revision == nil or before_hash == nil:
+        if before_revision.is_none() or before_hash.is_none():
             return Err("invalid_precondition")
         if current.revision != before_revision.unwrap():
             return Err("precondition_mismatch")
@@ -112,16 +120,16 @@ impl IndexEngine:
 
     fn _apply_delete(op: IndexOperationV1) -> Result<IndexEngine, text>:
         val existing = self.segment.find(op.document_id)
-        if existing == nil:
+        if existing.is_none():
             # Delete of an absent id is always a no-op, regardless of which
             # precondition tag the caller supplied.
             return Ok(self)
         val current = existing.unwrap()
         val before_revision = op.before_revision
         val before_hash = op.before_hash
-        if before_revision != nil or before_hash != nil:
+        if before_revision.is_some() or before_hash.is_some():
             # delete_present: caller asserted prior state — it must match.
-            if before_revision == nil or before_hash == nil:
+            if before_revision.is_none() or before_hash.is_none():
                 return Err("invalid_precondition")
             if current.revision != before_revision.unwrap():
                 return Err("precondition_mismatch")

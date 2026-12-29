@@ -132,13 +132,45 @@ fn _evd_read_lp_text(bytes: [u8], start: i64, limit: i64) -> (text, i64, bool):
     (text_val, start + 2 + slen, true)
 
 fn text_from_byte_slice(bytes: [u8], start: i64, count: i64) -> text:
-    var out = ""
+    var parts: [text] = []
     var i = 0
     while i < count:
         val b = bytes[start + i] as i64
-        out = "{out}{ascii_byte_str(b)}"
+        parts.push(ascii_byte_str(b))
         i = i + 1
-    out
+    parts.join("")
+
+fn _evd_escape_sdn_quoted(value: text) -> text:
+    var parts: [text] = []
+    val n = value.byte_len()
+    var seg_start = 0
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        var rep = ""
+        if b == 92:
+            rep = "\\\\"
+        elif b == 34:
+            rep = "\\\""
+        elif b == 10:
+            rep = "\\n"
+        elif b == 13:
+            rep = "\\r"
+        elif b == 9:
+            rep = "\\t"
+        elif b < 32 or b == 127:
+            rep = "?"
+        if rep != "":
+            if i > seg_start:
+                parts.push(value.substring(seg_start, i))
+            parts.push(rep)
+            seg_start = i + 1
+        i = i + 1
+    if seg_start == 0:
+        return value
+    if seg_start < n:
+        parts.push(value.substring(seg_start, n))
+    parts.join("")
 
 fn ascii_byte_str(b: i64) -> text:
     if b == 32: return " "
@@ -277,7 +309,7 @@ fn _decode_finding_payload(bytes: [u8], start: i64, end_pos: i64, inc: u64, seq:
     if not ok7: return Err("truncated canonical_fn")
     val (src_s, p8, ok8) = _evd_read_lp_text(bytes, p7, end_pos)
     if not ok8: return Err("truncated source_file")
-    if end_pos - p8 < 55:
+    if end_pos - p8 < 62:
         return Err("truncated numeric finding tail")
     val line_v = _evd_read_le(bytes, p8, 4) as u32
     val col_v = _evd_read_le(bytes, p8 + 4, 4) as u32
@@ -367,8 +399,7 @@ pub fn spy_evd_decode_stream_v1(bytes: [u8], expected_build_id: text?) -> SpyEvd
             )
 
     var findings: [SpyFindingV1] = []
-    var seen_inc: [u64] = []
-    var seen_seq: [u64] = []
+    var seen_keys: Dict<text, bool> = {}
     var frames_count: i64 = 0
     var dedup_count: i64 = 0
     var term_seen = false
@@ -429,18 +460,11 @@ pub fn spy_evd_decode_stream_v1(bytes: [u8], expected_build_id: text?) -> SpyEvd
                 terminal_seen: false, frames_decoded: frames_count, dedup_skipped: dedup_count, valid_prefix_bytes: off
             )
 
-        var dup = false
-        var di = 0
-        while di < seen_inc.len():
-            if seen_inc[di] == p_inc and seen_seq[di] == p_seq:
-                dup = true
-            di = di + 1
-
-        if dup:
+        val dedup_key = "{p_inc}|{p_seq}"
+        if seen_keys.contains_key(dedup_key):
             dedup_count = dedup_count + 1
         else:
-            seen_inc.push(p_inc)
-            seen_seq.push(p_seq)
+            seen_keys[dedup_key] = true
             frames_count = frames_count + 1
             if val rkind = rkind_opt:
                 match rkind:
@@ -471,17 +495,22 @@ pub fn spy_evd_decode_stream_v1(bytes: [u8], expected_build_id: text?) -> SpyEvd
     )
 
 pub fn spy_run_index_to_sdn_v1(idx: SpyRunIndexV1) -> text:
-    val p_anc = if val p = idx.parent_analysis_id: "\"{p}\"" else: "null"
-    val w_ref = if val w = idx.witness_id: "\"{w}\"" else: "null"
-    var s = "schema: \"{idx.schema_id}\"\n" +
+    val p_anc = if val p = idx.parent_analysis_id: "\"{_evd_escape_sdn_quoted(p)}\"" else: "null"
+    val w_ref = if val w = idx.witness_id: "\"{_evd_escape_sdn_quoted(w)}\"" else: "null"
+    val safe_schema = _evd_escape_sdn_quoted(idx.schema_id)
+    val safe_run = _evd_escape_sdn_quoted(idx.run_id)
+    val safe_build = _evd_escape_sdn_quoted(idx.semantic_build_id.digest)
+    val safe_mode = _evd_escape_sdn_quoted(idx.execution_mode)
+    val safe_term = _evd_escape_sdn_quoted(idx.terminal_state)
+    var s = "schema: \"{safe_schema}\"\n" +
         "schema_version: {idx.schema_version}\n" +
-        "run_id: \"{idx.run_id}\"\n" +
+        "run_id: \"{safe_run}\"\n" +
         "session_kind: \"{spy_session_kind_name_v1(idx.session_kind)}\"\n" +
-        "semantic_build_id: \"{idx.semantic_build_id.digest}\"\n" +
+        "semantic_build_id: \"{safe_build}\"\n" +
         "parent_analysis_id: {p_anc}\n" +
         "witness_id: {w_ref}\n" +
-        "execution_mode: \"{idx.execution_mode}\"\n" +
-        "terminal_state: \"{idx.terminal_state}\"\n" +
+        "execution_mode: \"{safe_mode}\"\n" +
+        "terminal_state: \"{safe_term}\"\n" +
         "counters:\n" +
         "  map_epoch: {idx.counters.map_epoch}\n" +
         "  code_generation: {idx.counters.code_generation}\n" +
@@ -497,8 +526,10 @@ pub fn spy_run_index_to_sdn_v1(idx: SpyRunIndexV1) -> text:
         "  pre_attach_unknown_history: {if idx.verdict.pre_attach_unknown_history: \"true\" else: \"false\"}\n" +
         "artifacts:\n"
     for a in idx.artifacts:
-        s = "{s}  - role: \"{a.role}\"\n" +
-            "    path: \"{a.path}\"\n" +
+        val safe_role = _evd_escape_sdn_quoted(a.role)
+        val safe_path = _evd_escape_sdn_quoted(a.path)
+        s = "{s}  - role: \"{safe_role}\"\n" +
+            "    path: \"{safe_path}\"\n" +
             "    bytes: {a.byte_len}\n" +
             "    digest64: \"{a.digest64}\"\n"
     s

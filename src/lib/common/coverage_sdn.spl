@@ -114,58 +114,91 @@ pub fn parse_coverage_sdn(sdn: text) -> ParsedCoverage:
                 section = ""
     result
 
+fn _cov_saturating_add(a: i64, b: i64) -> i64:
+    val max_i64: i64 = 9223372036854775807
+    val lhs = if a < 0: 0 else: a
+    val rhs = if b < 0: 0 else: b
+    if lhs > max_i64 - rhs:
+        return max_i64
+    lhs + rhs
+
+fn _cov_sanitize_field(value: text) -> text:
+    if not value.contains("\n") and not value.contains("\r"):
+        return value
+    value.replace("\r", " ").replace("\n", " ")
+
 fn merge_lines(a: [LineRow], b: [LineRow]) -> [LineRow]:
     var merged: [LineRow] = []
+    var index: Dict<text, i64> = {}
     for r in a:
-        merged.push(r)
+        val key = r.file + "\n" + str(r.line)
+        if index.contains_key(key):
+            val idx = index[key]
+            merged[idx] = LineRow(file: r.file, line: r.line, hit_count: _cov_saturating_add(merged[idx].hit_count, r.hit_count))
+        else:
+            index[key] = merged.len()
+            merged.push(r)
     for r in b:
-        var found = false
-        var i = 0
-        while i < merged.len():
-            if merged[i].file == r.file and merged[i].line == r.line:
-                merged[i] = LineRow(file: r.file, line: r.line, hit_count: merged[i].hit_count + r.hit_count)
-                found = true
-            i = i + 1
-        if not found:
+        val key = r.file + "\n" + str(r.line)
+        if index.contains_key(key):
+            val idx = index[key]
+            merged[idx] = LineRow(file: r.file, line: r.line, hit_count: _cov_saturating_add(merged[idx].hit_count, r.hit_count))
+        else:
+            index[key] = merged.len()
             merged.push(r)
     merged
 
 fn merge_funcs(a: [FuncRow], b: [FuncRow]) -> [FuncRow]:
     var merged: [FuncRow] = []
+    var index: Dict<text, i64> = {}
     for r in a:
-        merged.push(r)
+        if index.contains_key(r.name):
+            val idx = index[r.name]
+            merged[idx] = FuncRow(name: r.name, call_count: _cov_saturating_add(merged[idx].call_count, r.call_count))
+        else:
+            index[r.name] = merged.len()
+            merged.push(r)
     for r in b:
-        var found = false
-        var i = 0
-        while i < merged.len():
-            if merged[i].name == r.name:
-                merged[i] = FuncRow(name: r.name, call_count: merged[i].call_count + r.call_count)
-                found = true
-            i = i + 1
-        if not found:
+        if index.contains_key(r.name):
+            val idx = index[r.name]
+            merged[idx] = FuncRow(name: r.name, call_count: _cov_saturating_add(merged[idx].call_count, r.call_count))
+        else:
+            index[r.name] = merged.len()
             merged.push(r)
     merged
 
 fn merge_decisions(a: [DecisionRow], b: [DecisionRow]) -> [DecisionRow]:
     var merged: [DecisionRow] = []
+    var index: Dict<text, i64> = {}
     for r in a:
-        merged.push(r)
+        val key = r.id + "\n" + r.file + "\n" + str(r.line) + "\n" + str(r.column)
+        if index.contains_key(key):
+            val idx = index[key]
+            merged[idx] = DecisionRow(
+                id: r.id,
+                file: r.file,
+                line: r.line,
+                column: r.column,
+                true_count: _cov_saturating_add(merged[idx].true_count, r.true_count),
+                false_count: _cov_saturating_add(merged[idx].false_count, r.false_count),
+            )
+        else:
+            index[key] = merged.len()
+            merged.push(r)
     for r in b:
-        var found = false
-        var i = 0
-        while i < merged.len():
-            if merged[i].id == r.id and merged[i].file == r.file and merged[i].line == r.line and merged[i].column == r.column:
-                merged[i] = DecisionRow(
-                    id: r.id,
-                    file: r.file,
-                    line: r.line,
-                    column: r.column,
-                    true_count: merged[i].true_count + r.true_count,
-                    false_count: merged[i].false_count + r.false_count,
-                )
-                found = true
-            i = i + 1
-        if not found:
+        val key = r.id + "\n" + r.file + "\n" + str(r.line) + "\n" + str(r.column)
+        if index.contains_key(key):
+            val idx = index[key]
+            merged[idx] = DecisionRow(
+                id: r.id,
+                file: r.file,
+                line: r.line,
+                column: r.column,
+                true_count: _cov_saturating_add(merged[idx].true_count, r.true_count),
+                false_count: _cov_saturating_add(merged[idx].false_count, r.false_count),
+            )
+        else:
+            index[key] = merged.len()
             merged.push(r)
     merged
 
@@ -187,43 +220,41 @@ fn merge_many(all: [ParsedCoverage]) -> ParsedCoverage:
     acc
 
 fn _distinct_file_count(rows: [LineRow]) -> i64:
-    var files: [text] = []
+    var seen: Dict<text, bool> = {}
+    var count: i64 = 0
     for r in rows:
-        var found = false
-        for f in files:
-            if f == r.file:
-                found = true
-        if not found:
-            files.push(r.file)
-    files.len()
+        if not seen.contains_key(r.file):
+            seen[r.file] = true
+            count = count + 1
+    count
 
 # Render a ParsedCoverage back to SDN text, with a freshly-computed `summary:`
 # block (never trusts a stored summary — it is derived from the row lists
 # every time, so a merge can never silently carry forward stale totals).
 pub fn render_coverage_sdn(cov: ParsedCoverage) -> text:
-    var out = "# Coverage Report\nversion: 1.0\n\n"
+    var parts: [text] = ["# Coverage Report\nversion: 1.0\n\n"]
 
-    out = out + "lines |file, line, hit_count|\n"
+    parts.push("lines |file, line, hit_count|\n")
     for r in cov.lines:
-        out = out + "    {r.file}, {r.line}, {r.hit_count}\n"
-    out = out + "\n"
+        parts.push("    {_cov_sanitize_field(r.file)}, {r.line}, {r.hit_count}\n")
+    parts.push("\n")
 
-    out = out + "functions |name, call_count|\n"
+    parts.push("functions |name, call_count|\n")
     for r in cov.functions:
-        out = out + "    {r.name}, {r.call_count}\n"
-    out = out + "\n"
+        parts.push("    {_cov_sanitize_field(r.name)}, {r.call_count}\n")
+    parts.push("\n")
 
     if cov.sffi_calls.len() > 0:
-        out = out + "sffi_calls |name, call_count|\n"
+        parts.push("sffi_calls |name, call_count|\n")
         for r in cov.sffi_calls:
-            out = out + "    {r.name}, {r.call_count}\n"
-        out = out + "\n"
+            parts.push("    {_cov_sanitize_field(r.name)}, {r.call_count}\n")
+        parts.push("\n")
 
     if cov.decisions.len() > 0:
-        out = out + "decisions |id, file, line, column, true_count, false_count|\n"
+        parts.push("decisions |id, file, line, column, true_count, false_count|\n")
         for r in cov.decisions:
-            out = out + "    {r.id}, {r.file}, {r.line}, {r.column}, {r.true_count}, {r.false_count}\n"
-        out = out + "\n"
+            parts.push("    {_cov_sanitize_field(r.id)}, {_cov_sanitize_field(r.file)}, {r.line}, {r.column}, {r.true_count}, {r.false_count}\n")
+        parts.push("\n")
 
     var covered_lines = 0
     for r in cov.lines:
@@ -245,14 +276,14 @@ pub fn render_coverage_sdn(cov: ParsedCoverage) -> text:
     val total_sffi = cov.sffi_calls.len()
     val total_decisions = cov.decisions.len()
 
-    out = out + "summary:\n"
-    out = out + "    total_files: {_distinct_file_count(cov.lines)}\n"
-    out = out + "    total_lines: {total_lines}\n"
-    out = out + "    covered_lines: {covered_lines}\n"
-    out = out + "    total_functions: {total_functions}\n"
-    out = out + "    covered_functions: {covered_functions}\n"
-    out = out + "    total_sffi_calls: {total_sffi}\n"
+    parts.push("summary:\n")
+    parts.push("    total_files: {_distinct_file_count(cov.lines)}\n")
+    parts.push("    total_lines: {total_lines}\n")
+    parts.push("    covered_lines: {covered_lines}\n")
+    parts.push("    total_functions: {total_functions}\n")
+    parts.push("    covered_functions: {covered_functions}\n")
+    parts.push("    total_sffi_calls: {total_sffi}\n")
     if total_decisions > 0:
-        out = out + "    total_decisions: {total_decisions}\n"
-        out = out + "    covered_decisions: {covered_decisions}\n"
-    out
+        parts.push("    total_decisions: {total_decisions}\n")
+        parts.push("    covered_decisions: {covered_decisions}\n")
+    parts.join("")

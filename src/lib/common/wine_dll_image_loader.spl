@@ -57,8 +57,10 @@ class WineDllMappedImage:
     section_count: i64
     evidence: text
 
+val WINE_DLL_MAX_IMAGE_SIZE: i64 = 67108864
+
 fn _read_u32_le_local(data: [u8], offset: i64) -> i64:
-    if offset + 3 >= data.len():
+    if offset < 0 or data.len() < 4 or offset > data.len() - 4:
         return 0
     val b0 = data[offset] as i64
     val b1 = data[offset + 1] as i64
@@ -67,7 +69,7 @@ fn _read_u32_le_local(data: [u8], offset: i64) -> i64:
     b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 
 fn _read_u16_le_local(data: [u8], offset: i64) -> i64:
-    if offset + 1 >= data.len():
+    if offset < 0 or data.len() < 2 or offset > data.len() - 2:
         return 0
     val lo = data[offset] as i64
     val hi = data[offset + 1] as i64
@@ -78,7 +80,11 @@ fn _mapped_image_error(error: text) -> WineDllMappedImage:
     WineDllMappedImage(ok: false, error: error, image: empty, image_size: 0, entry_point_rva: 0, preferred_base: 0, load_base: 0, relocation_count: 0, section_count: 0, evidence: "")
 
 fn _local_section_table_offset(data: [u8], pe_offset: i64) -> i64:
+    if pe_offset < 0 or data.len() < 24 or pe_offset > data.len() - 24:
+        return -1
     val optional_size = _read_u16_le_local(data, pe_offset + 20)
+    if optional_size > data.len() - (pe_offset + 24):
+        return -1
     pe_offset + 24 + optional_size
 
 pub fn wine_dll_map_pe_image(data: [u8], load_base: i64) -> WineDllMappedImage:
@@ -92,9 +98,9 @@ pub fn wine_dll_map_pe_image(data: [u8], load_base: i64) -> WineDllMappedImage:
     val entry_rva = pe_entry_point_rva(data)
     val preferred_base = pe_image_base(data)
 
-    if img_size <= 0:
+    if img_size <= 0 or img_size > WINE_DLL_MAX_IMAGE_SIZE:
         return _mapped_image_error("invalid-image-size")
-    if headers_size <= 0 or headers_size > data.len():
+    if headers_size <= 0 or headers_size > data.len() or headers_size > img_size:
         return _mapped_image_error("invalid-headers-size")
 
     # Apply relocations on the raw file data BEFORE mapping sections.
@@ -118,25 +124,31 @@ pub fn wine_dll_map_pe_image(data: [u8], load_base: i64) -> WineDllMappedImage:
     # Copy PE headers
     var hdr_i = 0
     var copy_limit = headers_size
-    if copy_limit > data.len():
-        copy_limit = data.len()
+    if copy_limit > src_data.len():
+        copy_limit = src_data.len()
+    if copy_limit > img_size:
+        copy_limit = img_size
     while hdr_i < copy_limit:
         image[hdr_i] = src_data[hdr_i]
         hdr_i = hdr_i + 1
 
     # Copy each section's raw data to its virtual offset
     val sect_table = _local_section_table_offset(src_data, summary.pe_offset)
+    if sect_table < 0:
+        return _mapped_image_error("section-table-out-of-bounds")
     var sect_i = 0
     while sect_i < summary.section_count:
+        if summary.section_count < 0 or sect_table > src_data.len() or src_data.len() - sect_table < 40:
+            return _mapped_image_error("section-table-out-of-bounds")
         val sect_offset = sect_table + (sect_i * 40)
-        if sect_offset + 39 >= src_data.len():
+        if sect_offset < 0 or sect_offset > src_data.len() - 40:
             return _mapped_image_error("section-table-out-of-bounds")
         val virtual_address = _read_u32_le_local(src_data, sect_offset + 12)
         val raw_size = _read_u32_le_local(src_data, sect_offset + 16)
         val raw_pointer = _read_u32_le_local(src_data, sect_offset + 20)
-        if raw_size > 0 and raw_pointer >= 0 and raw_pointer + raw_size <= src_data.len():
+        if virtual_address >= 0 and virtual_address < img_size and raw_size > 0 and raw_pointer >= 0 and raw_pointer <= src_data.len() and raw_size <= src_data.len() - raw_pointer:
             var copy_size = raw_size
-            if virtual_address + copy_size > img_size:
+            if copy_size > img_size - virtual_address:
                 copy_size = img_size - virtual_address
             var byte_i = 0
             while byte_i < copy_size:

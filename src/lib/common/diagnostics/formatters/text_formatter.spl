@@ -67,9 +67,12 @@ impl TextFormatter:
         val bold = if self.use_color: BOLD else: ""
 
         if diagnostic.code.?:
-            "{color}{bold}{severity_str}[{diagnostic.code.unwrap()}]{reset}: {diagnostic.message}"
+            val code_s = _sanitize_terminal(diagnostic.code.unwrap())
+            val msg_s = _sanitize_terminal(diagnostic.message)
+            "{color}{bold}{severity_str}[{code_s}]{reset}: {msg_s}"
         else:
-            "{color}{bold}{severity_str}{reset}: {diagnostic.message}"
+            val msg_s = _sanitize_terminal(diagnostic.message)
+            "{color}{bold}{severity_str}{reset}: {msg_s}"
 
     # Format source snippet with underline
     fn format_source_snippet(span: Span, source: text, diagnostic: Diagnostic) -> text:
@@ -80,9 +83,7 @@ impl TextFormatter:
             return ""
 
         val line_idx = span.line - 1
-        val line_text = lines[line_idx]
-
-        # Line number width for alignment
+        val line_text = _sanitize_terminal(_strip_trailing_cr(lines[line_idx]))
         val line_digits = span.line.to_string().len()
         val line_num_width = if line_digits > 2: line_digits else: 2
 
@@ -105,8 +106,8 @@ impl TextFormatter:
         parts.push("{blue}{line_num_padded} |{reset} {line_text}\n")
 
         # Underline/caret line
-        val start_col = max(span.col - 1, 0)
-        val underline_len = max(span.len(), 1)
+        val start_col = _clamp_width(max(span.col - 1, 0), MAX_CARET_WIDTH)
+        val underline_len = _clamp_width(max(span.len(), 1), MAX_CARET_WIDTH)
         val spaces = repeat_space(start_col)
         val carets = repeat_char("^", underline_len)
 
@@ -115,7 +116,8 @@ impl TextFormatter:
         # Primary label (if any match the main span)
         for label in diagnostic.labels:
             if label.span == span:
-                parts.push(" {color}{bold}{label.message}{reset}")
+                val label_s = _sanitize_terminal(label.message)
+                parts.push(" {color}{bold}{label_s}{reset}")
                 break
 
         parts.push("\n")
@@ -129,7 +131,7 @@ impl TextFormatter:
             return ""
 
         val line_idx = span.line - 1
-        val line_text = lines[line_idx]
+        val line_text = _sanitize_terminal(_strip_trailing_cr(lines[line_idx]))
 
         val line_num_width = max(span.line.to_string().len(), 2)
 
@@ -140,15 +142,16 @@ impl TextFormatter:
 
         val padding = repeat_space(line_num_width)
         val line_num_padded = pad_left(span.line.to_string(), line_num_width)
-        val start_col = max(span.col - 1, 0)
-        val underline_len = max(span.len(), 1)
+        val start_col = _clamp_width(max(span.col - 1, 0), MAX_CARET_WIDTH)
+        val underline_len = _clamp_width(max(span.len(), 1), MAX_CARET_WIDTH)
         val spaces = repeat_space(start_col)
         val carets = repeat_char("^", underline_len)
+        val label_s = _sanitize_terminal(label_msg)
 
         var parts: [text] = []
         parts.push("{padding} {blue}|{reset}\n")
         parts.push("{blue}{line_num_padded} |{reset} {line_text}\n")
-        parts.push("{padding} {blue}|{reset} {spaces}{color}{bold}{carets}{reset} {color}{bold}{label_msg}{reset}\n")
+        parts.push("{padding} {blue}|{reset} {spaces}{color}{bold}{carets}{reset} {color}{bold}{label_s}{reset}\n")
         parts.join("")
 
     # Format note message
@@ -156,26 +159,63 @@ impl TextFormatter:
         val cyan = if self.use_color: CYAN else: ""
         val reset = if self.use_color: RESET else: ""
         val bold = if self.use_color: BOLD else: ""
+        val note_s = _sanitize_terminal(note)
 
-        "{cyan}{bold}note{reset}: {note}"
+        "{cyan}{bold}note{reset}: {note_s}"
 
     # Format help message
     fn format_help(help: text) -> text:
         val green = if self.use_color: GREEN else: ""
         val reset = if self.use_color: RESET else: ""
         val bold = if self.use_color: BOLD else: ""
+        val help_s = _sanitize_terminal(help)
 
-        "{green}{bold}help{reset}: {help}"
+        "{green}{bold}help{reset}: {help_s}"
 
 # Helper functions
 
+val MAX_CARET_WIDTH: i64 = 4096
+
+fn _clamp_width(count: i64, limit: i64) -> i64:
+    if count <= 0: 0
+    elif count > limit: limit
+    else: count
+
+fn _strip_trailing_cr(line: text) -> text:
+    if line.ends_with("\r"):
+        return line.substring(0, line.byte_len() - 1)
+    line
+
+fn _sanitize_terminal(s: text) -> text:
+    val n = s.byte_len()
+    var has_ctrl = false
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if (b < 32 and b != 9) or b == 127 or b == 155:
+            has_ctrl = true
+            break
+        i = i + 1
+    if not has_ctrl:
+        return s
+    var parts: [text] = []
+    i = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if (b < 32 and b != 9) or b == 127 or b == 155:
+            parts.push("?")
+        else:
+            parts.push(s.substring(i, i + 1))
+        i = i + 1
+    parts.join("")
+
 fn repeat_space(count: i64) -> text:
     """Repeat space character count times"""
-    " ".repeat(count)
+    " ".repeat(_clamp_width(count, MAX_CARET_WIDTH))
 
 fn repeat_char(ch: text, count: i64) -> text:
     """Repeat character count times"""
-    ch.repeat(count)
+    ch.repeat(_clamp_width(count, MAX_CARET_WIDTH))
 
 fn pad_left(s: text, width: i64) -> text:
     """Pad string to width with leading spaces"""

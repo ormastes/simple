@@ -48,16 +48,24 @@ fn native_group_charge_trace_error_v1(trace: NativeGroupChargeTraceV1,
 fn native_group_charge_trace_encode_v1(trace: NativeGroupChargeTraceV1,
         memory_limit_bytes: i64, memory_policy: text = "enforce") -> text:
     if native_group_charge_trace_error_v1(trace, memory_limit_bytes, memory_policy) != "": return ""
-    var rows = "SIMPLE-NATIVE-GROUP-CHARGE-1\n" +
-        builder_wire_line_v1(trace.manifest_digest) +
-        builder_wire_line_v1(if trace.complete: "1" else: "0") +
+    var parts: [text] = [
+        "SIMPLE-NATIVE-GROUP-CHARGE-1\n",
+        builder_wire_line_v1(trace.manifest_digest),
+        builder_wire_line_v1(if trace.complete: "1" else: "0"),
         builder_wire_line_v1(str(trace.samples.len()))
+    ]
+    var size: i64 = 0
+    for p in parts:
+        size = size + p.byte_len()
     for row in trace.samples:
         for field in [str(row.before_ms), str(row.after_ms),
                 str(row.current_bytes), str(row.peak_bytes),
                 str(row.active_processes), if row.terminal: "1" else: "0"]:
-            rows = rows + builder_wire_line_v1(field)
-    rows
+            val line = builder_wire_line_v1(field)
+            size = size + line.byte_len()
+            if size > 16777216: return ""
+            parts.push(line)
+    parts.join("")
 
 fn native_group_charge_trace_decode_v1(payload: text, expected_digest: text,
         memory_limit_bytes: i64, memory_policy: text = "enforce") -> Result<NativeGroupChargeTraceV1, text>:
@@ -68,7 +76,8 @@ fn native_group_charge_trace_decode_v1(payload: text, expected_digest: text,
     val complete_number = reader.number(1, false)
     val count = reader.number(32768, false)
     var samples: [NativeGroupChargeSampleV1] = []
-    for sample_index in 0..count:
+    var sample_index = 0
+    while sample_index < count and reader.reason == "":
         val before = reader.number(1125899906842624, false)
         val after = reader.number(1125899906842624, false)
         val current = reader.number(1125899906842624, false)
@@ -77,6 +86,7 @@ fn native_group_charge_trace_decode_v1(payload: text, expected_digest: text,
         val terminal = reader.number(1, false)
         samples = samples.push(NativeGroupChargeSampleV1(before, after,
             current, peak, active, terminal == 1))
+        sample_index = sample_index + 1
     val wire_error = reader.complete_error()
     if wire_error != "": return Err(wire_error)
     if digest != expected_digest: return Err("group charge trace manifest differs")

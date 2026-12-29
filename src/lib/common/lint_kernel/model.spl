@@ -113,7 +113,7 @@ pub fn lint_coverage_complete(coverage: AnalysisCoverageV1) -> bool:
         return false
     if coverage.skipped_rule_count != 0 or coverage.unsupported_rule_count != 0 or coverage.timed_out_rule_count != 0:
         return false
-    if coverage.completed_rule_count + coverage.exempted_rule_count != coverage.requested_rule_count:
+    if coverage.exempted_rule_count > coverage.requested_rule_count or coverage.completed_rule_count != coverage.requested_rule_count - coverage.exempted_rule_count:
         return false
     if coverage.completed_rule_count == 0:
         return false
@@ -174,6 +174,15 @@ pub fn lint_run_result(coverage: AnalysisCoverageV1, diagnostic_count: u32, erro
 fn _id_less(left: KpfId128, right: KpfId128) -> bool:
     left.hi < right.hi or (left.hi == right.hi and left.lo < right.lo)
 
+fn _digest_less(left: KpfDigest256, right: KpfDigest256) -> bool:
+    if left.w0 != right.w0: return left.w0 < right.w0
+    if left.w1 != right.w1: return left.w1 < right.w1
+    if left.w2 != right.w2: return left.w2 < right.w2
+    left.w3 < right.w3
+
+fn _digest_equal(left: KpfDigest256, right: KpfDigest256) -> bool:
+    left.w0 == right.w0 and left.w1 == right.w1 and left.w2 == right.w2 and left.w3 == right.w3
+
 fn _artifact_less(left: ArtifactKeyV1, right: ArtifactKeyV1) -> bool:
     if not kpf_id128_equal(left.workspace_id, right.workspace_id):
         return _id_less(left.workspace_id, right.workspace_id)
@@ -181,7 +190,9 @@ fn _artifact_less(left: ArtifactKeyV1, right: ArtifactKeyV1) -> bool:
         return _id_less(left.path_id, right.path_id)
     if not kpf_id128_equal(left.target_id, right.target_id):
         return _id_less(left.target_id, right.target_id)
-    _id_less(left.language_id, right.language_id)
+    if not kpf_id128_equal(left.language_id, right.language_id):
+        return _id_less(left.language_id, right.language_id)
+    _digest_less(left.configuration_digest, right.configuration_digest)
 
 fn _diagnostic_less(left: DiagnosticV1, right: DiagnosticV1) -> bool:
     if _artifact_less(left.primary_span.artifact, right.primary_span.artifact):
@@ -198,10 +209,21 @@ fn _diagnostic_less(left: DiagnosticV1, right: DiagnosticV1) -> bool:
         return _id_less(left.rule_id, right.rule_id)
     if not kpf_id128_equal(left.provider_id, right.provider_id):
         return _id_less(left.provider_id, right.provider_id)
-    _id_less(left.message_id, right.message_id)
+    if not kpf_id128_equal(left.message_id, right.message_id):
+        return _id_less(left.message_id, right.message_id)
+    if left.severity != right.severity:
+        return left.severity < right.severity
+    if left.category != right.category:
+        return left.category < right.category
+    _digest_less(left.fix_digest, right.fix_digest)
 
 fn _diagnostic_equal(left: DiagnosticV1, right: DiagnosticV1) -> bool:
-    not _diagnostic_less(left, right) and not _diagnostic_less(right, left) and left.fix_digest.w0 == right.fix_digest.w0 and left.fix_digest.w1 == right.fix_digest.w1 and left.fix_digest.w2 == right.fix_digest.w2 and left.fix_digest.w3 == right.fix_digest.w3
+    not _diagnostic_less(left, right) and not _diagnostic_less(right, left) and _digest_equal(left.fix_digest, right.fix_digest)
+
+# reason: canonical boolean ordering predicate shared between lint_kernel model and output adapters
+@allow(primitive_api)
+pub fn lint_diagnostic_less_v1(left: DiagnosticV1, right: DiagnosticV1) -> bool:
+    _diagnostic_less(left, right)
 
 pub fn lint_sort_and_deduplicate(diagnostics: [DiagnosticV1]) -> [DiagnosticV1]:
     var sorted: [DiagnosticV1] = []
