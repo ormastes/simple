@@ -998,8 +998,32 @@ impl InterpreterBackendImpl:
             case HirExprKind.ConvertCall(inner, target):
                 self.eval_convert_call(inner, target, ctx, expr.span)
 
-            case HirExprKind.Comprehension(_, comp_expr, comp_clauses):
-                self.eval_comprehension(comp_expr, comp_clauses, ctx)
+            case HirExprKind.Comprehension(comp_kind, comp_expr, comp_clauses):
+                match comp_kind:
+                    case HirComprehensionKind.Dict:
+                        val collected = self.eval_comprehension(comp_expr, comp_clauses, ctx)?
+                        var dict: Dict<text, Value> = {}
+                        match collected:
+                            case Value.Array(items):
+                                val items_t: [Value] = items
+                                for pair_item in items_t:
+                                    match pair_item:
+                                        case Value.Tuple(parts):
+                                            val parts_t: [Value] = parts
+                                            if parts_t.len() != 2:
+                                                return Err(BackendError.type_error("dict comprehension entry must be a (key, value) pair", Some(expr.span)))
+                                            val enc_key: text? = backend_dict_key_encode_v1(parts_t[0])
+                                            if enc_key.is_none():
+                                                if interp_absent(parts_t[0]):
+                                                    return Err(BackendError.runtime_error("dictionary key is absent", Some(expr.span)))
+                                                return Err(BackendError.type_error("dict key must be text, int, struct, or tuple", Some(expr.span)))
+                                            dict[enc_key.unwrap()] = parts_t[1]
+                                        case _:
+                                            return Err(BackendError.type_error("dict comprehension entry must be a (key, value) pair", Some(expr.span)))
+                            case _: ()
+                        Ok(Value.Dict(dict))
+                    case _:
+                        self.eval_comprehension(comp_expr, comp_clauses, ctx)
 
             case HirExprKind.TupleIndex(base, index):
                 val tb = self.eval_expr(base, ctx)?
