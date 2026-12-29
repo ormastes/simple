@@ -152,7 +152,7 @@ fn oracle_clip_span(offset: i64, count: i64, capacity: i64) -> i64:
         start = 0
     if start >= capacity:
         return oracle_clip_pack(0, 0)
-    if start + n > capacity:
+    if n > capacity - start:
         n = capacity - start
     if n <= 0:
         return oracle_clip_pack(0, 0)
@@ -169,6 +169,8 @@ fn oracle_clip_span_pair(dst_offset: i64, src_offset: i64, count: i64,
     """
     if count <= 0 or dst_capacity <= 0 or src_capacity <= 0:
         return oracle_clip_pack(0, 0)
+    if dst_offset == (-9223372036854775807 - 1) or src_offset == (-9223372036854775807 - 1):
+        return oracle_clip_pack(0, 0)
     var d: i64 = dst_offset
     var s: i64 = src_offset
     var n: i64 = count
@@ -179,15 +181,20 @@ fn oracle_clip_span_pair(dst_offset: i64, src_offset: i64, count: i64,
     if s < 0 and (0 - s) > head:
         head = 0 - s
     if head > 0:
+        if head >= n:
+            return oracle_clip_pack(0, 0)
+        val i64_max: i64 = 9223372036854775807
+        if d > i64_max - head or s > i64_max - head:
+            return oracle_clip_pack(0, 0)
         d = d + head
         s = s + head
         n = n - head
     if n <= 0 or d >= dst_capacity or s >= src_capacity:
         return oracle_clip_pack(0, 0)
     # Tail clip: the tighter of the two capacities wins.
-    if d + n > dst_capacity:
+    if n > dst_capacity - d:
         n = dst_capacity - d
-    if s + n > src_capacity:
+    if n > src_capacity - s:
         n = src_capacity - s
     if n <= 0:
         return oracle_clip_pack(0, 0)
@@ -200,13 +207,16 @@ fn oracle_clip_paired_src(src_offset: i64, dst_offset: i64, clipped_dst: i64) ->
 
 # --- kernel set v1 (contract §5) --------------------------------------------
 
+fn _oracle_span_ok(offset: i64, count: i64, len: i64) -> bool:
+    count > 0 and offset >= 0 and len >= count and offset <= len - count
+
 fn oracle_fill_const(mut dst: [u32], offset: i64, count: i64, colour: i64):
     """fill_const: a STORE, not a blend. Source alpha is written verbatim."""
-    if count <= 0:
+    if not _oracle_span_ok(offset, count, dst.len().to_i64()):
         return
     var i: i64 = 0
     while i < count:
-        dst[(offset + i).to_i32()] = colour as u32
+        dst[offset + i] = colour as u32
         i = i + 1
 
 fn oracle_copy_span(mut dst: [u32], dst_offset: i64, src: [u32],
@@ -217,54 +227,54 @@ fn oracle_copy_span(mut dst: [u32], dst_offset: i64, src: [u32],
     optimization: ascending iteration corrupts a right-shifting scroll, which
     is precisely what scroll_rect will exercise.
     """
-    if count <= 0:
+    if not _oracle_span_ok(dst_offset, count, dst.len().to_i64()) or not _oracle_span_ok(src_offset, count, src.len().to_i64()):
         return
     if dst_offset > src_offset:
         var i: i64 = count - 1
         while i >= 0:
-            dst[(dst_offset + i).to_i32()] = src[(src_offset + i).to_i32()]
+            dst[dst_offset + i] = src[src_offset + i]
             i = i - 1
         return
     var j: i64 = 0
     while j < count:
-        dst[(dst_offset + j).to_i32()] = src[(src_offset + j).to_i32()]
+        dst[dst_offset + j] = src[src_offset + j]
         j = j + 1
 
 fn oracle_src_over_const(mut dst: [u32], offset: i64, count: i64, colour: i64):
     """src_over_const: blend one constant colour over each destination pixel."""
-    if count <= 0:
+    if not _oracle_span_ok(offset, count, dst.len().to_i64()):
         return
     val sa = oracle_alpha(colour)
     if sa == 0:
         return
     var i: i64 = 0
     while i < count:
-        val idx = (offset + i).to_i32()
+        val idx = offset + i
         dst[idx] = oracle_src_over_chrome(colour, dst[idx] as i64, true) as u32
         i = i + 1
 
 fn oracle_src_over_image(mut dst: [u32], dst_offset: i64, src: [u32],
                          src_offset: i64, count: i64):
     """src_over_image: blend src[i] over dst[i], pixel by pixel."""
-    if count <= 0:
+    if not _oracle_span_ok(dst_offset, count, dst.len().to_i64()) or not _oracle_span_ok(src_offset, count, src.len().to_i64()):
         return
     var i: i64 = 0
     while i < count:
-        val d_idx = (dst_offset + i).to_i32()
-        val s_idx = (src_offset + i).to_i32()
+        val d_idx = dst_offset + i
+        val s_idx = src_offset + i
         dst[d_idx] = oracle_src_over_chrome(src[s_idx] as i64, dst[d_idx] as i64, false) as u32
         i = i + 1
 
 fn oracle_mask_src_over(mut dst: [u32], dst_offset: i64, colour: i64,
                         mask: [u32], mask_offset: i64, count: i64):
     """mask_src_over: coverage-modulated constant colour (contract §7)."""
-    if count <= 0:
+    if not _oracle_span_ok(dst_offset, count, dst.len().to_i64()) or not _oracle_span_ok(mask_offset, count, mask.len().to_i64()):
         return
     var i: i64 = 0
     while i < count:
-        val m = mask[(mask_offset + i).to_i32()] as i64
+        val m = mask[mask_offset + i] as i64
         if m > 0:
-            val d_idx = (dst_offset + i).to_i32()
+            val d_idx = dst_offset + i
             val s = oracle_modulate_alpha(colour, m)
             dst[d_idx] = oracle_src_over(s, dst[d_idx] as i64) as u32
         i = i + 1
@@ -282,7 +292,7 @@ fn oracle_blend_const_pct(mut dst: [u32], offset: i64, count: i64, colour: i64,
     """Constant colour at an integer percent opacity over an opaque
     destination; twin of `blend_opacity` (web paint primitives) and
     rt_engine2d_blend_const_span_pct_u32."""
-    if count <= 0 or opacity_pct <= 0:
+    if opacity_pct <= 0 or not _oracle_span_ok(offset, count, dst.len().to_i64()):
         return
     var i: i64 = 0
     if opacity_pct >= 100:
@@ -308,7 +318,7 @@ fn oracle_blend_cov(mut dst: [u32], offset: i64, colcov: [i32], count: i64,
     """Separable soft-shadow coverage row; twin of
     `_scalar_blend_cov_row_in_place` and rt_engine2d_blend_cov_span_u32.
     Coverage colcov[i]*cov_y/256 == 0 leaves the pixel untouched."""
-    if count <= 0:
+    if not _oracle_span_ok(offset, count, dst.len().to_i64()) or colcov.len().to_i64() < count:
         return
     val sr = oracle_red(colour)
     val sg = oracle_green(colour)
@@ -318,7 +328,9 @@ fn oracle_blend_cov(mut dst: [u32], offset: i64, colcov: [i32], count: i64,
         val cov = ((colcov[i] as i64) * cov_y) / 256
         if cov > 0:
             var a = (cov * alpha) / 255
-            if a > 256:
+            if a < 0:
+                a = 0
+            elif a > 256:
                 a = 256
             val d = dst[offset + i] as i64
             dst[offset + i] = oracle_pack(255,
@@ -332,7 +344,7 @@ fn oracle_blend_mask_opaque(mut dst: [u32], dst_offset: i64, colour: i64,
     """A8 glyph mask over an opaque destination; twin of `blit_glyph`
     (font_rasterizer) and rt_engine2d_blend_mask_span_u32. Mask 0 leaves the
     whole pixel (alpha included) untouched."""
-    if count <= 0:
+    if not _oracle_span_ok(dst_offset, count, dst.len().to_i64()) or not _oracle_span_ok(mask_offset, count, mask.len().to_i64()):
         return
     val sr = oracle_red(colour)
     val sg = oracle_green(colour)
@@ -365,7 +377,14 @@ fn _oracle_box_blur_geometry_ok(src_len: i64, src_w: i64, src_h: i64, x: i64,
                                 y: i64, w: i64, h: i64, radius: i64) -> bool:
     if src_w <= 0 or src_h <= 0 or w <= 0 or h <= 0 or radius < 0:
         return false
-    if x < 0 or y < 0 or x + w > src_w or y + h > src_h:
+    if radius > (9223372036854775807 - h) / 2:
+        return false
+    val rows = h + 2 * radius
+    if w > 9223372036854775807 / rows:
+        return false
+    if x < 0 or y < 0 or x >= src_w or y >= src_h or w > src_w - x or h > src_h - y:
+        return false
+    if src_w > 9223372036854775807 / src_h:
         return false
     src_len == src_w * src_h
 
@@ -433,8 +452,12 @@ fn oracle_box_blur_v(horizontal: [u32], w: i64, h: i64, radius: i64, y: i64,
     """Vertical pass over the output of oracle_box_blur_h (same w, h, radius,
     y, src_h). Returns w * h pixels: (px, py) is the mean of horizontal rows
     py..py+2*radius whose source row y - radius + j lies inside [0, src_h)."""
+    if w <= 0 or h <= 0 or radius < 0:
+        return []
+    if radius > (9223372036854775807 - h) / 2:
+        return []
     val rows = h + 2 * radius
-    if w <= 0 or h <= 0 or radius < 0 or horizontal.len() != w * rows:
+    if w > 9223372036854775807 / rows or horizontal.len() != w * rows:
         return []
     var ca: [i64] = [0; w]
     var cr: [i64] = [0; w]
@@ -598,11 +621,11 @@ fn oracle_hash_span(buf: [u32], offset: i64, count: i64) -> i64:
     fixtures and stays comfortably positive.
     """
     var h: i64 = 0xCBF29CE484222325
-    if count <= 0:
+    if not _oracle_span_ok(offset, count, buf.len().to_i64()):
         return h & 0xFFFFFFFFFFFF
     var i: i64 = 0
     while i < count:
-        val v = buf[(offset + i).to_i32()] as i64
+        val v = buf[offset + i] as i64
         var byte_idx: i64 = 0
         while byte_idx < 4:
             h = (h ^ ((v >> (byte_idx * 8)) & 0xFF)) & 0xFFFFFFFFFFFF

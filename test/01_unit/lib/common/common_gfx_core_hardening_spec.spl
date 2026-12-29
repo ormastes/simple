@@ -1,0 +1,420 @@
+# Focused unit spec covering hardening & perf fixes in
+# src/lib/common/{engine,gpu,renderdoc,render_scene}/**.
+
+use std.spec.{describe, it, expect}
+
+use std.common.engine.color.{EngineColor, Rgba8}
+use std.common.engine.rect.{Rect2}
+use std.common.engine.units.{Angle}
+use std.common.engine.math2d.{Vec2}
+use std.common.engine.math3d.{Vec3, Mat3, Mat4, Quaternion}
+use std.common.engine.signal.signal.{Signal}
+use std.common.engine.interaction.hit_proxy.{HitProxy2D}
+use std.common.engine.interaction.hit_grid_u32.{
+    SIMPLE_2D_HIT_GRID_MISS,
+    simple_2d_hit_grid_rasterize,
+    simple_2d_hit_grid_query
+}
+use std.common.engine.interaction.hit_test.{ancestor_path_of}
+use std.common.engine.interaction.draw_ir_hit_bridge.{group_collisions}
+use std.common.engine.interaction.window_event_adapter.{pointer_event_from_window_record}
+use std.common.io.window_event.{WindowEventRecord, WINDOW_EVENT_POINTER_MOVE}
+use std.common.engine.audio.simple_audio_device.{SimpleAudioDevice}
+use std.common.engine.audio.simple_audio_environment.{simple_audio_max_error_ppm}
+use std.common.engine.audio.simple_audio_q15.{simple_audio_q15_convolve_reference}
+use std.common.engine.audio.simple_audio_remote_driver.{SimpleAudioRemoteRing, SimpleAudioRemoteReceipt}
+use std.common.engine.audio.sound_synth.{
+    gen_sine, apply_lowpass, apply_highpass, apply_pitch_shift, mix, reverb
+}
+use std.common.engine.physics.joints.{BodyRef, DistanceJoint, JointRegistry}
+
+use std.common.gpu.font_atlas_composite.{
+    font_atlas_subrect_pixels_preblended,
+    font_atlas_composite_metal_packed_source,
+    font_atlas_composite_vulkan_glsl_source,
+    font_atlas_composite_directx_hlsl_source
+}
+use std.common.gpu.engine2d.scalar_oracle.{
+    oracle_fill_const, oracle_copy_span, oracle_blend_cov, oracle_box_blur_h,
+    oracle_clip_span_pair, oracle_hash_span
+}
+use std.common.gpu.engine2d.kernel_registry.{span_batch_new}
+use std.common.gpu.simpleos_host_gpu_protocol.{
+    SIMPLEOS_HOST_GPU_PROTOCOL_VERSION,
+    SimpleOsHostGpuBatch,
+    simpleos_host_gpu_batch_output_bytes,
+    simpleos_host_gpu_validate_batch
+}
+use std.common.gpu.environment_transfer_scheduler_v1.{
+    TransferCostV1, TransferTaskV1, transfer_aware_plan_v1
+}
+use std.common.gpu.render_benchmark_admission.{
+    GpuRenderBenchmarkEvidence, gpu_render_benchmark_evidence_admitted
+}
+
+use std.common.renderdoc.backend_render_record.{
+    backend_render_field, backend_render_record_finalize, validate_backend_render_record
+}
+use std.common.renderdoc.renderdoc_log_compare.{
+    renderdoc_xml_chunk_names, extract_render_calls,
+    render_log_compare_report, compare_render_logs
+}
+use std.common.renderdoc.simpleos_render_target_evidence.{
+    SimpleOsRenderTargetEvidence, validate_simpleos_render_target_evidence
+}
+use std.common.renderdoc.simpleos_simd_render_evidence.{
+    CpuSimdKernelEvidence, SimpleOsSimdRenderEvidence, validate_simpleos_simd_render_evidence
+}
+
+use std.common.render_scene.scene.{
+    RenderScene, SceneCommand, render_scene, scene_fill_rect, scene_text, scene_blur_rect, argb
+}
+use std.common.render_scene.scene_to_canvas2d_json.{
+    render_scene_to_canvas2d_ops, render_scene_to_canvas2d_ops_with_offset_and_scale
+}
+use std.common.render_scene.engine_float.{FloatEffectEngine, float_effect_engine, clamp_f64, f64_sin}
+use std.common.render_scene.engine_int.{IntEffectEngine, int_effect_engine, int_cos_256}
+use std.common.render_scene.matrix4.{Matrix4, sin_deg}
+use std.common.render_scene.executor.{
+    clear_effect_engine, execute_scene_to_buffer_receipt, scene_bounds, apply_box_blur
+}
+use std.common.render_scene.office_style_resolver.{
+    StyleDecl, ResolvedStyle, style_to_css_text, style_to_sgr
+}
+
+val _ZERO_HASH: text = "0000000000000000000000000000000000000000000000000000000000000000"
+var _sig_hits: i64 = 0
+
+fn _record_sig_hit(_m: text):
+    _sig_hits = _sig_hits + 1
+
+fn _sample_record(producer: text, nonblank: text, width: text, height: text, stride: text, pixels: text) -> [BackendRenderField]:
+    [
+        backend_render_field("commands.count", "1", "i64", true),
+        backend_render_field("frame.backend_handle", "1", "i64", true),
+        backend_render_field("frame.complete", "true", "bool", true),
+        backend_render_field("producer.actual_backend", "vulkan", "text", true),
+        backend_render_field("producer.adapter", "test-gpu", "text", false),
+        backend_render_field("producer.execution_kind", "native", "text", true),
+        backend_render_field("producer.native_api", "vulkan-1.3", "text", true),
+        backend_render_field("producer.requested_backend", "vulkan", "text", true),
+        backend_render_field("producer.translation_layer", "none", "text", true),
+        backend_render_field("readback.content_hash", _ZERO_HASH, "sha256", true),
+        backend_render_field("readback.format", "argb-u32", "text", true),
+        backend_render_field("readback.height", height, "i64", true),
+        backend_render_field("readback.nonblank_pixel_count", nonblank, "i64", true),
+        backend_render_field("readback.pixel_count", pixels, "i64", true),
+        backend_render_field("readback.source", "device_readback", "text", true),
+        backend_render_field("readback.stride", stride, "i64", true),
+        backend_render_field("readback.width", width, "i64", true),
+        backend_render_field("target.content_hash", _ZERO_HASH, "sha256", true),
+        backend_render_field("target.format", "argb-u32", "text", true),
+        backend_render_field("target.height", height, "i64", true),
+        backend_render_field("target.stride", stride, "i64", true),
+        backend_render_field("target.width", width, "i64", true)
+    ]
+
+describe "common/engine hardening":
+    it "guards hit_grid_u32 against negative, zero, and overflowing dimensions":
+        val empty_neg = simple_2d_hit_grid_rasterize([], -10, -10)
+        expect(empty_neg.width).to_equal(0)
+        expect(empty_neg.cells.len()).to_equal(0)
+        val empty_big = simple_2d_hit_grid_rasterize([], 50000, 50000)
+        expect(empty_big.width).to_equal(0)
+        expect(empty_big.cells.len()).to_equal(0)
+        expect(simple_2d_hit_grid_query(empty_neg, 0, 0)).to_equal(SIMPLE_2D_HIT_GRID_MISS)
+
+    it "stops ancestor_path_of immediately on cycles":
+        var parents: Dict<i64, i64> = {}
+        parents[1] = 2
+        parents[2] = 1
+        val path = ancestor_path_of(parents, 1)
+        expect(path.len()).to_equal(2)
+
+    it "rejects empty/inverted rects in Rect2.intersects and group_collisions":
+        val outer = Rect2.new(0.0, 0.0, 10.0, 10.0)
+        val inverted = Rect2.new(5.0, 5.0, -2.0, -2.0)
+        expect(outer.intersects(inverted)).to_be(false)
+        val nan_v = 0.0 / 0.0
+        val nan_rect = Rect2.new(nan_v, 0.0, 5.0, 5.0)
+        expect(outer.intersects(nan_rect)).to_be(false)
+        val p1 = HitProxy2D.create(1, 0, 0, 20, 20)
+        val p2 = HitProxy2D.create(2, 10, 5, 5, 10)
+        expect(group_collisions([p1, p2]).len()).to_equal(0)
+
+    it "clamps narrowing window event coordinates safely":
+        val rec = WindowEventRecord(
+            kind: WINDOW_EVENT_POINTER_MOVE,
+            window_handle: 1,
+            sequence: 0,
+            timestamp_ns: 0,
+            key: 0,
+            scancode: 0,
+            action: 0,
+            modifiers: 0,
+            text_handle: 0,
+            text_length: 0,
+            x_milli: 9000000000000000,
+            y_milli: -9000000000000000,
+            delta_x_milli: 0,
+            delta_y_milli: 0,
+            width: 0,
+            height: 0
+        )
+        val mapped = pointer_event_from_window_record(rec)
+        expect(mapped.matched).to_be(true)
+        expect(mapped.event.x).to_equal(2147483647)
+        expect(mapped.event.y).to_equal(-2147483648)
+
+    it "handles negative ARGB unpacking and NaN channel clamping in color":
+        val c = EngineColor.rgba(0.0 / 0.0, 2.0, -1.0, 1.0).to_rgba8()
+        expect(c.r).to_equal(0)
+        expect(c.g).to_equal(255)
+        expect(c.b).to_equal(0)
+        expect(c.a).to_equal(255)
+        val unpacked = Rgba8.from_u32(-65536)
+        expect(unpacked.a).to_equal(255)
+        expect(unpacked.r).to_equal(255)
+
+    it "guards audio device state transition, q15 overflow, remote deadline overflow, and synth NaN":
+        var dev = SimpleAudioDevice.create("linux", "pipewire", true, false)
+        expect(dev.open(true)).to_equal("opened")
+        expect(dev.device_lost()).to_equal("disconnected")
+        expect(dev.stop()).to_equal("stopped")
+        expect(dev.state).to_equal("open")
+        expect(dev.start(true, false)).to_equal("invalid-state")
+
+        val conv = simple_audio_q15_convolve_reference([2147483648u32, 2147483648u32], [2147483648u32, 2147483648u32])
+        expect(conv.len()).to_equal(3)
+
+        var ring = SimpleAudioRemoteRing.create(4)
+        expect(ring.publish(0, 1u64, 0u64, 18446744073709551600u64, 100u64, 64, 2, 16, "hrtf-bank", 7)).to_equal("invalid-work")
+        val bad_receipt = SimpleAudioRemoteReceipt(generation: 99u64, correlation_id: 99u64, service_elapsed_ns: 1u64, provider: "remote-host-cuda", native_handle: 1, device_identity: 1, readback_checksum: 1, normalized_error_millionths: 0, status: "device-readback")
+        expect(ring.complete(0, bad_receipt)).to_equal("invalid-state")
+
+        expect(gen_sine(440.0, 0.0 / 0.0, 48000).len()).to_equal(0)
+        expect(gen_sine(440.0, 10.0, 0).len()).to_equal(0)
+        val samples = [0.5, -0.5, 0.25]
+        expect(apply_lowpass(samples, 0.0, 48000).len()).to_equal(3)
+        expect(apply_highpass(samples, -10.0, 48000).len()).to_equal(3)
+        expect(apply_pitch_shift(samples, 0.0 / 0.0, 48000).len()).to_equal(3)
+        val mixed = mix([[0.0 / 0.0]])
+        expect(mixed[0]).to_equal(0.0)
+        val rev = reverb(samples, 48000, 1.5, 0.5)
+        expect(rev.len()).to_equal(3)
+        expect(simple_audio_max_error_ppm([0.0 / 0.0], [0.0])).to_equal(1000000)
+
+    it "guards math2d/math3d/joints against NaN and degenerate matrices":
+        val inv = Mat4.perspective(Angle(radians: 0.0), 1.0, 0.1, 100.0)
+        expect(inv.get(0, 0)).to_equal(1.0)
+        val ortho = Mat4.orthographic(1.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+        expect(ortho.get(0, 0)).to_equal(1.0)
+        val nan_v = 0.0 / 0.0
+        var m3 = Mat3.identity()
+        expect(m3.get(9, 9)).to_equal(0.0)
+        val q = Quaternion.from_mat3(Mat3(data: [nan_v, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]))
+        expect(q.w).to_equal(1.0)
+        val dj = DistanceJoint.new(BodyRef(body_id: 0), BodyRef(body_id: 1), 1.0)
+        val jf = dj.compute_force(nan_v, 0.0, 1.0, 0.0)
+        expect(jf.fx).to_equal(0.0)
+        val v2 = Vec2(x: 1.0e200, y: 0.0).normalized()
+        expect(v2.x).to_equal(1.0)
+        val v3 = Vec3(x: 0.0, y: 1.0e200, z: 0.0).normalized()
+        expect(v3.y).to_equal(1.0)
+        var reg = JointRegistry.new()
+        reg.next_id = 2147483647
+        expect(reg.add_distance(dj).is_null()).to_be(true)
+
+    it "retires multiple once signal listeners cleanly in one emit":
+        _sig_hits = 0
+        var sig = Signal.create("burst")
+        sig.connect_once(_record_sig_hit)
+        sig.connect_once(_record_sig_hit)
+        sig.connect(_record_sig_hit)
+        sig.emit("go")
+        expect(_sig_hits).to_equal(3)
+        expect(sig.connection_count()).to_equal(1)
+
+describe "common/gpu hardening":
+    it "clamps preblended coverage table entries and hardens packed shaders":
+        val atlas: [u32] = [0xFF000000u32]
+        var tbl: [i64] = []
+        var i = 0
+        while i < 256:
+            tbl.push(999)
+            i = i + 1
+        val px = font_atlas_subrect_pixels_preblended(atlas, 1, 1, 0, 0, 1, 1, 0xFF112233u32, tbl)
+        expect(px[0]).to_equal(0xFF112233u32)
+        expect(font_atlas_composite_metal_packed_source()).to_contain("0xffffffffu / ah")
+        expect(font_atlas_composite_vulkan_glsl_source()).to_contain("atlas.length()")
+        expect(font_atlas_composite_directx_hlsl_source()).to_contain("clamp(dr")
+
+    it "bounds-checks scalar_oracle span kernels and avoids i64 overflows":
+        var dst: [u32] = [1u32, 2u32, 3u32, 4u32]
+        oracle_fill_const(dst, -1, 2, 9)
+        oracle_fill_const(dst, 3, 5, 9)
+        expect(dst[0]).to_equal(1u32)
+        expect(dst[3]).to_equal(4u32)
+        oracle_copy_span(dst, 2, dst, 0, 5)
+        oracle_blend_cov(dst, 0, [10], 4, 256, 255, 0xFFFFFFFF)
+        expect(oracle_box_blur_h([0u32], 1, 1, 0, 0, 1, 1, 9223372036854775800).len()).to_equal(0)
+        expect(oracle_clip_span_pair(-9223372036854775807 - 1, 0, 4, 4, 4)).to_equal(0)
+        expect(oracle_hash_span(dst, 0, 100)).to_be_greater_than(0)
+
+    it "clamps negative span_batch_new capacity":
+        val batch = span_batch_new(-5)
+        expect(batch.capacity).to_equal(0)
+        expect(batch.ops.len()).to_equal(0)
+
+    it "rejects overflowing protocol output sizes and transfer costs":
+        val big_batch = SimpleOsHostGpuBatch(
+            version: SIMPLEOS_HOST_GPU_PROTOCOL_VERSION,
+            generation: 1,
+            run_id: "r1",
+            frame_id: 1,
+            kind: "processing",
+            backend: "vulkan",
+            width: 0,
+            height: 0,
+            element_count: 4611686018427387905,
+            payload_bytes: 16,
+            payload_checksum: 1
+        )
+        expect(simpleos_host_gpu_batch_output_bytes(big_batch)).to_equal(0)
+        expect(simpleos_host_gpu_validate_batch(big_batch).ok).to_be(false)
+
+        val t1 = TransferTaskV1(invocation_id: 1u64, residency_class: 1u64, cost: TransferCostV1(host_to_device_bytes: 0u64, device_to_host_bytes: 18446744073709551615u64), deferrals: 0)
+        val t2 = TransferTaskV1(invocation_id: 2u64, residency_class: 1u64, cost: TransferCostV1(host_to_device_bytes: 0u64, device_to_host_bytes: 10u64), deferrals: 0)
+        expect(transfer_aware_plan_v1([t1, t2], 100u64).is_err()).to_be(true)
+
+    it "rejects overflowing dimensions in render_benchmark_admission":
+        val ev = GpuRenderBenchmarkEvidence(
+            runner: "bench", fixture_hash: "h", event_script_hash: "e",
+            width: 4611686018427387904, height: 2, pixel_format: "argb-u32",
+            timing_boundary: "fence", warmup_count: 1, sample_count: 20,
+            backend: "vulkan", device_identity: "gpu0", source_revision: "rev",
+            binary_hash: "bin", p50_ns: 10, p95_ns: 20, max_rss_bytes: 100,
+            upload_bytes: 0, timed_buffer_allocation_count: 0,
+            retained_buffer_bytes: 10, teardown_released_bytes: 10,
+            timed_full_frame_upload_count: 0, timed_readback_bytes: 0,
+            capture_count: 1, capture_readback_bytes: 0,
+            fence_completion_count: 20, completion_poll_count: 20,
+            cpu_completion_wait_count: 0, frame_ring_capacity: 2,
+            max_frames_in_flight: 2, unconditional_submit_wait: false,
+            event_generation_count: 20, damage_area_pixels: 0,
+            fallback_used: false, device_execution_proven: true
+        )
+        expect(gpu_render_benchmark_evidence_admitted(ev)).to_be(false)
+
+describe "common/renderdoc hardening":
+    it "rejects nonblank > pixel_count and format mismatch in backend_render_record":
+        val rec_bad = backend_render_record_finalize("prod-a", _sample_record("prod-a", "99", "2", "2", "8", "4"))
+        expect(validate_backend_render_record(rec_bad).is_err()).to_be(true)
+
+    it "parses XML name attribute strictly and avoids index truncation at >= 1000":
+        val xml = "<chunk filename=\"wrong\" name=\"vkCmdDraw\" /><chunk name=\"vkCmdDispatch\" />"
+        val names = renderdoc_xml_chunk_names(xml)
+        expect(names.len()).to_equal(2)
+        expect(names[0]).to_equal("vkCmdDraw")
+        expect(names[1]).to_equal("vkCmdDispatch")
+
+        val fields = [
+            backend_render_field("commands.1000.call", "vkCmdDraw", "text", true),
+            backend_render_field("commands.1000.kind", "draw", "text", true)
+        ]
+        val rec = backend_render_record_finalize("p", fields)
+        val calls = extract_render_calls(rec)
+        expect(calls.len()).to_equal(1)
+        expect(calls[0].index).to_equal(1000)
+
+        val res = compare_render_logs(rec, backend_render_record_finalize("q", []))
+        val report = render_log_compare_report(res, -5)
+        expect(report).to_contain("1 more finding(s)")
+
+    it "rejects virtual marker in physical-board target evidence and negative scalar tail":
+        val target = SimpleOsRenderTargetEvidence(
+            runtime_kind: "physical-board", architecture: "x86_64",
+            board_id: "b1", board_model: "m1", board_revision: "virtual-rev",
+            board_serial_hash: _ZERO_HASH, firmware_hash: _ZERO_HASH,
+            boot_transport: "usb", display_controller: "drm", driver_id: "drv",
+            scanout_id: 1, resource_id: 1, dma_mode: "coherent",
+            cache_mode: "wb", iommu_mode: "on", width: 2, height: 2, stride: 8,
+            format: "argb-u32", surface_handle: 1, present_sequence: 1,
+            frame_complete: true, guest_readback_source: "device_readback",
+            guest_pixel_hash: _ZERO_HASH, serial_log_path: "serial.log",
+            serial_log_hash: _ZERO_HASH, capture_kind: "hdmi",
+            capture_path: "cap.png", capture_hash: _ZERO_HASH,
+            capture_pixel_hash: _ZERO_HASH, capture_tool: "grab",
+            boot_id: "boot", frame_id: "frame",
+            capture_boot_id: "boot", capture_frame_id: "frame",
+            oracle_hash: _ZERO_HASH, oracle_mismatch_count: 0
+        )
+        expect(validate_simpleos_render_target_evidence(target).valid).to_be(false)
+
+        val simd = SimpleOsSimdRenderEvidence(
+            requested_arch: "x86_64", actual_arch: "x86_64",
+            requested_isa: "avx2", detected_isa: "avx2",
+            execution_host: "native-host", feature_detection_source: "cpuid",
+            qemu_machine: "", qemu_cpu: "", guest_image_hash: _ZERO_HASH,
+            boot_id: "b", frame_id: "f", surface_handle: 1,
+            kernels: [
+                CpuSimdKernelEvidence(operation: "fill", dispatch_calls: 1, vector_chunks: 1, vector_lanes: 8, scalar_tail_pixels: -1, scalar_fallback_calls: 0, output_hash: _ZERO_HASH, fallback_reason: ""),
+                CpuSimdKernelEvidence(operation: "copy", dispatch_calls: 1, vector_chunks: 1, vector_lanes: 8, scalar_tail_pixels: 0, scalar_fallback_calls: 0, output_hash: _ZERO_HASH, fallback_reason: ""),
+                CpuSimdKernelEvidence(operation: "alpha", dispatch_calls: 1, vector_chunks: 1, vector_lanes: 8, scalar_tail_pixels: 0, scalar_fallback_calls: 0, output_hash: _ZERO_HASH, fallback_reason: ""),
+                CpuSimdKernelEvidence(operation: "scroll", dispatch_calls: 1, vector_chunks: 1, vector_lanes: 8, scalar_tail_pixels: 0, scalar_fallback_calls: 0, output_hash: _ZERO_HASH, fallback_reason: "")
+            ],
+            scalar_oracle_hash: _ZERO_HASH, simd_output_hash: _ZERO_HASH,
+            qmp_capture_hash: _ZERO_HASH, mismatch_count: 0
+        )
+        expect(validate_simpleos_simd_render_evidence(simd).valid).to_be(false)
+
+describe "common/render_scene hardening":
+    it "escapes control bytes and emits blurRect in Canvas2D JSON":
+        val sc = render_scene([
+            scene_text(0, 0, "a\u{0007}b", 0xFFFFFFFFu32, 12),
+            scene_blur_rect(1, 2, 3, 4, 2)
+        ], 10, 10)
+        val json = render_scene_to_canvas2d_ops(sc)
+        expect(json).to_contain("\\u0007")
+        expect(json).to_contain("\"op\":\"blurRect\"")
+        val neg_vp = render_scene([], -5, -5)
+        expect(render_scene_to_canvas2d_ops_with_offset_and_scale(neg_vp, 0, 0, 2)).to_contain("\"width\":0,\"height\":0")
+
+    it "guards NaN/Inf in FloatEffectEngine and Matrix4 and overflow in IntEffectEngine":
+        expect(clamp_f64(0.0 / 0.0, 2.0, 5.0)).to_equal(2.0)
+        expect(f64_sin(0.0 / 0.0)).to_equal(0.0)
+        expect(sin_deg(0.0 / 0.0)).to_equal(0.0)
+        val ie = int_effect_engine()
+        # t = 500/100 = 5.0 extrapolates to 500, clamped to 255 (not wrapped to 244)
+        expect(ie.lerp_channel(0u32, 100u32, 500, 100)).to_equal(255u32)
+        expect(ie.lerp_channel(50u32, 100u32, -500, 100)).to_equal(0u32)
+        expect(int_cos_256(2147483647)).to_be_greater_than(-257)
+        expect(ie.shadow_ring_alpha(200, 0, 50000)).to_equal(0)
+
+    it "handles executor fallback fill/blend, negative scene bounds, and sliding box blur":
+        clear_effect_engine()
+        val sc = render_scene([
+            scene_fill_rect(0, 0, 4, 4, argb(128, 200, 100, 50)),
+            scene_fill_rect(1, 1, 100000, 100000, 0xFFFF0000u32)
+        ], 4, 4)
+        val res = execute_scene_to_buffer_receipt(sc, [0u32; 16], 4, 4)
+        expect(res.unsupported).to_equal(0)
+        expect(res.buffer[0]).to_be_greater_than(0u32)
+        expect(res.buffer[5]).to_equal(0xFFFF0000u32)
+
+        val neg_sc = render_scene([scene_fill_rect(-20, -10, 5, 4, 0xFFFFFFFFu32)], 10, 10)
+        val b = scene_bounds(neg_sc)
+        expect(b.width).to_equal(5u32)
+        expect(b.height).to_equal(4u32)
+
+        var buf: [u32] = [0xFF000000u32, 0xFFFFFFFFu32, 0xFF000000u32, 0xFFFFFFFFu32]
+        apply_box_blur(buf, 4, 1, 0, 0, 4, 1, 1)
+        expect(buf[0]).to_be_greater_than(0xFF000000u32)
+
+    it "formats office style CSS and SGR cleanly":
+        val st = ResolvedStyle(decls: [
+            StyleDecl(property: "font-weight", value: "bold"),
+            StyleDecl(property: "font-style", value: "italic")
+        ])
+        expect(style_to_css_text(st)).to_equal("font-weight: bold; font-style: italic;")
+        expect(style_to_sgr(st)).to_equal("1;3")

@@ -12,7 +12,8 @@ use common.render_scene.scene.{argb, argb_alpha, argb_red, argb_green, argb_blue
 # ============================================================================
 
 fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64:
-    """Clamp v to [lo, hi] range."""
+    """Clamp v to [lo, hi] range. NaN maps to lo."""
+    if v != v: return lo
     if v < lo: return lo
     if v > hi: return hi
     v
@@ -74,17 +75,26 @@ fn f64_exp(x: f64) -> f64:
                 i = i + 1
     result
 
+fn f64_is_finite(v: f64) -> bool:
+    v == v and v <= 1.7976931348623157e308 and v >= -1.7976931348623157e308
+
 fn f64_sin(angle_rad: f64) -> f64:
     """Approximate sin(x) using Taylor series. Input in radians."""
+    if not f64_is_finite(angle_rad):
+        return 0.0
     val pi = 3.141592653589793
     val two_pi = 6.283185307179586
-    # Normalize to [-pi, pi]
+    # Normalize to [-pi, pi] in O(1) without unbounded loops
     var x = angle_rad
-    # Reduce modulo 2*pi
-    while x > pi:
-        x = x - two_pi
-    while x < (0.0 - pi):
-        x = x + two_pi
+    if x > pi or x < (0.0 - pi):
+        val k = ((x + pi) / two_pi)
+        val ki = k.to_i64()
+        val kf = if k < ki.to_f64(): ki - 1 else: ki
+        x = x - kf.to_f64() * two_pi
+        if x > pi:
+            x = x - two_pi
+        if x < (0.0 - pi):
+            x = x + two_pi
     # Taylor: sin(x) ~ x - x^3/6 + x^5/120 - x^7/5040 + x^9/362880
     val x2 = x * x
     val x3 = x2 * x
@@ -176,7 +186,8 @@ impl EffectEngine for FloatEffectEngine:
         """
         if ring_count <= 0:
             return 0
-        val t = ring.to_f64() / ring_count.to_f64()
+        val clamped_ring = if ring < 0: 0 else: (if ring > ring_count: ring_count else: ring)
+        val t = clamped_ring.to_f64() / ring_count.to_f64()
         val gaussian = f64_exp(0.0 - t * t * 3.0)
         val result = base_alpha.to_f64() * gaussian
         val clamped = clamp_f64(result, 0.0, 255.0)
@@ -210,7 +221,8 @@ impl EffectEngine for FloatEffectEngine:
     fn filter_hue_rotate(r: i32, g: i32, b: i32, angle_deg: i32) -> [i32]:
         """Rotate hue by angle_deg degrees using f64 sin/cos and proper 3x3 matrix."""
         val pi = 3.141592653589793
-        val rad = angle_deg.to_f64() * pi / 180.0
+        val deg = angle_deg % 360
+        val rad = deg.to_f64() * pi / 180.0
         val cos_a = f64_cos(rad)
         val sin_a = f64_sin(rad)
         val rf = r.to_f64()
