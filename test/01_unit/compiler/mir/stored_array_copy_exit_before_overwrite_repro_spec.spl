@@ -1,0 +1,253 @@
+# @bug stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17
+# @req REQ-COMPILER-MIR
+# @cover src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/array_move.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @cover src/compiler/80.driver/driver_mir_target.spl
+"""
+# Stored-array copy: early exit before overwrite reproducer
+
+Reproduces `stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17`
+and verifies Fable decision 2026-12-23 #8 across both compilers:
+1. Value semantics win on every early-exit shape between mutating `nx` and
+   overwriting `acc = nx` (pure `if j == 3: break`, struct literal,
+   `nx`-dependent exit, call-dependent exit, whole-struct `var nx = acc`,
+   and `continue` loop), verified live on strict JIT and interpreter.
+2. Self-hosted MIR lowering enables `MirReleasePasses.value_ownership` for
+   both LLVM and Cranelift hosted targets and emits both snapshot isolation
+   (`rt_array_copy`) and overwrite / early-exit / final-exit reclamation
+   (`rt_array_free` + `rt_free`) so 64k iterations stay linear in peak RSS.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_async_mut.io.env_ops.{env_get}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options}
+
+val REPRO_SHAPES_SRC = """struct Acc:
+    items: [i64]
+    n: i64
+
+fn pack(xs: [i64], n: i64) -> Acc:
+    Acc(items: xs, n: n)
+
+fn stop_now(j: i64) -> bool:
+    j == 3
+
+fn run_s1_pure(limit: i64) -> i64:
+    var acc = Acc(items: [], n: 0)
+    var j = 0
+    while j < limit:
+        var nx = pack(acc.items, j)
+        nx.items.push(j)
+        if j == 3:
+            break
+        acc = nx
+        j = j + 1
+    acc.items.len()
+
+fn run_s2_lit(limit: i64) -> i64:
+    var acc = Acc(items: [], n: 0)
+    var j = 0
+    while j < limit:
+        var nx = Acc(items: acc.items, n: j)
+        nx.items.push(j)
+        if nx.items.len() == 4:
+            break
+        acc = nx
+        j = j + 1
+    acc.items.len()
+
+fn run_s3_newval(limit: i64) -> i64:
+    var acc = Acc(items: [], n: 0)
+    var j = 0
+    while j < limit:
+        var nx = pack(acc.items, j)
+        nx.items.push(j)
+        if nx.items.len() == 4:
+            break
+        acc = nx
+        j = j + 1
+    acc.items.len()
+
+fn run_s4_call(limit: i64) -> i64:
+    var acc = Acc(items: [], n: 0)
+    var j = 0
+    while j < limit:
+        var nx = pack(acc.items, j)
+        nx.items.push(j)
+        if stop_now(j):
+            break
+        acc = nx
+        j = j + 1
+    acc.items.len()
+
+fn run_s5_dead(limit: i64) -> i64:
+    var acc = Acc(items: [], n: 0)
+    var j = 0
+    while j < limit:
+        var nx = pack(acc.items, j)
+        nx.items.push(j)
+        if nx.items.len() == 4:
+            return 99
+        acc = nx
+        j = j + 1
+    acc.items.len()
+
+fn run_s6_whole(limit: i64) -> i64:
+    var acc = Acc(items: [], n: 0)
+    var j = 0
+    while j < limit:
+        var nx = acc
+        nx.items.push(j)
+        if nx.items.len() == 4:
+            break
+        acc = nx
+        j = j + 1
+    acc.items.len()
+
+fn run_s7_continue(limit: i64) -> i64:
+    var acc = Acc(items: [], n: 0)
+    var j = 0
+    while j < limit:
+        var nx = pack(acc.items, j)
+        nx.items.push(j)
+        if j % 2 == 1:
+            j = j + 1
+            continue
+        acc = nx
+        j = j + 1
+    acc.items.len()
+
+fn main() -> i64:
+    val s1 = run_s1_pure(10)
+    val s2 = run_s2_lit(10)
+    val s3 = run_s3_newval(10)
+    val s4 = run_s4_call(10)
+    val s5 = run_s5_dead(10)
+    val s6 = run_s6_whole(10)
+    val s7 = run_s7_continue(6)
+    print "S1={s1} S2={s2} S3={s3} S4={s4} S5={s5} S6={s6} S7={s7}"
+    0
+"""
+
+fn lower_mir_with_backend(src: text, backend_name: text) -> MirModule:
+    val ast: ParserModule = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    val ctx = mir_target_context_from("aarch64-apple-darwin", "aarch64", "macos", backend_name, 18)
+    var opts = native_program_options()
+    opts.backend = backend_name
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(opts))
+    ml.prescan_module_struct_names(providers, "app.main")
+    ml.lower_module(hir)
+
+fn callee_name_of_inst(inst: MirInst) -> text:
+    match inst.kind:
+        case Call(_, func_op, _):
+            match func_op.kind:
+                case Const(cv, _):
+                    match cv:
+                        case Str(name): name
+                        case _: ""
+                case _: ""
+        case _: ""
+
+fn find_mir_fn(mir: MirModule, fn_name: text) -> MirFunction?:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with("." + fn_name):
+            return Some(f)
+    None
+
+fn count_calls_in_fn(f: MirFunction, target: text) -> i64:
+    var count = 0
+    for bb in f.blocks:
+        for inst in bb.instructions:
+            if callee_name_of_inst(inst) == target:
+                count = count + 1
+    count
+
+describe "Stored-array early exit before overwrite reproducer":
+    it "enables value_ownership for both LLVM and Cranelift hosted targets":
+        step("Query driver_mir_release_passes for llvm and cranelift options")
+        var llvm_opts = native_program_options()
+        llvm_opts.backend = "llvm"
+        val llvm_passes = driver_mir_release_passes(llvm_opts)
+        expect(llvm_passes.value_ownership).to_equal(true)
+        expect(llvm_passes.returned_structs).to_equal(true)
+
+        var cl_opts = native_program_options()
+        cl_opts.backend = "cranelift"
+        val cl_passes = driver_mir_release_passes(cl_opts)
+        expect(cl_passes.value_ownership).to_equal(true)
+        expect(cl_passes.returned_structs).to_equal(false)
+
+    it "emits snapshot copy and overwrite/exit/final array+struct frees in self-hosted MIR for LLVM and Cranelift":
+        step("Lower all exit shapes under both llvm and cranelift MirReleasePasses")
+        for backend_name in ["llvm", "cranelift"]:
+            val mir = lower_mir_with_backend(REPRO_SHAPES_SRC, backend_name)
+
+            val pack_fn = find_mir_fn(mir, "pack")
+            expect(pack_fn.?).to_equal(true)
+            expect(count_calls_in_fn(pack_fn.unwrap(), "rt_array_copy")).to_be_greater_than(0)
+
+            val s2_fn = find_mir_fn(mir, "run_s2_lit")
+            expect(s2_fn.?).to_equal(true)
+            expect(count_calls_in_fn(s2_fn.unwrap(), "rt_array_copy")).to_be_greater_than(0)
+            expect(count_calls_in_fn(s2_fn.unwrap(), "rt_array_free")).to_be_greater_than(2)
+            expect(count_calls_in_fn(s2_fn.unwrap(), "rt_free")).to_be_greater_than(2)
+
+            for loop_name in ["run_s1_pure", "run_s3_newval", "run_s4_call", "run_s6_whole", "run_s7_continue"]:
+                val lf = find_mir_fn(mir, loop_name)
+                expect(lf.?).to_equal(true)
+                expect(count_calls_in_fn(lf.unwrap(), "rt_array_free")).to_be_greater_than(2)
+                expect(count_calls_in_fn(lf.unwrap(), "rt_free")).to_be_greater_than(2)
+
+            val s6_fn = find_mir_fn(mir, "run_s6_whole").unwrap()
+            expect(count_calls_in_fn(s6_fn, "rt_array_copy")).to_be_greater_than(0)
+
+    it "produces identical value-semantics results on interpreter and strict JIT":
+        step("Run all seven exit shapes on interpreter and strict Cranelift JIT")
+        val runner = self_exe_path() ?? ""
+        expect(runner).to_not_equal("")
+        val base = env_get("TMPDIR")
+        val root = if base != "": base else: "/tmp"
+        val dir = "{root}/stored_array_exit_repro_{getpid()}"
+        dir_create_all(dir)
+        file_write("{dir}/probe.spl", REPRO_SHAPES_SRC)
+
+        val interp_res = shell("SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" run " + dir + "/probe.spl --mode=interpreter 2>&1")
+        val jit_res = shell("SIMPLE_JIT_STRICT=1 SIMPLE_ENGINE_RECEIPT=1 SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" run " + dir + "/probe.spl --mode=jit 2>&1")
+        dir_remove_all(dir)
+
+        expect(interp_res.exit_code).to_equal(0)
+        expect(interp_res.stdout).to_contain("S1=3 S2=3 S3=3 S4=3 S5=99 S6=3 S7=3")
+        expect(jit_res.exit_code).to_equal(0)
+        expect(jit_res.stdout).to_contain("S1=3 S2=3 S3=3 S4=3 S5=99 S6=3 S7=3")
+        expect(jit_res.stdout).to_contain("[engine-receipt] engine=cranelift-jit requested=jit demoted=no")

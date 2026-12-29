@@ -926,6 +926,7 @@ impl MirLowering:
         var copy_is_u8_array = false
         var copy_is_u64_array = false
         var copy_is_f64_array = false
+        var copy_is_flat_scalar_array = false
         var source_type_observed = false
         var source_element_type_known = false
         if val source_hir_type = self.find_local_hir_type(init_local.id):
@@ -936,6 +937,10 @@ impl MirLowering:
                     copy_is_u8_array = element_hir_type.kind == HirTypeKind.Int(8, false)
                     copy_is_u64_array = element_hir_type.kind == HirTypeKind.Int(64, false)
                     copy_is_f64_array = element_hir_type.kind == HirTypeKind.Float(64)
+                    match element_hir_type.kind:
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                            copy_is_flat_scalar_array = true
+                        case _: ()
                 case _: ()
         if val source_mir_type = self.local_mir_type_of(init_local):
             source_type_observed = true
@@ -958,11 +963,11 @@ impl MirLowering:
                     copy_is_f64_array = element_mir_type.kind == MirTypeKind.F64
                 case _: ()
 
-        # `rt_array_copy` keeps packed bytes and packed u64 words packed; the
-        # loop below puts a raw u64 into a slot array, and a read gave an eighth
-        # of it. Freestanding and wasm targets keep the loop for u64.
+        # `rt_array_copy` keeps packed bytes, u64/f64 words, and flat scalar
+        # arrays in a single memcpy (and retains wide-int boxes in the C runtime),
+        # avoiding element-by-element push loops on hosted native backends.
         var packed_copy_fn = ""
-        if not as_list and (copy_is_u8_array or copy_is_u64_array) and self.packed_f64_lane_target_v1():
+        if not as_list and (copy_is_u8_array or copy_is_u64_array or copy_is_flat_scalar_array) and self.packed_f64_lane_target_v1():
             packed_copy_fn = "rt_array_copy"
         elif not as_list and copy_is_u8_array and source_element_type_known:
             val byte_copy_fn = self.freestanding_byte_copy_fn_v1()

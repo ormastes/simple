@@ -1971,6 +1971,8 @@ impl MirLowering:
         self.m6_fresh_unit_returns = {}
         self.m6_fresh_option_returns = {}
         self.m6_borrowing_params = {}
+        self.m6_fresh_struct_prim_fields = {}
+        self.m6_struct_ctor_copy_params = {}
         self.m6_fresh_tuple_array_slots = {}
         if not self.m6_release_drops_enabled or self.nogc_strict or self.literal_object_release_blocked:
             return
@@ -2269,6 +2271,199 @@ impl MirLowering:
                             if any_ok:
                                 self.m6_fresh_tuple_array_slots[link_name] = slot_flags
                 case _: ()
+
+        # 6. Fresh value-struct constructors whose scalar-array fields are provably
+        #    fresh-owned (never borrowed/var-param/extern/noalloc), plus per-param
+        #    sole-forward-copy flags (`"{link}:{pi}"`) for non-mut typed scalar-array
+        #    parameters whose only mention in `fn_def.body` is a field initializer
+        #    copied by `switch_try_construct_v1` into the returned struct.
+        ei = 0
+        while ei < eligible.len():
+            val fn_def: HirFunction = eligible[ei]
+            val link_name = eligible_links[ei]
+            ei = ei + 1
+            if bad_links.has(link_name) or not fresh_su.has(link_name):
+                continue
+            val fn_m6_copy_ok = (self.m6_value_ownership_enabled_v1() and not fn_def.func_attr.is_no_alloc and not fn_def.func_attr.is_boot and not fn_def.func_attr.is_naked and not fn_def.func_attr.is_interrupt and not rsf_m6_fn_is_pointer_identity_helper_v1(fn_def.name))
+            if not fn_m6_copy_ok:
+                continue
+            val ret_layout = self.rsf_value_struct_layout_key_v1(fn_def.return_type)
+            if ret_layout == "":
+                continue
+            val ftypes = self.struct_field_hir_type.get(ret_layout) ?? []
+            val forder = self.struct_field_order.get(ret_layout) ?? []
+            if ftypes.len() == 0 or forder.len() != ftypes.len():
+                continue
+            var arr_field_by_name: Dict<text, bool> = {}
+            var arr_field_by_idx: Dict<i64, bool> = {}
+            var any_prim_arr_field = false
+            var sfi = 0
+            while sfi < ftypes.len():
+                var is_arr_f = self.hir_is_untyped_list_v1(ftypes[sfi])
+                match ftypes[sfi].kind:
+                    case HirTypeKind.Array(elem_ht, _):
+                        is_arr_f = true
+                        match elem_ht.kind:
+                            case HirTypeKind.Bool | HirTypeKind.Char:
+                                any_prim_arr_field = true
+                            case HirTypeKind.Int(bits, signed):
+                                if signed or bits < 64:
+                                    any_prim_arr_field = true
+                            case _: ()
+                    case HirTypeKind.Slice(_):
+                        is_arr_f = true
+                    case _: ()
+                if is_arr_f:
+                    arr_field_by_name[forder[sfi]] = true
+                    arr_field_by_idx[sfi] = true
+                sfi = sfi + 1
+            if not any_prim_arr_field:
+                continue
+            val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
+            if leaves.len() == 0:
+                continue
+            var non_mut_scalar_arr_params: Dict<i64, i64> = {}
+            var pi6 = 0
+            while pi6 < fn_def.params.len():
+                val p6: HirParam = fn_def.params[pi6]
+                if not p6.is_mutable:
+                    match p6.type_.kind:
+                        case HirTypeKind.Array(pelem, _):
+                            var p_scalar = false
+                            match pelem.kind:
+                                case HirTypeKind.Bool | HirTypeKind.Char:
+                                    p_scalar = true
+                                case HirTypeKind.Int(bits, signed):
+                                    if signed or bits < 64:
+                                        p_scalar = true
+                                case _: ()
+                            if p_scalar:
+                                non_mut_scalar_arr_params[p6.symbol.id] = pi6
+                        case _: ()
+                pi6 = pi6 + 1
+            var all_field_by_name: Dict<text, bool> = {}
+            for fnm in forder:
+                all_field_by_name[fnm] = true
+            val fresh_locals = self.m6_collect_fresh_array_locals_v1(fn_def)
+            var leaf_param_mentions: Dict<i64, i64> = {}
+            var all_leaves_ok = true
+            for leaf in leaves:
+                match leaf.kind:
+                    case HirExprKind.StructLit(_, lfields):
+                        var seen_fnames: Dict<text, bool> = {}
+                        for lfp in lfields:
+                            val lfname = lfp.0
+                            val lfexpr = lfp.1
+                            if not all_field_by_name.contains(lfname) or seen_fnames.contains(lfname):
+                                all_leaves_ok = false
+                                break
+                            seen_fnames[lfname] = true
+                            if arr_field_by_name.contains(lfname):
+                                if self.rsf_expr_is_fresh_buffer_array_v1(fn_def, lfexpr, true):
+                                    ()
+                                else:
+                                    val bsym = rsf_bare_symbol_v1(lfexpr)
+                                    if bsym >= 0 and fresh_locals.contains(bsym):
+                                        ()
+                                    elif bsym >= 0 and non_mut_scalar_arr_params.contains(bsym):
+                                        leaf_param_mentions[bsym] = (leaf_param_mentions.get(bsym) ?? 0) + 1
+                                    else:
+                                        all_leaves_ok = false
+                                        break
+                        if all_leaves_ok and seen_fnames.len() != ftypes.len():
+                            all_leaves_ok = false
+                    case HirExprKind.Call(lcallee, lcargs, _):
+                        var is_struct_ctor = false
+                        val csym_id = rsf_bare_symbol_v1(lcallee)
+                        if csym_id >= 0:
+                            if val cinfo = self.symbols.get_symbol_raw(csym_id):
+                                if cinfo.kind == SymbolKind.Struct:
+                                    is_struct_ctor = true
+                        if not is_struct_ctor:
+                            all_leaves_ok = false
+                            break
+                        # Mirror `switch_try_construct_v1` exact arg binding:
+                        # reject spread (`..base`), unknown/duplicate named args,
+                        # and any missing/extra field slots.
+                        var named_map: Dict<text, HirExpr> = {}
+                        var pos_list: [HirExpr] = []
+                        for carg in lcargs:
+                            if carg.has_name:
+                                if not all_field_by_name.contains(carg.name) or named_map.contains(carg.name):
+                                    all_leaves_ok = false
+                                    break
+                                named_map[carg.name] = carg.value
+                            else:
+                                var is_spread = false
+                                match carg.value.kind:
+                                    case HirExprKind.Range(rstart, rend, _, _):
+                                        if rstart == None and rend != None:
+                                            is_spread = true
+                                    case _: ()
+                                if is_spread:
+                                    all_leaves_ok = false
+                                    break
+                                pos_list.push(carg.value)
+                        if not all_leaves_ok:
+                            break
+                        var pos_i = 0
+                        var cfi = 0
+                        while cfi < forder.len():
+                            val cfname = forder[cfi]
+                            var chosen_opt: HirExpr? = None
+                            if named_map.contains(cfname):
+                                chosen_opt = Some(named_map[cfname])
+                            elif pos_i < pos_list.len():
+                                chosen_opt = Some(pos_list[pos_i])
+                                pos_i = pos_i + 1
+                            else:
+                                all_leaves_ok = false
+                                break
+                            if arr_field_by_idx.contains(cfi):
+                                val chosen_e = chosen_opt.unwrap()
+                                if self.rsf_expr_is_fresh_buffer_array_v1(fn_def, chosen_e, true):
+                                    ()
+                                else:
+                                    val bsym = rsf_bare_symbol_v1(chosen_e)
+                                    if bsym >= 0 and fresh_locals.contains(bsym):
+                                        ()
+                                    elif bsym >= 0 and non_mut_scalar_arr_params.contains(bsym):
+                                        leaf_param_mentions[bsym] = (leaf_param_mentions.get(bsym) ?? 0) + 1
+                                    else:
+                                        all_leaves_ok = false
+                                        break
+                            cfi = cfi + 1
+                        if all_leaves_ok and pos_i != pos_list.len():
+                            all_leaves_ok = false
+                    case _:
+                        all_leaves_ok = false
+                if not all_leaves_ok:
+                    break
+            if all_leaves_ok:
+                self.m6_fresh_struct_prim_fields[link_name] = true
+                # Count total mentions of each candidate scalar-array parameter across the entire body;
+                # only admit `"{link_name}:{pi}"` when EVERY mention is a direct leaf struct-field copy.
+                if leaf_param_mentions.len() > 0:
+                    var total_mentions: Dict<i64, i64> = {}
+                    var mwork: [HirNode] = hir_children_of_block(fn_def.body)
+                    var mwi = 0
+                    while mwi < mwork.len():
+                        val mnode = mwork[mwi]
+                        mwi = mwi + 1
+                        match mnode:
+                            case HirNode.Expr(mexpr):
+                                val ms = rsf_bare_symbol_v1(mexpr)
+                                if ms >= 0 and leaf_param_mentions.contains(ms):
+                                    total_mentions[ms] = (total_mentions.get(ms) ?? 0) + 1
+                            case _: ()
+                        for mc in hir_children_of(mnode):
+                            mwork.push(mc)
+                    for psym_id in leaf_param_mentions.keys():
+                        val lm = leaf_param_mentions[psym_id]
+                        val tm = total_mentions.get(psym_id) ?? 0
+                        if lm > 0 and tm == lm:
+                            val p_idx = non_mut_scalar_arr_params[psym_id]
+                            self.m6_struct_ctor_copy_params["{link_name}:{p_idx}"] = true
 
     fn m6_collect_fresh_array_locals_v1(fn_def: HirFunction) -> Dict<i64, bool>:
         """Local symbols in `fn_def` bound once to a fresh array expression and
