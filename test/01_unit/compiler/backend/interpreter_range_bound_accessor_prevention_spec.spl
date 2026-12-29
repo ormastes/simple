@@ -1,0 +1,65 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_convert.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# Bug: interp_range_bound_accessor_stops_2026-12-24
+"""
+Prevention spec for `interp_range_bound_accessor_stops_2026-12-24`:
+covers `first`, `last`, `pop`, and `at` as both start (`xs.<acc>()..n`) and end
+(`0..xs.<acc>()`) range bounds across present values, empty lists, and stored
+`None` elements, plus open ranges (`xs.<acc>()..:`).
+"""
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn rbp_run(src: text) -> text:
+    val module = parse_full_frontend(src, "rbp_main.spl", "rbp_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("rbp_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "Prevention: HIR interpreter range bounds across first, last, pop, and at":
+    it "opens present values for first, last, pop, and at in 0..xs.<acc>()":
+        expect(rbp_run("fn main() -> text:\n    var out = \"\"\n    val xs: [i64] = [2, 3, 4]\n    for i in 0..xs.first():\n        out = out + i.to_text()\n    out")).to_equal("str:01")
+        expect(rbp_run("fn main() -> text:\n    var out = \"\"\n    val xs: [i64] = [2, 3, 4]\n    for i in 0..xs.last():\n        out = out + i.to_text()\n    out")).to_equal("str:0123")
+        expect(rbp_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [2, 3, 4]\n    for i in 0..xs.pop():\n        out = out + i.to_text()\n    out + \"|\" + xs.len().to_text()")).to_equal("str:0123|2")
+        expect(rbp_run("fn main() -> text:\n    var out = \"\"\n    val xs: [i64] = [2, 3, 4]\n    for i in 0..xs.at(1):\n        out = out + i.to_text()\n    out")).to_equal("str:012")
+
+    it "opens present values for first, last, pop, and at in xs.<acc>()..n and open ranges":
+        expect(rbp_run("fn main() -> text:\n    var out = \"\"\n    val xs: [i64] = [1, 2, 3]\n    for i in xs.first()..4:\n        out = out + i.to_text()\n    out")).to_equal("str:123")
+        expect(rbp_run("fn main() -> text:\n    var out = \"\"\n    val xs: [i64] = [1, 2, 3]\n    for i in xs.last()..5:\n        out = out + i.to_text()\n    out")).to_equal("str:34")
+        expect(rbp_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    for i in xs.pop()..5:\n        out = out + i.to_text()\n    out + \"|\" + xs.len().to_text()")).to_equal("str:34|2")
+        expect(rbp_run("fn main() -> text:\n    var out = \"\"\n    val xs: [i64] = [1, 2, 3]\n    for i in xs.at(1)..5:\n        out = out + i.to_text()\n    out")).to_equal("str:234")
+        expect(rbp_run("fn main() -> text:\n    var out = \"\"\n    val xs: [i64] = [1, 2, 3]\n    for i in xs.last()..:\n        out = out + i.to_text()\n        if i >= 5:\n            break\n    out")).to_equal("str:345")
+        expect(rbp_run("fn main() -> text:\n    var out = \"\"\n    val xs: [i64] = [1, 2, 3]\n    for i in xs.at(1)..:\n        out = out + i.to_text()\n        if i >= 4:\n            break\n    out")).to_equal("str:234")
+
+    it "stops on empty arrays for first, last, pop, and at in both bound positions":
+        expect(rbp_run("fn main() -> text:\n    val es: [i64] = []\n    for i in 0..es.first():\n        return \"x\"\n    \"ok\"")).to_equal("err:first on empty array")
+        expect(rbp_run("fn main() -> text:\n    val es: [i64] = []\n    for i in es.first()..3:\n        return \"x\"\n    \"ok\"")).to_equal("err:first on empty array")
+        expect(rbp_run("fn main() -> text:\n    val es: [i64] = []\n    for i in 0..es.last():\n        return \"x\"\n    \"ok\"")).to_equal("err:last on empty array")
+        expect(rbp_run("fn main() -> text:\n    val es: [i64] = []\n    for i in es.last()..3:\n        return \"x\"\n    \"ok\"")).to_equal("err:last on empty array")
+        expect(rbp_run("fn main() -> text:\n    var es: [i64] = []\n    for i in 0..es.pop():\n        return \"x\"\n    \"ok\"")).to_equal("err:pop on empty array")
+        expect(rbp_run("fn main() -> text:\n    var es: [i64] = []\n    for i in es.pop()..3:\n        return \"x\"\n    \"ok\"")).to_equal("err:pop on empty array")
+        expect(rbp_run("fn main() -> text:\n    val es: [i64] = []\n    for i in 0..es.at(0):\n        return \"x\"\n    \"ok\"")).to_equal("err:unwrap called on None")
+        expect(rbp_run("fn main() -> text:\n    val es: [i64] = []\n    for i in es.at(0)..3:\n        return \"x\"\n    \"ok\"")).to_equal("err:unwrap called on None")
+
+    it "stops with element-is-None diagnostics on stored None elements in both bound positions":
+        expect(rbp_run("fn main() -> text:\n    val ns: [i64?] = [None, Some(2)]\n    for i in 0..ns.first():\n        return \"x\"\n    \"ok\"")).to_equal("err:first: element is None")
+        expect(rbp_run("fn main() -> text:\n    val ns: [i64?] = [None, Some(2)]\n    for i in ns.first()..3:\n        return \"x\"\n    \"ok\"")).to_equal("err:first: element is None")
+        expect(rbp_run("fn main() -> text:\n    val ns: [i64?] = [Some(1), None]\n    for i in 0..ns.last():\n        return \"x\"\n    \"ok\"")).to_equal("err:last: element is None")
+        expect(rbp_run("fn main() -> text:\n    val ns: [i64?] = [Some(1), None]\n    for i in ns.last()..3:\n        return \"x\"\n    \"ok\"")).to_equal("err:last: element is None")
+        expect(rbp_run("fn main() -> text:\n    var ns: [i64?] = [Some(1), None]\n    for i in 0..ns.pop():\n        return \"x\"\n    \"ok\"")).to_equal("err:pop: element is None")
+        expect(rbp_run("fn main() -> text:\n    var ns: [i64?] = [Some(1), None]\n    for i in ns.pop()..3:\n        return \"x\"\n    \"ok\"")).to_equal("err:pop: element is None")
+        expect(rbp_run("fn main() -> text:\n    val ns: [i64?] = [Some(1), None]\n    for i in 0..ns.at(1):\n        return \"x\"\n    \"ok\"")).to_equal("err:unwrap called on None")
+        expect(rbp_run("fn main() -> text:\n    val ns: [i64?] = [Some(1), None]\n    for i in ns.at(1)..3:\n        return \"x\"\n    \"ok\"")).to_equal("err:unwrap called on None")
+        expect(rbp_run("fn main() -> text:\n    val ns: [i64?] = [None, Some(2)]\n    for i in ns.first()..:\n        break\n    \"ok\"")).to_equal("err:first: element is None")

@@ -1,0 +1,100 @@
+# @req REQ-SSPEC-UNIT
+"""
+# MCP Server Core Hardening & Bounds Regression Spec
+
+Covers transport/framing guards, ReDoS/depth caps, option/NUL/JSON injection
+guards, integer overflow bounds, and multi-byte UTF-8 safety across the
+top-level `src/app/mcp/` modules and `src/app/mcp/bootstrap/`.
+"""
+
+use std.spec.{describe, it, expect}
+use app.mcp.main_lazy_json.{mcp_parse_int_or}
+use app.mcp.pipe_search_helpers.{pipe_line_matches, pipe_build_search_pattern}
+use app.mcp.main.{mcp_handle_message, mcp_reset_lifecycle_state}
+use app.mcp.debug_eval.{eval_expression}
+use app.mcp.debug_session.{SessionManager}
+use app.mcp.debug_handlers.{handle_debug_enable_breakpoint}
+use app.mcp.main_lazy_query_tools.{handle_simple_context, handle_simple_api_diff, _mcp_json_escape}
+use app.mcp.main_lazy_diag_tools.{handle_simple_read, handle_simple_diagnostics, handle_simple_edit}
+use app.mcp.main_lazy_trace_tools.{TraceToolBody, trace_tool_parse_request}
+use app.mcp.main_lazy_protocol.{handle_resources_read}
+use app.mcp.main_lazy_play_tools.{handle_play_run, handle_play_launch}
+
+fn _rpc(fields: text) -> text:
+    "{" + "\"jsonrpc\":\"2.0\"," + fields + "}"
+
+describe "MCP core hardening":
+    it "rejects oversized integer strings in mcp_parse_int_or":
+        expect(mcp_parse_int_or("42", -1)).to_equal(42)
+        expect(mcp_parse_int_or("-42", -1)).to_equal(-42)
+        expect(mcp_parse_int_or("99999999999999999999999999", -1)).to_equal(-1)
+        expect(mcp_parse_int_or("-99999999999999999999999999", -1)).to_equal(-1)
+
+    it "bounds ERE matching steps and recursion depth in pipe_search_helpers":
+        val normal_pat = pipe_build_search_pattern("foo", "fn")
+        expect(pipe_line_matches("pub fn foo():", "foo", normal_pat)).to_equal(true)
+        expect(pipe_line_matches("pub fn bar():", "foo", normal_pat)).to_equal(false)
+        # Nested quantifier ReDoS pattern must terminate quickly and fail closed.
+        expect(pipe_line_matches("aaaaaaaaaaaaaaaaaaaaaaaa!", "(a+)+b", "(a+)+b")).to_equal(false)
+        # Deeply nested groups beyond _PIPE_ERE_MAX_DEPTH must fail closed.
+        var opens = ""
+        var closes = ""
+        var i = 0
+        while i < 80:
+            opens = opens + "("
+            closes = closes + ")"
+            i = i + 1
+        expect(pipe_line_matches("a", opens + "a" + closes, opens + "a" + closes)).to_equal(false)
+
+    it "validates logging/setLevel against RFC 5424 levels":
+        mcp_reset_lifecycle_state()
+        val ok_resp = mcp_handle_message(_rpc("\"id\":1,\"method\":\"logging/setLevel\",\"params\":{\"level\":\"warning\"}"))
+        expect(ok_resp).to_contain("\"level\":\"warning\"")
+        val bad_resp = mcp_handle_message(_rpc("\"id\":2,\"method\":\"logging/setLevel\",\"params\":{\"level\":\"bogus\"}"))
+        expect(bad_resp).to_contain("\"code\":-32602")
+        val check_resp = mcp_handle_message(_rpc("\"id\":3,\"method\":\"logging/setLevel\",\"params\":{}"))
+        expect(check_resp).to_contain("\"level\":\"warning\"")
+        mcp_reset_lifecycle_state()
+
+    it "guards debug_eval against excessive nesting depth":
+        expect(eval_expression("1 + 2 * 3", [])).to_equal("i:7")
+        var deep = "1"
+        var i = 0
+        while i < 80:
+            deep = "(" + deep + ")"
+            i = i + 1
+        expect(eval_expression(deep, [])).to_contain("e:expression nesting depth exceeded")
+
+    it "guards SessionManager.parse_int_local against overflow":
+        val mgr = SessionManager.empty()
+        expect(mgr.parse_int_local("123")).to_equal(123)
+        expect(mgr.parse_int_local("999999999999999999999")).to_equal(-1)
+        val s = mgr.create_session("a.spl", "interpreter")
+        val bp_id = mgr.add_breakpoint(s.id, "a.spl", 10, "")
+        expect(mgr.remove_breakpoint(s.id, bp_id)).to_equal(true)
+        expect(mgr.remove_session(s.id)).to_equal(true)
+
+    it "prevents JSON injection in handle_debug_enable_breakpoint":
+        val mgr = SessionManager.empty()
+        val s = mgr.create_session("a.spl", "interpreter")
+        val body = "{\"arguments\":{\"session_id\":\"" + s.id + "\",\"breakpoint_id\":\"1\",\"enabled\":\"false,\\\"injected\\\":1\"}}"
+        val resp = handle_debug_enable_breakpoint("1", body, mgr)
+        expect(resp).to_contain("\\\"enabled\\\":true")
+        expect(resp.contains("injected")).to_equal(false)
+
+    it "rejects option-like and NUL operands in query, diag, play, trace, and protocol handlers":
+        expect(handle_simple_context("1", "{\"file\":\"-flag\"}")).to_contain("-32602")
+        expect(handle_simple_context("2", "{\"file\":\"a.spl\",\"target\":\"--bad\"}")).to_contain("-32602")
+        expect(handle_simple_api_diff("3", "{\"file\":\"a\\u0000b.spl\"}")).to_contain("-32602")
+        expect(handle_simple_read("4", "{\"path\":\"-flag\"}")).to_contain("-32602")
+        expect(handle_simple_diagnostics("5", "{\"path\":\"--flag\"}")).to_contain("-32602")
+        expect(handle_simple_edit("6", "{\"path\":\"-flag\",\"old_string\":\"a\",\"new_string\":\"b\"}")).to_contain("-32602")
+        expect(handle_play_run("7", "{\"target_dir\":\"-flag\"}")).to_contain("-32602")
+        expect(handle_play_launch("8", "{\"app_path\":\"--flag\"}")).to_contain("-32602")
+        expect(handle_resources_read("9", "file:///tmp/a\u{0}b")).to_contain("-32602")
+        val trace_res = trace_tool_parse_request(TraceToolBody(value: "{\"profile\":\"worktree\",\"snapshot\":\"git:HEAD\\u0000bad\"}"))
+        expect(trace_res.is_err()).to_equal(true)
+
+    it "escapes ASCII and preserves UTF-8 in _mcp_json_escape":
+        val escaped = _mcp_json_escape("a\"b\\c\nd é")
+        expect(escaped).to_equal("a\\\"b\\\\c\\nd é")

@@ -610,8 +610,12 @@ pub struct ClassAliasDef {
     pub span: Span,
     /// The new alias name
     pub name: String,
-    /// The original type name being aliased
+    /// Optional generic type parameters: `alias StringMap<V> = Map<text, V>`
+    pub generic_params: Vec<String>,
+    /// The original type name being aliased (base identifier)
     pub target: String,
+    /// Full target type when generic or compound (e.g. `Set<i64>`, `Map<text, V>`)
+    pub target_type: Option<Type>,
     pub visibility: Visibility,
     /// Decorators applied to the alias: @deprecated("Use X instead")
     pub decorators: Vec<Decorator>,

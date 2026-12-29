@@ -320,6 +320,13 @@ budgets from matched paired samples; release cohort floors still apply.
   above, not the legacy flat demos (`widget_showcase*_gui.spl` era); tier
   split is file-based (extended imports core), never a `SHOWCASE_TIER` env.
 
+## App store registration and publishing
+
+Use the [app-store-publish skill](../../.claude/skills/app-store-publish.md) for
+developer accounts, signing, test tracks and store releases (Google, Apple,
+Microsoft and others). SPipe owns the procedure and the dated store facts;
+account names and team IDs never go into either repository.
+
 ## SPipe surfaces (which "spipe" do you mean?)
 
 - **SPipe project MCP** (release/spec-evidence workflow): the submodule

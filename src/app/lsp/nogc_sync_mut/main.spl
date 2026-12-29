@@ -33,12 +33,22 @@ var LSP_SHUTDOWN: bool = false
 fn _matches_method(body: text, method: text) -> bool:
     _extract_method(body) == method
 
-fn _extract_method(body: text) -> text:
+fn _extract_request_envelope(body: text) -> (text, text, bool):
     val parsed = json_parse_value_strict(body)
-    if parsed.is_err(): return "<unknown>"
-    match json_value_field(parsed.unwrap(), "method"):
-        case JsonValue.Str(method): method
+    if parsed.is_err(): return ("<unknown>", "null", false)
+    val root = parsed.unwrap()
+    val method = match json_value_field(root, "method"):
+        case JsonValue.Str(m): m
         case _: "<unknown>"
+    val id_json = match json_value_field(root, "id"):
+        case JsonValue.Int(n): str(n)
+        case JsonValue.Str(s): js(s)
+        case _: "null"
+    (method, id_json, true)
+
+fn _extract_method(body: text) -> text:
+    val (method, _id, _ok) = _extract_request_envelope(body)
+    method
 
 fn lsp_main():
     val args = get_args()
@@ -61,11 +71,20 @@ fn lsp_main():
         if line == "":
             running = false
         else:
-            val id = extract_id(line)
-            # Decode the top-level method once. Ordinary JSON whitespace and
-            # nested params.method fields cannot change request dispatch.
-            val method = _extract_method(line)
-            if method == "initialize":
+            # Decode top-level method and id once from strict JSON. Ordinary
+            # whitespace and nested params.method/params.id cannot alter routing.
+            val (method, id, parse_ok) = _extract_request_envelope(line)
+            if not parse_ok:
+                val response = make_error("null", -32700, "Parse error")
+                lsp_write_message(response)
+            elif method == "exit":
+                running = false
+            elif LSP_SHUTDOWN:
+                # LSP 3.17 §3.1.2: after shutdown, only exit is accepted.
+                if id != "null" and id != "":
+                    val response = make_error(id, -32600, "Server is shutting down")
+                    lsp_write_message(response)
+            elif method == "initialize":
                 val response = lsp_handle_initialize_with_body(id, line)
                 lsp_write_message(response)
             elif method == "initialized":
@@ -74,8 +93,6 @@ fn lsp_main():
                 LSP_SHUTDOWN = true
                 val response = make_json_result(id, "null")
                 lsp_write_message(response)
-            elif method == "exit":
-                running = false
             elif not LSP_INITIALIZED:
                 # Reject requests before initialization (JSON-RPC -32002)
                 if id != "null" and id != "":

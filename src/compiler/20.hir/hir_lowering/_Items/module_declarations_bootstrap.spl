@@ -11,7 +11,7 @@ use compiler.hir.primitive_method_identity.{hir_primitive_owner_name, hir_primit
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.hir.hir_definitions.*
 use compiler.frontend.parser_types.*
-use compiler.frontend.parser_types.{ParserFunction, ImportItem, Param}
+use compiler.frontend.parser_types.{ParserFunction, ParserFunctionAlias, ImportItem, Param}
 use compiler.frontend.parser_types_expr.*
 use compiler.frontend.parser_types_expr.{StmtKind, Expr}  # explicit: a glob is not an import-origin for surface projection
 use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_bootstrap_function_at, flat_bootstrap_function_decl_at}
@@ -379,6 +379,8 @@ impl HirLowering:
             if is_own_alias:
                 self.bind_source_declaration_origin_v1(source_intents, alias_id, "type_alias", name)
                 self.register_type_alias_template(alias_id, alias_decl.type_, alias_decl.type_params, self.module_filename)
+                if alias_decl.is_deprecated:
+                    self.deprecated_symbol_ids[alias_id.id] = alias_decl.deprecated_message
                 # Alias formals never reach lower_type_param, so reject a const
                 # formal here: it would otherwise expand as a type parameter.
                 for parameter in alias_decl.type_params:
@@ -455,6 +457,77 @@ impl HirLowering:
             self.symbols.mark_generic_callable(declared_function, fn_decl.type_params.len())
             self.prescan_generic_function_return(declared_function, fn_decl)
             self.bind_source_declaration_origin_v1(source_intents, declared_function, "function", name)
+            idx = idx + 1
+
+        # Resolve external/imported/builtin function aliases (same-module targets
+        # were already synthesized into module.functions by the flat AST bridge)
+        # and record @deprecated alias metadata for call-site warnings.
+        val module_fn_aliases = module.function_aliases
+        var fn_alias_keys = module_fn_aliases.keys()
+        fn_alias_keys.sort()
+        idx = 0
+        while idx < fn_alias_keys.len():
+            val fa_name = fn_alias_keys[idx]
+            val fa_decl: ParserFunctionAlias = module_fn_aliases[fa_name]
+            if module_functions.has(fa_name):
+                if fa_decl.is_deprecated:
+                    val synth_sym_id = self.symbols.lookup_or_invalid(fa_name)
+                    if synth_sym_id.is_valid():
+                        self.deprecated_symbol_ids[synth_sym_id.id] = fa_decl.deprecated_message
+                idx = idx + 1
+                continue
+            if fa_decl.target == "":
+                idx = idx + 1
+                continue
+            var fa_cur = fa_decl.target
+            var fa_seen: [text] = [fa_name]
+            var fa_cyclic = false
+            while module_fn_aliases.contains_key(fa_cur):
+                if fa_seen.contains(fa_cur):
+                    fa_cyclic = true
+                    break
+                fa_seen.push(fa_cur)
+                val next_fa: ParserFunctionAlias = module_fn_aliases[fa_cur]
+                fa_cur = next_fa.target
+            if fa_cyclic:
+                self.error("cyclic function alias `" + fa_name + "`", fa_decl.span)
+                idx = idx + 1
+                continue
+            val target_sym_id = self.symbols.lookup_or_invalid(fa_cur)
+            if target_sym_id.is_valid():
+                if val target_sym = self.symbols.get_symbol_raw(target_sym_id.id):
+                    val alias_sym = self.symbols.define(fa_name, target_sym.kind, target_sym.type_, fa_decl.span, fa_decl.visibility, target_sym.is_mutable, target_sym.defining_module)
+                    self.symbols.rename_symbol(alias_sym, target_sym.name)
+                    if target_sym.generic_param_count > 0:
+                        self.symbols.mark_generic_callable(alias_sym, target_sym.generic_param_count)
+                    # Copy call-arity, parameter types, generic return, free-me, and handle
+                    # metadata from the target symbol so imported/extern function aliases
+                    # preserve default args, named args, and arity/mutability validation.
+                    self.copy_call_arity_row(target_sym_id.id, alias_sym.id)
+                    if val target_decl_params = target_sym.declared_param_types_v1:
+                        self.symbols.mark_declared_callable_params_v1(alias_sym, Some(target_decl_params))
+                    val target_key = target_sym_id.id.to_text()
+                    val alias_key = alias_sym.id.to_text()
+                    if self.class_method_return_types_by_name.has("#fn_ret#" + target_key):
+                        self.class_method_return_types_by_name["#fn_ret#" + alias_key] = self.class_method_return_types_by_name["#fn_ret#" + target_key]
+                    if self.struct_type_param_names_by_name.has("#fn_tp#" + target_key):
+                        self.struct_type_param_names_by_name["#fn_tp#" + alias_key] = self.struct_type_param_names_by_name["#fn_tp#" + target_key]
+                    if self.free_me_function_symbols.contains_key(target_sym_id.id):
+                        self.free_me_function_symbols[alias_sym.id] = true
+                    if self.callable_return_handles.contains_key(target_sym_id.id):
+                        val ret_handle_spec = self.callable_return_handles[target_sym_id.id]
+                        self.callable_return_handles[alias_sym.id] = ret_handle_spec
+                        self.callable_return_handles_by_name[fa_name] = ret_handle_spec
+                    if fa_decl.is_deprecated:
+                        self.deprecated_symbol_ids[alias_sym.id] = fa_decl.deprecated_message
+                else:
+                    self.error("unresolved function alias target `" + fa_cur + "` for `" + fa_name + "`", fa_decl.span)
+            elif fa_cur == "print" or fa_cur == "eprint" or fa_cur == "len" or fa_cur == "sqrt" or fa_cur == "floor" or fa_cur == "ceil" or fa_cur == "abs" or fa_cur == "exit" or fa_cur == "panic" or fa_cur == "str" or fa_cur == "int" or fa_cur == "float" or fa_cur == "bool" or fa_cur == "assert":
+                self.builtin_function_aliases[fa_name] = fa_cur
+                if fa_decl.is_deprecated:
+                    self.deprecated_aliases[fa_name] = fa_decl.deprecated_message
+            else:
+                self.error("unresolved function alias target `" + fa_cur + "` for `" + fa_name + "`", fa_decl.span)
             idx = idx + 1
 
         val module_constants = module.constants

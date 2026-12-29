@@ -4,7 +4,7 @@
 # current Simple-level readback path keeps a CPU mirror for deterministic parity;
 # native command encoding lives behind the MetalSession facade.
 
-use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend, Engine2DExtended, Engine2DReadback, engine2d_readback, engine2d_readback_with_identity, ReadbackSource, readback_source_label}
+use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend, Engine2DExtended, Engine2DReadback, engine2d_readback, engine2d_pixel_checksum, ReadbackSource, readback_source_label}
 use std.gpu.engine2d.backend_software.{SoftwareBackend}
 use std.gpu.engine2d.backend_emu_adv.{emu_draw_image_blend, emu_draw_image_scaled, emu_scaled_image_block}
 use std.gc_async_mut.gpu.engine2d.css_opacity_group.{css_opacity_group_alpha8_milli}
@@ -914,26 +914,21 @@ impl RenderBackend for MetalBackend:
             if self.gpu_only:
                 return engine2d_readback([], "completion_unknown")
         if self.gpu_frame_complete:
-            val need_ck = self.cpu_composite_reason == ""
-            val gpu_pixels = self._read_pixels_gpu_only_with_checksum(need_ck)
-            val ck = self.readback_checksum
-            if gpu_pixels.len() == (self.w * self.h):
-                val source = metal_resolve_gpu_only_readback_source(self.cpu_composite_reason)
-                if self.cpu_composite_reason != "":
-                    return engine2d_readback(gpu_pixels, source)
-                if ck >= 0:
-                    return Engine2DReadback(
-                        pixels: gpu_pixels,
-                        source: source,
-                        backend_handle: self.d_framebuffer,
-                        device_identity: self.device_identity,
-                        pixel_count: gpu_pixels.len().to_i64(),
-                        checksum: ck
-                    )
-                val readback = engine2d_readback_with_identity(
-                    gpu_pixels, source, self.d_framebuffer,
-                    self.device_identity)
-                return readback
+            # The array goes straight into the readback: a named local would be
+            # copied by native code, and the first copy never freed (14 MB a frame).
+            val pure_gpu = self.cpu_composite_reason == ""
+            val gpu = Engine2DReadback(
+                pixels: self._read_pixels_gpu_only_with_checksum(true),
+                source: metal_resolve_gpu_only_readback_source(self.cpu_composite_reason),
+                backend_handle: if pure_gpu: self.d_framebuffer else: 0,
+                device_identity: if pure_gpu: self.device_identity else: 0,
+                pixel_count: _metal_i64(self.w * self.h),
+                checksum: self.readback_checksum
+            )
+            if gpu.pixels.len() == (self.w * self.h):
+                if gpu.checksum < 0:
+                    gpu.checksum = engine2d_pixel_checksum(gpu.pixels, 0)
+                return gpu
         if self.gpu_only:
             if not self.initialized or self.font.completion_unknown:
                 return engine2d_readback([], "completion_unknown")

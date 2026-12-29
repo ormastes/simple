@@ -11,7 +11,7 @@
 # Explicit owners for names the seed resolved through its flat namespace;
 # the pure-Simple HIR resolves per module and reported them as unresolved.
 use compiler.core.ast.{DECL_CE, DECL_CLI, DECL_ENUM, DECL_EXPORT, DECL_EXTERN_FN}
-use compiler.core.ast.{DECL_FN, DECL_IMPL, DECL_STRUCT, DECL_USE, DECL_VAL}
+use compiler.core.ast.{DECL_FN, DECL_IMPL, DECL_STRUCT, DECL_USE, DECL_VAL, DECL_TYPE_ALIAS, DECL_FN_ALIAS}
 use compiler.core.ast.{DECL_VAR, decl_get, decl_get_is_lazy, expr_get}
 use compiler.core.ast.{module_get_decls, module_get_path}
 use compiler.core.{stmt_body_len, stmt_body_at, stmt_get_expr, stmt_get_name, stmt_get_tag}
@@ -25,13 +25,13 @@ use compiler.core.interpreter.eval_calls.{eval_function_call, val_copy_if_value_
 use compiler.core.interpreter.eval_stmts.{eval_stmt}
 use compiler.core.interpreter._EvalOps.call_method_eval.{eval_ordered_typed_initializer_v1}
 use compiler.core.interpreter.eval_tables.{enum_discriminant_register_in, enum_table_register_in, func_register_return_type, func_table_lookup, func_table_lookup_owned, func_table_register, func_table_register_owned}
-use compiler.core.interpreter.eval_tables.{func_table_reset, init_functions, match_fallthrough_set_abort, match_wildcard_catch_set_enabled, struct_table_register, struct_table_register_owned}
+use compiler.core.interpreter.eval_tables.{func_table_reset, init_functions, match_fallthrough_set_abort, match_wildcard_catch_set_enabled, struct_table_lookup, struct_table_lookup_owned, struct_table_register, struct_table_register_owned}
 use compiler.core.interpreter.eval_tables.{struct_table_reset, teardown_functions, when_disabled_decls}
 use compiler.core.interpreter.module_loader_core.{import_admission_set_deny, load_module, load_module_selective, load_module_selective_with_unbraced_alias, module_bind_exports_for_caller}
 use compiler.core.interpreter.module_loader_core.{module_loader_init, module_mark_in_flight, module_clear_in_flight, register_deferred_module}
 use compiler.core.unit_scope.{unit_scope_record_use_in, unit_scope_reset}
 use compiler.core.unit_constraint.{unit_mark_method_v1}
-use compiler.core.types.{unit_decl_find, unit_decl_short_symbol_at}
+use compiler.core.types.{unit_decl_find, unit_decl_short_symbol_at, type_tag_name}
 use compiler.core.interpreter.value.{val_get_kind, val_make_array, val_make_int, val_make_nil, val_make_text}
 use compiler.core.interpreter.value.{val_make_thunk, val_reset, val_unit_type_register, val_unit_suffix_register}
 use compiler.core.ast_types.{CoreExpr, CoreStmt, CoreDecl}
@@ -81,14 +81,19 @@ fn eval_decl(did: i64) -> i64:
 
     if tag == DECL_IMPL:
         val unit_mark = unit_mark_method_v1()
+        val impl_owner = if decl_owner_file_get(did) != "": decl_owner_file_get(did) else: module_get_path()
+        var impl_alias_ids: [i64] = []
         for method_id in d_node.body_stmts:
             val method = decl_get(method_id)
+            if method.tag == DECL_FN_ALIAS:
+                impl_alias_ids.push(method_id)
+                continue
             # coverage owner-attribution — impl-block methods declared
             # directly in the entry script (RC1 equivalent); set before
             # func_table_register so collision checks see the owner.
-            decl_owner_file_set(method_id, module_get_path())
+            decl_owner_file_set(method_id, impl_owner)
             func_table_register(method.name, method_id)
-            func_table_register_owned(module_get_path(), method.name, method_id)
+            func_table_register_owned(impl_owner, method.name, method_id)
             func_register_ordered_query_method_v1(d_node.name, method.name, method_id)
             func_register_return_type(method.name, method.ret_type)
             if method.name == unit_mark:
@@ -98,6 +103,35 @@ fn eval_decl(did: i64) -> i64:
                     val sfx = unit_decl_short_symbol_at(uidx)
                     if sfx != "":
                         val_unit_suffix_register(sfx, d_node.name)
+        if impl_alias_ids.len() > 0:
+            var ma_map: Dict<text, text> = {}
+            for ma_id in impl_alias_ids:
+                val ma_node = decl_get(ma_id)
+                if ma_node.imports.len() > 0:
+                    ma_map[ma_node.name] = ma_node.imports[0]
+            for ma_name in ma_map.keys():
+                var ma_cur = ma_map[ma_name]
+                var ma_seen: [text] = [ma_name]
+                var ma_cyclic = false
+                while ma_map.contains_key(ma_cur):
+                    if ma_seen.contains(ma_cur):
+                        ma_cyclic = true
+                        break
+                    ma_seen.push(ma_cur)
+                    ma_cur = ma_map[ma_cur]
+                if ma_cyclic:
+                    eval_set_error("cyclic method alias: " + ma_name)
+                    return -1
+                val target_mangled = d_node.name + "__" + ma_cur
+                var target_method_did = func_table_lookup_owned(impl_owner, target_mangled)
+                if target_method_did < 0:
+                    target_method_did = func_table_lookup(target_mangled)
+                if target_method_did >= 0:
+                    val alias_mangled = d_node.name + "__" + ma_name
+                    func_table_register(alias_mangled, target_method_did)
+                    func_table_register_owned(impl_owner, alias_mangled, target_method_did)
+                    func_register_ordered_query_method_v1(d_node.name, alias_mangled, target_method_did)
+                    func_register_return_type(alias_mangled, decl_get(target_method_did).ret_type)
         return val_make_nil()
 
     if tag == DECL_VAL:
@@ -332,6 +366,60 @@ fn eval_module() -> i64:
         val utag = decl_get(did).tag
         if utag == DECL_USE:
             eval_decl(did)
+
+    # Phase 1.6: Resolve function aliases and type/class aliases after local
+    # declarations and imports are registered.
+    var fn_alias_targets: Dict<text, text> = {}
+    var type_alias_targets: Dict<text, text> = {}
+    for did in decls:
+        val a_node = decl_get(did)
+        if a_node.tag == DECL_FN_ALIAS and a_node.imports.len() > 0:
+            fn_alias_targets[a_node.name] = a_node.imports[0]
+        elif a_node.tag == DECL_TYPE_ALIAS:
+            val raw_ty_name = type_tag_name(a_node.ret_type)
+            val lt_pos = raw_ty_name.index_of("<")
+            val base_ty_name = if lt_pos > 0: raw_ty_name[0:lt_pos] else: raw_ty_name
+            if base_ty_name != "":
+                type_alias_targets[a_node.name] = base_ty_name
+    for fa_name in fn_alias_targets.keys():
+        var fa_cur = fn_alias_targets[fa_name]
+        var fa_seen: [text] = [fa_name]
+        var fa_cyclic = false
+        while fn_alias_targets.contains_key(fa_cur):
+            if fa_seen.contains(fa_cur):
+                fa_cyclic = true
+                break
+            fa_seen.push(fa_cur)
+            fa_cur = fn_alias_targets[fa_cur]
+        if fa_cyclic:
+            eval_set_error("cyclic function alias: " + fa_name)
+            return -1
+        var target_did = func_table_lookup_owned(entry_path, fa_cur)
+        if target_did < 0:
+            target_did = func_table_lookup(fa_cur)
+        if target_did >= 0:
+            func_table_register(fa_name, target_did)
+            func_table_register_owned(entry_path, fa_name, target_did)
+            func_register_return_type(fa_name, decl_get(target_did).ret_type)
+    for ta_name in type_alias_targets.keys():
+        var ta_cur = type_alias_targets[ta_name]
+        var ta_seen: [text] = [ta_name]
+        var ta_cyclic = false
+        while type_alias_targets.contains_key(ta_cur):
+            if ta_seen.contains(ta_cur):
+                ta_cyclic = true
+                break
+            ta_seen.push(ta_cur)
+            ta_cur = type_alias_targets[ta_cur]
+        if ta_cyclic:
+            eval_set_error("cyclic type alias: " + ta_name)
+            return -1
+        var target_struct_did = struct_table_lookup_owned(entry_path, ta_cur)
+        if target_struct_did < 0:
+            target_struct_did = struct_table_lookup(ta_cur)
+        if target_struct_did >= 0:
+            struct_table_register(ta_name, target_struct_did)
+            struct_table_register_owned(entry_path, ta_name, target_struct_did)
 
     # Phase 2: Evaluate declarations (val/var bindings, enums).
     # Top-level expression statements are parsed as synthetic `_expr_N`

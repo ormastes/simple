@@ -620,6 +620,7 @@ impl<'a> Parser<'a> {
         self.expect_block_start()?;
         let mut fields = Vec::new();
         let mut methods = Vec::new();
+        let mut method_aliases = Vec::new();
         let mut invariant = None;
         let mut doc_comment = None;
 
@@ -791,6 +792,9 @@ impl<'a> Parser<'a> {
                         }
                     }
                     methods.push(f);
+                } else if let Node::FunctionAlias(mut fa) = item {
+                    fa.visibility = method_visibility;
+                    method_aliases.push(fa);
                 } else {
                     return Err(ParseError::syntax_error_with_span(
                         "Expected method definition in class body",
@@ -822,6 +826,9 @@ impl<'a> Parser<'a> {
             }
         }
         self.consume_dedent();
+        let owner_name = (!self.collection_owner.is_empty())
+            .then(|| self.collection_owner.rsplit('.').next().unwrap_or(self.collection_owner.as_str()));
+        trait_impl_parsing::resolve_method_aliases(&mut methods, method_aliases, owner_name)?;
         self.debug_exit("parse_indented_fields_and_methods");
         Ok((fields, methods, invariant, doc_comment))
     }
@@ -832,6 +839,7 @@ impl<'a> Parser<'a> {
         self.expect_block_start()?;
         let mut fields = Vec::new();
         let mut methods = Vec::new();
+        let mut method_aliases = Vec::new();
         let mut invariant = None;
         let mut macro_invocations = Vec::new();
         let mut mixins = Vec::new();
@@ -1032,6 +1040,9 @@ impl<'a> Parser<'a> {
                         }
                     }
                     methods.push(f);
+                } else if let Node::FunctionAlias(mut fa) = item {
+                    fa.visibility = method_visibility;
+                    method_aliases.push(fa);
                 } else {
                     return Err(ParseError::syntax_error_with_span(
                         "Expected method definition in class body",
@@ -1117,6 +1128,9 @@ impl<'a> Parser<'a> {
             }
         }
         self.consume_dedent();
+        let owner_name = (!self.collection_owner.is_empty())
+            .then(|| self.collection_owner.rsplit('.').next().unwrap_or(self.collection_owner.as_str()));
+        trait_impl_parsing::resolve_method_aliases(&mut methods, method_aliases, owner_name)?;
         self.debug_exit("parse_class_body");
         Ok((fields, methods, invariant, macro_invocations, mixins, doc_comment))
     }

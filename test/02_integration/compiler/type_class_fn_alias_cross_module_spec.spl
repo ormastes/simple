@@ -1,0 +1,285 @@
+# @req REQ-SSPEC-COMPILER
+# Integration tests for cross-module Type Alias, Class Alias, and Function Alias
+# export/import, MIR lowering, and Pure-Simple core interpreter execution.
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.core.interpreter.eval_decls.{eval_init, eval_module}
+use compiler.core.interpreter.eval_state.{eval_had_error}
+use compiler.core.interpreter.value.{val_get_int}
+use compiler.core.parser.{parser_init_with_path, parser_has_errors}
+use compiler.core.parser_decls.{parse_module_body}
+use compiler.core.ast.{ast_reset, module_set_path}
+use std.nogc_sync_mut.io.dir_ops.{dir_create}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_delete}
+
+describe "Cross-module Type, Class, and Function Alias Integration":
+    it "exports and imports pub type, pub alias, pub fn alias, and re-exported fn alias across modules":
+        val base_src = """pub fn helper(n: i64) -> i64:
+    n * 3
+"""
+        val lib_src = """use pkg.base.{helper}
+
+pub struct Point:
+    x: i64
+    y: i64
+
+impl Point:
+    static fn make(x: i64, y: i64) -> Point:
+        Point(x: x, y: y)
+
+pub struct Box<T>:
+    value: T
+
+fn internal_add(a: i64, b: i64) -> i64:
+    a + b
+
+pub type Point2D = Point
+pub alias PublicPoint = Point
+pub alias IntBox = Box<i64>
+pub fn sum = internal_add
+pub fn total = sum
+pub fn triple = helper
+"""
+        val app_src = """use pkg.lib.{Point2D, PublicPoint, IntBox, sum, total, triple}
+
+fn main() -> i64:
+    val p1: Point2D = Point2D(x: 1, y: 2)
+    val p2: PublicPoint = PublicPoint.make(3, 4)
+    val b: IntBox = IntBox(value: 5)
+    val r1 = sum(6, 7)
+    val r2 = total(2, 3)
+    val r3 = triple(3)
+    p1.x + p1.y + p2.x + p2.y + b.value + r1 + r2 + r3
+"""
+        val base_mod = parse_and_build_module_checked_reference_v1(base_src, "pkg/base.spl").unwrap()
+        val lib_mod = parse_and_build_module_checked_reference_v1(lib_src, "pkg/lib.spl").unwrap()
+        val app_mod = parse_and_build_module_checked_reference_v1(app_src, "pkg/app.spl").unwrap()
+
+        var mods: Dict<text, ParserModule> = {}
+        mods["pkg.base"] = base_mod
+        mods["pkg.lib"] = lib_mod
+        mods["pkg.app"] = app_mod
+        val sources = [
+            SourceFile(path: "pkg/base.spl", content: base_src, module_name: "pkg.base"),
+            SourceFile(path: "pkg/lib.spl", content: lib_src, module_name: "pkg.lib"),
+            SourceFile(path: "pkg/app.spl", content: app_src, module_name: "pkg.app")
+        ]
+        val surfaces = module_surfaces_from_modules(mods, sources).unwrap()
+
+        var l_base = hirlowering_for_module("pkg/base.spl", surfaces)
+        val hir_base = l_base.lower_module(base_mod)
+        expect(l_base.errors.len()).to_equal(0)
+
+        var l_lib = hirlowering_for_module("pkg/lib.spl", surfaces)
+        val hir_lib = l_lib.lower_module(lib_mod)
+        expect(l_lib.errors.len()).to_equal(0)
+
+        var l_app = hirlowering_for_module("pkg/app.spl", surfaces)
+        val hir_app = l_app.lower_module(app_mod)
+        expect(l_app.errors.len()).to_equal(0)
+
+        var hir_mods: Dict<text, HirModule> = {}
+        hir_mods["pkg.base"] = hir_base
+        hir_mods["pkg.lib"] = hir_lib
+        hir_mods["pkg.app"] = hir_app
+
+        val interp = InterpreterBackendImpl.with_program_args([])
+        match interp.interpret_verified_hir_module_with_live_providers(hir_app, hir_mods):
+            case Ok(BackendResult.Value(Value.Int(n))):
+                # 1+2 + 3+4 + 5 + 13 + 5 + 9 = 42
+                expect(n).to_equal(42)
+            case Ok(_):
+                expect("non-int").to_equal("42")
+            case Err(e):
+                expect(e.message).to_equal("no error")
+
+    it "lowers type aliases, class aliases, and function aliases cleanly to MIR":
+        val src = """struct Point:
+    x: i64
+    y: i64
+
+fn add(a: i64, b: i64) -> i64:
+    a + b
+
+type Point2D = Point
+alias Vec2 = Point2D
+fn sum = add
+fn total = sum
+
+fn compute() -> i64:
+    val p: Vec2 = Vec2(x: 10, y: 12)
+    total(p.x, p.y) + sum(10, 10)
+"""
+        val mod_ = parse_and_build_module_checked_reference_v1(src, "mir_alias.spl").unwrap()
+        var mods: Dict<text, ParserModule> = {}
+        mods["mir_alias"] = mod_
+        val surfaces = module_surfaces_from_modules(mods, [SourceFile(path: "mir_alias.spl", content: src, module_name: "mir_alias")]).unwrap()
+        var lowering = hirlowering_for_module("mir_alias.spl", surfaces)
+        val hir = lowering.lower_module(mod_)
+        expect(lowering.errors.len()).to_equal(0)
+
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+        expect(mir.functions.len()).to_be_greater_than(2)
+
+    it "executes function aliases, class/type aliases, impl method aliases, and imported module aliases in the Pure-Simple core interpreter":
+        val tmp_dir = "/tmp/simple_core_interp_alias_test"
+        val helper_path = tmp_dir + "/alias_helper.spl"
+        val main_path = tmp_dir + "/main.spl"
+        dir_create(tmp_dir, true)
+        val helper_src = """pub struct Pair:
+    a: i64
+    b: i64
+
+impl Pair:
+    fn sum_fields() -> i64:
+        self.a + self.b
+    fn get_sum = sum_fields
+    fn read_sum = get_sum
+
+fn add_impl(x: i64, y: i64) -> i64:
+    x + y
+
+pub fn sum = add_impl
+pub fn total = sum
+pub alias Pair2 = Pair
+"""
+        val _ = file_write(helper_path, helper_src)
+        val main_src = """use alias_helper.{Pair2, total}
+
+struct LocalCounter:
+    n: i64
+
+impl LocalCounter:
+    fn value() -> i64:
+        self.n
+    fn get = value
+    fn read = get
+
+fn main() -> i64:
+    val p = Pair2(a: 10, b: 12)
+    val c = LocalCounter(n: 5)
+    p.read_sum() + total(c.get(), c.read()) + 10
+"""
+        ast_reset()
+        eval_init()
+        module_set_path(main_path)
+        parser_init_with_path(main_src, main_path)
+        parse_module_body()
+        val parse_errs = parser_has_errors()
+        val result_vid = eval_module()
+        val had_err = eval_had_error
+        val _ = file_delete(helper_path)
+        expect(parse_errs).to_equal(false)
+        expect(had_err).to_equal(false)
+        expect(val_get_int(result_vid)).to_equal(42)
+
+    it "resolves bare generic alias constructors and static receivers in their declaring scope even when caller defines a colliding type":
+        val lib_src = """pub struct Box<T>:
+    value: T
+
+impl Box:
+    static fn make(v: i64) -> Box<i64>:
+        Box(value: v)
+
+pub alias MyBox = Box
+pub alias MyBox2 = MyBox
+"""
+        val app_src = """use pkg.lib.{MyBox, MyBox2}
+
+struct Box:
+    other: i64
+
+fn main() -> i64:
+    val b1: MyBox<i64> = MyBox(value: 15)
+    val b2 = MyBox2.make(27)
+    b1.value + b2.value
+"""
+        val lib_mod = parse_full_frontend(lib_src, "pkg/lib.spl", "pkg.lib", Logger(level: 0))
+        val app_mod = parse_full_frontend(app_src, "pkg/app.spl", "pkg.app", Logger(level: 0))
+
+        var mods: Dict<text, ParserModule> = {}
+        mods["pkg.lib"] = lib_mod
+        mods["pkg.app"] = app_mod
+        val sources = [
+            SourceFile(path: "pkg/lib.spl", content: lib_src, module_name: "pkg.lib"),
+            SourceFile(path: "pkg/app.spl", content: app_src, module_name: "pkg.app")
+        ]
+        val surfaces = module_surfaces_from_modules(mods, sources).unwrap()
+
+        var l_lib = hirlowering_for_module("pkg/lib.spl", surfaces)
+        val hir_lib = l_lib.lower_module(lib_mod)
+        expect(l_lib.errors.len()).to_equal(0)
+
+        var l_app = hirlowering_for_module("pkg/app.spl", surfaces)
+        val hir_app = l_app.lower_module(app_mod)
+        expect(l_app.errors.len()).to_equal(0)
+
+        var hir_mods: Dict<text, HirModule> = {}
+        hir_mods["pkg.lib"] = hir_lib
+        hir_mods["pkg.app"] = hir_app
+
+        val interp = InterpreterBackendImpl.with_program_args([])
+        match interp.interpret_verified_hir_module_with_live_providers(hir_app, hir_mods):
+            case Ok(BackendResult.Value(Value.Int(n))):
+                expect(n).to_equal(42)
+            case Ok(_):
+                expect("non-int").to_equal("42")
+            case Err(e):
+                expect(e.message).to_equal("no error")
+
+    it "preserves default and named arguments across parse_full_frontend for imported function aliases":
+        val lib_src = """pub fn scale(x: i64, factor: i64 = 2) -> i64:
+    x * factor
+"""
+        val app_src = """use pkg.lib.{scale}
+
+fn mult = scale
+
+fn main() -> i64:
+    mult(15) + mult(x: 4, factor: 3)
+"""
+        val lib_mod = parse_full_frontend(lib_src, "pkg/lib.spl", "pkg.lib", Logger(level: 0))
+        val app_mod = parse_full_frontend(app_src, "pkg/app.spl", "pkg.app", Logger(level: 0))
+
+        var mods: Dict<text, ParserModule> = {}
+        mods["pkg.lib"] = lib_mod
+        mods["pkg.app"] = app_mod
+        val sources = [
+            SourceFile(path: "pkg/lib.spl", content: lib_src, module_name: "pkg.lib"),
+            SourceFile(path: "pkg/app.spl", content: app_src, module_name: "pkg.app")
+        ]
+        val surfaces = module_surfaces_from_modules(mods, sources).unwrap()
+
+        var l_lib = hirlowering_for_module("pkg/lib.spl", surfaces)
+        val hir_lib = l_lib.lower_module(lib_mod)
+        expect(l_lib.errors.len()).to_equal(0)
+
+        var l_app = hirlowering_for_module("pkg/app.spl", surfaces)
+        val hir_app = l_app.lower_module(app_mod)
+        expect(l_app.errors.len()).to_equal(0)
+
+        var hir_mods: Dict<text, HirModule> = {}
+        hir_mods["pkg.lib"] = hir_lib
+        hir_mods["pkg.app"] = hir_app
+
+        val interp = InterpreterBackendImpl.with_program_args([])
+        match interp.interpret_verified_hir_module_with_live_providers(hir_app, hir_mods):
+            case Ok(BackendResult.Value(Value.Int(n))):
+                expect(n).to_equal(42)
+            case Ok(_):
+                expect("non-int").to_equal("42")
+            case Err(e):
+                expect(e.message).to_equal("no error")

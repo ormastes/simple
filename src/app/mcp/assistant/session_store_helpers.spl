@@ -84,13 +84,55 @@ pub fn _assistant_insert_session_sorted(sorted: [AssistantSessionRecord], sessio
     out
 
 # =========================================================================
-# Path / IO Helpers
+# Session ID Validation & Path / IO Helpers
 # =========================================================================
 
+val _ASSISTANT_MAX_SESSION_ID_BYTES: i64 = 128
+
+fn _assistant_valid_session_id(session_id: text) -> bool:
+    val n = session_id.byte_len()
+    if n == 0 or n > _ASSISTANT_MAX_SESSION_ID_BYTES:
+        return false
+    val first = session_id.byte_at(0) as i64
+    val last = session_id.byte_at(n - 1) as i64
+    if first == 32 or first == 9 or last == 32 or last == 9:
+        return false
+    if n == 1 and first == 46:
+        return false
+    var prev_dot = false
+    var i: i64 = 0
+    while i < n:
+        val b = session_id.byte_at(i) as i64
+        # Reject control chars (including NUL), '/', '\\', and ':'
+        if b < 32 or b == 127 or b == 47 or b == 92 or b == 58:
+            return false
+        # Reject '..' anywhere in session_id to prevent traversal segments
+        if b == 46:
+            if prev_dot:
+                return false
+            prev_dot = true
+        else:
+            prev_dot = false
+        i = i + 1
+    true
+
+fn _assistant_checked_child_path(dir: text, session_id: text, ext: text) -> text:
+    if dir.trim() == "" or not _assistant_valid_session_id(session_id):
+        return ""
+    val prefix = dir + "/"
+    val candidate = prefix + session_id + ext
+    if not candidate.starts_with(prefix):
+        return ""
+    candidate
+
 pub fn assistant_store_write_json(path: text, value: text) -> bool:
+    if path.trim() == "":
+        return false
     file_write(path, value)
 
 pub fn assistant_store_append_jsonl(path: text, line: text) -> bool:
+    if path.trim() == "":
+        return false
     var content = ""
     if file_exists(path):
         content = file_read(path)
@@ -118,16 +160,16 @@ pub fn assistant_store_digests_dir(root: text) -> text:
     "{assistant_store_resolve_root(root: root)}/digests"
 
 pub fn assistant_store_session_path(root: text, session_id: text) -> text:
-    "{assistant_store_sessions_dir(root: root)}/{session_id}.json"
+    _assistant_checked_child_path(assistant_store_sessions_dir(root: root), session_id, ".json")
 
 pub fn assistant_store_timeline_path(root: text, session_id: text) -> text:
-    "{assistant_store_timelines_dir(root: root)}/{session_id}.jsonl"
+    _assistant_checked_child_path(assistant_store_timelines_dir(root: root), session_id, ".jsonl")
 
 pub fn assistant_store_notifications_path(root: text, session_id: text) -> text:
-    "{assistant_store_notifications_dir(root: root)}/{session_id}.jsonl"
+    _assistant_checked_child_path(assistant_store_notifications_dir(root: root), session_id, ".jsonl")
 
 pub fn assistant_store_digest_path(root: text, session_id: text) -> text:
-    "{assistant_store_digests_dir(root: root)}/{session_id}.jsonl"
+    _assistant_checked_child_path(assistant_store_digests_dir(root: root), session_id, ".jsonl")
 
 pub fn assistant_store_ensure_dirs(root: text) -> bool:
     mkdir_p(assistant_store_sessions_dir(root: root)) and mkdir_p(assistant_store_timelines_dir(root: root)) and mkdir_p(assistant_store_notifications_dir(root: root)) and mkdir_p(assistant_store_digests_dir(root: root))

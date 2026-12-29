@@ -858,6 +858,31 @@ pub(crate) fn record_declared_type_alias(name: &str, ty: &Type) {
     });
 }
 
+thread_local! {
+    static BUILTIN_FN_ALIASES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+}
+
+pub(crate) fn record_builtin_function_alias(alias: &str, target: &str) {
+    BUILTIN_FN_ALIASES.with(|cell| {
+        cell.borrow_mut().insert(alias.to_owned(), target.to_owned());
+    });
+}
+
+pub(crate) fn resolve_builtin_function_alias(name: &str) -> Option<String> {
+    BUILTIN_FN_ALIASES.with(|cell| {
+        let map = cell.borrow();
+        let mut cur = map.get(name)?.as_str();
+        for _ in 0..=map.len() {
+            match map.get(cur) {
+                Some(next) if next != cur => cur = next.as_str(),
+                Some(_) => return None,
+                None => return Some(cur.to_owned()),
+            }
+        }
+        None
+    })
+}
+
 pub(crate) fn resolve_declared_type_alias(ty: &Type) -> Type {
     fn resolve_inner(ty: &Type, aliases: &HashMap<String, Type>, depth: u8) -> Type {
         if depth == 0 {
@@ -2033,6 +2058,7 @@ pub fn clear_interpreter_state() {
     MODULE_GLOBALS.with(|cell| cell.borrow_mut().clear());
     GLOBAL_DECLARED_SLOT_TYPES.with(|cell| cell.borrow_mut().clear());
     DECLARED_TYPE_ALIASES.with(|cell| cell.borrow_mut().clear());
+    BUILTIN_FN_ALIASES.with(|cell| cell.borrow_mut().clear());
     crate::interpreter::interpreter_module::clear_lazy_imports();
     MODULE_GLOBALS_BY_OWNER.with(|cell| *cell.borrow_mut() = Arc::new(HashMap::new()));
     FLATTENED_OWNERS.with(|cell| cell.borrow_mut().clear());

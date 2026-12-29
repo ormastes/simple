@@ -1,0 +1,93 @@
+# @cover src/lib/nogc_async_mut/engine/physics/simple/world.spl 40%
+# @cover src/lib/nogc_async_mut/engine/physics/simple/collision2d.spl 60%
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+
+use std.spec.{describe, it, expect, step}
+use std.common.math.{math_abs}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.engine.math2d.{Vec2}
+use std.common.engine.units.{Seconds}
+use std.nogc_async_mut.engine.physics.simple.types.{default_physics_config}
+use std.nogc_async_mut.engine.physics.simple.world.{PhysicsWorld2D}
+use std.nogc_async_mut.engine.physics.simple.collision2d.{collide_circle_aabb, collide_circle_circle, collide_aabb_aabb, collide_box_box}
+
+fn node(idx: i64) -> NodeId:
+    NodeId(raw: RawHandle.new(idx, 1))
+
+# A static box at the origin and a ball of radius 0.5. The collider added first is
+# collider a of the pair.
+fn box_and_ball(half_w: f64, half_h: f64, x: f64, y: f64, gravity: f64, ball_first: bool) -> PhysicsWorld2D:
+    var config = default_physics_config()
+    config.gravity = Vec2(x: 0.0, y: gravity)
+    var world = PhysicsWorld2D.create(config)
+    world.add_static_body(node(1), 0.0, 0.0)
+    world.add_dynamic_body(node(2), x, y)
+    if ball_first: world.add_circle_collider(node(2), 0.5)
+    world.add_box_collider(node(1), half_w, half_h)
+    if not ball_first: world.add_circle_collider(node(2), 0.5)
+    world
+
+fn run_steps(mut world: PhysicsWorld2D, steps: i64):
+    for k in 0..steps: world._fixed_step(1.0 / 60.0)
+
+fn circle_box_normal(x: f64, y: f64) -> text:
+    val c = collide_circle_aabb(Vec2(x: x, y: y), 0.5, Vec2(x: 0.0, y: 0.0), 2.0, 1.0)
+    if val hit = c: return "{hit.normal.x + 0.0},{hit.normal.y + 0.0}"
+    "none"
+
+describe "Simple physics world ball and box":
+    it "points every normal from the first shape to the second":
+        """resolve_contact pushes b along the normal, as the shared solver does."""
+        # @req REQ-SSPEC-LIB
+        step("place the ball on each side of the box, outside and inside it")
+        # oracle: the ball is a and the box is b, so the normal points from the ball
+        # into the box, opposite to the side the ball is on
+        expect(circle_box_normal(2.25, 0.0)).to_equal("-1.0,0.0")
+        expect(circle_box_normal(-2.25, 0.0)).to_equal("1.0,0.0")
+        expect(circle_box_normal(0.0, 1.25)).to_equal("0.0,-1.0")
+        expect(circle_box_normal(0.0, -1.25)).to_equal("0.0,1.0")
+        expect(circle_box_normal(1.75, 0.0)).to_equal("-1.0,0.0")
+        expect(circle_box_normal(-1.75, 0.0)).to_equal("1.0,0.0")
+        expect(circle_box_normal(0.0, 0.75)).to_equal("0.0,-1.0")
+        expect(circle_box_normal(0.0, -0.75)).to_equal("0.0,1.0")
+        val origin = Vec2(x: 0.0, y: 0.0)
+        val right = Vec2(x: 0.75, y: 0.0)
+        # oracle: b is on the +x side of a
+        if val hit = collide_circle_circle(origin, 0.5, right, 0.5): expect(hit.normal.x).to_equal(1.0)
+        else: expect("circles").to_equal("in contact")
+        if val hit = collide_aabb_aabb(origin, 0.5, 0.5, right, 0.5, 0.5): expect(hit.normal.x).to_equal(1.0)
+        else: expect("boxes").to_equal("in contact")
+        if val hit = collide_box_box(origin, 0.5, 0.5, 0.0, right, 0.5, 0.5, 0.0): expect(hit.normal.x).to_equal(1.0)
+        else: expect("oriented boxes").to_equal("in contact")
+
+    it "rests a dropped ball on the floor":
+        """The ball ends on top of the floor in both collider orders."""
+        # @req REQ-SSPEC-LIB
+        step("drop the ball from y 2 and wait 5 seconds")
+        # oracle: floor top 0.5 + radius 0.5 = 1, less the slop 0.01 and a gravity sink.
+        # With restitution e the steady contact moves g*h^2/(1+e) into the floor per step
+        # (h = 1/60) and 0.2 of the excess is removed, which leaves 4*g*h^2/(1+e):
+        # 0.00838 for e 0.3 and 0.01090 for e 0. Rest heights 0.9816 and 0.9791.
+        for ball_first in [true, false]:
+            for restitution in [0.0, 0.3]:
+                val world = box_and_ball(10.0, 0.5, 0.0, 2.0, -9.81, ball_first)
+                world.restitution = restitution
+                run_steps(world, 300)
+                val rest = 1.0 - 0.01 - 4.0 * 9.81 / 3600.0 / (1.0 + restitution)
+                expect(math_abs(world.get_position(node(2)).y - rest) < 0.0002).to_equal(true)
+
+    it "sends a ball back to the side of the wall it came from":
+        """A ball at 4 m/s leaves the wall at 2 m/s on its own side."""
+        # @req REQ-SSPEC-LIB
+        step("throw the ball at the wall from the left and from the right for 0.2 s")
+        # oracle: restitution 0.5 of 4 m/s is 2 m/s, less a damping of at most 1 percent;
+        # the ball touches the wall at 0.5 + 0.5 = 1 from its centre
+        for ball_first in [true, false]:
+            for side in [-1.0, 1.0]:
+                val world = box_and_ball(0.5, 5.0, side * 1.05, 0.0, 0.0, ball_first)
+                world.restitution = 0.5
+                world.set_velocity(node(2), Vec2(x: side * -4.0, y: 0.0))
+                run_steps(world, 12)
+                expect(world.get_position(node(2)).x * side > 1.0).to_equal(true)
+                expect(math_abs(world.get_velocity(node(2)).x * side - 2.0) < 0.02).to_equal(true)

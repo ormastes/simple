@@ -1,0 +1,128 @@
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter: omitted optional constructor fields prevention
+
+Prevention spec for `interp_omitted_optional_field_missing_2026-12-26`:
+Covers structs and classes with multiple optional fields, zero-arg all-optional
+constructors, mixed omitted/supplied orders, explicit defaults vs implicit None,
+nested structs with omitted optional fields, post-construction mutation of
+omitted optional fields, and continued rejection of omitted required fields.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn interp_prev_run(source: text) -> text:
+    val module = parse_full_frontend(source, "omit_opt_prev.spl", "omit_opt_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("omit_opt_prev.spl")
+    val hir = lowering.lower_module(module)
+    for error in lowering.errors:
+        if not error.message.starts_with("[W-"):
+            return "hir:" + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.Bool(b))): "bool:" + b.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter omitted optional constructor fields prevention":
+    it "defaults every field to None in an all-optional zero-arg struct":
+        val src =
+            "struct AllOpt:\n" +
+            "    a: i64?\n" +
+            "    b: text?\n" +
+            "    c: bool?\n" +
+            "fn main() -> text:\n" +
+            "    val s = AllOpt()\n" +
+            "    \"\{s.a == None} \{s.b == None} \{s.c == None} \{s.a ?? 11} \{s.b ?? \"z\"} \{s.c ?? false}\"\n"
+        expect(interp_prev_run(src)).to_equal("true true true 11 z false")
+
+    it "handles mixed omitted and supplied optional fields in multiple combinations":
+        val src =
+            "struct MultiOpt:\n" +
+            "    tag: i64\n" +
+            "    first: i64?\n" +
+            "    second: text?\n" +
+            "    third: i64?\n" +
+            "fn fmt(m: MultiOpt) -> text:\n" +
+            "    \"\{m.tag}:\{m.first ?? -1}:\{m.second ?? \"-\"}:\{m.third ?? -1}\"\n" +
+            "fn main() -> text:\n" +
+            "    val m1 = MultiOpt(tag: 1, first: Some(10))\n" +
+            "    val m2 = MultiOpt(tag: 2, second: Some(\"mid\"))\n" +
+            "    val m3 = MultiOpt(tag: 3, third: Some(30))\n" +
+            "    val m4 = MultiOpt(tag: 4)\n" +
+            "    fmt(m1) + \" | \" + fmt(m2) + \" | \" + fmt(m3) + \" | \" + fmt(m4)\n"
+        expect(interp_prev_run(src)).to_equal("1:10:-:-1 | 2:-1:mid:-1 | 3:-1:-:30 | 4:-1:-:-1")
+
+    it "distinguishes explicit optional defaults from omitted no-default optionals on a class":
+        val src =
+            "class Config:\n" +
+            "    id: i64\n" +
+            "    retries: i64? = Some(5)\n" +
+            "    label: text?\n" +
+            "    active: bool? = Some(true)\n" +
+            "    extra: i64?\n" +
+            "fn main() -> text:\n" +
+            "    val c1 = Config(id: 1)\n" +
+            "    val c2 = Config(id: 2, retries: None, label: Some(\"ok\"))\n" +
+            "    \"\{c1.retries ?? 0}:\{c1.label ?? \"none\"}:\{c1.active ?? false}:\{c1.extra ?? 9} | \{c2.retries ?? 0}:\{c2.label ?? \"none\"}:\{c2.active ?? false}:\{c2.extra ?? 9}\"\n"
+        expect(interp_prev_run(src)).to_equal("5:none:true:9 | 0:ok:true:9")
+
+    it "defaults omitted optional fields on nested structs":
+        val src =
+            "struct Inner:\n" +
+            "    x: i64\n" +
+            "    note: text?\n" +
+            "struct Outer:\n" +
+            "    name: text\n" +
+            "    child: Inner?\n" +
+            "fn main() -> text:\n" +
+            "    val o1 = Outer(name: \"a\")\n" +
+            "    val o2 = Outer(name: \"b\", child: Some(Inner(x: 7)))\n" +
+            "    val p1 = if o1.child == None: \"empty\" else: \"has\"\n" +
+            "    val p2 = if val inner = o2.child: \"\{inner.x}:\{inner.note ?? \"blank\"}\" else: \"missing\"\n" +
+            "    p1 + \" \" + p2\n"
+        expect(interp_prev_run(src)).to_equal("empty 7:blank")
+
+    it "allows mutating an omitted optional field after construction":
+        val src =
+            "struct Slot:\n" +
+            "    k: i64\n" +
+            "    v: i64?\n" +
+            "fn main() -> text:\n" +
+            "    var s = Slot(k: 3)\n" +
+            "    val before = s.v ?? -1\n" +
+            "    s.v = Some(99)\n" +
+            "    val after = s.v ?? -1\n" +
+            "    \"\{before} -> \{after}\"\n"
+        expect(interp_prev_run(src)).to_equal("-1 -> 99")
+
+    it "still fails when a required non-optional field is omitted alongside optional fields":
+        val src_struct =
+            "struct ReqMix:\n" +
+            "    opt: i64?\n" +
+            "    req: i64\n" +
+            "fn main() -> i64:\n" +
+            "    val r = ReqMix(opt: Some(1))\n" +
+            "    r.req\n"
+        val src_class =
+            "class ReqClass:\n" +
+            "    opt: text?\n" +
+            "    req: text\n" +
+            "fn main() -> text:\n" +
+            "    val r = ReqClass()\n" +
+            "    r.req\n"
+        val out_s = interp_prev_run(src_struct)
+        val out_c = interp_prev_run(src_class)
+        expect(out_s.starts_with("hir:") or out_s.starts_with("err:")).to_equal(true)
+        expect(out_c.starts_with("hir:") or out_c.starts_with("err:")).to_equal(true)

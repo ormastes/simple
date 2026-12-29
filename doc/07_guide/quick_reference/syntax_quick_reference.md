@@ -226,41 +226,48 @@ invalid-sentinel check and a consuming `close()` guarding against double-close.
 
 ## Type & Function Aliases
 
-Create alternative names for existing types and functions. Useful for:
+Create alternative names for existing types, classes/structs/enums, and functions. Useful for:
 - **API evolution** (keep old names while transitioning)
 - **Convenience** (shorter names for frequently-used items)
 - **Compatibility** (platform-specific naming)
 
 ### Function Alias
 
-**Status:** ⚠️ **Parser structure exists, runtime implementation incomplete**
-
 ```text
-# Syntax (not yet working in runtime):
+# Top-level function alias
 fn println = print
-fn each = iter
+fn sum = add
+fn total = sum                # Chained alias
 
-# Current workaround (use delegation):
-fn println(msg):
-    print(msg)
+# With visibility
+pub fn public_add = add
+
+# Method alias inside a class or impl block
+impl List:
+    fn each = iter
+    fn for_each = each
 ```
+
+Function aliases work with normal calls, chained aliases, generic functions, default/named arguments, callbacks/function values, builtins (`print`, `eprint`, `len`, etc.), and cross-module `pub fn` exports. The target must be a simple identifier (import functions from other modules with `use mod.{name}` before aliasing them). Self-referential or cyclic aliases (`fn a = b; fn b = a`) and unresolved targets produce compile-time errors.
 
 ### Type Alias
 
 ```text
 # Simple type alias (using 'type' keyword)
 type Point2D = Point
-type StringList = List<text>
+type StringList = [text]
 type ErrorCode = i64
 
 # Generic type aliases
 type IntList = List<i64>
-type StringMap<V> = Map<text, V>
+type StringMap<V> = Dict<text, V>
 
 # Complex type aliases
 type Result<T> = Option<T>
 type Handler = fn(Event) -> ()
 ```
+
+Type aliases can be used in type annotations, struct/class fields, function signatures, constructors (`Point2D(x: 1, y: 2)`), static method receivers (`Point2D.origin()`), and enum variant access (`MyColor.Red`).
 
 **Generic type arg parsing** — calling static methods on a fully-instantiated
 generic type (`Map<text, i64>.new()`) now parses correctly in interpreter mode
@@ -275,10 +282,10 @@ val v = Vec<Point>.with_capacity(16)
 
 ### Class Alias
 
-**Note:** `alias` creates an alternative **name** for an existing class. It is not inheritance. See [Not Part of Simple's Design](#not-part-of-simples-design) for the supported alternatives.
+**Note:** `alias` creates an alternative **name** for an existing class/struct/enum. It is not inheritance. See [Not Part of Simple's Design](#not-part-of-simples-design) for the supported alternatives.
 
 ```text
-# Class/struct alias (using 'alias' keyword)
+# Class/struct/enum alias (using 'alias' keyword)
 alias Optional = Option
 alias Vec = Vector
 
@@ -287,7 +294,10 @@ pub alias PublicPoint = InternalPoint
 
 # Generic class alias
 alias IntSet = Set<i64>
+alias StringMap<V> = Dict<text, V>
 ```
+
+Class aliases work in type annotations (including applying type arguments to bare generic aliases such as `Optional<i64>`), constructors (`PublicPoint(x: 1, y: 2)`), static method receivers (`PublicPoint.new(...)`), and cross-module `pub alias` exports.
 
 ### Deprecation Pattern
 
@@ -298,10 +308,13 @@ fn old_func = implementation
 
 fn new_func = old_func  # Non-deprecated alias
 
-# Usage generates warning: "old_func is deprecated. Use new_func instead"
+@deprecated("Use Point2D instead")
+alias OldPoint = Point
+
+# Usage emits a deprecation warning with the configured message
 ```
 
-**Note:** Aliases are resolved at compile-time to their targets. No runtime overhead.
+**Note:** Aliases are resolved at compile-time to their targets. Cyclic aliases and missing targets are rejected at compile-time.
 
 ---
 

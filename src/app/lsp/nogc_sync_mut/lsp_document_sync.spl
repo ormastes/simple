@@ -12,6 +12,9 @@ use app.lsp.nogc_sync_mut.lsp_visibility_provider_v1.{
     LspVisibilitySnapshotV1, LspVisibilityDependencyV1
 }
 
+val LSP_MAX_CLIENT_OWNERS: i64 = 64
+val LSP_MAX_CLIENT_ID_BYTES: i64 = 128
+
 var LSP_DOCUMENT_OWNER: LspServer = LspServer.create()
 var LSP_CLIENT_SYNC_IDS: [text] = []
 var LSP_CLIENT_SYNC_OWNERS: [LspServer] = []
@@ -19,6 +22,9 @@ var LSP_CLIENT_SYNC_OWNERS: [LspServer] = []
 fn _norm_client_id(client_id: text) -> text:
     val trimmed = client_id.trim()
     if trimmed == "": "default" else: trimmed
+
+fn _client_id_within_limit(client_id: text) -> bool:
+    client_id.trim().byte_len() <= LSP_MAX_CLIENT_ID_BYTES
 
 fn _find_client_owner_index(norm_id: text) -> i64:
     var i = 0
@@ -32,6 +38,8 @@ fn _ensure_client_owner_index(norm_id: text) -> i64:
     val existing = _find_client_owner_index(norm_id)
     if existing >= 0:
         return existing
+    if LSP_CLIENT_SYNC_IDS.len() >= LSP_MAX_CLIENT_OWNERS:
+        return -1
     LSP_CLIENT_SYNC_IDS.push(norm_id)
     LSP_CLIENT_SYNC_OWNERS.push(LspServer.create())
     LSP_CLIENT_SYNC_IDS.len() - 1
@@ -69,23 +77,25 @@ pub fn lsp_extract_client_id_v1(body: text) -> text:
     val parsed = json_parse_value_strict(body)
     if parsed.is_err(): return "default"
     val message = parsed.unwrap()
-    val top = json_value_text_or(json_value_field(message, "clientId"), "")
-    if top.trim() != "":
-        return top.trim()
+    val top = json_value_text_or(json_value_field(message, "clientId"), "").trim()
+    if top != "" and top.byte_len() <= LSP_MAX_CLIENT_ID_BYTES:
+        return top
     if json_value_has(message, "params"):
         val params = json_value_field(message, "params")
-        val nested = json_value_text_or(json_value_field(params, "clientId"), "")
-        if nested.trim() != "":
-            return nested.trim()
+        val nested = json_value_text_or(json_value_field(params, "clientId"), "").trim()
+        if nested != "" and nested.byte_len() <= LSP_MAX_CLIENT_ID_BYTES:
+            return nested
     "default"
 
 # reason: per-client LSP didOpen overlay registration uses wire client_id, URI, version, and source text
 @allow(primitive_api)
 pub fn lsp_document_open_for_client_v1(client_id: text, uri: text, version: i64, content: text) -> bool:
+    if not _client_id_within_limit(client_id): return false
     val norm_id = _norm_client_id(client_id)
     if norm_id == "default":
         return LSP_DOCUMENT_OWNER.open_doc(uri, version, content)
     val idx = _ensure_client_owner_index(norm_id)
+    if idx < 0: return false
     var owner: LspServer = LSP_CLIENT_SYNC_OWNERS[idx]
     val ok = owner.open_doc(uri, version, content)
     LSP_CLIENT_SYNC_OWNERS[idx] = owner
@@ -94,6 +104,7 @@ pub fn lsp_document_open_for_client_v1(client_id: text, uri: text, version: i64,
 # reason: per-client LSP didChange full-sync replacement uses wire client_id, URI, version, and source text
 @allow(primitive_api)
 pub fn lsp_document_change_for_client_v1(client_id: text, uri: text, version: i64, content: text) -> bool:
+    if not _client_id_within_limit(client_id): return false
     val norm_id = _norm_client_id(client_id)
     if norm_id == "default":
         return LSP_DOCUMENT_OWNER.update_doc(uri, version, content)
@@ -136,9 +147,11 @@ pub fn lsp_document_snapshot_for_client_v1(client_id: text, uri: text) -> Docume
 # reason: per-client synchronized overlay lookup by normalized file path for multi-file fix validation
 @allow(primitive_api)
 pub fn lsp_document_snapshot_by_path_for_client_v1(client_id: text, path: text) -> DocumentInfo?:
+    if path == "" or not _client_id_within_limit(client_id): return None
     val norm_id = _norm_client_id(client_id)
-    val logical = lsp_query_file_argument_v1(path)
     if norm_id == "default":
+        if LSP_DOCUMENT_OWNER.doc_uris.len() == 0: return None
+        val logical = lsp_query_file_argument_v1(path)
         var i = 0
         while i < LSP_DOCUMENT_OWNER.doc_uris.len():
             val u = LSP_DOCUMENT_OWNER.doc_uris[i]
@@ -150,6 +163,8 @@ pub fn lsp_document_snapshot_by_path_for_client_v1(client_id: text, path: text) 
     val idx = _find_client_owner_index(norm_id)
     if idx < 0: return None
     val owner: LspServer = LSP_CLIENT_SYNC_OWNERS[idx]
+    if owner.doc_uris.len() == 0: return None
+    val logical = lsp_query_file_argument_v1(path)
     var j = 0
     while j < owner.doc_uris.len():
         val u = owner.doc_uris[j]
@@ -162,9 +177,11 @@ pub fn lsp_document_snapshot_by_path_for_client_v1(client_id: text, path: text) 
 # reason: checks whether client holds an open but unsynchronized buffer for path to block disk substitution
 @allow(primitive_api)
 pub fn lsp_document_has_unsynchronized_path_for_client_v1(client_id: text, path: text) -> bool:
+    if path == "" or not _client_id_within_limit(client_id): return false
     val norm_id = _norm_client_id(client_id)
-    val logical = lsp_query_file_argument_v1(path)
     if norm_id == "default":
+        if LSP_DOCUMENT_OWNER.doc_uris.len() == 0: return false
+        val logical = lsp_query_file_argument_v1(path)
         var i = 0
         while i < LSP_DOCUMENT_OWNER.doc_uris.len():
             val u = LSP_DOCUMENT_OWNER.doc_uris[i]
@@ -175,6 +192,8 @@ pub fn lsp_document_has_unsynchronized_path_for_client_v1(client_id: text, path:
     val idx = _find_client_owner_index(norm_id)
     if idx < 0: return false
     val owner: LspServer = LSP_CLIENT_SYNC_OWNERS[idx]
+    if owner.doc_uris.len() == 0: return false
+    val logical = lsp_query_file_argument_v1(path)
     var j = 0
     while j < owner.doc_uris.len():
         val u = owner.doc_uris[j]
@@ -318,6 +337,7 @@ pub fn lsp_document_sync_uri(body: text) -> text:
 # reason: applies LSP full-sync notification JSON for a specific client_id
 @allow(primitive_api)
 pub fn lsp_document_sync_apply_for_client_v1(client_id: text, method: text, body: text) -> bool:
+    if not _client_id_within_limit(client_id): return false
     val norm_id = _norm_client_id(client_id)
     val parsed = json_parse_value_strict(body)
     if parsed.is_err(): return false
