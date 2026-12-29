@@ -1,0 +1,155 @@
+"""Reproducer for bug_close_gates_accept_rows_the_tracking_policy_refuses_2026-12-24.
+
+Verifies that scripts/check/check-bug-close-evidence.shs refuses:
+1. A changed open bug shard carrying a non-taxonomy component_id.
+2. A closing bug shard carrying an active bug_blockers row.
+3. A closing bug shard whose passing receipt mismatches selector platform or route.
+4. A closing bug shard with an uncovered bug_acceptance criterion or wildcard scoped selector.
+"""
+
+use std.spec.*
+use std.io_runtime.{process_run_timeout}
+
+fn _run_gate_fixture(shard_body: text) -> (text, i64):
+    val cmd = r"""
+set -eu
+gate="$PWD/scripts/check/check-bug-close-evidence.shs"
+tdir=$(mktemp -d)
+trap 'rm -rf "$tdir"' EXIT
+mkdir -p "$tdir/doc/08_tracking/bug/db" "$tdir/t"
+: > "$tdir/t/repro_spec.spl"
+: > "$tdir/t/prev_spec.spl"
+cat > "$tdir/doc/08_tracking/bug/db/b1.sdn" <<'EOF'
+bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    b1, P2, open, "t", f.spl, 1, -, 2026-12-29, 2026-12-29, true
+EOF
+(cd "$tdir" && git init -q && git add -A && git -c user.name=t -c user.email=t.example commit -qm base)
+cat > "$tdir/doc/08_tracking/bug/db/b1.sdn" <<'EOF'
+""" + shard_body + r"""
+EOF
+(cd "$tdir" && git add -A && git -c user.name=t -c user.email=t.example commit -qm change)
+cd "$tdir"
+SELFTEST_GREEN_MARKER_DIR=none sh "$gate" HEAD~1..HEAD
+"""
+    val (stdout, stderr, code) = process_run_timeout("sh", ["-c", cmd], 30000)
+    (stdout + "\n" + stderr, code)
+
+describe "check-bug-close-evidence.shs tracking policy parity (reproducer)":
+    it "refuses a changed open bug shard with a non-taxonomy component_id":
+        val body = """bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    b1, P2, open, "t", f.spl, 1, -, 2026-12-29, 2026-12-29, true
+
+bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
+    b1, common, mir, implementation, candidate, f.spl, doc.md, 2026-12-29, t"""
+        val (out, code) = _run_gate_fixture(body)
+        expect(code).to_equal(1)
+        expect(out).to_contain("non-canonical component_id: mir")
+
+    it "refuses a closing bug shard with an active bug_blockers row":
+        val body = """bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    b1, P2, closed, "t", f.spl, 1, -, 2026-12-29, 2026-12-29, true
+
+bug_investigation_logs |bug_id, line_num, content|
+    b1, 1, "close_evidence reproducer=t/repro_spec.spl prevention=t/prev_spec.spl"
+
+bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
+    b1, common, infrastructure.ci, implementation, reviewed, f.spl, doc.md, 2026-12-29, t
+
+bug_acceptance |bug_id, criterion_id, test_ref, route_ref, policy, requirement_ref|
+    b1, crit_1, t/repro_spec.spl, , one_eligible, doc.md
+
+bug_acceptance_receipts |bug_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|
+    b1, crit_1, r1, pass, 1, linux_x86_64, interpreter, none, stage2, abc123, , doc.md, 2026-12-29
+
+bug_blockers |bug_id, blocker_id, kind, target_ref, resume_condition, recorded_at|
+    b1, blk_wait_stage3, stage_dependency, f.spl, wait for stage3, 2026-12-29"""
+        val (out, code) = _run_gate_fixture(body)
+        expect(code).to_equal(1)
+        expect(out).to_contain("active blocker(s)")
+
+    it "refuses a closing bug shard with wrong-platform and wrong-route receipts":
+        val wrong_plat = """bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    b1, P2, closed, "t", f.spl, 1, -, 2026-12-29, 2026-12-29, true
+
+bug_investigation_logs |bug_id, line_num, content|
+    b1, 1, "close_evidence reproducer=t/repro_spec.spl prevention=t/prev_spec.spl"
+
+bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
+    b1, platform_specific, infrastructure.ci, implementation, reviewed, f.spl, doc.md, 2026-12-29, t
+
+bug_scope_selectors |bug_id, group_id, dimension, value|
+    b1, primary, host_os, windows
+
+bug_acceptance |bug_id, criterion_id, test_ref, route_ref, policy, requirement_ref|
+    b1, crit_1, t/repro_spec.spl, primary, specific_env, doc.md
+
+bug_acceptance_receipts |bug_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|
+    b1, crit_1, r1, pass, 1, linux_x86_64, interpreter, none, stage2, abc123, , doc.md, 2026-12-29"""
+        val (out_p, code_p) = _run_gate_fixture(wrong_plat)
+        expect(code_p).to_equal(1)
+        expect(out_p).to_contain("refused_wrong_platform")
+
+        val wrong_route = """bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    b1, P2, closed, "t", f.spl, 1, -, 2026-12-29, 2026-12-29, true
+
+bug_investigation_logs |bug_id, line_num, content|
+    b1, 1, "close_evidence reproducer=t/repro_spec.spl prevention=t/prev_spec.spl"
+
+bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
+    b1, platform_specific, infrastructure.ci, implementation, reviewed, f.spl, doc.md, 2026-12-29, t
+
+bug_scope_selectors |bug_id, group_id, dimension, value|
+    b1, primary, host_os, linux
+    b1, primary, execution, native
+    b1, primary, backend, llvm
+    b1, primary, stage, stage2
+
+bug_acceptance |bug_id, criterion_id, test_ref, route_ref, policy, requirement_ref|
+    b1, crit_1, t/repro_spec.spl, primary, specific_env, doc.md
+
+bug_acceptance_receipts |bug_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|
+    b1, crit_1, r1, pass, 1, linux_x86_64, interpreter, cranelift, seed, abc123, , doc.md, 2026-12-29"""
+        val (out_r, code_r) = _run_gate_fixture(wrong_route)
+        expect(code_r).to_equal(1)
+        expect(out_r).to_contain("refused_wrong_route")
+
+    it "refuses a closing bug shard with an uncovered acceptance criterion or wildcard selector":
+        val uncovered = """bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    b1, P2, closed, "t", f.spl, 1, -, 2026-12-29, 2026-12-29, true
+
+bug_investigation_logs |bug_id, line_num, content|
+    b1, 1, "close_evidence reproducer=t/repro_spec.spl prevention=t/prev_spec.spl"
+
+bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
+    b1, common, infrastructure.ci, implementation, reviewed, f.spl, doc.md, 2026-12-29, t
+
+bug_acceptance |bug_id, criterion_id, test_ref, route_ref, policy, requirement_ref|
+    b1, crit_1, t/repro_spec.spl, , one_eligible, doc.md
+    b1, crit_2, t/prev_spec.spl, , one_eligible, doc.md
+
+bug_acceptance_receipts |bug_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|
+    b1, crit_1, r1, pass, 1, linux_x86_64, interpreter, none, stage2, abc123, , doc.md, 2026-12-29"""
+        val (out_u, code_u) = _run_gate_fixture(uncovered)
+        expect(code_u).to_equal(1)
+        expect(out_u).to_contain("missing passing receipt for criterion crit_2")
+
+        val wildcard = """bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    b1, P2, closed, "t", f.spl, 1, -, 2026-12-29, 2026-12-29, true
+
+bug_investigation_logs |bug_id, line_num, content|
+    b1, 1, "close_evidence reproducer=t/repro_spec.spl prevention=t/prev_spec.spl"
+
+bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
+    b1, platform_specific, infrastructure.ci, implementation, reviewed, f.spl, doc.md, 2026-12-29, t
+
+bug_scope_selectors |bug_id, group_id, dimension, value|
+    b1, primary, host_os, *
+
+bug_acceptance |bug_id, criterion_id, test_ref, route_ref, policy, requirement_ref|
+    b1, crit_1, t/repro_spec.spl, primary, specific_env, doc.md
+
+bug_acceptance_receipts |bug_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|
+    b1, crit_1, r1, pass, 1, linux_x86_64, interpreter, none, stage2, abc123, , doc.md, 2026-12-29"""
+        val (out_w, code_w) = _run_gate_fixture(wildcard)
+        expect(code_w).to_equal(1)
+        expect(out_w).to_contain("refused_invalid_scope")

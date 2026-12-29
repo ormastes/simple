@@ -1,0 +1,76 @@
+"""Prevention for bug_close_gates_accept_rows_the_tracking_policy_refuses_2026-12-24.
+
+Guards that scripts/check/check-bug-close-evidence.shs:
+1. Passes POSIX sh syntax check and all 49 hermetic --selftest fixtures.
+2. Accepts valid changed open rows with canonical component_id and valid
+   closing scoped bugs with matching selectors, passing receipts, and zero blockers.
+"""
+
+use std.spec.*
+use std.io_runtime.{process_run_timeout}
+
+describe "check-bug-close-evidence.shs tracking policy parity (prevention)":
+    it "passes POSIX sh syntax validation and the full 49-fixture --selftest":
+        val (_so, _se, syn_code) = process_run_timeout("sh", ["-n", "scripts/check/check-bug-close-evidence.shs"], 15000)
+        expect(syn_code).to_equal(0)
+
+        val (out, err, code) = process_run_timeout("sh", ["scripts/check/check-bug-close-evidence.shs", "--selftest"], 60000)
+        val combined = out + "\n" + err
+        expect(code).to_equal(0)
+        expect(combined).to_contain("selftest ok (49 fixtures)")
+
+    it "accepts valid canonical open rows and valid scoped closures with matching pass receipts":
+        val cmd = r"""
+set -eu
+gate="$PWD/scripts/check/check-bug-close-evidence.shs"
+tdir=$(mktemp -d)
+trap 'rm -rf "$tdir"' EXIT
+mkdir -p "$tdir/doc/08_tracking/bug/db" "$tdir/t"
+: > "$tdir/t/repro_spec.spl"
+: > "$tdir/t/prev_spec.spl"
+cat > "$tdir/doc/08_tracking/bug/db/b_open.sdn" <<'EOF'
+bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    b_open, P2, open, "open", f.spl, 1, -, 2026-12-29, 2026-12-29, true
+EOF
+cat > "$tdir/doc/08_tracking/bug/db/b_close.sdn" <<'EOF'
+bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    b_close, P2, open, "close", f.spl, 1, -, 2026-12-29, 2026-12-29, true
+EOF
+(cd "$tdir" && git init -q && git add -A && git -c user.name=t -c user.email=t.example commit -qm base)
+cat > "$tdir/doc/08_tracking/bug/db/b_open.sdn" <<'EOF'
+bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    b_open, P2, open, "open", f.spl, 1, -, 2026-12-29, 2026-12-29, true
+
+bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
+    b_open, common, compiler.mir, implementation, candidate, f.spl, doc.md, 2026-12-29, t
+EOF
+cat > "$tdir/doc/08_tracking/bug/db/b_close.sdn" <<'EOF'
+bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    b_close, P2, closed, "close", f.spl, 1, -, 2026-12-29, 2026-12-29, true
+
+bug_investigation_logs |bug_id, line_num, content|
+    b_close, 1, "close_evidence reproducer=t/repro_spec.spl prevention=t/prev_spec.spl"
+
+bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
+    b_close, platform_specific, infrastructure.ci, implementation, reviewed, f.spl, doc.md, 2026-12-29, t
+
+bug_scope_selectors |bug_id, group_id, dimension, value|
+    b_close, primary, host_os, linux
+    b_close, primary, execution, native
+    b_close, primary, backend, llvm
+    b_close, primary, stage, stage2
+
+bug_acceptance |bug_id, criterion_id, test_ref, route_ref, policy, requirement_ref|
+    b_close, crit_1, t/repro_spec.spl, primary, specific_env, doc.md
+
+bug_acceptance_receipts |bug_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|
+    b_close, crit_1, r1, pass, 1, linux_x86_64, native, llvm, stage2, abc123, , doc.md, 2026-12-29
+EOF
+(cd "$tdir" && git add -A && git -c user.name=t -c user.email=t.example commit -qm valid-changes)
+cd "$tdir"
+SELFTEST_GREEN_MARKER_DIR=none sh "$gate" HEAD~1..HEAD
+"""
+        val (out, err, code) = process_run_timeout("sh", ["-c", cmd], 30000)
+        val combined = out + "\n" + err
+        expect(code).to_equal(0)
+        expect(combined).to_contain("PASS")
