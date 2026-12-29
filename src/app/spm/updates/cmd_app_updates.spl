@@ -1,0 +1,191 @@
+# reason: CLI command handler returns a POSIX exit code and takes the --json switch
+#![allow(primitive_api)]
+# spm app updates <status|check|configure|open>
+#
+# About installed applications. Project dependencies keep `spm update` and
+# `spm outdated`; the toolchain keeps `simple update`.
+
+use app.spm.store_manager.{default_store_dir, store_list_installed}
+use app.spm.updates.coordinator.{
+    UpdateContext, UpdateStatus, apply_update, clear_choices, open_update, read_update_status,
+    run_update_check, skip_offer, snooze_offer
+}
+use app.spm.updates.host_session.{
+    host_update_context, load_update_settings, save_update_settings, update_config_path, wall_clock_us
+}
+use app.spm.updates.portable_provider.{portable_provider}
+use app.spm.updates.settings.{apply_update_setting, default_update_settings, render_update_settings}
+use app.spm.updates.types.{OfferKind}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.log.{error}
+
+fn _usage():
+    print "Usage: spm app updates <status|check|configure|open> [PKG] [--store-dir=DIR] [--json]"
+    print ""
+    print "  status [PKG]          Show the last check for one or all installed apps"
+    print "  check [PKG]           Ask the installation owner now"
+    print "  configure [--KEY=VALUE...]  Show or set the updates: settings"
+    print "  configure PKG --skip|--later|--clear  Choose for the current offer"
+    print "  open PKG [--apply]    Revalidate and show the owner's step; --apply performs it"
+    print ""
+    print "Settings: enabled, check_interval_hours, notification (off|once|repeat),"
+    print "  reminder_days, later_days, presentation (banner|dialog), allow_metered"
+
+fn _fail(message: text) -> i64:
+    error("spm app updates", message)
+    1
+
+fn _status_fields(s: UpdateStatus) -> [(text, text)]:
+    var offer = ""
+    var checked: i64 = 0
+    var last_error = ""
+    if val r = s.record:
+        checked = r.last_check_us / 1000000
+        last_error = r.last_error
+        if s.problem == "":
+            offer = if r.kind == OfferKind.Release: r.version else: "owner-managed"
+    [
+        ("package", s.identity.pkg_id), ("owner", s.identity.owner), ("installed", s.identity.version),
+        ("channel", s.identity.channel), ("offer", offer), ("offer_state", if s.problem == "": "available" else: s.problem),
+        ("skipped", "{s.skipped}"), ("snoozed_until", "{s.snoozed_until_us / 1000000}"),
+        ("pending_handoff", s.handoff_version), ("last_check", "{checked}"), ("last_error", last_error)
+    ]
+
+fn _print_status(statuses: [UpdateStatus], as_json: bool):
+    if as_json:
+        var rows: [JsonValue] = []
+        for s in statuses:
+            var pairs: [(text, JsonValue)] = []
+            for field in _status_fields(s):
+                pairs.push((field.0, JsonValue.Str(field.1)))
+            rows.push(json_value_object_from(pairs))
+        print json_value_serialize(json_value_object_from([
+            ("schema", JsonValue.Str("simple-spm-app-updates/1")), ("apps", JsonValue.Array(rows))]))
+        return
+    print "schema: \"simple-spm-app-updates/1\""
+    if statuses.len() == 0:
+        print "apps: []"
+    for s in statuses:
+        print ""
+        for field in _status_fields(s):
+            print "{field.0}: \"" + field.1 + "\""
+
+fn _targets(store_dir: text, pkg: text) -> [text]:
+    if pkg != "":
+        return [pkg]
+    var out: [text] = []
+    for s in store_list_installed(store_dir):
+        out.push(s.pkg_id)
+    out
+
+fn _run_status(ctx: UpdateContext, store_dir: text, pkg: text, as_json: bool, check_first: bool) -> i64:
+    var statuses: [UpdateStatus] = []
+    var code: i64 = 0
+    for id in _targets(store_dir, pkg):
+        val provider = portable_provider(store_dir, id)
+        if check_first:
+            val outcome = run_update_check(ctx, provider, true, \: wall_clock_us())
+            if not outcome.checked:
+                code = _fail("{id}: {outcome.reason}")
+        match read_update_status(ctx, provider):
+            case Ok(s): statuses.push(s)
+            case Err(e): code = _fail(e)
+    _print_status(statuses, as_json)
+    code
+
+fn _configure_choice(ctx: UpdateContext, store_dir: text, pkg: text, choice: text) -> i64:
+    val provider = portable_provider(store_dir, pkg)
+    val done = match choice:
+        case "--skip": skip_offer(ctx, provider)
+        case "--later": snooze_offer(ctx, provider)
+        case _: clear_choices(ctx, provider)
+    match done:
+        case Err(e): _fail(e)
+        case Ok(message):
+            print "{pkg}: {message}"
+            0
+
+fn _configure_settings(assignments: [text]) -> i64:
+    # `configure` can repair a file whose block does not parse: start from the
+    # defaults then, but only when something is being set.
+    var settings = match load_update_settings():
+        case Ok(s): s
+        case Err(e):
+            if assignments.len() == 0:
+                return _fail(e)
+            default_update_settings()
+    for a in assignments:
+        val eq = a.index_of("=") ?? -1
+        if eq <= 2:
+            return _fail("expected --KEY=VALUE, got '{a}'")
+        val key = a.substring(2, eq).replace("-", "_")
+        settings = match apply_update_setting(settings, key, a.substring(eq + 1, a.byte_len())):
+            case Ok(s): s
+            case Err(e): return _fail(e)
+    if assignments.len() > 0:
+        match save_update_settings(settings):
+            case Err(e): return _fail(e)
+            case Ok(_): ()
+    print "# {update_config_path()}"
+    print render_update_settings(settings).trim()
+    0
+
+fn _run_open(ctx: UpdateContext, store_dir: text, pkg: text, apply_now: bool) -> i64:
+    if pkg == "":
+        return _fail("open needs a package id")
+    val provider = portable_provider(store_dir, pkg)
+    if apply_now:
+        match apply_update(ctx, provider, \: wall_clock_us()):
+            case Err(e): return _fail(e)
+            case Ok(now):
+                print "{now.pkg_id} {now.version} installed; restart it to use this version"
+                return 0
+    match open_update(ctx, provider, \: wall_clock_us()):
+        case Err(e): _fail(e)
+        case Ok(action):
+            print action.summary
+            print action.command
+            0
+
+pub fn cmd_app_updates(args: [text], as_json: bool) -> i64:
+    if args.len() == 0 or args[0] == "--help" or args[0] == "-h":
+        _usage()
+        return 0
+    val sub = args[0]
+    var store_dir = default_store_dir()
+    var pkg = ""
+    var flags: [text] = []
+    var i = 1
+    while i < args.len():
+        val a = args[i]
+        if a.starts_with("--store-dir="):
+            store_dir = a.substring(12, a.byte_len())
+        elif a.starts_with("-"):
+            flags.push(a)
+        elif pkg == "":
+            pkg = a
+        else:
+            return _fail("unexpected argument '{a}'")
+        i = i + 1
+    if sub != "status" and sub != "check" and sub != "configure" and sub != "open":
+        return _fail("unknown command '{sub}' (expected status, check, configure or open)")
+    if sub == "configure" and pkg == "":
+        return _configure_settings(flags)
+    if sub == "status" or sub == "check":
+        if flags.len() > 0:
+            return _fail("unexpected option '{flags[0]}'")
+    elif sub == "configure":
+        if flags.len() != 1 or (flags[0] != "--skip" and flags[0] != "--later" and flags[0] != "--clear"):
+            return _fail("configure PKG needs exactly one of --skip, --later, --clear")
+    elif flags.len() > 1 or (flags.len() == 1 and flags[0] != "--apply"):
+        return _fail("open accepts only --apply")
+    val ctx = match host_update_context():
+        case Ok(c): c
+        case Err(e): return _fail(e)
+    match sub:
+        case "status": _run_status(ctx, store_dir, pkg, as_json, false)
+        case "check": _run_status(ctx, store_dir, pkg, as_json, true)
+        case "configure": _configure_choice(ctx, store_dir, pkg, flags[0])
+        case _: _run_open(ctx, store_dir, pkg, flags.len() == 1)
+
+export cmd_app_updates

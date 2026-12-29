@@ -1,0 +1,259 @@
+# Unit tests for driver-computed topological module initializer ordering
+# (bug: native_module_initializers_sorted_by_name_2026-12-23).
+
+use std.io_runtime.{file_read, file_write, file_delete, dir_create_all, dir_remove_all, process_run, getpid}
+use std.spec.{describe, expect, it, step}
+use compiler.backend.simpleos_native_guards.{
+    simpleos_order_module_init_symbols_v1,
+    simpleos_module_init_caller_source
+}
+use compiler.backend.llvm_native_link_hosted_support.{
+    compile_entry_point_c_with_receipt_v2,
+    cleanup_entry_object_v1
+}
+use compiler.backend.runtime_compiler.{find_c_compiler}
+use compiler.driver.driver_aot_native_output.{driver_module_init_topological_order_v1}
+
+describe "simpleos_order_module_init_symbols_v1":
+    it "orders reverse-alphabetical imports before their importer":
+        step("apply preferred order z_sets before a_reads")
+        val discovered = [
+            "__module_init_a_reads_dynamic",
+            "__module_init_box_dynamic",
+            "__module_init_main_dynamic",
+            "__module_init_z_sets_dynamic"
+        ]
+        val preferred = [
+            "__module_init_box_dynamic",
+            "__module_init_z_sets_dynamic",
+            "__module_init_a_reads_dynamic",
+            "__module_init_main_dynamic"
+        ]
+        expect(simpleos_order_module_init_symbols_v1(discovered, preferred)).to_equal(preferred)
+
+    it "omits preferred symbols absent from discovered objects":
+        step("drop symbols not concretely defined in user objects")
+        val discovered = [
+            "__module_init_a_reads_dynamic",
+            "__module_init_z_sets_dynamic"
+        ]
+        val preferred = [
+            "__module_init_box_dynamic",
+            "__module_init_z_sets_dynamic",
+            "__module_init_missing_dynamic",
+            "__module_init_a_reads_dynamic"
+        ]
+        expect(simpleos_order_module_init_symbols_v1(discovered, preferred)).to_equal([
+            "__module_init_z_sets_dynamic",
+            "__module_init_a_reads_dynamic"
+        ])
+
+    it "appends extra or cached discovered symbols sorted alphabetically":
+        step("keep preferred prefix and sort remaining discovered symbols")
+        val discovered = [
+            "__module_init_c_extra_dynamic",
+            "__module_init_a_reads_dynamic",
+            "__module_init_b_cached_dynamic",
+            "__module_init_z_sets_dynamic"
+        ]
+        val preferred = [
+            "__module_init_z_sets_dynamic",
+            "__module_init_a_reads_dynamic"
+        ]
+        expect(simpleos_order_module_init_symbols_v1(discovered, preferred)).to_equal([
+            "__module_init_z_sets_dynamic",
+            "__module_init_a_reads_dynamic",
+            "__module_init_b_cached_dynamic",
+            "__module_init_c_extra_dynamic"
+        ])
+
+    it "falls back to alphabetical order when preferred order is empty":
+        step("verify backward-compatible empty preferred_order behavior")
+        val discovered = [
+            "__module_init_z_sets_dynamic",
+            "__module_init_a_reads_dynamic",
+            "__module_init_box_dynamic"
+        ]
+        expect(simpleos_order_module_init_symbols_v1(discovered, [])).to_equal([
+            "__module_init_a_reads_dynamic",
+            "__module_init_box_dynamic",
+            "__module_init_z_sets_dynamic"
+        ])
+
+    it "normalizes triple-underscore prefixes, deduplicates, and ignores non-init names":
+        step("deduplicate and filter symbol names")
+        val discovered = [
+            "___module_init_z_sets_dynamic",
+            "__module_init_z_sets_dynamic",
+            "__module_init_a_reads_dynamic",
+            "not_an_init"
+        ]
+        val preferred = [
+            "___module_init_z_sets_dynamic",
+            "__module_init_z_sets_dynamic",
+            "other_symbol",
+            "__module_init_a_reads_dynamic"
+        ]
+        expect(simpleos_order_module_init_symbols_v1(discovered, preferred)).to_equal([
+            "__module_init_z_sets_dynamic",
+            "__module_init_a_reads_dynamic"
+        ])
+
+    it "emits caller source in the ordered sequence":
+        step("verify generated caller dispatches z_sets before a_reads")
+        val ordered = simpleos_order_module_init_symbols_v1(
+            ["__module_init_a_reads_dynamic", "__module_init_z_sets_dynamic"],
+            ["__module_init_z_sets_dynamic", "__module_init_a_reads_dynamic"]
+        )
+        val src = simpleos_module_init_caller_source(ordered)
+        val z_pos = src.find("if (__module_init_z_sets_dynamic) __module_init_z_sets_dynamic();")
+        val a_pos = src.find("if (__module_init_a_reads_dynamic) __module_init_a_reads_dynamic();")
+        expect(z_pos).to_be_greater_than(-1)
+        expect(a_pos).to_be_greater_than(z_pos)
+
+describe "driver_module_init_topological_order_v1":
+    it "orders reverse-alphabetical native_module_order fixture imports":
+        step("main imports z_sets before a_reads; both import box")
+        val mod_names = [
+            "test.fixtures.compiler.native_module_order.a_reads",
+            "test.fixtures.compiler.native_module_order.box",
+            "test.fixtures.compiler.native_module_order.main",
+            "test.fixtures.compiler.native_module_order.z_sets"
+        ]
+        var imports: Dict<text, [text]> = {}
+        imports["test.fixtures.compiler.native_module_order.main"] = [
+            "test.fixtures.compiler.native_module_order.z_sets",
+            "test.fixtures.compiler.native_module_order.a_reads"
+        ]
+        imports["test.fixtures.compiler.native_module_order.z_sets"] = [
+            "test.fixtures.compiler.native_module_order.box"
+        ]
+        imports["test.fixtures.compiler.native_module_order.a_reads"] = [
+            "test.fixtures.compiler.native_module_order.box"
+        ]
+        imports["test.fixtures.compiler.native_module_order.box"] = []
+        var syms: Dict<text, text> = {}
+        syms["test.fixtures.compiler.native_module_order.a_reads"] = "__module_init_a_reads_dynamic"
+        syms["test.fixtures.compiler.native_module_order.box"] = "__module_init_box_dynamic"
+        syms["test.fixtures.compiler.native_module_order.main"] = "__module_init_main_dynamic"
+        syms["test.fixtures.compiler.native_module_order.z_sets"] = "__module_init_z_sets_dynamic"
+
+        val ordered = driver_module_init_topological_order_v1(
+            "test.fixtures.compiler.native_module_order.main",
+            mod_names,
+            imports,
+            syms
+        )
+        expect(ordered).to_equal([
+            "__module_init_box_dynamic",
+            "__module_init_z_sets_dynamic",
+            "__module_init_a_reads_dynamic",
+            "__module_init_main_dynamic"
+        ])
+
+    it "handles diamond dependencies without duplicates":
+        step("traverse diamond main -> left/right -> base")
+        var imports: Dict<text, [text]> = {}
+        imports["main"] = ["left", "right"]
+        imports["left"] = ["base"]
+        imports["right"] = ["base"]
+        imports["base"] = []
+        var syms: Dict<text, text> = {}
+        syms["base"] = "__module_init_base"
+        syms["left"] = "__module_init_left"
+        syms["right"] = "__module_init_right"
+        syms["main"] = "__module_init_main"
+        expect(driver_module_init_topological_order_v1("main", ["main", "left", "right", "base"], imports, syms)).to_equal([
+            "__module_init_base",
+            "__module_init_left",
+            "__module_init_right",
+            "__module_init_main"
+        ])
+
+    it "breaks import cycles safely without looping or duplicating":
+        step("traverse cyclic import graph main -> a -> b -> a")
+        var imports: Dict<text, [text]> = {}
+        imports["main"] = ["a"]
+        imports["a"] = ["b"]
+        imports["b"] = ["a"]
+        var syms: Dict<text, text> = {}
+        syms["main"] = "__module_init_main"
+        syms["a"] = "__module_init_a"
+        syms["b"] = "__module_init_b"
+        expect(driver_module_init_topological_order_v1("main", ["a", "b", "main"], imports, syms)).to_equal([
+            "__module_init_b",
+            "__module_init_a",
+            "__module_init_main"
+        ])
+
+    it "places unreached modules deterministically by sorted name and imports":
+        step("unreached_a imports unreached_z")
+        var imports: Dict<text, [text]> = {}
+        imports["main"] = []
+        imports["unreached_a"] = ["unreached_z"]
+        imports["unreached_z"] = []
+        var syms: Dict<text, text> = {}
+        syms["main"] = "__module_init_main"
+        syms["unreached_a"] = "__module_init_unreached_a"
+        syms["unreached_z"] = "__module_init_unreached_z"
+        expect(driver_module_init_topological_order_v1("main", ["unreached_z", "unreached_a", "main"], imports, syms)).to_equal([
+            "__module_init_main",
+            "__module_init_unreached_z",
+            "__module_init_unreached_a"
+        ])
+
+describe "compile_entry_point_c_with_receipt_v2 preferred_init_order":
+    it "executes z_sets before a_reads and prints z 50":
+        step("compile tiny user objects and entry shim with preferred_init_order")
+        val cc = find_c_compiler()
+        expect(cc).to_not_equal("")
+        val work = "build/test-artifacts/native_module_init_order_{getpid()}"
+        expect(dir_create_all(work)).to_equal(true)
+        val probe_c = "{work}/probe.c"
+        val probe_o = "{work}/probe.o"
+        val probe_exe = "{work}/probe"
+        val probe_src = (
+            "#include <stdio.h>\n" +
+            "static long long g_level = 1;\n" +
+            "static long long g_seen = 0;\n" +
+            "void rt_browser_renderer_preinit_enter(int argc, char** argv, char** envp) [LB] (void)argc; (void)argv; (void)envp; [RB]\n" +
+            "void __module_init_z_sets_dynamic(void) [LB] g_level = 5; [RB]\n" +
+            "void __module_init_a_reads_dynamic(void) [LB] g_seen = g_level * 10; [RB]\n" +
+            "void spl_init_args(int argc, char** argv) [LB] (void)argc; (void)argv; [RB]\n" +
+            "void __simple_runtime_init(void) [LB][RB]\n" +
+            "void __simple_runtime_shutdown(void) [LB][RB]\n" +
+            "long long __simple_main(void) [LB] printf(\"z %lld\\n\", g_seen); return 0; [RB]\n"
+        ).replace("[LB]", r"{").replace("[RB]", r"}")
+        expect(file_write(probe_c, probe_src)).to_equal(true)
+        val (_co, ce, ccode) = process_run(cc, ["-c", "-o", probe_o, probe_c])
+        expect(ccode).to_equal(0)
+        expect(ce).to_equal("")
+        val entry_res = compile_entry_point_c_with_receipt_v2(
+            [probe_o], getpid() + 1000, false, 0, cc, "", false, false, [],
+            preferred_init_order: [
+                "__module_init_missing_dynamic",
+                "__module_init_z_sets_dynamic",
+                "__module_init_a_reads_dynamic"
+            ]
+        )
+        expect(entry_res.is_ok()).to_equal(true)
+        val entry_obj = entry_res.unwrap().object_path
+        val (_lo, le, lcode) = process_run(cc, ["-o", probe_exe, entry_obj, probe_o])
+        expect(lcode).to_equal(0)
+        expect(le).to_equal("")
+        val (rout, rerr, rcode) = process_run(probe_exe, [])
+        val _clean_entry = cleanup_entry_object_v1(entry_obj)
+        val _clean_work = dir_remove_all(work)
+        expect(rcode).to_equal(0)
+        expect(rerr).to_equal("")
+        expect(rout.trim()).to_equal("z 50")
+
+describe "native init-order threading source contracts":
+    it "threads preferred_init_order through orchestrator, simpleos linkers, and driver":
+        val orchestrator = file_read("src/compiler/70.backend/backend/llvm_native_link_orchestrator.spl")
+        expect(orchestrator).to_contain("options.preferred_init_order")
+        val linkers = file_read("src/compiler/70.backend/backend/simpleos_native_linkers.spl")
+        expect(linkers).to_contain("simpleos_order_module_init_symbols_v1(simpleos_module_init_symbols(user_objects), preferred_init_order)")
+        val driver = file_read("src/compiler/80.driver/driver_aot_native_output.spl")
+        expect(driver).to_contain("preferred_init_order: preferred_init_order")
+        expect(driver).to_contain("driver_module_init_topological_order_v1(")

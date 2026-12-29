@@ -24,9 +24,23 @@ use test.helpers.native_program_run.{native_program_options}
 extern fn rt_file_read_text(path: text) -> text?
 
 val RO_VS_MUT_ENTRY_PROGRAM = """
+var g_names: [text] = []
+
 struct Holder:
     items: [i64]
     tags: Dict<text, i64>
+
+struct Snap:
+    names: [text]
+    families: [text]
+    count: i64
+
+struct Mod:
+    items: [i64]
+    aliases: Dict<text, i64>
+
+struct ModBox:
+    aliases: Dict<text, i64>
 
 fn read_items(h: Holder) -> i64:
     h.items.len() + h.tags.len()
@@ -34,6 +48,44 @@ fn read_items(h: Holder) -> i64:
 fn mut_items(h: Holder) -> i64:
     h.items.push(9)
     h.items.len()
+
+fn index_items(h: Holder) -> i64:
+    h.items[0] = 42
+    h.items.len()
+
+fn replace_items(h: Holder, other: [i64]) -> i64:
+    h.items = other
+    h.items.len()
+
+fn touch_count(n: i64) -> i64:
+    n + 1
+
+fn restore_globals(snap: Snap) -> i64:
+    g_names = snap.names
+    touch_count(snap.count)
+
+fn rebuild_mod(m: Mod) -> Mod:
+    Mod(items: m.items, aliases: m.aliases)
+
+struct NestedTextHolder:
+    items: [i64]
+    rows: [[text]]
+
+fn mut_nested_text(h: NestedTextHolder) -> i64:
+    h.items.push(5)
+    h.items.len()
+
+fn branch_names(snap: Snap, k: i64) -> [text]:
+    if k == 0:
+        snap.names
+    elif k == 1:
+        snap.families
+    else:
+        []
+
+fn wrap_mod(m: Mod) -> ModBox:
+    val a = m.aliases
+    ModBox(aliases: a)
 """
 
 fn _s() -> Span:
@@ -284,17 +336,72 @@ describe "MirLowering class ownership and read-only site-J container elision":
         var ro_container_frees = -1
         var ro_struct_frees = -1
         var mut_array_clones = -1
-        var mut_container_frees = -1
+        var mut_exit_array_frees = -1
+        var mut_dict_frees = -1
+        var idx_exit_array_frees = -1
+        var idx_dict_frees = -1
+        var replace_exit_array_frees = -1
+        var replace_dict_frees = -1
+        var restore_exit_array_frees = -1
+        var restore_array_clones = -1
+        var restore_struct_frees = -1
+        var rebuild_exit_array_frees = -1
+        var rebuild_dict_frees = -1
+        var wrap_exit_array_frees = -1
+        var wrap_dict_frees = -1
+        var branch_exit_array_frees = -1
+        var nested_text_deep_frees = -1
+        var nested_text_shallow_frees = -1
         for mfn in mir_mod.functions.values():
+            val dict_key_temps = _count_call_name(mfn.blocks, "rt_dict_keys")
+            val exit_af = _count_call_name(mfn.blocks, "rt_array_free") + _count_call_name(mfn.blocks, "rt_array_free_deep") - dict_key_temps
+            val df = _count_call_name(mfn.blocks, "rt_dict_clear") + _count_call_name(mfn.blocks, "rt_dict_free_deep")
             if mfn.name == "read_items" or mfn.name.ends_with(".read_items") or mfn.name.ends_with("::read_items"):
                 ro_array_clones = _count_call_name(mfn.blocks, "rt_array_new") + _count_call_name(mfn.blocks, "rt_dict_new")
-                ro_container_frees = _count_call_name(mfn.blocks, "rt_array_free") + _count_call_name(mfn.blocks, "rt_array_free_deep") + _count_call_name(mfn.blocks, "rt_dict_clear") + _count_call_name(mfn.blocks, "rt_dict_free_deep")
+                ro_container_frees = exit_af + df
                 ro_struct_frees = _count_call_name(mfn.blocks, "rt_free")
             elif mfn.name == "mut_items" or mfn.name.ends_with(".mut_items") or mfn.name.ends_with("::mut_items"):
                 mut_array_clones = _count_call_name(mfn.blocks, "rt_array_new") + _count_call_name(mfn.blocks, "rt_dict_new")
-                mut_container_frees = _count_call_name(mfn.blocks, "rt_array_free") + _count_call_name(mfn.blocks, "rt_array_free_deep") + _count_call_name(mfn.blocks, "rt_dict_clear") + _count_call_name(mfn.blocks, "rt_dict_free_deep")
+                mut_exit_array_frees = exit_af
+                mut_dict_frees = df
+            elif mfn.name == "index_items" or mfn.name.ends_with(".index_items") or mfn.name.ends_with("::index_items"):
+                idx_exit_array_frees = exit_af
+                idx_dict_frees = df
+            elif mfn.name == "replace_items" or mfn.name.ends_with(".replace_items") or mfn.name.ends_with("::replace_items"):
+                replace_exit_array_frees = exit_af
+                replace_dict_frees = df
+            elif mfn.name == "restore_globals" or mfn.name.ends_with(".restore_globals") or mfn.name.ends_with("::restore_globals"):
+                restore_exit_array_frees = exit_af
+                restore_array_clones = _count_call_name(mfn.blocks, "rt_array_new")
+                restore_struct_frees = _count_call_name(mfn.blocks, "rt_free")
+            elif mfn.name == "rebuild_mod" or mfn.name.ends_with(".rebuild_mod") or mfn.name.ends_with("::rebuild_mod"):
+                rebuild_exit_array_frees = exit_af
+                rebuild_dict_frees = df
+            elif mfn.name == "wrap_mod" or mfn.name.ends_with(".wrap_mod") or mfn.name.ends_with("::wrap_mod"):
+                wrap_exit_array_frees = exit_af
+                wrap_dict_frees = df
+            elif mfn.name == "branch_names" or mfn.name.ends_with(".branch_names") or mfn.name.ends_with("::branch_names"):
+                branch_exit_array_frees = exit_af
+            elif mfn.name == "mut_nested_text" or mfn.name.ends_with(".mut_nested_text") or mfn.name.ends_with("::mut_nested_text"):
+                nested_text_deep_frees = _count_call_name(mfn.blocks, "rt_array_free_deep")
+                nested_text_shallow_frees = _count_call_name(mfn.blocks, "rt_array_free")
         expect(ro_array_clones).to_equal(0)
         expect(ro_container_frees).to_equal(0)
         expect(ro_struct_frees > 0).to_equal(true)
         expect(mut_array_clones > 0).to_equal(true)
-        expect(mut_container_frees > 0).to_equal(true)
+        expect(mut_exit_array_frees > 0).to_equal(true)
+        expect(mut_dict_frees > 0).to_equal(true)
+        expect(idx_exit_array_frees > 0).to_equal(true)
+        expect(idx_dict_frees > 0).to_equal(true)
+        expect(replace_exit_array_frees).to_equal(0)
+        expect(replace_dict_frees).to_equal(0)
+        expect(restore_exit_array_frees).to_equal(0)
+        expect(restore_array_clones > 0).to_equal(true)
+        expect(restore_struct_frees > 0).to_equal(true)
+        expect(rebuild_exit_array_frees).to_equal(0)
+        expect(rebuild_dict_frees).to_equal(0)
+        expect(wrap_exit_array_frees).to_equal(0)
+        expect(wrap_dict_frees).to_equal(0)
+        expect(branch_exit_array_frees).to_equal(0)
+        expect(nested_text_deep_frees).to_equal(0)
+        expect(nested_text_shallow_frees > 0).to_equal(true)

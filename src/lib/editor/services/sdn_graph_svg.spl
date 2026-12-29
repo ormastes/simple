@@ -1,0 +1,172 @@
+# SDN Graph SVG Export
+#
+# Draws a diagram as one self-contained SVG document in diagram pixels. Each node
+# is a <g data-node="id">, each edge a <g data-edge="id">, so a reader can map
+# the picture back to the graph. Arrowheads are plain triangles, not <marker>s,
+# because simple SVG readers do not support markers.
+#
+# Not exported: css/styles tables (colours are fixed). A shape without a drawing
+# of its own is a rectangle that still names its shape in data-shape.
+
+use std.common.drawing.vector_shapes.{DrawShape, shape_to_svg, svg_escape}
+use std.editor.services.sdn_graph.{SdnGraph, SdnGraphNode, SdnGraphEdge, SdnGraphPoint}
+use std.editor.services.sdn_graph_layout.{SdnGraphBox, sdn_graph_layout, sdn_graph_with_implicit_nodes}
+
+val SGS_MARGIN = 40
+val SGS_NODE_FILL = "#dbeafe"
+val SGS_INK = "#1f2937"
+val SGS_ARROW_LENGTH = 10
+val SGS_ARROW_HALF_WIDTH = 5
+
+pub fn sdn_graph_render_svg(source: SdnGraph) -> text:
+    """The diagram as an SVG document."""
+    val graph = sdn_graph_with_implicit_nodes(source)
+    val boxes = sdn_graph_layout(graph)
+    var parts: [text] = []
+    parts.push(_sgs_root(_sgs_extent(graph, boxes)))
+    for edge in graph.edges:
+        val from_index = _sgs_node_index(graph, edge.from_id)
+        val to_index = _sgs_node_index(graph, edge.to_id)
+        parts.push(_sgs_edge(edge, graph.nodes[from_index], boxes[from_index], graph.nodes[to_index], boxes[to_index]))
+    var i = 0
+    while i < graph.nodes.len():
+        parts.push(_sgs_node(graph.nodes[i], boxes[i]))
+        i = i + 1
+    parts.push("</svg>")
+    parts.join("\n") + "\n"
+
+# Node boxes plus the room edge labels need (8 pixels a character).
+fn _sgs_extent(graph: SdnGraph, boxes: [SdnGraphBox]) -> [SdnGraphBox]:
+    var all: [SdnGraphBox] = []
+    for b in boxes:
+        all.push(b)
+    for edge in graph.edges:
+        if edge.label != "":
+            val a = _sgs_center(boxes[_sgs_node_index(graph, edge.from_id)])
+            val b = _sgs_center(boxes[_sgs_node_index(graph, edge.to_id)])
+            val half = edge.label.len() * 4
+            all.push(SdnGraphBox(x: (a.x + b.x) / 2 - half, y: (a.y + b.y) / 2 - 20, w: half * 2, h: 20))
+    all
+
+fn _sgs_root(boxes: [SdnGraphBox]) -> text:
+    var left = 0
+    var top = 0
+    var right = 0
+    var bottom = 0
+    var i = 0
+    while i < boxes.len():
+        val b = boxes[i]
+        if i == 0 or b.x < left:
+            left = b.x
+        if i == 0 or b.y < top:
+            top = b.y
+        if i == 0 or b.x + b.w > right:
+            right = b.x + b.w
+        if i == 0 or b.y + b.h > bottom:
+            bottom = b.y + b.h
+        i = i + 1
+    val w = right - left + 2 * SGS_MARGIN
+    val h = bottom - top + 2 * SGS_MARGIN
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"{left - SGS_MARGIN} {top - SGS_MARGIN} {w} {h}\" font-family=\"sans-serif\" font-size=\"14\">"
+
+fn _sgs_node(node: SdnGraphNode, b: SdnGraphBox) -> text:
+    val center = _sgs_center(b)
+    "<g data-node=\"{svg_escape(node.id)}\" data-shape=\"{svg_escape(node.shape)}\" stroke=\"{SGS_INK}\">{_sgs_outline(node.shape, b)}</g>{_sgs_text(center.x, center.y + 5, node.label)}"
+
+fn _sgs_outline(shape: text, b: SdnGraphBox) -> text:
+    val c = _sgs_center(b)
+    val right = b.x + b.w
+    val bottom = b.y + b.h
+    if _sgs_is_round(shape):
+        return shape_to_svg(DrawShape.Ellipse(cx: c.x as i32, cy: c.y as i32, rx: (b.w / 2) as i32, ry: (b.h / 2) as i32, fill: SGS_NODE_FILL))
+    if shape == "diamond":
+        return shape_to_svg(DrawShape.Path(d: "M {c.x} {b.y} L {right} {c.y} L {c.x} {bottom} L {b.x} {c.y} Z", fill: SGS_NODE_FILL, stroke: SGS_INK))
+    if shape == "cylinder":
+        val rx = b.w / 2
+        val body = "M {b.x} {b.y + 6} A {rx} 6 0 0 1 {right} {b.y + 6} L {right} {bottom - 6} A {rx} 6 0 0 1 {b.x} {bottom - 6} Z"
+        val rim = "M {b.x} {b.y + 6} A {rx} 6 0 0 0 {right} {b.y + 6}"
+        return shape_to_svg(DrawShape.Path(d: body, fill: SGS_NODE_FILL, stroke: SGS_INK)) + shape_to_svg(DrawShape.Path(d: rim, fill: "none", stroke: SGS_INK))
+    shape_to_svg(DrawShape.Rect(x: b.x as i32, y: b.y as i32, w: b.w as i32, h: b.h as i32, fill: SGS_NODE_FILL))
+
+fn _sgs_edge(edge: SdnGraphEdge, from_node: SdnGraphNode, from_box: SdnGraphBox, to_node: SdnGraphNode, to_box: SdnGraphBox) -> text:
+    val color = if edge.kind == "forbidden" then "#b91c1c" else: "#4b5563"
+    val dash = if edge.kind == "async" then " stroke-dasharray=\"6 4\"" else: ""
+    val head = "<g data-edge=\"{svg_escape(edge.id)}\" data-from=\"{svg_escape(edge.from_id)}\" data-to=\"{svg_escape(edge.to_id)}\" data-kind=\"{svg_escape(edge.kind)}\"{dash}>"
+    val a = _sgs_center(from_box)
+    val b = _sgs_center(to_box)
+    if edge.from_id == edge.to_id:
+        # A loop on the right side of the node.
+        val right = from_box.x + from_box.w
+        val curve = "M {right} {a.y - 10} C {right + 36} {a.y - 20} {right + 36} {a.y + 20} {right} {a.y + 10}"
+        val tip = SdnGraphPoint(x: right, y: a.y + 10)
+        val before_tip = SdnGraphPoint(x: right + 36, y: a.y + 20)
+        return head + shape_to_svg(DrawShape.Path(d: curve, fill: "none", stroke: color)) + _sgs_arrow(before_tip, tip, color) + "</g>" + _sgs_text(right, a.y - 24, edge.label)
+    val start = _sgs_border(from_node.shape, from_box, b)
+    val end = _sgs_border(to_node.shape, to_box, a)
+    val line = shape_to_svg(DrawShape.Line(x1: start.x as i32, y1: start.y as i32, x2: end.x as i32, y2: end.y as i32, stroke: color))
+    head + line + _sgs_arrow(start, end, color) + "</g>" + _sgs_text((start.x + end.x) / 2, (start.y + end.y) / 2 - 6, edge.label)
+
+fn _sgs_text(x: i64, y: i64, content: text) -> text:
+    if content == "":
+        return ""
+    "<g text-anchor=\"middle\" fill=\"{SGS_INK}\">" + shape_to_svg(DrawShape.Label(x: x as i32, y: y as i32, content: content)) + "</g>"
+
+fn _sgs_arrow(from: SdnGraphPoint, tip: SdnGraphPoint, color: text) -> text:
+    val dx = tip.x - from.x
+    val dy = tip.y - from.y
+    val length = _sgs_isqrt(dx * dx + dy * dy)
+    if length == 0:
+        return ""
+    val base_x = tip.x - dx * SGS_ARROW_LENGTH / length
+    val base_y = tip.y - dy * SGS_ARROW_LENGTH / length
+    val side_x = 0 - dy * SGS_ARROW_HALF_WIDTH / length
+    val side_y = dx * SGS_ARROW_HALF_WIDTH / length
+    shape_to_svg(DrawShape.Path(d: "M {tip.x} {tip.y} L {base_x + side_x} {base_y + side_y} L {base_x - side_x} {base_y - side_y} Z", fill: color, stroke: "none"))
+
+# Where the straight line from the centre of `b` towards `target` crosses the
+# outline. A cylinder counts as its bounding box.
+fn _sgs_border(shape: text, b: SdnGraphBox, target: SdnGraphPoint) -> SdnGraphPoint:
+    val c = _sgs_center(b)
+    val dx = target.x - c.x
+    val dy = target.y - c.y
+    if dx == 0 and dy == 0:
+        return c
+    val rx = b.w / 2
+    val ry = b.h / 2
+    val across = _sgs_abs(dx) * ry
+    val down = _sgs_abs(dy) * rx
+    # The border point is centre + (dx, dy) * rx * ry / reach.
+    var reach = if across > down then across else: down
+    if _sgs_is_round(shape):
+        reach = _sgs_isqrt(across * across + down * down)
+    elif shape == "diamond":
+        reach = across + down
+    SdnGraphPoint(x: c.x + dx * rx * ry / reach, y: c.y + dy * rx * ry / reach)
+
+fn _sgs_is_round(shape: text) -> bool:
+    shape == "ellipse" or shape == "circle"
+
+fn _sgs_center(b: SdnGraphBox) -> SdnGraphPoint:
+    SdnGraphPoint(x: b.x + b.w / 2, y: b.y + b.h / 2)
+
+# Largest integer whose square is not above `n` (Newton).
+fn _sgs_isqrt(n: i64) -> i64:
+    if n <= 0:
+        return 0
+    var x = n
+    var y = (x + 1) / 2
+    while y < x:
+        x = y
+        y = (x + n / x) / 2
+    x
+
+fn _sgs_abs(n: i64) -> i64:
+    if n < 0:
+        return 0 - n
+    n
+
+fn _sgs_node_index(graph: SdnGraph, id: text) -> i64:
+    var i = 0
+    while i < graph.nodes.len() and graph.nodes[i].id != id:
+        i = i + 1
+    i

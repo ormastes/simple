@@ -1,6 +1,6 @@
 # Native: `if val` over an absent integer option takes the present branch
 
-**Status:** VERIFICATION PENDING (P1), repaired together with `native_u64_optional_payload_read_as_box_2026-12-24`
+**Status:** CLOSED (P1) — verified 2026-12-28 on Stage-2 `stage2-84423ba4/simple` (`1a6d7cd03374`, LLVM): `absent_option_binding` 8/8 types + `absent_small_optional` 4/4 types PASS (`blk_r2c_stage2` cleared; `8b5d68736470` ancestor of `84423ba4377a`).
 **Date:** 2026-12-24
 
 `var e: i32? = nil`, `if val v = e: print v else: ..`, native code: prints 3. Nothing is reported. `run` takes the `else`.

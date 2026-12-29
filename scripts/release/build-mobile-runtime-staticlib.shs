@@ -1,0 +1,56 @@
+#!/bin/sh
+# Build the core-C runtime (`rt_*`) as a static archive for a mobile target.
+#
+# A mobile app links two archives: this one, and the AOT code of the app from
+#   simple native-build --emit-archive --target <triple>
+# The set below is the console core only: no UI, GPU, media or process owner.
+#
+# Usage:
+#   sh scripts/release/build-mobile-runtime-staticlib.shs --target <t> --out <file.a>
+#   <t>: android-arm64 | android-x86_64 | ios-arm64 | ios-sim-arm64 | host
+#        (host: this computer, for tests of the same app code)
+# Env: ANDROID_NDK_HOME (Android), ANDROID_MIN_API (24), IOS_MIN (15.0)
+set -eu
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+SOURCES="runtime_native runtime_core_intrinsics runtime_memory runtime_simd_utf8 runtime_simd_case runtime_simd_search runtime_simd_dispatch runtime_packed_span runtime_legacy_core"
+
+TARGET= OUT=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --target) TARGET=${2:?}; shift 2 ;;
+        --out) OUT=${2:?}; shift 2 ;;
+        *) echo "error: unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+[ -n "$TARGET" ] && [ -n "$OUT" ] || { echo "error: --target and --out are required" >&2; exit 2; }
+
+case "$TARGET" in
+    android-arm64|android-x86_64)
+        [ -d "${ANDROID_NDK_HOME:-}" ] || { echo "error: ANDROID_NDK_HOME is not a directory" >&2; exit 2; }
+        BIN=$(ls -d "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin | head -1)
+        CC=$BIN/clang AR=$BIN/llvm-ar
+        arch=aarch64; [ "$TARGET" = android-arm64 ] || arch=x86_64
+        FLAGS="--target=$arch-linux-android${ANDROID_MIN_API:-24}" ;;
+    ios-arm64|ios-sim-arm64)
+        sdk=iphoneos suffix=
+        [ "$TARGET" = ios-arm64 ] || { sdk=iphonesimulator; suffix=-simulator; }
+        CC=$(xcrun --sdk $sdk --find clang) AR=$(xcrun --sdk $sdk --find ar)
+        FLAGS="-target arm64-apple-ios${IOS_MIN:-15.0}$suffix -isysroot $(xcrun --sdk $sdk --show-sdk-path)" ;;
+    host) CC=${CC:-clang} AR=${AR:-ar} FLAGS= ;;
+    *) echo "error: unsupported --target $TARGET" >&2; exit 2 ;;
+esac
+
+OBJ=$(mktemp -d "${TMPDIR:-/tmp}/simple-mobile-rt.XXXXXX")
+trap 'rm -rf "$OBJ"' EXIT INT TERM
+for s in $SOURCES; do
+    # shellcheck disable=SC2086
+    "$CC" -c $FLAGS -O2 -std=gnu11 -fPIC -ffunction-sections -fdata-sections \
+        -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -DSIMPLE_RUNTIME_TIMESTAMP_OWNER=1 \
+        -DSIMPLE_RUNTIME_NO_RUST_ARRAY_PACKING=1 -DSIMPLE_CORE_C_STANDALONE=1 \
+        -I "$ROOT/src/runtime" -I "$ROOT/src/runtime/platform" \
+        "$ROOT/src/runtime/$s.c" -o "$OBJ/$s.o"
+done
+mkdir -p "$(dirname "$OUT")"
+rm -f "$OUT"
+"$AR" rcs "$OUT" "$OBJ"/*.o
+echo "PASS — $TARGET runtime archive: $OUT ($(wc -c < "$OUT" | tr -d ' ') bytes, $(set -- $SOURCES; echo $#) objects)"

@@ -1,0 +1,245 @@
+# Scoped viewport lease: owner + document revision + viewport generation.
+#
+# Fixtures use a synthetic extension so nothing here depends on a builtin.
+
+use std.spec
+use std.spec.step
+use std.editor.extensions.manifest.*
+use std.editor.extensions.host.{ExtensionHost}
+use std.editor.extensions.viewport_lease.*
+
+class ReleaseLog:
+    ids: [text]
+
+impl ReleaseLog:
+    me add(id: text):
+        self.ids.push(id)
+
+class LeaseBox:
+    lease: ViewportLease?
+    outcome: text
+
+fn _slot(command: text, availability: ExtensionAvailability) -> ExtensionViewportSlot?:
+    Some(ExtensionViewportSlot(command: command, label: command, availability: availability))
+
+fn _echo(payload: text) -> Result<text, text>:
+    Ok("picked:" + payload)
+
+fn _host() -> ExtensionHost:
+    var m = extension_manifest_basic("acme.cad", "1.0.0", "", ["onDocumentKind:acme.part"],
+        [ExtensionCommand(id: "acme.pick", title: "Pick", category: ""),
+         ExtensionCommand(id: "acme.tree", title: "Tree", category: ""),
+         ExtensionCommand(id: "acme.assets", title: "Assets", category: "")], [])
+    m.contributes_viewports = [
+        ExtensionViewport(id: "acme.view", title: "Part", document_kinds: ["acme.part"],
+            tool_palette: _slot("acme.pick", ExtensionAvailability.Available),
+            asset_palette: _slot("acme.assets", ExtensionAvailability.Available),
+            outliner: _slot("acme.tree", ExtensionAvailability.Unavailable(reason: "no tree provider"))),
+        ExtensionViewport(id: "acme.scan", title: "Scan", document_kinds: ["acme.scan"],
+            availability: ExtensionAvailability.Unavailable(reason: "scanner not installed"))
+    ]
+    val host = ExtensionHost.new()
+    host.register_manifest(m, "<test>")
+    host
+
+fn _open(host: ExtensionHost, surface: text) -> ViewportLease:
+    host.open_viewport("acme.part", surface, ViewportRevision(value: 7u64)).unwrap()
+
+fn _refusal(result: Result<ViewportLease, ViewportRefusal>) -> text:
+    match result:
+        case Ok(_): "admitted"
+        case Err(reason): viewport_refusal_text(reason)
+
+fn _closing(result: Result<ViewportCloseOutcome, ViewportRefusal>) -> text:
+    match result:
+        case Ok(ViewportCloseOutcome.Released): "released"
+        case Ok(ViewportCloseOutcome.Retiring): "retiring"
+        case Err(reason): viewport_refusal_text(reason)
+
+fn _ran(result: Result<text, ViewportRefusal>) -> text:
+    match result:
+        case Ok(out): out
+        case Err(reason): viewport_refusal_text(reason)
+
+fn _own_three(host: ExtensionHost, lease: ViewportLease, log: ReleaseLog):
+    host.own_viewport_resource(lease, ViewportResourceKind.Tool, "tool", \id: log.add(id)).unwrap()
+    host.own_viewport_resource(lease, ViewportResourceKind.PointerCapture, "capture", \id: log.add(id)).unwrap()
+    host.own_viewport_resource(lease, ViewportResourceKind.Subscription, "sub", \id: log.add(id)).unwrap()
+
+describe "opening a viewport":
+
+    it "activates the owner on demand and records owner, revision and generation":
+        val host = _host()
+        expect(host.is_active("acme.cad")).to_equal(false)
+        val lease = _open(host, "pane:1")
+        expect(host.is_active("acme.cad")).to_equal(true)
+        expect(lease.owner).to_equal("acme.cad")
+        expect(lease.viewport_id).to_equal("acme.view")
+        expect(lease.surface_id).to_equal("pane:1")
+        expect(lease.revision.value).to_equal(7u64)
+        expect(_refusal(host.admit_viewport_result(lease))).to_equal("admitted")
+
+    it "refuses unknown kinds and unavailable providers without activating anything":
+        val host = _host()
+        val rev = ViewportRevision(value: 1u64)
+        expect(_refusal(host.open_viewport("acme.none", "pane:1", rev))).to_equal("no viewport accepts document kind 'acme.none'")
+        expect(_refusal(host.open_viewport("acme.scan", "pane:1", rev))).to_equal("viewport unavailable: scanner not installed")
+        expect(host.active_count()).to_equal(0)
+        expect(host.viewport_activity().activations.value).to_equal(0)
+
+    it "refuses a second viewport on a surface in use":
+        val host = _host()
+        _open(host, "pane:1")
+        expect(_refusal(host.open_viewport("acme.part", "pane:1", ViewportRevision(value: 1u64)))).to_equal("surface already has a viewport")
+
+    it "publishes the kind through the custom editor resolver":
+        val host = _host()
+        _open(host, "pane:1")
+        expect(host.resolve_custom_editor("acme.part").editor.id).to_equal("acme.view")
+        expect(host.custom_editor_registered("acme.scan")).to_equal(false)
+
+describe "stale viewport results":
+
+    it "refuses a pick made before a resize":
+        val host = _host()
+        val before = _open(host, "pane:1")
+        val after = host.resize_viewport(before).unwrap()
+        expect(after.generation.value > before.generation.value).to_equal(true)
+        expect(_refusal(host.admit_viewport_result(before))).to_equal("stale viewport generation")
+        expect(_refusal(host.admit_viewport_result(after))).to_equal("admitted")
+
+    it "refuses a preview made from an older document revision":
+        val host = _host()
+        val before = _open(host, "pane:1")
+        val after = host.advance_viewport_revision(before, ViewportRevision(value: 8u64)).unwrap()
+        expect(after.generation.value).to_equal(before.generation.value)
+        expect(_refusal(host.admit_viewport_result(before))).to_equal("stale document revision")
+        expect(_refusal(host.admit_viewport_result(after))).to_equal("admitted")
+        step("a revision never goes back")
+        expect(_refusal(host.advance_viewport_revision(after, ViewportRevision(value: 8u64)))).to_equal("stale document revision")
+
+    it "refuses results after close, also when the surface is reused":
+        val host = _host()
+        val old = _open(host, "pane:1")
+        expect(_closing(host.close_viewport(old))).to_equal("released")
+        expect(_refusal(host.admit_viewport_result(old))).to_equal("viewport closed")
+        val fresh = _open(host, "pane:1")
+        expect(_refusal(host.admit_viewport_result(old))).to_equal("stale viewport generation")
+        expect(_closing(host.close_viewport(old))).to_equal("stale viewport generation")
+        expect(_refusal(host.admit_viewport_result(fresh))).to_equal("admitted")
+
+    it "keeps surfaces independent":
+        val host = _host()
+        val left = _open(host, "pane:1")
+        val right = _open(host, "pane:2")
+        host.resize_viewport(left).unwrap()
+        expect(_refusal(host.admit_viewport_result(right))).to_equal("admitted")
+
+    it "keeps the kernel record count flat while a surface is resized":
+        val host = _host()
+        var lease = _open(host, "pane:1")
+        for i in 0..20:
+            lease = host.resize_viewport(lease).unwrap()
+        expect(host.viewports.kernel.records.len()).to_equal(1)
+
+describe "closing a viewport":
+
+    it "releases tools, capture and subscriptions once, newest first":
+        val host = _host()
+        val log = ReleaseLog(ids: [])
+        val lease = _open(host, "pane:1")
+        _own_three(host, lease, log)
+        expect(_closing(host.close_viewport(lease))).to_equal("released")
+        expect(log.ids).to_equal(["sub", "capture", "tool"])
+        expect(_closing(host.close_viewport(lease))).to_equal("viewport closed")
+        expect(log.ids.len()).to_equal(3)
+        expect(host.extension_leftover_count("acme.cad")).to_be_greater_than(0)
+        host.deactivate("acme.cad")
+        expect(host.extension_leftover_count("acme.cad")).to_equal(0)
+
+    it "holds the release until a running dispatch ends":
+        val host = _host()
+        val log = ReleaseLog(ids: [])
+        val lease = _open(host, "pane:1")
+        _own_three(host, lease, log)
+        val dispatch = host.viewports.begin_dispatch(lease).unwrap()
+        step("close while the dispatch is running, after a resize")
+        val resized = host.resize_viewport(lease).unwrap()
+        expect(_closing(host.close_viewport(resized))).to_equal("retiring")
+        expect(log.ids.len()).to_equal(0)
+        expect(_refusal(host.admit_viewport_result(resized))).to_equal("viewport closed")
+        expect(_closing(host.close_viewport(resized))).to_equal("viewport closed")
+        step("the dispatch ends")
+        host.viewports.finish_dispatch(dispatch)
+        expect(log.ids).to_equal(["sub", "capture", "tool"])
+        host.viewports.finish_dispatch(dispatch)
+        expect(log.ids.len()).to_equal(3)
+
+    it "drops the result of a tool that closes its own viewport":
+        val host = _host()
+        val log = ReleaseLog(ids: [])
+        val box = LeaseBox(lease: None, outcome: "")
+        host.register_command_handler("acme.cad", "acme.pick", "Pick", \payload: _close_from_tool(host, box, log))
+        val lease = _open(host, "pane:1")
+        box.lease = Some(lease)
+        _own_three(host, lease, log)
+        expect(_ran(host.dispatch_viewport_command(lease, "acme.pick", "x"))).to_equal("viewport closed")
+        expect(box.outcome).to_equal("retiring:0")
+        expect(log.ids).to_equal(["sub", "capture", "tool"])
+
+    it "closes with its extension":
+        val host = _host()
+        val log = ReleaseLog(ids: [])
+        val lease = _open(host, "pane:1")
+        _own_three(host, lease, log)
+        expect(host.deactivate("acme.cad")).to_equal(true)
+        expect(log.ids).to_equal(["sub", "capture", "tool"])
+        expect(_refusal(host.admit_viewport_result(lease))).to_equal("viewport closed")
+
+    it "closes when the owner manifest is replaced":
+        val host = _host()
+        val log = ReleaseLog(ids: [])
+        val lease = _open(host, "pane:1")
+        _own_three(host, lease, log)
+        host.register_manifest(host.find_extension("acme.cad").manifest, "<test>")
+        expect(log.ids.len()).to_equal(3)
+        expect(_refusal(host.admit_viewport_result(lease))).to_equal("viewport closed")
+
+    it "refuses a resource offered by a stale lease":
+        val host = _host()
+        val log = ReleaseLog(ids: [])
+        val lease = _open(host, "pane:1")
+        host.resize_viewport(lease).unwrap()
+        expect(_refusal(host.own_viewport_resource(lease, ViewportResourceKind.Tool, "late", \id: log.add(id)))).to_equal("stale viewport generation")
+
+describe "viewport slot commands":
+
+    it "runs an available slot and refuses the others with their reason":
+        val host = _host()
+        host.register_command_handler("acme.cad", "acme.pick", "Pick", _echo)
+        host.register_command_handler("acme.cad", "acme.tree", "Tree", _echo)
+        val lease = _open(host, "pane:1")
+        expect(_ran(host.dispatch_viewport_command(lease, "acme.pick", "n1"))).to_equal("picked:n1")
+        expect(_ran(host.dispatch_viewport_command(lease, "acme.tree", "n1"))).to_equal("viewport unavailable: no tree provider")
+        step("declared available, but nothing is bound to the command")
+        expect(_ran(host.dispatch_viewport_command(lease, "acme.assets", "n1"))).to_equal("viewport unavailable: no handler registered for command 'acme.assets'")
+        step("a command that is not one of the slots")
+        expect(_ran(host.dispatch_viewport_command(lease, "acme.other", "n1"))).to_equal("viewport unavailable: 'acme.other' is not a slot of viewport 'acme.view'")
+
+    it "refuses a stale lease before running the tool":
+        val host = _host()
+        val log = ReleaseLog(ids: [])
+        host.register_command_handler("acme.cad", "acme.pick", "Pick", \payload: _logged(log, payload))
+        val lease = _open(host, "pane:1")
+        host.resize_viewport(lease).unwrap()
+        expect(_ran(host.dispatch_viewport_command(lease, "acme.pick", "n1"))).to_equal("stale viewport generation")
+        expect(log.ids.len()).to_equal(0)
+
+fn _logged(log: ReleaseLog, payload: text) -> Result<text, text>:
+    log.add(payload)
+    Ok(payload)
+
+fn _close_from_tool(host: ExtensionHost, box: LeaseBox, log: ReleaseLog) -> Result<text, text>:
+    if val lease = box.lease:
+        box.outcome = _closing(host.close_viewport(lease)) + ":" + log.ids.len().to_text()
+    Ok("late pick")

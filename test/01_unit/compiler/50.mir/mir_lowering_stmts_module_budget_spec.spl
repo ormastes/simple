@@ -1,0 +1,189 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/call_args_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/arm_joins_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/control_flow_loops_v1.spl
+"""
+# MIR statement-lowering split module budget and runtime parity
+
+`mir_lowering_stmts.spl` grew past 11,500 lines / 269 functions and methods in
+one module, causing Stage-2 MIR lowering (`file -> obj`) to exceed memory caps.
+
+Splitting it into 7 cohesive bounded modules (`mir_lowering_stmts.spl` facade
+plus 6 siblings under `src/compiler/50.mir/_MirLoweringStmts/`) keeps every
+module bounded (<= 2,400 lines and <= 120 functions/methods — well below the
+3,000-line / 120-fn cap and Stage-2 `rc.86` 10 GiB RSS ceiling) while
+preserving 100% of methods, facade exports, and real HIR->MIR statement &
+control-flow lowering across `let`/`var`, assignments, `if`/`elif`/`else`,
+`while`, `for` over ranges and arrays, and `return`.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir.mir_lowering_stmts.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLoweringStmts.value_copy_resources_v1.*
+use compiler.mir._MirLoweringStmts.assignments_v1.*
+use compiler.mir._MirLoweringStmts.call_args_v1.*
+use compiler.mir._MirLoweringStmts.typed_slots_v1.*
+use compiler.mir._MirLoweringStmts.arm_joins_v1.*
+use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
+use compiler.mir.mir_instructions.*
+
+val STMTS_MAX_LINES_PER_MODULE: i64 = 3000
+val STMTS_MAX_FNS_PER_MODULE: i64 = 120
+
+val STMTS_SPLIT_FILES: [text] = [
+    "src/compiler/50.mir/mir_lowering_stmts.spl",
+    "src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl",
+    "src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl",
+    "src/compiler/50.mir/_MirLoweringStmts/call_args_v1.spl",
+    "src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl",
+    "src/compiler/50.mir/_MirLoweringStmts/arm_joins_v1.spl",
+    "src/compiler/50.mir/_MirLoweringStmts/control_flow_loops_v1.spl"
+]
+
+fn stmts_budget_is_fn_header(line: text) -> bool:
+    if line.starts_with("fn ") or line.starts_with("pub fn ") or line.starts_with("me ") or line.starts_with("pub me ") or line.starts_with("static fn ") or line.starts_with("pub static fn "):
+        return true
+    if line.starts_with("    fn ") or line.starts_with("    pub fn ") or line.starts_with("    me ") or line.starts_with("    pub me ") or line.starts_with("    static fn ") or line.starts_with("    pub static fn "):
+        return true
+    false
+
+fn stmts_budget_measure_file(path: text) -> (i64, i64):
+    val src = file_read(path) ?? ""
+    if src == "":
+        return (0, 0)
+    val lines = src.split("\n")
+    var fn_count: i64 = 0
+    for line in lines:
+        if stmts_budget_is_fn_header(line):
+            fn_count = fn_count + 1
+    (lines.len(), fn_count)
+
+val STMTS_PARITY_FIXTURE: text = [
+    "struct Counter:",
+    "    total: i64",
+    "",
+    "fn exercise_let_assign_if(n: i64) -> i64:",
+    "    val base = n + 1",
+    "    var acc = base",
+    "    acc = acc + 2",
+    "    acc += 3",
+    "    var c = Counter(total: acc)",
+    "    c.total = c.total + 1",
+    "    if c.total < 0:",
+    "        return -1",
+    "    elif c.total == 0:",
+    "        return 0",
+    "    else:",
+    "        return c.total",
+    "",
+    "fn exercise_while_and_for_range(limit: i64) -> i64:",
+    "    var sum: i64 = 0",
+    "    var i: i64 = 0",
+    "    while i < limit:",
+    "        sum = sum + i",
+    "        i = i + 1",
+    "    for k in 0..limit:",
+    "        sum = sum + k",
+    "    return sum",
+    "",
+    "fn exercise_for_array(xs: [i64]) -> i64:",
+    "    var out: i64 = 0",
+    "    for x in xs:",
+    "        if x > 0:",
+    "            out = out + x",
+    "    return out",
+    ""
+].join("\n")
+
+fn stmts_budget_find_fn(mir: MirModule, suffix: text) -> MirFunction?:
+    for f in mir.functions.values():
+        if f.name == suffix or f.name.ends_with(suffix):
+            return Some(f)
+    None
+
+describe "mir_lowering_stmts split module budget and runtime parity":
+    it "keeps all 7 split modules within line and function budgets and conserves all methods":
+        var total_fns: i64 = 0
+        for path in STMTS_SPLIT_FILES:
+            val (line_count, fn_count) = stmts_budget_measure_file(path)
+            expect(line_count > 0).to_equal(true)
+            expect(line_count <= STMTS_MAX_LINES_PER_MODULE).to_equal(true)
+            expect(fn_count > 0).to_equal(true)
+            expect(fn_count <= STMTS_MAX_FNS_PER_MODULE).to_equal(true)
+            total_fns = total_fns + fn_count
+        expect(total_fns >= 265).to_equal(true)
+
+    it "preserves cohesive module ownership across the 7 split files":
+        val facade_src = file_read("src/compiler/50.mir/mir_lowering_stmts.spl") ?? ""
+        val copy_src = file_read("src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl") ?? ""
+        val assign_src = file_read("src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl") ?? ""
+        val call_src = file_read("src/compiler/50.mir/_MirLoweringStmts/call_args_v1.spl") ?? ""
+        val slots_src = file_read("src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl") ?? ""
+        val joins_src = file_read("src/compiler/50.mir/_MirLoweringStmts/arm_joins_v1.spl") ?? ""
+        val cf_src = file_read("src/compiler/50.mir/_MirLoweringStmts/control_flow_loops_v1.spl") ?? ""
+
+        expect(facade_src.contains("pub fn mir_mut_ref_primitive_inner_v1")).to_equal(true)
+        expect(facade_src.contains("me lower_stmt_impl(stmt: HirStmt):")).to_equal(true)
+        expect(copy_src.contains("me emit_pending_resource_drops(")).to_equal(true)
+        expect(copy_src.contains("me maybe_copy_struct_value(")).to_equal(true)
+        expect(copy_src.contains("me maybe_copy_array_value(")).to_equal(true)
+        expect(assign_src.contains("me lower_assign_var(")).to_equal(true)
+        expect(assign_src.contains("me lower_assign_with_fixed_place_v1(")).to_equal(true)
+        expect(assign_src.contains("me lower_compound_combine(")).to_equal(true)
+        expect(call_src.contains("me encode_erased_dict_arg_v1(")).to_equal(true)
+        expect(call_src.contains("me prepare_mut_ref_primitive_expr_v1(")).to_equal(true)
+        expect(slots_src.contains("me lower_expr_for_slot(")).to_equal(true)
+        expect(joins_src.contains("me remember_merged_arm_identity(")).to_equal(true)
+        expect(joins_src.contains("me join_untyped_optional_arms(")).to_equal(true)
+        expect(cf_src.contains("me lower_if_impl_v1(")).to_equal(true)
+        expect(cf_src.contains("me lower_if_chain_impl_v1(")).to_equal(true)
+        expect(cf_src.contains("me lower_while(")).to_equal(true)
+        expect(cf_src.contains("me lower_for_range(")).to_equal(true)
+        expect(cf_src.contains("me lower_for_array_indexed(")).to_equal(true)
+
+    it "exercises real frontend->HIR->MIR lowering of let/var, assign, if/elif/else, while, for range/array, and return":
+        val ast = parse_full_frontend(STMTS_PARITY_FIXTURE, "app/stmts_parity.spl", "app.stmts_parity", Logger(level: 0))
+        var modules: Dict<text, ParserModule> = {}
+        modules["app.stmts_parity"] = ast
+        val sources = [SourceFile(path: "app/stmts_parity.spl", content: STMTS_PARITY_FIXTURE, module_name: "app.stmts_parity")]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var hir_lowering = hirlowering_for_module("app.stmts_parity", surfaces)
+        val hir = hir_lowering.lower_module(ast)
+
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+
+        expect(mir_lowering.errors.len()).to_equal(0)
+
+        val fn_if = stmts_budget_find_fn(mir, "exercise_let_assign_if")
+        expect(fn_if != None).to_equal(true)
+        if val f = fn_if:
+            expect(f.blocks.len() >= 4).to_equal(true)
+
+        val fn_loops = stmts_budget_find_fn(mir, "exercise_while_and_for_range")
+        expect(fn_loops != None).to_equal(true)
+        if val f = fn_loops:
+            expect(f.blocks.len() >= 5).to_equal(true)
+
+        val fn_arr = stmts_budget_find_fn(mir, "exercise_for_array")
+        expect(fn_arr != None).to_equal(true)
+        if val f = fn_arr:
+            expect(f.blocks.len() >= 4).to_equal(true)

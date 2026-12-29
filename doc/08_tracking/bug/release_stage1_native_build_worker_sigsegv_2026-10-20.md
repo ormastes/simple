@@ -146,3 +146,9 @@ runners: run 42457312983.
 ## 2026-12-18 Windows x86_64 Verification (carbon-w4)
 
 - Verification (`633d8910f376`, `windows_x86_64`): `cargo test -p simple-compiler --lib -- --skip jit_sandbox_native --test-threads=8` (6036 passed, 4 unrelated failed, 13 ignored). Remains `verification_pending` awaiting `release.yml` CI stage1 `native-build` verification.
+
+## 2026-12-28 Re-inspection (p1fix-lane8)
+
+- `.github/workflows/release.yml` `@workaround` fallback block now sits at lines `1095-1122` (previously `1024-1051` / `1006` / `918`). Both stage1 (`1080-1091`) and seed fallback (`1114-1120`) run `native-build --entry-closure --entry src/app/test_runner_new/main.spl --mode dynload --threads "$RUNNER_THREADS"`, differing only in `--source` list, `EXTRA_RUNNER_ARGS`, and `SIMPLE_NATIVE_BUILD_RUST=1`.
+- Cross-ref: `phase_ladder_linux_phase2_stage1_sigsegv_hir_2026-11-26.md` closed with zero HIR SIGSEGV in runs `48834464437` and `49067318904`, but no `release.yml` CI proof exists yet on `linux-x86_64` and `windows-x86_64` showing `simple_test_runner built by: stage1` with no `WORKAROUND release_stage1` warning and `Smoke packaged simple and test runner` passing.
+- `.github/workflows/release.yml` left **untouched**; status remains `open` under `blk_vpl2_release_yml_stage1_runner`.

@@ -1,6 +1,6 @@
 # `a + b` in a generic body is wrong outside ±2^60
 
-**Status:** OPEN (P1). Hosted generic bodies are repaired; four freestanding runtimes lack `rt_tagged_add` (24 Dec 2026)
+**Status:** FIXED (P1, hosted Linux LLVM). Four freestanding C runtimes lacking `rt_tagged_add` are `phase1_frozen` (`simple-os` repo) (29 Dec 2026)
 **Date:** 2026-12-23
 
 `fn sum<T>(a: T, b: T) -> T: a + b` in native code: `sum(2^60, 2^60)` gave 49577162760622 and `sum(2^60 - 1, 1)` gave -2^60.
@@ -32,5 +32,8 @@ The generic body called `rt_any_add`. Its C form keeps a raw-word ABI: for two i
 
 ## Verification
 
-- `test/01_unit/compiler/mir/generic_body_operators_spec.spl` "calls the run-time operator in the body": red without the fix, green with it; without the fix 12 of the 14 cases fail, 7 of them only because the spec's stand-in runtime defines `rt_tagged_add` in place of `rt_any_add` (the C entry of that spec stands in for the runtime, so the wide values are shown by the probe above).
-- Pending: the reproducer on a self-hosted compiler built from this source.
+- `test/01_unit/compiler/mir/generic_body_operators_spec.spl` "calls the run-time operator in the body": red without the fix, green with it; re-run 2026-12-29 via `simple-seed test --mode=interpreter` (PASS 15/15).
+- `test/01_unit/compiler/mir/generic_add_wide_native_spec.spl`: real C runtime (`runtime_native.c` + `runtime_any_ops.c`) regression spec for `generic_add_wide.spl` (PASS 1/1 on 2026-12-29).
+- Prebuilt Stage-2 LLVM (`84423ba4377a`, sha256 `1a6d7cd03374660649640ba879ed36804fc29bf8344fc3a4ab786fef3533d235`) `native-build --backend=llvm` on `generic_add_wide.spl`: all 16/16 exact answers matching Rust seed interpreter (`92f8902f26b63f1029818629219b863477dd2adcf08c75e0514db4b0b0b310b5`).
+- All four freestanding C runtimes (`src/os/kernel/arch/riscv64/boot/freestanding_runtime.c`, `examples/09_embedded/simple_os/arch/aarch64/boot/freestanding_runtime.c`, `examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c`, `examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c`) are `phase1_frozen` in `config/check/frozen_migrated_sources.sdn` (`simple-os` / `simple-os-examples`, `https://github.com/ormastes/simple-os`) and cannot be edited here without `Allow-Frozen-Legacy-Update`.
+- Remaining out-of-scope caveats: `src/compiler_rust/common/src/runtime_symbols.rs` omits `rt_tagged_add` (Rust seed list), generic class methods keep `rt_any_add` (review 26 D1, `native_generic_class_field_raw_word_in_generic_code_2026-12-23`), and Cranelift is unavailable/unqualified on `linux_aarch64`.

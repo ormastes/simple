@@ -1,0 +1,76 @@
+"""
+Host facts used to order sessions, and the place where hosts call the updater.
+"""
+# @cover src/app/spm/updates/host_session.spl
+# @cover src/app/spm/updates/session_hook.spl
+
+use std.spec.{describe, it, expect}
+use app.spm.updates.host_session.{
+    current_session_clock, load_update_settings, parse_darwin_boot, parse_elapsed_seconds,
+    save_update_settings, update_config_path
+}
+use app.spm.updates.settings.{apply_update_setting}
+use app.spm.updates.session_hook.{updates_after_first_frame, updates_after_first_prompt}
+use app.spm.durable_text.{durable_write_text}
+use std.io_runtime.{file_read, platform_name}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all, is_dir}
+use std.nogc_sync_mut.io.env_ops.{env_set}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+
+fn _index(source: text, needle: text) -> i64:
+    source.index_of(needle) ?? -1
+
+describe "host session facts":
+    it "parses process age and boot records":
+        expect(parse_elapsed_seconds("   00:34\n")).to_equal(34)
+        expect(parse_elapsed_seconds("01:02:03")).to_equal(3723)
+        expect(parse_elapsed_seconds("2-01:00:00")).to_equal(176400)
+        expect(parse_elapsed_seconds("")).to_equal(-1)
+        expect(parse_elapsed_seconds("ab:cd")).to_equal(-1)
+        val boot = parse_darwin_boot("C625-UUID\n{{ sec = 1798295842, usec = 609493 }} Sat Dec 26\n")
+        expect(boot.0).to_equal("C625-UUID")
+        expect(boot.1).to_equal(1798295842000000)
+        expect(parse_darwin_boot("").0).to_equal("")
+
+    it "never claims a start after now, and is complete on macOS":
+        val c = current_session_clock()
+        # 0 = unknown, which the policy treats as "stay silent".
+        expect(c.session_start_us >= 0 and c.session_start_us < c.now_us).to_be(true)
+        val os = platform_name()
+        if os == "macos" or os == "darwin":
+            expect(c.session_start_us > 0).to_be(true)
+            expect(c.boot_id == "").to_be(false)
+            expect(c.boot_start_us > 0 and c.boot_start_us < c.session_start_us).to_be(true)
+
+    it "stores settings next to the user's other settings":
+        val root = secure_temp_dir("/tmp", "spm-host-").unwrap()
+        val _ = env_set("SIMPLE_SPM_CONFIG_DIR", root)
+        val _w = durable_write_text(update_config_path(), "spm:\n  release_channel: beta\n")
+        val s = apply_update_setting(load_update_settings().unwrap(), "later_days", "5").unwrap()
+        expect(save_update_settings(s).is_ok()).to_be(true)
+        expect(load_update_settings().unwrap().later_days).to_equal(5)
+        expect(file_read(update_config_path())).to_contain("release_channel: beta")
+        # A hook in this non-interactive run does no work at all.
+        updates_after_first_prompt(">>> ")
+        updates_after_first_frame(\message: true)
+        expect(is_dir(root + "/updates")).to_be(false)
+        val _d = dir_remove_all(root)
+
+describe "host wiring":
+    it "calls the REPL hook only after the prompt is flushed, through a lazy import":
+        val source = file_read("src/app/repl/main.spl")
+        expect(source).to_contain("use lazy app.spm.updates.session_hook.{{updates_after_first_prompt}}")
+        val body = source.substring(_index(source, "fn repl_read_line("), source.byte_len())
+        val flush = _index(body, "stdout_flush()")
+        val hook = _index(body, "updates_after_first_prompt(")
+        val read = _index(body, "stdin_read_line_raw()")
+        expect(flush > 0 and flush < hook and hook < read).to_be(true)
+
+    it "calls the TUI hook only after the first frame and the input reader":
+        val source = file_read("src/app/ui.tui/async_app.spl")
+        expect(source).to_contain("use lazy app.spm.updates.session_hook.{{updates_after_first_frame}}")
+        val body = source.substring(_index(source, "    me run():"), source.byte_len())
+        val frame = _index(body, "self.render_frame()")
+        val input = _index(body, "self.start_input_task()")
+        val hook = _index(body, "self.start_update_notice_task()")
+        expect(frame > 0 and frame < input and input < hook).to_be(true)

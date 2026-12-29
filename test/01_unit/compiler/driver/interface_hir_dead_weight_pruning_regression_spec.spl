@@ -23,6 +23,7 @@ use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.common.attributes.{FunctionAttr, LayoutAttr}
+use compiler.common.layout_attributes.{layoutattr_default_}
 use compiler.hir.hir_types.{
     HirModule, HirType, HirTypeKind, SymbolId, SymbolTable, SymbolKind,
     Scope, ScopeId, ScopeKind}
@@ -30,9 +31,11 @@ use compiler.hir.hir_definitions.{
     HirFunction, HirTypeParam, HirParam, HirStruct, HirField, HirBlock,
     HirExpr, HirExprKind}
 use compiler.hir.hir_symbol_table_methods.*
+use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1}
 use compiler.driver.driver_hir_cache.{
     hir_cache_store, hir_cache_load_parsed_v1, hir_cache_parser_binding_v1,
     hir_cache_interface_dead_weight_prune_v1,
+    hir_cache_prune_projected_interface_v1,
     hir_cache_dead_private_fns_pruned_v1,
     hir_cache_dead_doc_comments_pruned_v1,
     hir_cache_dead_local_vars_pruned_v1,
@@ -111,6 +114,7 @@ fn _dw_build_fixture() -> HirModule:
 
     # Nested function scope (Scope 1) holding dead private local variables & kept params
     var fn_scope_syms: Dict<text, i64> = {}
+    symbols.next_scope_id = 2
     symbols.scopes[1] = Scope(
         id: ScopeId(id: 1), parent: Some(ScopeId(id: 0)),
         kind: ScopeKind.Function, symbols: fn_scope_syms, binding_versions_v1: {"x": 1})
@@ -185,7 +189,7 @@ fn _dw_build_fixture() -> HirModule:
         symbol: struct_sym, name: "ExportedRow", type_params: [],
         fields: [row_field], visibility: Visibility.Public, is_public: true,
         has_doc_comment: false, doc_comment: "", span: _dw_span(),
-        has_layout_attr: false, layout_attr: LayoutAttr.default(),
+        has_layout_attr: false, layout_attr: layoutattr_default_(),
         has_platform_attr: false, platform_has_error: false, platform_has_warning: false,
         platform_diagnostic_message: "", platform_diagnostic_line: 0,
         is_generic_template: false, has_specialization_of: false,
@@ -315,3 +319,33 @@ describe "Wave P4-R2 interface-HIR dead-weight pruning":
         _dw_restore_env("SIMPLE_HIR_CACHE_DIR", saved_dir)
         _dw_restore_env("SIMPLE_FRONTEND_CACHE_SCOPE", saved_scope)
         val _rm1 = dir_remove(dir, true)
+
+    it "prunes cold-miss projected interfaces via hir_cache_prune_projected_interface_v1":
+        val mod = _dw_build_fixture()
+        val (projected, stripped) = hir_module_interface_only_v1(mod, true)
+        expect(stripped).to_be_greater_than(0)
+
+        val prev_priv = hir_cache_dead_private_fns_pruned_v1()
+        val prev_docs = hir_cache_dead_doc_comments_pruned_v1()
+        val prev_vars = hir_cache_dead_local_vars_pruned_v1()
+        val prev_prov = hir_cache_dead_local_provenance_pruned_v1()
+
+        val pruned = hir_cache_prune_projected_interface_v1(projected, true, true)
+
+        expect(hir_cache_dead_private_fns_pruned_v1()).to_equal(prev_priv + 1)
+        expect(hir_cache_dead_doc_comments_pruned_v1()).to_be_greater_than(prev_docs)
+        expect(hir_cache_dead_local_vars_pruned_v1()).to_equal(prev_vars + 2)
+        expect(hir_cache_dead_local_provenance_pruned_v1()).to_equal(prev_prov + 2)
+        expect(pruned.functions.has(SymbolId(id: 11))).to_equal(false)
+        expect(pruned.symbols.symbols.has(11)).to_equal(false)
+        expect(pruned.symbols.symbols.has(101)).to_equal(false)
+        expect(pruned.symbols.symbols.has(102)).to_equal(false)
+        expect(pruned.local_annotation_provenance.has(101)).to_equal(false)
+        expect(pruned.local_annotation_provenance.has(102)).to_equal(false)
+        expect(pruned.imported_layouts.len()).to_equal(0)
+        expect(pruned.symbols.scopes.has(1)).to_equal(false)
+        expect(pruned.functions.has(SymbolId(id: 12))).to_equal(true)
+        expect(pruned.functions.has(SymbolId(id: 13))).to_equal(true)
+        expect(pruned.functions.has(SymbolId(id: 14))).to_equal(true)
+        expect(pruned.functions.has(SymbolId(id: 15))).to_equal(true)
+        expect(pruned.structs.has(SymbolId(id: 18))).to_equal(true)

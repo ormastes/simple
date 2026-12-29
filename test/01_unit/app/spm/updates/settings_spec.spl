@@ -1,0 +1,50 @@
+"""
+The `updates:` block of config.sdn: defaults, validation, and edits that leave
+every other setting in the file alone.
+"""
+# @cover src/app/spm/updates/settings.spl
+
+use std.spec.{describe, it, expect}
+use app.spm.updates.settings.{
+    apply_update_setting, default_update_settings, notification_name, parse_update_settings,
+    presentation_name, render_update_settings, replace_update_settings
+}
+
+describe "app update settings":
+    it "uses the documented defaults when the block is missing":
+        val s = parse_update_settings("spm:\n  release_channel: stable\n").unwrap()
+        expect(s.enabled).to_be(true)
+        expect(s.check_interval_hours).to_equal(24)
+        expect(notification_name(s.notification)).to_equal("once")
+        expect(s.reminder_days).to_equal(30)
+        expect(s.later_days).to_equal(30)
+        expect(presentation_name(s.presentation)).to_equal("banner")
+        expect(s.allow_metered).to_be(false)
+
+    it "reads the documented example including trailing comments":
+        val s = parse_update_settings("updates:\n  enabled: false\n  check_interval_hours: 6\n  notification: repeat   # off | once | repeat\n  reminder_days: 7\n  presentation: \"dialog\"\n  allow_metered: true\nother:\n  enabled: maybe\n").unwrap()
+        expect(s.enabled).to_be(false)
+        expect(s.check_interval_hours).to_equal(6)
+        expect(notification_name(s.notification)).to_equal("repeat")
+        expect(s.reminder_days).to_equal(7)
+        expect(presentation_name(s.presentation)).to_equal("dialog")
+        expect(s.allow_metered).to_be(true)
+
+    it "rejects unknown keys and out-of-range values":
+        expect(parse_update_settings("updates:\n  notification: always\n").is_err()).to_be(true)
+        expect(parse_update_settings("updates:\n  enabled: yes\n").is_err()).to_be(true)
+        expect(parse_update_settings("updates:\n  check_interval_hours: 0\n").is_err()).to_be(true)
+        expect(parse_update_settings("updates:\n  reminder_days: soon\n").is_err()).to_be(true)
+        expect(parse_update_settings("updates:\n  download_url: x\n").is_err()).to_be(true)
+        expect(parse_update_settings("updates:\n  nonsense\n").is_err()).to_be(true)
+
+    it "replaces only its own block":
+        val before = "# mine\nspm:\n  release_channel: beta\nupdates:\n  notification: repeat\n\nui:\n  theme: dark\n"
+        val changed = apply_update_setting(default_update_settings(), "notification", "off").unwrap()
+        val after = replace_update_settings(before, changed)
+        expect(after).to_contain("# mine\nspm:\n  release_channel: beta\n")
+        expect(after).to_contain("ui:\n  theme: dark\n")
+        expect(after.split("updates:").len()).to_equal(2)
+        expect(notification_name(parse_update_settings(after).unwrap().notification)).to_equal("off")
+        expect(replace_update_settings(after, changed)).to_equal(after)
+        expect(replace_update_settings("", changed)).to_equal(render_update_settings(changed))

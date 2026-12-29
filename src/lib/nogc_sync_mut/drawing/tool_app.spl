@@ -1,13 +1,22 @@
 # DrawingToolApp — state machine for the drawing tool
 #
 # Holds the full application state: document, active tool,
-# brush config, selection, undo history, and viewport.
+# brush config, selection, undo history, and viewport. Commands that can be
+# refused return a PaintError and leave the document as it was.
 
-use std.common.drawing.document.{DrawingDocument}
+use std.common.drawing.document.{DrawingDocument, DrawingLayer}
 use std.common.drawing.selection.{DrawingSelection, MutableSelection}
 use std.common.drawing.vector.{SkPoint}
-use std.common.command.history.{CommandHistory}
+use std.common.drawing.paint_edit.{
+    LayerChange, PaintEdit, PaintError, PaintHistory, paint_change_layer, paint_properties_edit
+}
 use std.nogc_sync_mut.drawing.brush.{BrushConfig}
+use std.nogc_sync_mut.drawing.rasterizer.{StampPoint}
+use std.nogc_sync_mut.drawing.stroke.{StrokeSession}
+
+# Pointer samples further out than this are refused; it bounds one drag's work.
+val MAX_SAMPLE_COORDINATE: f64 = 100000.0
+val MAX_BRUSH_SIZE: f64 = 4096.0
 
 # ============================================================================
 # Drawing Tool Enum
@@ -66,23 +75,15 @@ class DrawingToolApp:
     active_tool: DrawingTool
     brush_config: BrushConfig
     selection: DrawingSelection
-    command_history: CommandHistory
+    history: PaintHistory
     viewport: ViewportState
     is_drawing: bool
     dirty: bool
+    stroke: StrokeSession?
 
     static fn new(width: i32, height: i32) -> DrawingToolApp:
         """Create a new drawing app with a blank document."""
-        DrawingToolApp(
-            document: DrawingDocument.new(width, height),
-            active_tool: DrawingTool.BrushTool,
-            brush_config: BrushConfig.default_brush(),
-            selection: DrawingSelection.none_sel(),
-            command_history: CommandHistory.with_defaults(),
-            viewport: ViewportState.default_view(),
-            is_drawing: false,
-            dirty: false
-        )
+        DrawingToolApp.from_document(DrawingDocument.create(width, height))
 
     static fn from_document(doc: DrawingDocument) -> DrawingToolApp:
         """Create a drawing app from an existing document."""
@@ -90,11 +91,12 @@ class DrawingToolApp:
             document: doc,
             active_tool: DrawingTool.BrushTool,
             brush_config: BrushConfig.default_brush(),
-            selection: DrawingSelection.none_sel(),
-            command_history: CommandHistory.with_defaults(),
+            selection: DrawingSelection.empty(),
+            history: PaintHistory.with_defaults(),
             viewport: ViewportState.default_view(),
             is_drawing: false,
-            dirty: false
+            dirty: false,
+            stroke: None
         )
 
     me set_tool(tool: DrawingTool):
@@ -108,21 +110,126 @@ class DrawingToolApp:
                 self.brush_config = BrushConfig.pencil()
             case BrushTool:
                 self.brush_config = BrushConfig.default_brush()
+            case _: pass_dn
 
-    me begin_stroke(x: f64, y: f64, pressure: f64):
-        """Begin a paint stroke at the given canvas position."""
+    # ------------------------------------------------------------------
+    # Strokes
+    # ------------------------------------------------------------------
+
+    me begin_stroke(x: f64, y: f64, pressure: f64) -> Result<(), PaintError>:
+        """Begin a stroke on the active layer and stamp its first point.
+
+        Refused on a locked, hidden or missing layer. Pressure is clamped to
+        0..1. The painted pixels are in `document` at once; they become
+        history on end_stroke and vanish on cancel_stroke.
+        """
+        if self.stroke.is_some():
+            return Err(PaintError.StrokeActive)
+        val erasing = match self.active_tool:
+            case BrushTool: false
+            case PencilTool: false
+            case EraserTool: true
+            case _: return Err(PaintError.ToolCannotPaint(self.active_tool.tool_name()))
+        val brush = self.brush_config
+        if not (brush.size > 0.0 and brush.size <= MAX_BRUSH_SIZE):
+            return Err(PaintError.InvalidValue("brush size"))
+        if not (brush.spacing > 0.0 and brush.spacing <= MAX_BRUSH_SIZE):
+            return Err(PaintError.InvalidValue("brush spacing"))
+        val point = _stroke_sample(x, y, pressure)?
+        val layer = match self.document.find_layer(self.document.active_layer_id):
+            case Some(found): found
+            case None: return Err(PaintError.LayerMissing(self.document.active_layer_id))
+        if layer.locked:
+            return Err(PaintError.LayerLocked(layer.layer_id))
+        if not layer.visible:
+            return Err(PaintError.LayerHidden(layer.layer_id))
+        val session = StrokeSession.start(layer, brush, erasing, point)
+        self._put_layer(session.stamp_first(layer))?
+        self.stroke = Some(session)
         self.is_drawing = true
-        self.dirty = true
+        Ok(())
 
-    me continue_stroke(x: f64, y: f64, pressure: f64):
-        """Continue a paint stroke to a new position."""
-        if not self.is_drawing:
-            return
-        self.dirty = true
+    me continue_stroke(x: f64, y: f64, pressure: f64) -> Result<(), PaintError>:
+        """Paint from the last sample to a new one."""
+        match self.stroke:
+            case None: Err(PaintError.NoStroke)
+            case Some(session):
+                val point = _stroke_sample(x, y, pressure)?
+                val layer = self._stroke_layer(session)?
+                self._put_layer(session.stamp_to(layer, point))
 
-    me end_stroke():
-        """Finish the current paint stroke."""
-        self.is_drawing = false
+    me end_stroke() -> Result<(), PaintError>:
+        """Commit the stroke as one history entry. A stroke that changed no
+        pixel leaves no entry and does not make the document dirty."""
+        match self.stroke:
+            case None: Err(PaintError.NoStroke)
+            case Some(session):
+                self.stroke = None
+                self.is_drawing = false
+                val patch = session.patch(self._stroke_layer(session)?)
+                if patch.indices.len() > 0:
+                    val label = if session.erasing: "Erase" else: "Paint"
+                    self.history.record(label, PaintEdit.Pixels(patch))
+                    self.dirty = true
+                Ok(())
+
+    me cancel_stroke() -> Result<(), PaintError>:
+        """Drop the stroke and restore the layer exactly as it was."""
+        match self.stroke:
+            case None: Err(PaintError.NoStroke)
+            case Some(session):
+                self.stroke = None
+                self.is_drawing = false
+                self._put_layer(session.original)
+
+    fn _stroke_layer(session: StrokeSession) -> Result<DrawingLayer, PaintError>:
+        match self.document.find_layer(session.original.layer_id):
+            case Some(layer): Ok(layer)
+            case None: Err(PaintError.LayerMissing(session.original.layer_id))
+
+    me _put_layer(layer: DrawingLayer) -> Result<(), PaintError>:
+        match self.document.with_layer(layer):
+            case Some(document):
+                self.document = document
+                Ok(())
+            case None: Err(PaintError.LayerMissing(layer.layer_id))
+
+    # ------------------------------------------------------------------
+    # Layer properties, undo and redo
+    # ------------------------------------------------------------------
+
+    me update_layer(layer_id: i64, change: LayerChange) -> Result<(), PaintError>:
+        """Change one layer property as one history entry."""
+        if self.stroke.is_some():
+            return Err(PaintError.StrokeActive)
+        match self.document.find_layer(layer_id):
+            case None: Err(PaintError.LayerMissing(layer_id))
+            case Some(before):
+                val after = paint_change_layer(before, change)?
+                self._put_layer(after)?
+                self.history.record("Layer", paint_properties_edit(before, after))
+                self.dirty = true
+                Ok(())
+
+    me undo() -> Result<(), PaintError>:
+        """Undo the newest stroke or layer change."""
+        if self.stroke.is_some():
+            return Err(PaintError.StrokeActive)
+        self.document = self.history.undo(self.document)?
+        self.dirty = true
+        Ok(())
+
+    me redo() -> Result<(), PaintError>:
+        """Redo the stroke or layer change undone last."""
+        if self.stroke.is_some():
+            return Err(PaintError.StrokeActive)
+        self.document = self.history.redo(self.document)?
+        self.dirty = true
+        Ok(())
+
+    # ------------------------------------------------------------------
+    # Viewport
+    # ------------------------------------------------------------------
 
     me zoom_in():
         """Zoom the viewport in by 25%."""
@@ -159,3 +266,11 @@ class DrawingToolApp:
     me mark_saved():
         """Clear the dirty flag after saving."""
         self.dirty = false
+
+fn _stroke_sample(x: f64, y: f64, pressure: f64) -> Result<StampPoint, PaintError>:
+    # Comparisons with NaN are false, so NaN is refused here as well.
+    val inside = x > -MAX_SAMPLE_COORDINATE and x < MAX_SAMPLE_COORDINATE and y > -MAX_SAMPLE_COORDINATE and y < MAX_SAMPLE_COORDINATE
+    if not inside or not (pressure >= 0.0 or pressure < 0.0):
+        return Err(PaintError.InvalidValue("stroke sample"))
+    val clamped = if pressure < 0.0: 0.0 elif pressure > 1.0: 1.0 else: pressure
+    Ok(StampPoint(x: x, y: y, pressure: clamped))

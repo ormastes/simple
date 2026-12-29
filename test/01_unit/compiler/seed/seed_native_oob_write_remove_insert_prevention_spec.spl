@@ -1,0 +1,71 @@
+# Prevention spec for seed_native_build_drops_out_of_range_write_remove_insert_2026-12-24
+#
+# Verifies that adding hosted AOT OOB traps for write, remove, and insert preserves:
+#   - in-range writes including negative index xs[-1] = v
+#   - in-range remove(idx) returning the removed element and shrinking len
+#   - in-range insert(idx, v) and append insert(xs.len(), v)
+#   - baremetal targets and .set(i, v) (dest: Some) never emitting rt_trap_index_oob
+#   - dict remove of a missing key returning nil without trapping
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, file_delete, file_exists, dir_create_all, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+fn compile_and_run_ok(seed_bin: text, name: text, src: text) -> (i64, text, text):
+    val work_dir = "build/_lane6_oob_prev"
+    dir_create_all(work_dir)
+    val src_path = work_dir + "/" + name + ".spl"
+    val bin_path = work_dir + "/" + name
+    file_write(src_path, src)
+    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    val prev_exec = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    env_set("SIMPLE_EXECUTION_MODE", "")
+    val (c_out, c_err, c_code) = process_run_bounded(seed_bin, [
+        "compile", src_path, "-o", bin_path, "--native"
+    ], 120000, 131072)
+    env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+    env_set("SIMPLE_EXECUTION_MODE", prev_exec)
+    if c_code != 0:
+        file_delete(src_path)
+        return (c_code, c_out, c_err)
+    val (r_out, r_err, r_code) = process_run_bounded(bin_path, [], 30000, 65536)
+    file_delete(bin_path)
+    file_delete(src_path)
+    (r_code, r_out, r_err)
+
+describe "Seed native-build array bounds prevention":
+    it "keeps baremetal, FAM, sandbox, and inline reader guards scoped away from AOT mutation traps":
+        val calls_rs = file_read("src/compiler_rust/compiler/src/codegen/instr/calls.rs")
+        expect(calls_rs).to_contain("!ctx.baremetal")
+        expect(calls_rs).to_contain("!ctx.fam_arrays")
+        expect(calls_rs).to_contain("sandbox_state_addr(ctx.func).is_none()")
+        val field_test = file_read("src/compiler_rust/compiler/tests/field_array_insert_jit.rs")
+        expect(field_test).to_contain("out_of_range_field_array_insert_traps_in_cranelift_jit")
+
+    it "preserves in-range write, remove, insert, append, and non-array behavior in native-build when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val src = """fn main() -> i64:
+    var xs = [1, 2, 3]
+    xs[0] = 10
+    xs[-1] = 30
+    val rem = xs.remove(1)
+    xs.insert(1, 20)
+    xs.insert(xs.len(), 40)
+    var d = {"a": 1}
+    val _missing = d.remove("z")
+    val kept_a = d.has("a")
+    print "{xs[0]},{xs[1]},{xs[2]},{xs[3]},{rem},{kept_a}"
+    0
+"""
+            val (rc, out, err) = compile_and_run_ok(seed_bin, "in_range_ops", src)
+            if rc != 0:
+                print err
+            expect(rc).to_equal(0)
+            expect(out.trim()).to_equal("10,20,30,40,2,true")
+        else:
+            val tests_rs = file_read("src/compiler_rust/compiler/src/codegen/codegen_instr_tests/calls.rs")
+            expect(tests_rs).to_contain("assert!(!object_relocates_to_symbol(&bm_obj, \"rt_trap_index_oob\"))")

@@ -249,3 +249,11 @@ Not claimed: the compiled-lane showcase cell #3 itself (`examples/06_io/ui/web_r
   `vector-font-evidence` element. A truncated render still fails, with `reason=render-degraded` and exit 8.
 - The row cannot close until it is settled whether the font check was dropped on purpose or the font evidence is shown
   another way.
+
+## 2026-12-29: native-build probe update (`b043c786d798`)
+
+- **Status:** remains `verification_pending` (no `pass` receipt added for `web_render_file_gui_end_to_end`).
+- Full Stage-2 (`7c03b4d0a508`, LLVM) `native-build` of `examples/06_io/ui/web_render_file_gui.spl` (`4h14m10s`) compiled all `2047` source files / `998` modules / `892` objects (`objectless=106`), clearing `blk_web_render_file_gui_e2e_20261217` (past `lib.gc_async_mut.web.browser_session`).
+- Final `ld.lld` link failed (`WEB_BUILD_EXIT=1`) on two undefined rust-only symbols referenced by `os.hosted.hosted_web_content_session.HostedWebContentSession.cancel_network`: `rt_browser_http_job_cancel` and `rt_browser_http_job_free`.
+- Owner policy decision on the dropped `vector-font-evidence` marker check remains open.
+- Evidence: `doc/08_tracking/evidence/rel100_web_showcase_probe_2026-12-29.md`.

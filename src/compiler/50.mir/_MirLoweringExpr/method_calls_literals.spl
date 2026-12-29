@@ -2812,6 +2812,7 @@ impl MirLowering:
             push_val_raw = self.scalar_option_word_v1(push_val_raw, false)
             self.remember_local_hir_type(push_val_raw.id, HirType(kind: HirTypeKind.Any, span: push_value.span), 0, 0)
         elif self.place_is_list_v1(receiver) or self.local_is_untyped_list_v1(actual_recv.id):
+            self.warn_any_record_local_v1(push_val_raw, "push", Some(push_value.span))
             push_val_raw = self.box_unit_for_any_v1(push_val_raw)
         # Decision 49 step (3): read the current content of the fixed place
         # AFTER the pushed argument expression has finished running.
@@ -2954,6 +2955,7 @@ impl MirLowering:
             raw_value = self.scalar_option_word_v1(raw_value, false)
             self.remember_local_hir_type(raw_value.id, HirType(kind: HirTypeKind.Any, span: args[1].value.span), 0, 0)
         elif self.place_is_list_v1(receiver) or self.local_is_untyped_list_v1(receiver_local.id):
+            self.warn_any_record_local_v1(raw_value, "insert", Some(args[1].value.span))
             raw_value = self.box_unit_for_any_v1(raw_value)
         if wb_deferred:
             val loaded_ins = self.emit_wb_receiver_load_v1(receiver, wb_kind, wb_base, wb_index, wb_field_idx, true, receiver_local)
@@ -10409,6 +10411,8 @@ impl MirLowering:
         var other_kind = ""
         var mixes_kinds = false
         var first_word = ""
+        var any_record_name = ""
+        var any_record_span: Span? = None
         # Bug (array-of-structs field misread): `pts[i].y` on
         # `[Point(x:1,y:2), Point(x:3,y:4)]` always read field 0 (x) no
         # matter which field name was requested, because reading an array
@@ -10605,6 +10609,16 @@ impl MirLowering:
                             first_kind = kind
                         elif other_kind == "" and self.array_literal_kinds_mix_v1(first_kind, kind):
                             other_kind = kind
+                    if any_record_name == "":
+                        var elem_rec_name = self.record_name_for_any_element_v1(current_hir)
+                        if elem_rec_name == "":
+                            match current_hir.kind:
+                                case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
+                                    elem_rec_name = self.local_record_name_for_any_element_v1(local)
+                                case _: ()
+                        if elem_rec_name != "":
+                            any_record_name = elem_rec_name
+                            any_record_span = Some(elem.span)
                     match current_hir.kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
                             complete_element_hir = false
@@ -10709,12 +10723,18 @@ impl MirLowering:
             # Decision 37: an error in a later release; until then a `list`, as in the
             # interpreter. Typed by the first element it gave addresses.
             self.advisory("W-ARRAY-MIXED-LITERAL", "array literal mixes {first_kind} and {other_kind}; write `val d: list = ...` or make the elements one type (nil, and an integer beside a float, do not count as mixed). A later release refuses it", Some(elements[0].span))
+            if any_record_name != "":
+                self.warn_any_record_element_v1(any_record_name, "mixed array literal", any_record_span)
             if not shaped_element:
                 elem_type = MirType.i64()
                 elem_struct_name = ""
                 inferred_element_hir = HirType(kind: HirTypeKind.Any, span: elements[0].span)
                 observed_element_hir = true
                 complete_element_hir = true
+        elif any_record_name != "":
+            if val any_slot = slot_element:
+                if any_slot.kind == HirTypeKind.Any:
+                    self.warn_any_record_element_v1(any_record_name, "array literal", any_record_span)
         if not element_context.? and complete_element_hir and observed_element_hir:
             match inferred_element_hir.kind:
                 case HirTypeKind.Optional(_):
