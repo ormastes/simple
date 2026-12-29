@@ -3,6 +3,7 @@
 # Public facade and point owner. Cohesive arithmetic modules:
 #   - ed25519_field.spl  — Fe25519 and 10-limb field operations
 #   - ed25519_scalar.spl — scalar arithmetic modulo L
+#   - ed25519_base_table.spl — precomputed base-point multiples
 #   - ed25519.spl        — point operations and public key/sign/verify API
 #
 # No SFFI/Rust externs — pure Simple language, suitable for any tier.
@@ -30,6 +31,7 @@ use std.common.crypto.ed25519_field.{
     _x25519_fe_sub_at, _x25519_fe_neg_at, _x25519_fe_mul_at,
     _x25519_fe_sq_at, _x25519_fe_load_fe_at, _x25519_fe_store_fe_at
 }
+use std.common.crypto.ed25519_base_table.{ED25519_BASE_COMB}
 use std.common.crypto.ed25519_scalar.{
     _sc_L, _bytes_to_limbs32, _limbs32_to_bytes, _sc_sub_L,
     sc_reduce, sc_muladd
@@ -422,8 +424,69 @@ fn ed_scalar_mul(scalar: [u8], p: EdPoint) -> EdPoint:
     val _ws_wiped = secure_zero_u64_slots(ws)
     out
 
+fn _ed_base_select_ct_ws(mut ws: [u64], dst: i64, table: [u64], base: i64, digit: u64):
+    """Copy comb entry `digit` to dst, reading all sixteen so the digit never picks an address."""
+    var k: i64 = 0
+    while k < 15:
+        var word: u64 = 0
+        var idx: i64 = 0
+        while idx < 16:
+            word = word | ((0u64 - _ct_eq_u64_small(digit, idx as u64)) & table[base + idx * 15 + k])
+            idx = idx + 1
+        ws[dst + k * 2] = word & 0x3FFFFFF
+        ws[dst + k * 2 + 1] = word >> 26
+        k = k + 1
+
+fn _ed_point_add_affine_ws(mut ws: [u64], p: i64, q: i64):
+    """p = p + q, where q holds (y+x, y-x, 2dxy) of an affine point. Complete: q may be the identity."""
+    _x25519_fe_sub_at(ws, 730, p + 10, p)
+    _x25519_fe_mul_at(ws, 750, 730, q + 10)
+    _x25519_fe_add_at(ws, 730, p + 10, p)
+    _x25519_fe_mul_at(ws, 760, 730, q)
+    _x25519_fe_mul_at(ws, 770, p + 30, q + 20)
+    _x25519_fe_add_at(ws, 780, p + 20, p + 20)
+    _x25519_fe_sub_at(ws, 790, 760, 750)
+    _x25519_fe_sub_at(ws, 800, 780, 770)
+    _x25519_fe_add_at(ws, 810, 780, 770)
+    _x25519_fe_add_at(ws, 820, 760, 750)
+    _x25519_fe_mul_at(ws, p, 790, 800)
+    _x25519_fe_mul_at(ws, p + 10, 810, 820)
+    _x25519_fe_mul_at(ws, p + 20, 800, 810)
+    _x25519_fe_mul_at(ws, p + 30, 790, 820)
+
+fn _ed_comb_digit(scalar: [u8], byte_idx: i64, bit: i64) -> u64:
+    """Bits byte_idx*8+bit plus 0, 64, 128 and 192 of the scalar, as one 4-bit digit."""
+    ((scalar[byte_idx].to_u64() >> bit) & 1) |
+        (((scalar[byte_idx + 8].to_u64() >> bit) & 1) << 1) |
+        (((scalar[byte_idx + 16].to_u64() >> bit) & 1) << 2) |
+        (((scalar[byte_idx + 24].to_u64() >> bit) & 1) << 3)
+
 fn ed_scalar_mul_basepoint(scalar: [u8]) -> EdPoint:
-    ed_scalar_mul(scalar, _ed25519_base_point())
+    """Constant-time scalar * B: 32 columns of a precomputed comb, any 256-bit scalar.
+
+    Always 32 doublings and 64 additions, with a full table scan for each addition.
+    """
+    val table = ED25519_BASE_COMB
+    var ws: [u64] = [0u64; 830]
+    _ed_point_identity_ws(ws, 640)
+    var column: i64 = 31
+    while column >= 0:
+        val byte_idx = column / 8
+        val bit = column % 8
+        _ed_point_double_ws(ws, 640)
+        _ed_base_select_ct_ws(ws, 680, table, 0, _ed_comb_digit(scalar, byte_idx, bit))
+        _ed_point_add_affine_ws(ws, 640, 680)
+        _ed_base_select_ct_ws(ws, 680, table, 240, _ed_comb_digit(scalar, byte_idx + 4, bit))
+        _ed_point_add_affine_ws(ws, 640, 680)
+        column = column - 1
+    val out = EdPoint(
+        x: _x25519_fe_store_fe_at(ws, 640),
+        y: _x25519_fe_store_fe_at(ws, 650),
+        z: _x25519_fe_store_fe_at(ws, 660),
+        t: _x25519_fe_store_fe_at(ws, 670)
+    )
+    val _ws_wiped = secure_zero_u64_slots(ws)
+    out
 
 # ============================================================================
 # Point Encoding / Decoding (RFC 8032 §5.1.2 / §5.1.3)

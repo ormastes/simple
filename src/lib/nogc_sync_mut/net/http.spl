@@ -20,6 +20,7 @@
 # - Query parameter handling
 
 use std.error.{SimpleError, error}
+use std.common.net.http_core.{header_field_name_is_token, header_field_injects}
 use std.net.sffi.{bytes_to_string, file_write_bytes, url_decode, url_encode}
 use std.nogc_sync_mut.io.http_client_core.{http_request_v2_raw}
 use std.nogc_sync_mut.http.url.{parse_url as parse_url_parts,
@@ -377,10 +378,9 @@ class HttpClient:
         for pair in request.headers:
             val name = pair.0
             val value = pair.1
-            if name.len() == 0 or name != name.trim() or name.contains(":") or
-                    name.contains(" ") or name.contains("\t") or
-                    name.contains("\r") or name.contains("\n") or
-                    value.contains("\r") or value.contains("\n"):
+            if (not header_field_name_is_token(name) or
+                    header_field_injects(name, value) or
+                    _has_ctl_bytes(value, true)):
                 return Err(error("invalid HTTP request header"))
             raw_headers.push("{name}: {value}")
         val body = match request.body:
@@ -401,6 +401,25 @@ class HttpClient:
             body: result.3
         ))
 
+fn _has_ctl_bytes(s: text, allow_tab: bool) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if (b < 32 and (not allow_tab or b != 9)) or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _find_colon_byte(s: text) -> i64:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        if (s.byte_at(i) as i64) == 58:
+            return i
+        i = i + 1
+    -1
+
 fn _parse_http_response_headers(raw: text) -> {text: text}:
     var headers: {text: text} = {}
     for raw_line in raw.split("\n"):
@@ -408,12 +427,14 @@ fn _parse_http_response_headers(raw: text) -> {text: text}:
             raw_line.substring(0, raw_line.byte_len() - 1)
         else:
             raw_line
-        val separator = line.index_of(":")
+        val separator = _find_colon_byte(line)
         if separator > 0:
-            val name = line.substring(0, separator).trim().lower()
+            val raw_name = line.substring(0, separator).trim()
             val value = line.substring(separator + 1, line.byte_len()).trim()
-            if name.len() > 0:
-                headers[name] = value
+            if (header_field_name_is_token(raw_name) and
+                    not header_field_injects(raw_name, value) and
+                    not _has_ctl_bytes(value, true)):
+                headers[raw_name.lower()] = value
     headers
 
 fn _http_redirect_status(status: i64) -> bool:
@@ -431,13 +452,16 @@ fn _http_redirect_headers(headers: {text: text}, same_origin: bool) -> {text: te
     var result: {text: text} = {}
     for pair in headers:
         val name = pair.0.lower()
-        if name != "host" and name != "content-length" and
+        if (name != "host" and name != "content-length" and
+                name != "transfer-encoding" and
                 (same_origin or (name != "authorization" and name != "cookie" and
-                                  name != "proxy-authorization")):
+                                  name != "proxy-authorization"))):
             result[pair.0] = pair.1
     result
 
 fn _resolve_http_redirect(base_url: text, location: text) -> text?:
+    if _has_ctl_bytes(location, false):
+        return None
     if location.len() == 0:
         return Some(base_url)
     if location.starts_with("http://") or location.starts_with("https://"):
@@ -445,35 +469,35 @@ fn _resolve_http_redirect(base_url: text, location: text) -> text?:
             case Ok(_): return Some(location)
             case Err(_): return None
     match Url.parse(base_url):
-        case Err(_): nil
+        case Err(_): None
         case Ok(base):
             val port_text = match base.port:
                 case Some(port): ":{port}"
                 case None: ""
             val origin = "{base.scheme}://{base.host}{port_text}"
-            if location.starts_with("//"):
-                val candidate = "{base.scheme}:{location}"
-                match Url.parse(candidate):
-                    case Ok(_): Some(candidate)
-                    case Err(_): nil
+            val candidate = if location.starts_with("//"):
+                "{base.scheme}:{location}"
             elif location.starts_with("/"):
-                Some("{origin}{location}")
+                "{origin}{location}"
             elif location.starts_with("?"):
-                Some("{origin}{base.path}{location}")
+                "{origin}{base.path}{location}"
             elif location.starts_with("#"):
                 val fragment = base_url.index_of("#")
                 val without_fragment = if fragment >= 0:
                     base_url.substring(0, fragment)
                 else:
                     base_url
-                Some("{without_fragment}{location}")
+                "{without_fragment}{location}"
             else:
                 val slash = base.path.last_index_of("/")
                 val directory = if slash >= 0:
                     base.path.substring(0, slash + 1)
                 else:
                     "/"
-                Some("{origin}{directory}{location}")
+                "{origin}{directory}{location}"
+            match Url.parse(candidate):
+                case Ok(_): Some(candidate)
+                case Err(_): None
 
 # ============================================================================
 # Url - URL Parsing and Manipulation

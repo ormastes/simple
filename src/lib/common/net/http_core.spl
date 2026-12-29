@@ -45,6 +45,8 @@ fn decimal_length(s: text) -> i64:
 # Returns the length as i32 on success, or -1 on any parse error
 # (negative value, non-numeric characters, or overflow beyond i32 max).
 fn content_length_from_text(s: text) -> i32:
+    if _has_ctl_byte(s, false):
+        return -1
     val trimmed = s.trim()
     val n = trimmed.len()
     if n == 0:
@@ -242,6 +244,26 @@ fn hex_chunk_size(s: text) -> i32:
 
 use std.common.types.{Count, ByteSize}
 use std.common.char_from_code_pure.{char_from_code}
+use std.common.net.addr.{Ipv6Addr}
+
+fn _byte_pos(s: text, target: i64) -> i64:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        if (s.byte_at(i) as i64) == target:
+            return i
+        i = i + 1
+    -1
+
+fn _has_ctl_byte(s: text, allow_tab: bool) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val code = s.byte_at(i) as i64
+        if (code < 32 and (not allow_tab or code != 9)) or code == 127:
+            return true
+        i = i + 1
+    false
 
 # _crlf_from finds the next "\r\n" at or after `from`.
 # It copies nothing: a caller looks for one line end after another.
@@ -269,6 +291,7 @@ fn _char_pos(s: text, ch: text) -> i64:
 # when the framing is incomplete (need more bytes), or -2 when the framing
 # is provably invalid.
 fn chunked_body_end_scan(buffer: text) -> i64:
+    val buf_len = buffer.byte_len()
     var pos: i64 = 0
     while true:
         val size_end = _crlf_from(buffer, pos)
@@ -276,7 +299,7 @@ fn chunked_body_end_scan(buffer: text) -> i64:
             # chunk-size line not fully received yet
             return -1
         var size_line = buffer.slice(pos, size_end)
-        val semi = _char_pos(size_line, ";")
+        val semi = _byte_pos(size_line, 59)
         if semi >= 0:
             size_line = size_line.slice(0, semi)
         val chunk_size = hex_chunk_size(size_line.trim())
@@ -292,10 +315,13 @@ fn chunked_body_end_scan(buffer: text) -> i64:
                 if line_end == p:
                     return line_end + 2
                 p = line_end + 2
-        val data_end = size_end + 2 + chunk_size
-        if data_end + 2 > buffer.len():
+        val data_start = size_end + 2
+        if chunk_size > buf_len - data_start:
             return -1
-        if buffer.char_at(data_end) != "\r" or buffer.char_at(data_end + 1) != "\n":
+        val data_end = data_start + chunk_size
+        if 2 > buf_len - data_end:
+            return -1
+        if (buffer.byte_at(data_end) as i64) != 13 or (buffer.byte_at(data_end + 1) as i64) != 10:
             return -2
         pos = data_end + 2
     -2
@@ -305,38 +331,41 @@ fn chunked_body_end_scan(buffer: text) -> i64:
 # success, otherwise a status-prefixed message (400 malformed / 413 too
 # large). Trailers after the terminating 0-chunk are ignored.
 fn decode_chunked_bounded(encoded: text, max_body: i32) -> (text, text):
-    var rest = encoded
-    var body = ""
+    val enc_len = encoded.byte_len()
+    val max_body_i64: i64 = max_body.to_i64()
+    var pos: i64 = 0
+    var total_bytes: i64 = 0
+    var body_parts: [text] = []
     while true:
-        val nl = rest.index_of("\r\n")
+        val nl = _crlf_from(encoded, pos)
         if nl < 0:
             return ("400 Malformed chunked body: missing size line", "")
-        var size_line = rest.slice(0, nl)
+        var size_line = encoded.slice(pos, nl)
         # Strip any chunk extension (";name=value")
-        val semi = size_line.index_of(";")
+        val semi = _byte_pos(size_line, 59)
         if semi >= 0:
             size_line = size_line.slice(0, semi)
         val size = hex_chunk_size(size_line.trim())
         if size < 0:
             return ("400 Malformed chunked body: bad chunk size", "")
-        rest = rest.slice(nl + 2, rest.byte_len())
+        val data_start = nl + 2
         if size == 0:
-            return ("", body)
+            return ("", body_parts.join(""))
+        val size_i64: i64 = size.to_i64()
         # Refuse an oversize chunk before materialising it (no transient overshoot).
-        if max_body < 0 or size > max_body - body.len():
-            return ("413 Chunked body too large: {body.len() + size} bytes", "")
-        if rest.len() < size:
+        if max_body_i64 < 0 or size_i64 > max_body_i64 - total_bytes:
+            return ("413 Chunked body too large: {total_bytes + size_i64} bytes", "")
+        if size_i64 > enc_len - data_start:
             return ("400 Malformed chunked body: truncated chunk", "")
-        body = body + rest.slice(0, size)
-        if body.len() > max_body:
-            return ("413 Chunked body too large: {body.len()} bytes", "")
-        rest = rest.slice(size, rest.byte_len())
-        if rest.len() < 2:
+        val data_end = data_start + size_i64
+        body_parts.push(encoded.slice(data_start, data_end))
+        total_bytes = total_bytes + size_i64
+        if 2 > enc_len - data_end:
             return ("400 Malformed chunked body: missing chunk terminator", "")
-        if rest.slice(0, 2) != "\r\n":
+        if (encoded.byte_at(data_end) as i64) != 13 or (encoded.byte_at(data_end + 1) as i64) != 10:
             return ("400 Malformed chunked body: missing chunk terminator", "")
-        rest = rest.slice(2, rest.byte_len())
-    ("", body)
+        pos = data_end + 2
+    ("", body_parts.join(""))
 
 # =============================================================================
 # Path safety
@@ -429,7 +458,7 @@ fn request_path_form(path: text) -> text:
     if not path.contains("%"):
         return path
     val parts = path.split("%")
-    var form = parts[0]
+    var out_parts: [text] = [parts[0]]
     for index in 1..parts.len():
         val part = parts[index]
         val code = _escaped_byte(part)
@@ -437,8 +466,9 @@ fn request_path_form(path: text) -> text:
             return path
         val plain = (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or code == 45 or code == 46 or code == 95 or code == 126
         val written = if plain: char_from_code(code) else: "%" + part.slice(0, 2).to_upper()
-        form = form + written + part.slice(2, part.byte_len())
-    form
+        out_parts.push(written)
+        out_parts.push(part.slice(2, part.byte_len()))
+    out_parts.join("")
 
 fn request_path_refusal(path: text) -> text:
     """Empty for a path that means the same to every reader, else the error to answer.
@@ -449,7 +479,7 @@ fn request_path_refusal(path: text) -> text:
     if path == "*":
         return ""
     val refusal = "400 Bad Request: unsafe path"
-    if not path.starts_with("/") or path.contains("\\") or path.contains("#") or not path_is_safe(path):
+    if not path.starts_with("/") or path.contains("\\") or path.contains("#") or _has_ctl_byte(path, false) or not path_is_safe(path):
         return refusal
     if not path.contains("/.") and not path.contains("%") and not path.contains(";"):
         return ""
@@ -564,9 +594,13 @@ fn is_safe_static_path(path: text) -> bool:
         return false
     if contains_null_byte(path):
         return false
+    if _has_ctl_byte(path, false):
+        return false
     if contains_traversal(path):
         return false
     if contains_backslash(path):
+        return false
+    if not path_is_safe(path):
         return false
     if not starts_with_slash(path):
         return false
@@ -654,20 +688,15 @@ fn header_field_name_is_token(name: text) -> bool:
 # (RFC 9112 section 5.1), and controls in a value must not vanish in a trim.
 # HTAB, SP, visible ASCII and obs-text are the only bytes a value may carry.
 fn header_field_line_decision(line: text) -> (text, text, text):
-    val colon = line.index_of(":")
+    val colon = _byte_pos(line, 58)
     if colon < 0:
         return ("400 Malformed header line", "", "")
     val name = line.slice(0, colon)
     if not header_field_name_is_token(name):
         return ("400 Invalid header name", "", "")
     val raw_value = line.slice(colon + 1, line.byte_len())
-    val raw_len = raw_value.byte_len()
-    var i = 0
-    while i < raw_len:
-        val code = raw_value.byte_at(i) as i64
-        if (code < 32 and code != 9) or code == 127:
-            return ("400 Invalid header value", "", "")
-        i = i + 1
+    if _has_ctl_byte(raw_value, true):
+        return ("400 Invalid header value", "", "")
     ("", name, raw_value.trim())
 
 # What one HTTP/1 response may put on the wire after its status line.
@@ -718,19 +747,9 @@ fn _port_valid(port: text) -> bool:
     port.to_i64() <= 65535
 
 fn _ipv6_literal_valid(inner: text) -> bool:
-    if inner.len() < 2 or inner.contains(":::"):
-        return false
-    var colons = 0
-    var i = 0
-    val n = inner.len()
-    while i < n:
-        val c = inner.char_at(i)
-        if c == ":":
-            colons = colons + 1
-        elif not ("0123456789abcdefABCDEF.".contains(c)):
-            return false
-        i = i + 1
-    colons >= 2
+    match Ipv6Addr.parse(inner):
+        case Ok(_): true
+        case Err(_): false
 
 fn _reg_name_valid(host: text) -> bool:
     if host.len() == 0:
@@ -751,7 +770,7 @@ fn http_authority_valid(authority: text) -> bool:
     if authority.len() == 0:
         return false
     if authority.starts_with("["):
-        val close = _char_pos(authority, "]")
+        val close = _byte_pos(authority, 93)
         if close < 0:
             return false
         if not _ipv6_literal_valid(authority.slice(1, close)):
@@ -762,7 +781,7 @@ fn http_authority_valid(authority: text) -> bool:
         if not rest.starts_with(":"):
             return false
         return _port_valid(rest.slice(1, rest.byte_len()))
-    val colon = _char_pos(authority, ":")
+    val colon = _byte_pos(authority, 58)
     if colon < 0:
         return _reg_name_valid(authority)
     if not _reg_name_valid(authority.slice(0, colon)):
@@ -772,14 +791,16 @@ fn http_authority_valid(authority: text) -> bool:
 fn _absolute_form_scheme_end(target: text) -> i64:
     # Index of "://" when target starts with a URI scheme, else -1.
     val n = target.byte_len()
-    var i = 0
+    var i: i64 = 0
     while i < n:
-        val c = target.char_at(i)
-        if c == ":":
+        val b = target.byte_at(i) as i64
+        if b == 58:
             if i > 0 and target.slice(i, n).starts_with("://"):
                 return i
             return -1
-        if not (_is_alnum_char(c) or c == "+" or c == "-" or c == "."):
+        val is_alpha = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        val is_digit = b >= 48 and b <= 57
+        if not (is_alpha or is_digit or b == 43 or b == 45 or b == 46):
             return -1
         i = i + 1
     -1
@@ -807,11 +828,12 @@ fn request_authority_error(headers: [(text, text)], version: text, target: text)
         return ""
     val scheme = target.slice(0, scheme_end).to_lower()
     val after = target.slice(scheme_end + 3, target.byte_len())
-    var end = after.byte_len()
-    var i = 0
-    while i < after.byte_len():
-        val c = after.char_at(i)
-        if c == "/" or c == "?" or c == "#":
+    val after_len = after.byte_len()
+    var end = after_len
+    var i: i64 = 0
+    while i < after_len:
+        val b = after.byte_at(i) as i64
+        if b == 47 or b == 63 or b == 35:
             end = i
             break
         i = i + 1
