@@ -29,6 +29,8 @@ class BatchNorm1d:
 
     fn forward(x: PureTensor<f64>) -> PureTensor<f64>:
         """Normalize using running_mean/running_var, then scale and shift."""
+        if self.num_features <= 0 or x.data.len() == 0:
+            return tensor_from_data([], x.shape)
         var result_data: [f64] = []
         var i = 0
         while i < x.data.len():
@@ -37,12 +39,13 @@ class BatchNorm1d:
             val var_val = self.running_var.data[feature_idx]
             # Compute sqrt(var + eps) using Newton's method
             val var_eps = var_val + self.eps
-            var sqrt_val = var_eps
+            var sqrt_val = if var_eps > 0.0: var_eps else: 0.00001
             var iter = 0
-            while iter < 20:
+            while iter < 20 and sqrt_val > 0.0:
                 sqrt_val = 0.5 * (sqrt_val + var_eps / sqrt_val)
                 iter = iter + 1
-            val normalized = (x.data[i] - mean_val) / sqrt_val
+            val safe_std = if sqrt_val > 0.0: sqrt_val else: 0.00001
+            val normalized = (x.data[i] - mean_val) / safe_std
             val scaled = normalized * self.weight.data[feature_idx] + self.bias.data[feature_idx]
             result_data.push(scaled)
             i = i + 1
@@ -75,6 +78,8 @@ class LayerNorm:
 
     fn forward(x: PureTensor<f64>) -> PureTensor<f64>:
         """Compute mean and variance across all elements, normalize, scale and shift."""
+        if x.data.len() == 0 or self.normalized_shape <= 0:
+            return tensor_from_data([], x.shape)
         # Compute mean
         var sum = 0.0
         var i = 0
@@ -94,18 +99,19 @@ class LayerNorm:
 
         # Compute sqrt(var + eps) using Newton's method
         val var_eps = var_val + self.eps
-        var sqrt_val = var_eps
+        var sqrt_val = if var_eps > 0.0: var_eps else: 0.00001
         var iter = 0
-        while iter < 20:
+        while iter < 20 and sqrt_val > 0.0:
             sqrt_val = 0.5 * (sqrt_val + var_eps / sqrt_val)
             iter = iter + 1
+        val safe_std = if sqrt_val > 0.0: sqrt_val else: 0.00001
 
         # Normalize, scale and shift
         var result_data: [f64] = []
         i = 0
         while i < x.data.len():
             val feature_idx = i % self.normalized_shape
-            val normalized = (x.data[i] - mean_val) / sqrt_val
+            val normalized = (x.data[i] - mean_val) / safe_std
             val scaled = normalized * self.weight.data[feature_idx] + self.bias.data[feature_idx]
             result_data.push(scaled)
             i = i + 1
@@ -164,6 +170,8 @@ class Embedding:
     fn forward(indices: PureTensor<f64>) -> PureTensor<f64>:
         """Forward pass: lookup embeddings by indices."""
         val input_shape = indices.shape
+        if input_shape.len() == 0:
+            return tensor_from_data([], [0, self.embedding_dim])
         val batch_size = input_shape[0]
 
         # Handle 1D input: (batch_size,) -> (batch_size, embedding_dim)
@@ -265,6 +273,8 @@ fn linear_create(in_features: i64, out_features: i64, use_bias: bool) -> Linear:
 
 fn calculate_conv2d_output_size(input_size: i64, kernel_size: i64, stride: i64, padding: i64) -> i64:
     """Calculate output size for Conv2d operation."""
+    if stride <= 0:
+        return 0
     (input_size + 2 * padding - kernel_size) / stride + 1
 
 export BatchNorm1d, LayerNorm, Embedding

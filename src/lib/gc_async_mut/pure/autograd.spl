@@ -171,13 +171,24 @@ fn backward(t: Tensor):
         propagate_grads(t, grad_output)
 
 
+val _AUTOGRAD_MAX_DEPTH: i64 = 128
+var _autograd_depth: i64 = 0
+
 fn broadcast_reduced_grad(grad_out: TensorF64, shape: [i64]) -> TensorF64:
     """Expand a length-1 reduced gradient (from sum/mean) to the input shape."""
     var n: i64 = 1
     for dim in shape:
+        if dim < 0:
+            return from_data([], [0])
+        if dim == 0:
+            return from_data([], shape)
+        if n > 16777216 / dim:
+            return from_data([], [0])
         n = n * dim
     if grad_out.data.len() == n:
         return grad_out
+    if grad_out.data.len() == 0:
+        return from_data([], shape)
     var data: [f64] = []
     val g = grad_out.data[0]
     var i = 0
@@ -187,6 +198,13 @@ fn broadcast_reduced_grad(grad_out: TensorF64, shape: [i64]) -> TensorF64:
     from_data(data, shape)
 
 fn propagate_grads(t: Tensor, grad_out: TensorF64):
+    if _autograd_depth >= _AUTOGRAD_MAX_DEPTH:
+        return
+    _autograd_depth = _autograd_depth + 1
+    _propagate_grads_inner(t, grad_out)
+    _autograd_depth = _autograd_depth - 1
+
+fn _propagate_grads_inner(t: Tensor, grad_out: TensorF64):
     val inputs = t.inputs.unwrap()
     val op = t.op_type.unwrap()
 
@@ -275,6 +293,8 @@ fn propagate_grads(t: Tensor, grad_out: TensorF64):
         OpType.Mean:
             # Gradient distributed evenly
             val n = inputs[0].value.data.len()
+            if n <= 0:
+                return
             val grad_scaled = mul_scalar(grad_out, 1.0 / n)
             if inputs[0].requires_grad:
                 val grad_in = broadcast_reduced_grad(grad_scaled, inputs[0].value.shape)
@@ -286,6 +306,8 @@ fn propagate_grads(t: Tensor, grad_out: TensorF64):
             # dy/dx = scalar (where y = x * scalar)
             # Reconstruct scalar from result / input (for non-zero inputs)
             if inputs[0].requires_grad:
+                if inputs[0].value.data.len() == 0 or t.value.data.len() == 0:
+                    return
                 # Find scalar by comparing result to input
                 val scalar = if inputs[0].value.data[0] != 0.0:
                     t.value.data[0] / inputs[0].value.data[0]
@@ -390,11 +412,15 @@ fn propagate_grads(t: Tensor, grad_out: TensorF64):
 
         OpType.DivScalar:
             if inputs[0].requires_grad:
-                # Reconstruct scalar from result/input
-                val scalar = if inputs[0].value.data[0] != 0.0:
+                if inputs[0].value.data.len() == 0 or t.value.data.len() == 0:
+                    return
+                # Reconstruct scalar from input/result safely
+                val scalar = if inputs[0].value.data[0] != 0.0 and t.value.data[0] != 0.0:
                     inputs[0].value.data[0] / t.value.data[0]
                 else:
                     1.0
+                if scalar == 0.0:
+                    return
                 val grad_x = div_scalar(grad_out, scalar)
                 inputs[0].backward_step(grad_x)
                 if inputs[0].inputs.?:
@@ -503,11 +529,14 @@ fn tensor_sum(x: Tensor) -> Tensor:
 
 
 fn tensor_mean(x: Tensor) -> Tensor:
+    val n = x.value.data.len()
+    if n <= 0:
+        return Tensor.from_value(from_data([0.0], [1]), requires_grad: false)
     var total = 0.0
     for v in x.value.data:
         total = total + v
 
-    val mean_val = total / x.value.data.len()
+    val mean_val = total / n
     val result_value = from_data([mean_val], [1])
 
     if not x.requires_grad:
@@ -674,7 +703,11 @@ fn propagate_linear_grads(t: Tensor, grad_out: TensorF64):
     val weight = inputs[1]
     val in_features = weight.value.shape[1]
     val out_features = weight.value.shape[0]
+    if in_features <= 0 or out_features <= 0:
+        return
     val rows = x.numel() / in_features
+    if rows * out_features > grad_out.data.len():
+        return
     var dx = zeros(x.shape())
     var dw = zeros(weight.shape())
     var db = zeros([out_features])

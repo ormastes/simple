@@ -1,0 +1,202 @@
+# Focused unit tests for gc_async_mut/pure hardening guards.
+use std.spec.*
+use std.gc_async_mut.pure.collections.{chunk, take, drop}
+use std.gc_async_mut.pure.data.dataset.{ArrayDataset, LabeledDataset}
+use std.gc_async_mut.pure.data.dataloader.{create_dataloader, create_dataloader_labeled}
+use std.gc_async_mut.pure.tensor.{PureTensor, tensor_from_data, tensor_zeros, tensor_ones, total_elements, compute_strides}
+use std.gc_async_mut.pure.tensor_ops.{add, sub, mul, div, matmul, transpose, mean, max, min, softmax, tanh, tensor_sqrt}
+use std.gc_async_mut.pure.tensor_f64.{from_data as f64_from_data, zeros as f64_zeros}
+use std.gc_async_mut.pure.tensor_f64_advanced.{stack, concat, split, reshape, permute}
+use std.gc_async_mut.pure.optim.scheduler.{cyclic_lr_create, warmup_lr_create, linear_lr_create, one_cycle_lr_create}
+use std.gc_async_mut.pure.lexer.{lex_source, TokenKind}
+use std.gc_async_mut.pure.parser.{parse, parse_expr}
+use std.gc_async_mut.pure.runtime.{string_to_int, math_pow}
+use std.gc_async_mut.pure.evaluator.{Value}
+use std.gc_async_mut.pure.evaluator_broadcast.{broadcast_div}
+use std.gc_async_mut.pure.nn.serialization.{serialize_tensor, deserialize_tensor, load_checkpoint_epoch, load_checkpoint_lr, _ser_text_to_float}
+
+describe "gc_async_mut pure hardening":
+
+    describe "collections bounds and termination":
+        it "returns empty for non-positive chunk size":
+            expect(chunk([1, 2, 3], 0).len()).to_equal(0)
+            expect(chunk([1, 2, 3], -2).len()).to_equal(0)
+            expect(chunk([1, 2, 3, 4], 2).len()).to_equal(2)
+
+        it "clamps negative take and drop counts":
+            expect(take([1, 2, 3], -1).len()).to_equal(0)
+            expect(take([1, 2, 3], 0).len()).to_equal(0)
+            expect(take([1, 2, 3], 2)).to_equal([1, 2])
+            expect(drop([1, 2, 3], -1)).to_equal([1, 2, 3])
+            expect(drop([1, 2, 3], 0)).to_equal([1, 2, 3])
+            expect(drop([1, 2, 3], 2)).to_equal([3])
+
+    describe "dataset and dataloader guards":
+        it "handles mismatched labels length without OOB":
+            val ds = LabeledDataset(features: [[1.0], [2.0], [3.0]], labels: [10.0])
+            expect(ds.len()).to_equal(1)
+            expect(ds.get_item(0).label).to_equal(10.0)
+            expect(ds.get_item(1).feature.len()).to_equal(0)
+            expect(ds.get_item(-1).feature.len()).to_equal(0)
+
+        it "handles zero or negative batch size without division by zero":
+            val ds = ArrayDataset(data: [[1.0, 2.0], [3.0, 4.0]])
+            val zero_loader = create_dataloader(ds, 0, false, false)
+            expect(zero_loader.len()).to_equal(0)
+            expect(zero_loader.next_batch().len()).to_equal(0)
+            val neg_loader = create_dataloader(ds, -3, true, false)
+            expect(neg_loader.len()).to_equal(0)
+            expect(neg_loader.next_batch().len()).to_equal(0)
+
+        it "guards labeled dataloader with zero batch size and short labels":
+            val ds = LabeledDataset(features: [[1.0], [2.0]], labels: [5.0])
+            val loader = create_dataloader_labeled(ds, 0, false, false)
+            expect(loader.len()).to_equal(0)
+            expect(loader.next_batch().labels.len()).to_equal(0)
+            val valid_loader = create_dataloader_labeled(ds, 2, false, false)
+            val batch = valid_loader.next_batch()
+            expect(batch.labels.len()).to_equal(1)
+            expect(batch.labels[0]).to_equal(5.0)
+
+    describe "tensor shape and allocation guards":
+        it "rejects negative and overflowing shapes":
+            expect(total_elements([-2, 3])).to_equal(0)
+            expect(total_elements([100000, 100000])).to_equal(0)
+            val neg_z = tensor_zeros([-1, 4])
+            expect(neg_z.data.len()).to_equal(0)
+            val huge_z = tensor_zeros([100000, 100000])
+            expect(huge_z.data.len()).to_equal(0)
+            val huge_o = tensor_ones([100000, 100000])
+            expect(huge_o.data.len()).to_equal(0)
+            expect(compute_strides([-2, 3]).len()).to_equal(2)
+
+        it "ignores out-of-bounds set on PureTensor":
+            val t = tensor_zeros([2, 2])
+            t.set([-1, 0], 9.0)
+            t.set([0, 5], 9.0)
+            t.set([0], 9.0)
+            t.set([1, 1], 3.0)
+            expect(t.get([1, 1])).to_equal(3.0)
+            expect(t.get([0, 0])).to_equal(0.0)
+
+    describe "tensor_ops safety guards":
+        it "guards empty reductions and softmax":
+            val empty = tensor_from_data([], [0])
+            expect(mean(empty)).to_equal(0.0)
+            expect(max(empty)).to_equal(0.0)
+            expect(min(empty)).to_equal(0.0)
+            expect(softmax(empty).data.len()).to_equal(0)
+
+        it "guards mismatched elementwise and matmul shapes":
+            val a = tensor_from_data([1.0, 2.0, 3.0, 4.0], [2, 2])
+            val b = tensor_from_data([1.0, 2.0], [2])
+            expect(add(a, b).data.len()).to_equal(0)
+            expect(sub(a, b).data.len()).to_equal(0)
+            expect(mul(a, b).data.len()).to_equal(0)
+            expect(div(a, b).data.len()).to_equal(0)
+            val c = tensor_from_data([1.0, 2.0, 3.0], [3, 1])
+            expect(matmul(a, c).data.len()).to_equal(0)
+            expect(transpose(b).data.len()).to_equal(0)
+
+        it "clamps extreme tanh and guards sqrt":
+            val extreme = tensor_from_data([-1000.0, 0.0, 1000.0], [3])
+            val th = tanh(extreme)
+            expect(th.get([0])).to_equal(-1.0)
+            expect(th.get([1])).to_equal(0.0)
+            expect(th.get([2])).to_equal(1.0)
+            val sq = tensor_sqrt(tensor_from_data([-4.0, 0.0, 4.0], [3]))
+            expect(sq.get([0])).to_equal(0.0)
+            expect(sq.get([1])).to_equal(0.0)
+            expect(sq.get([2])).to_be_greater_than(1.99)
+            expect(sq.get([2])).to_be_less_than(2.01)
+
+    describe "tensor_f64_advanced guards and stack fix":
+        it "stacks tensors along dim 0 correctly":
+            val t1 = f64_from_data([1.0, 2.0, 3.0], [3])
+            val t2 = f64_from_data([4.0, 5.0, 6.0], [3])
+            val s = stack([t1, t2], 0)
+            expect(s.shape).to_equal([2, 3])
+            expect(s.data).to_equal([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+            expect(stack([t1, t2], -1).data.len()).to_equal(0)
+            expect(stack([t1, t2], 5).data.len()).to_equal(0)
+
+        it "guards concat split reshape and permute against invalid args":
+            val t1 = f64_from_data([1.0, 2.0, 3.0, 4.0], [2, 2])
+            val bad = f64_from_data([1.0, 2.0, 3.0], [3])
+            expect(concat([t1, bad], 0).data.len()).to_equal(0)
+            expect(concat([t1], 5).data.len()).to_equal(0)
+            expect(split(t1, [1, 5], 0).len()).to_equal(0)
+            expect(split(t1, [-1, 1], 0).len()).to_equal(0)
+            expect(reshape(t1, [-1, -1]).data.len()).to_equal(0)
+            expect(reshape(t1, [0, -1]).data.len()).to_equal(0)
+            expect(reshape(t1, [3, 2]).data.len()).to_equal(0)
+            expect(permute(t1, [0, 0]).data.len()).to_equal(0)
+            expect(permute(t1, [0, 5]).data.len()).to_equal(0)
+            val p = permute(t1, [1, 0])
+            expect(p.shape).to_equal([2, 2])
+            expect(p.data).to_equal([1.0, 3.0, 2.0, 4.0])
+            expect(reshape(f64_zeros([0]), [0]).shape).to_equal([0])
+
+    describe "scheduler zero-step guards":
+        it "avoids division by zero when step parameters are non-positive":
+            val cyc = cyclic_lr_create(0.01, 0.1, 0)
+            expect(cyc.get_lr()).to_equal(0.01)
+            val warm = warmup_lr_create(0.05, 0)
+            expect(warm.get_lr()).to_equal(0.05)
+            val lin = linear_lr_create(0.1, 1.0, 0.2, 0)
+            expect(lin.get_lr()).to_equal(0.020000000000000004)
+            val oc = one_cycle_lr_create(0.1, 0, 0.001)
+            expect(oc.get_lr()).to_equal(0.001)
+
+    describe "runtime integer guards":
+        it "handles negative exponent and integer saturation":
+            expect(math_pow(2, -3)).to_equal(0)
+            expect(math_pow(2, 10)).to_equal(1024)
+            expect(string_to_int("99999999999999999999999")).to_equal(9223372036854775807)
+            expect(string_to_int("-42")).to_equal(-42)
+
+    describe "lexer and parser guards":
+        it "lexes input with index-based scanning":
+            val tokens = lex_source("val x = 123\n  y = \"hi\"")
+            expect(tokens.len()).to_be_greater_than(5)
+
+        it "rejects deeply nested expressions without stack overflow":
+            var src = "x"
+            var i = 0
+            while i < 60:
+                src = "(" + src + ")"
+                i = i + 1
+            match parse_expr(src):
+                case Ok(_): fail("expected nesting depth error")
+                case Err(e): expect(e.message).to_contain("depth")
+
+        it "handles empty source cleanly":
+            match parse(""):
+                case Ok(m): expect(m.statements.len()).to_equal(0)
+                case Err(e): fail("unexpected error: {e.message}")
+
+    describe "evaluator and serialization guards":
+        it "returns error on broadcast division by zero":
+            val a = Value.List([Value.Int(10), Value.Int(20)])
+            val b = Value.List([Value.Int(2), Value.Int(0)])
+            match broadcast_div(a, b):
+                case Ok(_): fail("expected division by zero error")
+                case Err(e): expect(e.message).to_contain("zero")
+            match broadcast_div(a, Value.Int(0)):
+                case Ok(_): fail("expected division by zero error")
+                case Err(e): expect(e.message).to_contain("zero")
+
+        it "rejects malformed serialized tensors and anchors checkpoint keys":
+            val bad = deserialize_tensor("not valid")
+            expect(bad.data.len()).to_equal(0)
+            val bad_shape = deserialize_tensor("SHAPE:-2,3\nDATA:1,2,3")
+            expect(bad_shape.data.len()).to_equal(0)
+            val bad_mismatch = deserialize_tensor("SHAPE:2,2\nDATA:1,2")
+            expect(bad_mismatch.data.len()).to_equal(0)
+            val t = tensor_from_data([1.5, -2.5], [2])
+            val rt = deserialize_tensor(serialize_tensor(t))
+            expect(rt.shape).to_equal([2])
+            expect(rt.data).to_equal([1.5, -2.5])
+            expect(_ser_text_to_float("1.2.3")).to_equal(0.0)
+            expect(load_checkpoint_epoch("DATA:EPOCH:99\nEPOCH:7\n")).to_equal(7)
+            expect(load_checkpoint_lr("DATA:LR:9.0\nLR:0.5\n")).to_equal(0.5)

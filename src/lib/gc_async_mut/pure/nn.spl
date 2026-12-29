@@ -142,9 +142,19 @@ class Softmax:
         Softmax(dim: dim, training: true)
 
     fn forward(x: PureTensor<f64>) -> PureTensor<f64>:
-        # Simple softmax: exp(x) / sum(exp(x))
+        # Simple softmax: exp(x) / sum(exp(x)) with zero-sum guard
+        if x.data.len() == 0:
+            return tensor_from_data([], x.shape)
         val exp_x = tensor_exp(x)
         val sum_exp = tensor_sum(exp_x)
+        if sum_exp <= 0.0:
+            val uniform = 1.0 / x.data.len()
+            var out: [f64] = []
+            var i = 0
+            while i < x.data.len():
+                out.push(uniform)
+                i = i + 1
+            return tensor_from_data(out, x.shape)
         tensor_div_scalar(exp_x, sum_exp)
 
     fn parameters() -> [PureTensor<f64>]:
@@ -171,6 +181,10 @@ class Dropout:
         # In training mode: randomly drop elements
         # In eval mode: return input unchanged
         if self.training:
+            if self.p >= 1.0:
+                return tensor_zeros(x.shape)
+            if self.p <= 0.0:
+                return x
             # Dropout mask implementation (Phase 3.4 - TODO ✅)
             # Generate random values in [0, 1)
             val rand_tensor = tensor_randn(x.shape)
@@ -273,6 +287,7 @@ class Conv2d:
         bias: bool
     ) -> Conv2d:
         """Create Conv2d layer with simple initialization."""
+        assert out_channels > 0 and in_channels > 0 and kernel_size > 0 and stride > 0 and padding >= 0
         val weight_size = out_channels * in_channels * kernel_size * kernel_size
         var w_data: [f64] = []
         var i = 0
@@ -303,6 +318,8 @@ class Conv2d:
 
     fn forward(x: PureTensor<f64>) -> PureTensor<f64>:
         """Forward pass: conv2d(x, weight) + bias"""
+        if x.shape.len() < 4 or self.stride <= 0 or self.kernel_size <= 0:
+            return tensor_zeros([0, self.out_channels, 0, 0])
         val batch = x.shape[0]
         val in_c = x.shape[1]
         val in_h = x.shape[2]
@@ -310,6 +327,8 @@ class Conv2d:
 
         val out_h = (in_h + 2 * self.padding - self.kernel_size) / self.stride + 1
         val out_w = (in_w + 2 * self.padding - self.kernel_size) / self.stride + 1
+        if batch <= 0 or in_c != self.in_channels or out_h <= 0 or out_w <= 0:
+            return tensor_zeros([0, self.out_channels, 0, 0])
 
         var result_data: [f64] = []
 
@@ -481,6 +500,8 @@ class ELU:
         for v in x.data:
             if v > 0.0:
                 result_data.push(v)
+            elif v < -20.0:
+                result_data.push(-self.alpha)
             else:
                 # Compute exp(v) using Taylor series (20 terms)
                 var exp_val = 1.0
@@ -520,15 +541,21 @@ class GELU:
             val inner = sqrt_2_over_pi * (v + 0.044715 * v * v * v)
             # Compute tanh(inner) using (exp(2z)-1)/(exp(2z)+1) with Taylor exp
             val z2 = 2.0 * inner
-            # Compute exp(z2) using Taylor series (20 terms)
-            var exp_val = 1.0
-            var term = 1.0
-            var k = 1
-            while k <= 20:
-                term = term * z2 / k
-                exp_val = exp_val + term
-                k = k + 1
-            val tanh_val = (exp_val - 1.0) / (exp_val + 1.0)
+            var tanh_val = 0.0
+            if z2 > 20.0:
+                tanh_val = 1.0
+            elif z2 < -20.0:
+                tanh_val = -1.0
+            else:
+                var exp_val = 1.0
+                var term = 1.0
+                var k = 1
+                while k <= 20:
+                    term = term * z2 / k
+                    exp_val = exp_val + term
+                    k = k + 1
+                val denom = exp_val + 1.0
+                tanh_val = if denom == 0.0: 0.0 else: (exp_val - 1.0) / denom
             result_data.push(0.5 * v * (1.0 + tanh_val))
         tensor_from_data(result_data, x.shape)
 

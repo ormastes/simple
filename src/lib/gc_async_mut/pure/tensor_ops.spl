@@ -11,6 +11,8 @@ use std.pure.tensor.{PureTensor, tensor_from_data}
 
 fn add(a: PureTensor<f64>, b: PureTensor<f64>) -> PureTensor<f64>:
     """Element-wise addition."""
+    if a.data.len() != b.data.len():
+        return tensor_from_data([], [0])
     var result_data: [f64] = []
     var i = 0
     while i < a.data.len():
@@ -20,6 +22,8 @@ fn add(a: PureTensor<f64>, b: PureTensor<f64>) -> PureTensor<f64>:
 
 fn sub(a: PureTensor<f64>, b: PureTensor<f64>) -> PureTensor<f64>:
     """Element-wise subtraction."""
+    if a.data.len() != b.data.len():
+        return tensor_from_data([], [0])
     var result_data: [f64] = []
     var i = 0
     while i < a.data.len():
@@ -29,6 +33,8 @@ fn sub(a: PureTensor<f64>, b: PureTensor<f64>) -> PureTensor<f64>:
 
 fn mul(a: PureTensor<f64>, b: PureTensor<f64>) -> PureTensor<f64>:
     """Element-wise multiplication."""
+    if a.data.len() != b.data.len():
+        return tensor_from_data([], [0])
     var result_data: [f64] = []
     var i = 0
     while i < a.data.len():
@@ -38,6 +44,8 @@ fn mul(a: PureTensor<f64>, b: PureTensor<f64>) -> PureTensor<f64>:
 
 fn div(a: PureTensor<f64>, b: PureTensor<f64>) -> PureTensor<f64>:
     """Element-wise division."""
+    if a.data.len() != b.data.len():
+        return tensor_from_data([], [0])
     var result_data: [f64] = []
     var i = 0
     while i < a.data.len():
@@ -102,9 +110,14 @@ fn matmul(a: PureTensor<f64>, b: PureTensor<f64>) -> PureTensor<f64>:
     Assumes: A is [M, K], B is [K, N] -> C is [M, N]
     Algorithm: Naive triple loop (O(n³))
     """
+    if a.shape.len() < 2 or b.shape.len() < 2:
+        return tensor_from_data([], [0, 0])
     val M = a.shape[0]
     val K = a.shape[1]
+    val b_k = b.shape[0]
     val N = b.shape[1]
+    if M < 0 or K < 0 or N < 0 or K != b_k:
+        return tensor_from_data([], [0, 0])
 
     var result_data: [f64] = []
     var i = 0
@@ -125,8 +138,12 @@ fn matmul(a: PureTensor<f64>, b: PureTensor<f64>) -> PureTensor<f64>:
 
 fn transpose(t: PureTensor<f64>) -> PureTensor<f64>:
     """Transpose 2D tensor."""
+    if t.shape.len() < 2:
+        return tensor_from_data([], [0, 0])
     val rows = t.shape[0]
     val cols = t.shape[1]
+    if rows < 0 or cols < 0:
+        return tensor_from_data([], [0, 0])
 
     var result_data: [f64] = []
     var i = 0
@@ -155,10 +172,15 @@ fn sum(t: PureTensor<f64>) -> f64:
 
 fn mean(t: PureTensor<f64>) -> f64:
     """Mean of all elements."""
-    sum(t) / t.numel()
+    val n = t.numel()
+    if n <= 0 or t.data.len() == 0:
+        return 0.0
+    sum(t) / n
 
 fn max(t: PureTensor<f64>) -> f64:
     """Maximum element."""
+    if t.data.len() == 0:
+        return 0.0
     var max_val = t.data[0]
     var i = 1
     while i < t.data.len():
@@ -170,6 +192,8 @@ fn max(t: PureTensor<f64>) -> f64:
 
 fn min(t: PureTensor<f64>) -> f64:
     """Minimum element."""
+    if t.data.len() == 0:
+        return 0.0
     var min_val = t.data[0]
     var i = 1
     while i < t.data.len():
@@ -184,15 +208,35 @@ fn min(t: PureTensor<f64>) -> f64:
 # ============================================================================
 
 fn exp(x: f64) -> f64:
-    """Exponential function using Taylor series."""
+    """Exponential function with range reduction (safe against overflow/oscillation)."""
+    if x != x:
+        return 0.0
+    if x < -88.0:
+        return 0.0
+    var cx = if x > 88.0: 88.0 else: x
+    var invert = false
+    if cx < 0.0:
+        invert = true
+        cx = 0.0 - cx
+    var sq_steps = 0
+    while cx > 1.0 and sq_steps < 8:
+        cx = cx * 0.5
+        sq_steps = sq_steps + 1
     var result = 1.0
     var term = 1.0
     var i = 1
     while i < 20:
-        term = term * x / i
+        term = term * cx / i
         result = result + term
         i = i + 1
-    result
+    var s = 0
+    while s < sq_steps:
+        result = result * result
+        s = s + 1
+    if invert:
+        if result == 0.0: 0.0 else: 1.0 / result
+    else:
+        result
 
 # ============================================================================
 # Activation Functions
@@ -218,10 +262,16 @@ fn tanh(x: PureTensor<f64>) -> PureTensor<f64>:
     """Tanh: (exp(x) - exp(-x)) / (exp(x) + exp(-x))."""
     var result_data: [f64] = []
     for v in x.data:
-        val exp_pos = exp(v)
-        val exp_neg = exp(-v)
-        val tanh_val = (exp_pos - exp_neg) / (exp_pos + exp_neg)
-        result_data.push(tanh_val)
+        if v > 20.0:
+            result_data.push(1.0)
+        elif v < -20.0:
+            result_data.push(-1.0)
+        else:
+            val exp_pos = exp(v)
+            val exp_neg = exp(-v)
+            val denom = exp_pos + exp_neg
+            val tanh_val = if denom == 0.0: 0.0 else: (exp_pos - exp_neg) / denom
+            result_data.push(tanh_val)
     tensor_from_data(result_data, x.shape)
 
 # ============================================================================
@@ -268,9 +318,9 @@ fn tensor_sqrt(t: PureTensor<f64>) -> PureTensor<f64>:
     for x in t.data:
         var sqrt_val = 0.0
         if x > 0.0:
-            var guess = x / 2.0
+            var guess = if x > 1.0: x / 2.0 else: 1.0
             var i = 0
-            while i < 15:
+            while i < 15 and guess > 0.0:
                 guess = (guess + x / guess) / 2.0
                 i = i + 1
             sqrt_val = guess
@@ -290,6 +340,8 @@ fn softmax(t: PureTensor<f64>) -> PureTensor<f64>:
 
     Subtracts max before exp to prevent overflow.
     """
+    if t.data.len() == 0:
+        return tensor_from_data([], t.shape)
     var max_v = t.data[0]
     for v in t.data:
         if v > max_v:
@@ -304,8 +356,13 @@ fn softmax(t: PureTensor<f64>) -> PureTensor<f64>:
         exp_sum = exp_sum + exp_val
 
     var result_data: [f64] = []
-    for e in exp_data:
-        result_data.push(e / exp_sum)
+    if exp_sum <= 0.0:
+        val uniform = 1.0 / t.data.len()
+        for _ in exp_data:
+            result_data.push(uniform)
+    else:
+        for e in exp_data:
+            result_data.push(e / exp_sum)
     tensor_from_data(result_data, t.shape)
 
 fn pow_scalar(t: PureTensor<f64>, power: f64) -> PureTensor<f64>:
