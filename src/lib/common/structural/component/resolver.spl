@@ -100,16 +100,22 @@ fn _component_text_list(value: text) -> [text]:
         idx = idx + 1
     out
 
-fn _component_unsigned_decimal(value: text) -> bool:
+fn _component_parse_u63_checked(value: text) -> i64?:
     if value == "":
-        return false
-    var idx = 0
-    while idx < value.byte_len():
-        val ch = value.substring(idx, idx + 1)
-        if ch < "0" or ch > "9":
-            return false
+        return None
+    var acc: i64 = 0
+    var idx: i64 = 0
+    val n = value.byte_len()
+    while idx < n:
+        val b = value.byte_at(idx)
+        if b < 48 or b > 57:
+            return None
+        val digit: i64 = b - 48
+        if acc > (9223372036854775807 - digit) / 10:
+            return None
+        acc = acc * 10 + digit
         idx = idx + 1
-    true
+    Some(acc)
 
 fn _component_candidate_draft(kind: text) -> _ComponentCandidateDraft:
     val none: [text] = []
@@ -159,9 +165,11 @@ fn component_resolver_catalog_parse_sdn(source: text) -> ComponentResolverParseO
         elif key == "impl_digest":
             draft.impl_digest = value
         elif key == "capability_bits":
-            if not _component_unsigned_decimal(value):
-                return ComponentResolverParseOutcome(ok: false, reason: "invalid_capability_bits:" + value, catalog: catalog)
-            draft.capability_bits = value.to_i64()
+            match _component_parse_u63_checked(value):
+                case Some(bits):
+                    draft.capability_bits = bits
+                case None:
+                    return ComponentResolverParseOutcome(ok: false, reason: "invalid_capability_bits:" + value, catalog: catalog)
         elif key == "targets":
             draft.targets = _component_text_list(value)
         elif key == "profiles":
@@ -204,8 +212,8 @@ fn _component_candidate_key(component_id: text, interface_name: text, implementa
 
 fn component_resolver_catalog_validate(catalog: ComponentResolverCatalog) -> ComponentResolverValidation:
     var errors: [text] = []
-    var seen_static: [text] = []
-    var seen_dynamic: [text] = []
+    var seen_static: Dict<text, bool> = {}
+    var seen_dynamic: Dict<text, bool> = {}
     var idx = 0
     while idx < catalog.static_candidates.len():
         val c = catalog.static_candidates[idx]
@@ -218,10 +226,10 @@ fn component_resolver_catalog_validate(catalog: ComponentResolverCatalog) -> Com
             errors.push("invalid_static_targets:" + key)
         if c.profiles.len() == 0 or _component_list_has_empty(c.profiles):
             errors.push("invalid_static_profiles:" + key)
-        if _component_list_contains(seen_static, key):
+        if seen_static.contains_key(key):
             errors.push("duplicate_static_candidate:" + key)
         else:
-            seen_static.push(key)
+            seen_static[key] = true
         idx = idx + 1
     idx = 0
     while idx < catalog.dynamic_locators.len():
@@ -237,10 +245,10 @@ fn component_resolver_catalog_validate(catalog: ComponentResolverCatalog) -> Com
             errors.push("invalid_dynamic_profiles:" + key)
         if c.source_kind == "" or c.locator == "":
             errors.push("incomplete_dynamic_source:" + key)
-        if _component_list_contains(seen_dynamic, key):
+        if seen_dynamic.contains_key(key):
             errors.push("duplicate_dynamic_locator:" + key)
         else:
-            seen_dynamic.push(key)
+            seen_dynamic[key] = true
         idx = idx + 1
     ComponentResolverValidation(ok: errors.len() == 0, errors: errors)
 
