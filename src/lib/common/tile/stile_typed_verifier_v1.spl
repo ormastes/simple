@@ -109,7 +109,15 @@ impl TileDimSpec:
         )
 
     fn threads_per_block() -> i64:
-        self.thread_x * self.thread_y * self.thread_z
+        val max_i64: i64 = 9223372036854775807
+        if self.thread_x <= 0 or self.thread_y <= 0 or self.thread_z <= 0:
+            return 0
+        if self.thread_x > max_i64 / self.thread_y:
+            return max_i64
+        val xy = self.thread_x * self.thread_y
+        if xy > max_i64 / self.thread_z:
+            return max_i64
+        xy * self.thread_z
 
 @allow(primitive_api)
 pub struct TileBufferSpec:
@@ -188,7 +196,15 @@ impl TileBufferSpec:
         )
 
     fn byte_size() -> i64:
-        self.rows * self.cols * self.elem_bytes
+        val max_i64: i64 = 9223372036854775807
+        if self.rows <= 0 or self.cols <= 0 or self.elem_bytes <= 0:
+            return 0
+        if self.rows > max_i64 / self.cols:
+            return max_i64
+        val elems = self.rows * self.cols
+        if elems > max_i64 / self.elem_bytes:
+            return max_i64
+        elems * self.elem_bytes
 
 @allow(primitive_api)
 pub struct TileBarrierRule:
@@ -524,7 +540,9 @@ fn _check_shapes(spec: TileKernelSpec, diags_in: [TileVerifyDiagnostic]) -> [Til
             diags = _push_diag(diags, STILE_DIAG_SHAPE, buf.name, "element size must be positive")
         if buf.rows <= 0 or buf.cols <= 0:
             diags = _push_diag(diags, STILE_DIAG_SHAPE, buf.name, "buffer shape rows/cols must be positive")
-        if buf.elem_bytes > 0 and buf.cols > 0 and buf.stride_bytes < buf.cols * buf.elem_bytes:
+        if buf.stride_bytes <= 0:
+            diags = _push_diag(diags, STILE_DIAG_SHAPE, buf.name, "buffer stride_bytes must be positive")
+        elif buf.elem_bytes > 0 and buf.cols > 0 and buf.cols > buf.stride_bytes / buf.elem_bytes:
             diags = _push_diag(diags, STILE_DIAG_SHAPE, buf.name, "buffer stride_bytes is smaller than row byte width")
     diags
 
@@ -636,7 +654,12 @@ fn _check_memory(spec: TileKernelSpec, diags_in: [TileVerifyDiagnostic]) -> [Til
         if buf.alignment_bytes > 0 and buf.stride_bytes > 0 and (buf.stride_bytes % buf.alignment_bytes) != 0:
             diags = _push_diag(diags, STILE_DIAG_MEM, buf.name, "buffer stride_bytes must be a multiple of buffer alignment_bytes")
         if buf.space == TileMemorySpace.Shared and buf.rows > 0 and buf.cols > 0 and buf.elem_bytes > 0:
-            shared_bytes_used = shared_bytes_used + buf.byte_size()
+            val bsz = buf.byte_size()
+            val max_i64: i64 = 9223372036854775807
+            if bsz > max_i64 - shared_bytes_used:
+                shared_bytes_used = max_i64
+            else:
+                shared_bytes_used = shared_bytes_used + bsz
 
     if shared_bytes_used > spec.shared_mem_bytes:
         diags = _push_diag(
