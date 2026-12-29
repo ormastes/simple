@@ -100,16 +100,24 @@ pub fn compare_exact(a: [u32], b: [u32], width: i32, height: i32) -> ComparisonR
             match_percentage: 0,
             max_channel_diff: 255
         )
-    val total = width * height
+    val w64 = width as i64
+    val h64 = height as i64
+    if w64 > 2147483647 / h64:
+        return ComparisonResult(
+            different_pixels: 1,
+            match_percentage: 0,
+            max_channel_diff: 255
+        )
+    val total = w64 * h64
     var different: i64 = 0
     var max_diff: i32 = 0
     if a.len() != total or b.len() != total:
         return ComparisonResult(
-            different_pixels: total as i64,
+            different_pixels: total,
             match_percentage: 0,
             max_channel_diff: 255
         )
-    var i = 0
+    var i: i64 = 0
     while i < total and i < a.len() and i < b.len():
         if a[i] != b[i]:
             different = different + 1
@@ -117,8 +125,8 @@ pub fn compare_exact(a: [u32], b: [u32], width: i32, height: i32) -> ComparisonR
             if d > max_diff:
                 max_diff = d
         i = i + 1
-    val same = (total as i64) - different
-    val pct = if total > 0: (same * 10000) / (total as i64) else: 0
+    val same = total - different
+    val pct = if total > 0: (same * 10000) / total else: 0
     ComparisonResult(
         different_pixels: different,
         match_percentage: pct,
@@ -129,22 +137,32 @@ pub fn compare_perceptual(a: [u32], b: [u32], width: i32, height: i32,
                       threshold: i32, _include_alpha: bool) -> PerceptualResult:
     if width <= 0 or height <= 0:
         return PerceptualResult(match_percentage: 0)
-    val total = width * height
+    val w64 = width as i64
+    val h64 = height as i64
+    if w64 > 2147483647 / h64:
+        return PerceptualResult(match_percentage: 0)
+    val total = w64 * h64
     if a.len() != total or b.len() != total:
         return PerceptualResult(match_percentage: 0)
     var matched: i64 = 0
-    var i = 0
+    var i: i64 = 0
     while i < total and i < a.len() and i < b.len():
         if _max_rgb_diff(a[i], b[i]) <= threshold:
             matched = matched + 1
         i = i + 1
-    val pct = if total > 0: (matched * 10000) / (total as i64) else: 0
+    val pct = if total > 0: (matched * 10000) / total else: 0
     PerceptualResult(match_percentage: pct)
 
 fn generate_diff_image(a: [u32], b: [u32], width: i32, height: i32) -> [u32]:
-    val total = width * height
+    if width <= 0 or height <= 0:
+        return []
+    val w64 = width as i64
+    val h64 = height as i64
+    if w64 > 2147483647 / h64:
+        return []
+    val total = w64 * h64
     var pixels: [u32] = []
-    var i = 0
+    var i: i64 = 0
     while i < total:
         var same = false
         if i < a.len() and i < b.len():
@@ -434,15 +452,24 @@ fn load_combined_html(fixture: Fixture) -> text:
 # Capture: Source A (Chromium golden or Electron regeneration)
 # ============================================================================
 
-pub fn capture_chrome(html: text, width: i32, height: i32) -> CaptureResult:
-    """Capture HTML via the maintained Electron live-bitmap Chromium path.
+fn _safe_fixture_id(fixture_id: text) -> bool:
+    if fixture_id == "" or fixture_id.contains("..") or fixture_id.contains("/") or fixture_id.contains("\\"):
+        return false
+    var i = 0
+    val n = fixture_id.byte_len()
+    while i < n:
+        val b = fixture_id.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
 
-    Inlined version of `capture_electron` that avoids the
-    `val (out, err, exit_code) = shell(...)` struct destructure that
-    crashes under the bootstrap interpreter.
-    """
+pub fn capture_chrome(html: text, width: i32, height: i32) -> CaptureResult:
+    """Capture HTML via the maintained Electron live-bitmap Chromium path."""
     if html.len() == 0:
         return capture_error("electron", width, height, "Empty HTML provided")
+    if width <= 0 or height <= 0:
+        return capture_error("electron", width, height, "Invalid capture dimensions")
 
     val html_path = "/tmp/html_compat_input.html"
     val argb_json_path = "/tmp/html_compat_output_argb.json"
@@ -452,7 +479,6 @@ pub fn capture_chrome(html: text, width: i32, height: i32) -> CaptureResult:
     if not write_ok:
         return capture_error("electron", width, height, "Failed to write HTML temp file")
 
-    # Use absolute paths and explicit cwd via /bin/sh -c.
     val w_str = "{width}"
     val h_str = "{height}"
     val display = env_get("DISPLAY")
@@ -461,13 +487,17 @@ pub fn capture_chrome(html: text, width: i32, height: i32) -> CaptureResult:
             "electron", width, height,
             "missing DISPLAY; run under xvfb-run or provide a display for Electron live-bitmap capture")
     else:
-        var cmd = "ELECTRON_CAPTURE_HTML=" + html_path +
-            " ELECTRON_CAPTURE_WIDTH=" + w_str +
-            " ELECTRON_CAPTURE_HEIGHT=" + h_str +
-            " ELECTRON_CAPTURE_OUTPUT=" + argb_json_path +
-            " ELECTRON_DISABLE_SANDBOX=1 timeout 60s npm --prefix tools/electron-shell exec -- electron --no-sandbox --disable-gpu tools/electron-live-bitmap/capture_html_argb.js" +
-            " && node tools/pixel_compare/argb_json_to_ppm.js " + argb_json_path + " " + ppm_path
-        val (stdout, stderr, exit_code) = process_run("/bin/sh", ["-c", cmd])
+        val (stdout, stderr, exit_code) = process_run("env", [
+            "ELECTRON_CAPTURE_HTML=" + html_path,
+            "ELECTRON_CAPTURE_WIDTH=" + w_str,
+            "ELECTRON_CAPTURE_HEIGHT=" + h_str,
+            "ELECTRON_CAPTURE_OUTPUT=" + argb_json_path,
+            "ELECTRON_DISABLE_SANDBOX=1",
+            "timeout", "60s",
+            "npm", "--prefix", "tools/electron-shell", "exec", "--",
+            "electron", "--no-sandbox", "--disable-gpu",
+            "tools/electron-live-bitmap/capture_html_argb.js"
+        ])
 
         if exit_code == -1:
             return capture_error("electron", width, height, "Electron live-bitmap capture timed out after 60000 ms")
@@ -475,6 +505,14 @@ pub fn capture_chrome(html: text, width: i32, height: i32) -> CaptureResult:
             return capture_error("electron", width, height, "Electron live-bitmap capture timed out after shell timeout 60s")
         if exit_code != 0:
             return capture_error("electron", width, height, "Electron live-bitmap capture failed: {stderr}")
+
+        val (_conv_out, conv_err, conv_exit) = process_run("node", [
+            "tools/pixel_compare/argb_json_to_ppm.js",
+            argb_json_path,
+            ppm_path
+        ])
+        if conv_exit != 0:
+            return capture_error("electron", width, height, "Electron ARGB-to-PPM conversion failed: {conv_err}")
 
     val ppm_data: [u8] = file_read_bytes(ppm_path) ?? []
     if ppm_data.len() == 0:
@@ -588,6 +626,14 @@ fn _simple_capture_binary_path() -> text:
 
 fn capture_simple(fixture_id: text, html: text, width: i32, height: i32, timeout_ms: i64) -> CaptureResult:
     """Capture HTML via the Simple browser engine in a bounded child process."""
+    if not _safe_fixture_id(fixture_id):
+        return capture_error(
+            "simple_browser_engine", width, height,
+            "invalid fixture_id: {fixture_id}")
+    if width <= 0 or height <= 0:
+        return capture_error(
+            "simple_browser_engine", width, height,
+            "invalid capture dimensions")
     val html_path = _simple_capture_input_path(fixture_id)
     val ppm_path = _simple_capture_output_path(fixture_id)
     if not file_write_text(html_path, html):
@@ -705,7 +751,10 @@ fn _read_int_at(data: [u8], start: i32) -> (i32, i32):
     while i < n:
         val c: i32 = data[i] as i32
         if c >= 48 and c <= 57:
-            v = v * 10 + (c - 48)
+            val d: i32 = c - 48
+            if v > (2147483647 - d) / 10:
+                return (-1, i)
+            v = v * 10 + d
             i = i + 1
         else:
             break

@@ -1,0 +1,137 @@
+# Focused hardening unit tests for spipe_knowledge_provider and wm_compare.
+
+use std.spec.{describe, it, expect}
+use app.spipe_knowledge_provider.protocol.{
+    provider_encode_frame, provider_parse_frame, provider_json_escape}
+use app.spipe_knowledge_provider.terminal_records.{
+    durable_terminal_record_bound}
+use app.spipe_knowledge_provider.lifecycle.{FileDurableLifecycleV1}
+use app.wm_compare._HtmlCompat.ppm_and_widget_pixels.{decode_ppm_local}
+use app.wm_compare._HtmlCompat.capture_and_compare.{
+    compare_exact, compare_perceptual, capture_chrome, capture_simple}
+use app.wm_compare.golden_gate.{encode_ppm_p6, decode_ppm_p6}
+use app.wm_compare.backend_parity.{diff_buffers}
+use app.wm_compare.comparison_failure_report.{
+    comparison_failure_report, comparison_failure_report_sdn}
+use app.wm_compare.production_native_cpu_draw_ir_frame.{
+    production_native_cpu_draw_ir_frame_field}
+
+fn _ascii_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        out.push(s.byte_at(i) as u8)
+        i = i + 1
+    out
+
+describe "spipe_knowledge_provider hardening":
+    it "round-trips frames with multi-byte UTF-8 payloads by byte length":
+        val payload = "{\"t\":\"héllo\"}"
+        val encoded = provider_encode_frame(payload).unwrap()
+        val parsed = provider_parse_frame(encoded)
+        expect(parsed.ok).to_equal(true)
+        expect(parsed.payload).to_equal(payload)
+
+    it "rejects frames whose byte length disagrees with header":
+        val bad = "00000003é"
+        expect(provider_parse_frame(bad).ok).to_equal(false)
+        expect(provider_parse_frame(bad).error_code).to_equal("malformed_frame")
+
+    it "escapes control bytes and quotes in provider_json_escape":
+        val escaped = provider_json_escape("a\"b\\c\nd\re\tf\u{0000}\u{0008}\u{000c}")
+        expect(escaped).to_contain("\\\"")
+        expect(escaped).to_contain("\\\\")
+        expect(escaped).to_contain("\\n")
+        expect(escaped).to_contain("\\r")
+        expect(escaped).to_contain("\\t")
+        expect(escaped).to_contain("\\u0000")
+        expect(escaped).to_contain("\\b")
+        expect(escaped).to_contain("\\f")
+
+    it "rejects lifecycle directory paths containing control chars or traversal":
+        expect(FileDurableLifecycleV1.configured_absolute("/tmp/a\u{0000}b").is_err()).to_equal(true)
+        expect(FileDurableLifecycleV1.configured_absolute("/tmp/a\nb").is_err()).to_equal(true)
+        expect(FileDurableLifecycleV1.configured_absolute("/tmp/a\rb").is_err()).to_equal(true)
+        expect(FileDurableLifecycleV1.configured_absolute("/tmp/../escape").is_err()).to_equal(true)
+        expect(FileDurableLifecycleV1.configured_absolute("/tmp/ok-dir").is_ok()).to_equal(true)
+
+    it "rejects non-ASCII generation strings in durable_terminal_record_bound":
+        val utf8_gen = "pg-é0000000000000000000000000000000"
+        val ok = durable_terminal_record_bound(
+            "req-1", "index_publish", "op-1", "sha256:" + "0".repeat(64),
+            "cand-1", "expired", "candidate_expiry", "cer-" + "0".repeat(64),
+            1, "{}", utf8_gen, "WS-1", "spks1-" + "0".repeat(64),
+            "sha256:" + "0".repeat(64))
+        expect(ok).to_equal(false)
+
+describe "wm_compare hardening":
+    it "decodes valid P6 and P3 PPMs and rejects overflow, truncation, and bad channels":
+        var p6 = _ascii_bytes("P6\n1 1\n255\n")
+        p6.push(10u8)
+        p6.push(20u8)
+        p6.push(30u8)
+        val ok6 = decode_ppm_local(p6)
+        expect(ok6.ok).to_equal(true)
+        expect(ok6.width).to_equal(1)
+        expect(ok6.height).to_equal(1)
+        expect(ok6.pixels.len()).to_equal(1)
+
+        val ok3 = decode_ppm_local(_ascii_bytes("P3\n1 1\n255\n10 20 30\n"))
+        expect(ok3.ok).to_equal(true)
+        expect(ok3.pixels.len()).to_equal(1)
+
+        expect(decode_ppm_local(_ascii_bytes("P6\n65536 65536\n255\nabc")).ok).to_equal(false)
+        expect(decode_ppm_local(_ascii_bytes("P3\n65536 65536\n255\n0 0 0")).ok).to_equal(false)
+        expect(decode_ppm_local(_ascii_bytes("P6\n2 2\n255\nabc")).ok).to_equal(false)
+        expect(decode_ppm_local(_ascii_bytes("P3\n1 1\n255\n10 20")).ok).to_equal(false)
+        expect(decode_ppm_local(_ascii_bytes("P3\n1 1\n255\n256 0 0\n")).ok).to_equal(false)
+
+    it "handles invalid and overflowing dimensions in compare_exact and compare_perceptual":
+        val empty: [u32] = []
+        expect(compare_exact(empty, empty, 50000, 50000).match_percentage).to_equal(0)
+        expect(compare_exact(empty, empty, 0, 10).match_percentage).to_equal(0)
+        expect(compare_perceptual(empty, empty, 50000, 50000, 16, true).match_percentage).to_equal(0)
+
+    it "rejects invalid dimensions in capture_chrome and traversal fixture ids in capture_simple":
+        expect(capture_chrome("<html></html>", 0, 10).success).to_equal(false)
+        expect(capture_chrome("<html></html>", 10, -1).success).to_equal(false)
+        expect(capture_simple("../escape", "<html></html>", 10, 10, 1000).success).to_equal(false)
+        expect(capture_simple("a/b", "<html></html>", 10, 10, 1000).success).to_equal(false)
+
+    it "guards golden_gate PPM encode and decode against overflow and truncation":
+        val pixels: [u32] = [0xFF112233u32, 0xFF445566u32]
+        val encoded = encode_ppm_p6(2u32, 1u32, pixels)
+        expect(encoded.len()).to_be_greater_than(0)
+        val decoded = decode_ppm_p6(encoded)
+        expect(decoded.len()).to_equal(2)
+        expect(encode_ppm_p6(0u32, 1u32, pixels).len()).to_equal(0)
+        expect(encode_ppm_p6(2u32, 2u32, pixels).len()).to_equal(0)
+        expect(decode_ppm_p6(_ascii_bytes("P6\n65536 65536\n255\nabc")).len()).to_equal(0)
+        expect(decode_ppm_p6(_ascii_bytes("P6\n2 2\n255\nabc")).len()).to_equal(0)
+        expect(decode_ppm_p6(_ascii_bytes("P6\n1 1\n254\nabc")).len()).to_equal(0)
+        expect(decode_ppm_p6(_ascii_bytes("P6X1 1\n255\nabc")).len()).to_equal(0)
+
+    it "guards diff_buffers against empty/mismatched and overflowing dimensions":
+        val empty: [u32] = []
+        val r_empty = diff_buffers("missing", 4u32, 4u32, empty, empty)
+        expect(r_empty.pass_exact).to_equal(false)
+        expect(r_empty.max_channel_delta).to_equal(255u32)
+        val r_ovf = diff_buffers("ovf", 65536u32, 65536u32, empty, empty)
+        expect(r_ovf.pass_exact).to_equal(false)
+        expect(r_ovf.max_channel_delta).to_equal(255u32)
+
+    it "escapes SDN control chars and quotes in comparison_failure_report_sdn":
+        val report = comparison_failure_report(
+            "a\"b\nc", "d\\e\rf\tg", true, true, true,
+            "bad\"\nstatus", false, "raw\"\tstatus")
+        val sdn = comparison_failure_report_sdn(report)
+        expect(sdn).to_contain("a\\\"b\\nc")
+        expect(sdn).to_contain("d\\\\e\\rf\\tg")
+        expect(sdn).to_contain("bad\\\"\\nstatus")
+        expect(sdn).to_contain("raw\\\"\\tstatus")
+
+    it "parses key=value fields with byte-consistent slicing":
+        val receipt = "selected_backend=cpu-drawir\nnote=héllo\n"
+        expect(production_native_cpu_draw_ir_frame_field(receipt, "selected_backend")).to_equal("cpu-drawir")
+        expect(production_native_cpu_draw_ir_frame_field(receipt, "note")).to_equal("héllo")
