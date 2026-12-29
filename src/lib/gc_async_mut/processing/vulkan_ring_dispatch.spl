@@ -243,12 +243,16 @@ fn _selection_presence_resident_layout_v2(layout: ProcessingSelectionTileWordLay
     if layout.output_words <= 0:
         return Err("vulkan-ring-selection-presence-v2-resident-no-work")
     val rows = layout.source_rows
+    if rows < 0 or layout.operand_words < 0 or rows > PROCESSING_SELECTION_TILE_MAX_WORDS or
+            layout.operand_words > PROCESSING_SELECTION_TILE_MAX_WORDS or
+            layout.output_words > PROCESSING_SELECTION_TILE_MAX_WORDS:
+        return Err("vulkan-ring-selection-presence-v2-resident-storage-limit")
     val operands_offset = rows + (rows + 31) / 32
     val count_offset = operands_offset + layout.operand_words
     val ordinals_offset = count_offset + 1
     val output_offset = ordinals_offset + rows
     val total = output_offset + layout.output_words
-    if total > PROCESSING_SELECTION_TILE_MAX_WORDS:
+    if total < 0 or total > PROCESSING_SELECTION_TILE_MAX_WORDS:
         return Err("vulkan-ring-selection-presence-v2-resident-storage-limit")
     Ok(_VulkanSelectionPresenceResidentLayoutV2(operands_offset: operands_offset, count_offset: count_offset,
         ordinals_offset: ordinals_offset, output_offset: output_offset, total_words: total))
@@ -958,7 +962,7 @@ class ProcessingVulkanRingDispatch:
 
     me _submit_tile_row_words(push: [u32], words: [u32], output_words: i64, output_offset: i64,
             total_words: i64, groups: i64) -> ProcessingVulkanRingDispatchOutcome:
-        if total_words > VULKAN_STORAGE_WORD_LIMIT or total_words > VULKAN_WORD_TRANSFER_LIMIT:
+        if total_words <= 0 or total_words > VULKAN_STORAGE_WORD_LIMIT or total_words > VULKAN_WORD_TRANSFER_LIMIT:
             return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("storage-limit"))
         self.count = output_words
         self.output_offset = output_offset
@@ -1044,7 +1048,11 @@ class ProcessingVulkanRingDispatch:
             header_words = 1
         elif self.operation == ProcessingVulkanProgramKey.GroupU32Count:
             header_words = PROCESSING_DB_GROUP_U32_HEADER_WORDS
+            if self.count < header_words:
+                return ProcessingVulkanRingDispatchOutcome.Failed(self._reason("invalid-group-count"))
             val header = vulkan_read_words_at(self.buffer, header_words, words_offset)
+            if header.len().to_i64() != header_words:
+                return ProcessingVulkanRingDispatchOutcome.Failed(self._reason("readback-failed"))
             val capacity = (self.count - header_words) / PROCESSING_DB_GROUP_U32_WORDS_PER_GROUP
             val group_count = match processing_db_group_u32_readback_count(header, self.group_input_rows, capacity):
                 case Ok(value): value
@@ -1087,6 +1095,8 @@ class ProcessingVulkanRingDispatch:
                 if val presence = payload.presence:
                     scan_words = scan_words + presence.len().to_i64()
                     for row in decoded.row_ids:
+                        if row < 0 or row / 32 >= presence.len().to_i64():
+                            return ProcessingVulkanRingDispatchOutcome.Failed("selection-tile-invalid-readback-ordinal")
                         val bit = 1u32 << (row % 32)
                         if (presence[row / 32] & bit) == 0u32:
                             return ProcessingVulkanRingDispatchOutcome.Failed("selection-tile-invalid-readback-ordinal")
@@ -1127,6 +1137,8 @@ class ProcessingVulkanRingDispatch:
         true
 
 fn _dispatch_groups(cmd: i64, groups: i64) -> bool:
+    if groups <= 0:
+        return false
     val x = if groups > 65535: 65535 else: groups
     val y = (groups + x - 1) / x
     vulkan_sffi_dispatch(cmd, x, y, 1)
@@ -1249,6 +1261,8 @@ fn _vulkan_join_device_admission(expected_device_token: i64, operation: Processi
     ""
 
 fn _vulkan_ring_group_count(elements: i64) -> i64:
+    if elements <= 0:
+        return 0
     (elements + VULKAN_RING_LOCAL_SIZE_X - 1) / VULKAN_RING_LOCAL_SIZE_X
 
 fn _vulkan_presence_scan_limits_admit(limits: VulkanSelectedComputeLimitsV1) -> bool:

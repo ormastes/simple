@@ -688,6 +688,8 @@ class ProcessingDbCudaExecutor:
         true
 
     me _reserve_host(bytes: i64) -> bool:
+        if bytes <= 0:
+            return false
         if self.host_capacity_bytes >= bytes and self.host_scratch > 0:
             return true
         val replacement = raw_alloc(bytes)
@@ -1328,7 +1330,9 @@ class ProcessingDbCudaExecutor:
         if not self._reserve(key_bytes + presence_bytes) or
                 not self._reserve_strict(scan_bytes + operand_bytes + layout.output_words * 4):
             return ProcessingCudaSelectionTileOutcome.Rejected("cuda-selection-tile-device-allocation-failed")
-        val host_bytes = if key_bytes > operand_bytes: key_bytes else: operand_bytes
+        var host_bytes = if key_bytes > operand_bytes: key_bytes else: operand_bytes
+        if presence_bytes > host_bytes:
+            host_bytes = presence_bytes
         val host = raw_alloc(host_bytes)
         if host <= 0: return ProcessingCudaSelectionTileOutcome.Rejected("cuda-selection-tile-host-allocation-failed")
         val params = raw_alloc(CUDA_SELECTION_TILE_PARAM_BYTES * 2)
@@ -1722,12 +1726,17 @@ class ProcessingDbCudaExecutor:
             return false
         if column.context_generation != self.session.generation:
             return false
-        self.session.free(column.device_ptr)
+        var found = false
         var kept: [i64] = []
         for ptr in self.resident_buffers:
-            if ptr != column.device_ptr:
+            if ptr == column.device_ptr:
+                found = true
+            else:
                 kept.push(ptr)
+        if not found:
+            return false
         self.resident_buffers = kept
+        self.session.free(column.device_ptr)
         true
 
     me _validate_resident_dispatch(column: ProcessingDbCudaResidentColumn, minimum: u32, maximum: u32,
