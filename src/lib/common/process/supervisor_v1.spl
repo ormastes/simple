@@ -15,6 +15,7 @@ use std.common.incident.model_v1.{
 use std.common.incident.fingerprint_v1.{
     INCIDENT_FINGERPRINT_VERSION_V1, incident_fingerprint_v1
 }
+use std.common.redaction.secret_mask_v1.{RedactRawText, secret_mask_v1}
 
 pub struct SupervisorMicrosV1:
     value: i64
@@ -133,9 +134,10 @@ fn _is_terminal_or_teardown(state: SupervisorStateV1) -> bool:
 fn _append_note(existing: text, addition: text) -> text:
     if addition == "":
         return existing
-    if existing == "":
-        return addition
-    existing + "; " + addition
+    if existing.byte_len() >= 1024:
+        return existing
+    val combined = if existing == "": addition else: existing + "; " + addition
+    _bound_text(combined, 1024)
 
 fn _winner_label(w: SupervisorTerminalWinnerV1) -> text:
     match w:
@@ -174,7 +176,10 @@ fn _safe_id_stem(raw: text, fallback: text) -> text:
 fn _bound_text(raw: text, max_bytes: i64) -> text:
     if raw.byte_len() <= max_bytes:
         return raw
-    raw.substring(0, max_bytes)
+    var end = max_bytes
+    while end > 0 and ((raw.byte_at(end) as i64) & 0xC0) == 0x80:
+        end = end - 1
+    raw.substring(0, end)
 
 fn _fault_to_category(fault: SupervisorFaultKindV1) -> IncidentCategory:
     match fault:
@@ -452,7 +457,9 @@ pub fn supervisor_record_progress_v1(
         return attempt
     val t = _max_i64(attempt.progress.last_progress_us.value, _nonneg_i64(now_us.value))
     val next_tick = _max_i64(attempt.last_tick_us.value, t)
-    val next_units = attempt.progress.work_units.value + (if has_units: delta_units.value else: 0)
+    val delta = if has_units: delta_units.value else: 0
+    val cur_units = attempt.progress.work_units.value
+    val next_units = if cur_units > 9223372036854775807 - delta: 9223372036854775807 else: cur_units + delta
     val next_stage = if clean_stage != "": clean_stage else: attempt.progress.stage
     val next_prog = SupervisorProgressV1(
         work_units: SupervisorCountV1(value: next_units),
@@ -705,11 +712,13 @@ pub fn supervisor_to_incident_v1(
     val rule_v1 = IncidentRuleV1(value: _bound_text(rule_name, 256))
     val category = _fault_to_category(outcome.fault)
     val severity = _fault_to_severity(outcome.fault)
-    val stage = if attempt.progress.stage == "": "unknown" else: _bound_text(attempt.progress.stage, 256)
+    val stage_raw = if attempt.progress.stage == "": "unknown" else: _bound_text(attempt.progress.stage, 256)
+    val stage = secret_mask_v1(RedactRawText(body: stage_raw)).body
     val exit_reason = _fault_label(outcome.fault)
+    val masked_note = if outcome.note != "": secret_mask_v1(RedactRawText(body: outcome.note)).body else: ""
     val summary_raw = "supervisor " + exit_reason + " winner=" + _winner_label(outcome.winner) +
         " exit_code=" + str(outcome.exit_code.value) +
-        (if outcome.note != "": " note=" + outcome.note else: "")
+        (if masked_note != "": " note=" + masked_note else: "")
     val summary = _bound_text(summary_raw, 960)
     val frames: [text] = [
         "supervisor_state=" + _winner_label(outcome.winner),

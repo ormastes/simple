@@ -151,22 +151,50 @@ fn _is_safe_id_token(value: text) -> bool:
 fn _mask(text_val: text) -> text:
     secret_mask_v1(RedactRawText(body: text_val)).body
 
+fn _strip_controls(value: text) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < value.byte_len():
+        val b = value.byte_at(i) as i64
+        if b >= 32 and b != 127:
+            parts.push(value.substring(i, i + 1))
+        i = i + 1
+    parts.join("")
+
+fn _sanitize_inline_code(value: text) -> text:
+    _strip_controls(value).replace("`", "'").replace("-->", "-- >")
+
+fn _sanitize_comment(value: text) -> text:
+    _strip_controls(value).replace("-->", "-- >").replace("<!--", "< !--")
+
+fn _sanitize_summary(value: text) -> text:
+    value.replace("\0", "").replace("-->", "-- >").replace("<!--", "< !--")
+
+fn _bound_utf8(value: text, max_bytes: i64) -> text:
+    if value.byte_len() <= max_bytes:
+        return value
+    var end = max_bytes
+    while end > 0 and ((value.byte_at(end) as i64) & 0xC0) == 0x80:
+        end = end - 1
+    value.substring(0, end)
+
 fn _build_draft(policy: GitHubPolicyV1, input: GitHubPublicationInputV1, idempotency_key: text) -> GitHubIssueDraftV1:
-    val safe_bug_id = _mask(input.bug_id)
-    val safe_fp = _mask(input.fingerprint.value)
-    val safe_comp = _mask(input.component.value)
-    val clean_title = _mask(input.title.trim())
+    val safe_bug_id = _sanitize_inline_code(_mask(input.bug_id))
+    val safe_fp = _sanitize_inline_code(_mask(input.fingerprint.value))
+    val safe_comp = _bound_utf8(_sanitize_inline_code(_mask(input.component.value)), 256)
+    val safe_idem = _sanitize_comment(_mask(idempotency_key))
+    val clean_title = _bound_utf8(_sanitize_inline_code(_mask(input.title.trim())), 256)
     val title_final = if clean_title != "": clean_title else: "[{incident_severity_to_text(input.severity)}] {safe_bug_id}: {safe_comp}"
-    val clean_summary = _mask(input.summary.trim())
+    val clean_summary = _bound_utf8(_sanitize_summary(_mask(input.summary.trim())), 4096)
     val state_label = github_target_state_to_text(input.target_state)
     val sev_label = incident_severity_to_text(input.severity)
-    val raw_prefix = _mask(policy.label_prefix.trim())
+    val raw_prefix = _bound_utf8(_sanitize_inline_code(_mask(policy.label_prefix.trim())), 64)
     val prefix = if raw_prefix != "": raw_prefix else: "simple-incident"
 
     var lines: [text] = [
-        "<!-- simple-bug-id:{safe_bug_id} -->",
-        "<!-- simple-fp:{safe_fp} -->",
-        "<!-- simple-idempotency-key:{_mask(idempotency_key)} -->",
+        "<!-- simple-bug-id:{_sanitize_comment(safe_bug_id)} -->",
+        "<!-- simple-fp:{_sanitize_comment(safe_fp)} -->",
+        "<!-- simple-idempotency-key:{safe_idem} -->",
         "",
         "## Curated Incident Summary",
         "- Bug ID: `{safe_bug_id}`",
@@ -176,7 +204,7 @@ fn _build_draft(policy: GitHubPolicyV1, input: GitHubPublicationInputV1, idempot
         "- State: `{state_label}`"
     ]
     if input.regression_test_id.trim() != "":
-        lines.push("- Regression Test: `{_mask(input.regression_test_id.trim())}`")
+        lines.push("- Regression Test: `{_bound_utf8(_sanitize_inline_code(_mask(input.regression_test_id.trim())), 256)}`")
     if clean_summary != "":
         lines.push("")
         lines.push(clean_summary)
@@ -188,7 +216,7 @@ fn _build_draft(policy: GitHubPolicyV1, input: GitHubPublicationInputV1, idempot
         for frame in input.normalized_frames:
             if idx >= _MAX_DRAFT_LIST_ITEMS:
                 break
-            val masked_frame = _mask(frame.trim())
+            val masked_frame = _bound_utf8(_sanitize_inline_code(_mask(frame.trim())), 512)
             if masked_frame != "":
                 lines.push("- `{masked_frame}`")
                 idx = idx + 1
@@ -200,7 +228,7 @@ fn _build_draft(policy: GitHubPolicyV1, input: GitHubPublicationInputV1, idempot
         for ev in input.evidence_lines:
             if idx >= _MAX_DRAFT_LIST_ITEMS:
                 break
-            val masked_ev = _mask(ev.trim())
+            val masked_ev = _bound_utf8(_sanitize_summary(_mask(ev.trim())), 512)
             if masked_ev != "":
                 lines.push("- {masked_ev}")
                 idx = idx + 1
@@ -227,7 +255,8 @@ pub fn github_plan_publication_v1(
     if policy.mode == GitHubPublishModeV1.Disabled:
         return GitHubReconcileActionV1.BlockedPolicy(reason: "github publication is disabled by default policy")
     if not _is_valid_repo_slug(policy.repo.value):
-        return GitHubReconcileActionV1.BlockedPolicy(reason: "invalid github repo slug '{policy.repo.value}'")
+        val safe_repo = _bound_utf8(_sanitize_inline_code(_mask(policy.repo.value)), 128)
+        return GitHubReconcileActionV1.BlockedPolicy(reason: "invalid github repo slug '{safe_repo}'")
     if not _is_safe_id_token(input.bug_id):
         return GitHubReconcileActionV1.BlockedPolicy(reason: "missing or invalid bug_id for github publication")
     if not _is_safe_id_token(input.fingerprint.value):

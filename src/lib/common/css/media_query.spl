@@ -61,6 +61,8 @@ fn _split_top_level(source: text, keyword: text) -> [text]:
     var i = 0
     val slen = source.byte_len()
     val klen = keyword.byte_len()
+    val key_low = _lower_trim(keyword)
+    val src_low = source.lower()
     while i < slen:
         val c = source.slice(i, i + 1)
         if c == "(":
@@ -69,7 +71,7 @@ fn _split_top_level(source: text, keyword: text) -> [text]:
             if depth > 0:
                 depth = depth - 1
         val fits = i + klen <= slen
-        if depth == 0 and fits and source.slice(i, i + klen) == keyword:
+        if depth == 0 and fits and src_low.slice(i, i + klen) == key_low:
             val before_ok = i == 0 or _is_ws(source.slice(i - 1, i))
             val after_at = i + klen
             val after_ok = after_at >= slen or _is_ws(source.slice(after_at, after_at + 1))
@@ -115,6 +117,68 @@ fn _split_commas(source: text) -> [text]:
 # Length resolution
 # ============================================================================
 
+fn _is_finite_f64(x: f64) -> bool:
+    if x != x:
+        return false
+    val inf = 1.0 / 0.0
+    x != inf and x != (0.0 - inf)
+
+fn _parse_strict_uint(raw: text) -> i64?:
+    val s = raw.trim()
+    val n = s.byte_len()
+    if n == 0 or n > 18:
+        return None
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return None
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    Some(acc)
+
+fn _parse_strict_ufloat(raw: text) -> f64?:
+    val s = raw.trim()
+    val n = s.byte_len()
+    if n == 0:
+        return None
+    var i: i64 = 0
+    var digits = 0
+    var seen_dot = false
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b >= 48 and b <= 57:
+            digits = digits + 1
+        elif b == 46 and not seen_dot:
+            seen_dot = true
+        else:
+            return None
+        i = i + 1
+    if digits == 0:
+        return None
+    val v = s.to_f64()
+    if not _is_finite_f64(v):
+        return None
+    Some(v)
+
+fn _match_outer_paren(s: text) -> bool:
+    val n = s.byte_len()
+    if n < 2 or s.slice(0, 1) != "(":
+        return false
+    var depth = 0
+    var i: i64 = 0
+    while i < n:
+        val c = s.slice(i, i + 1)
+        if c == "(":
+            depth = depth + 1
+        elif c == ")":
+            depth = depth - 1
+            if depth == 0:
+                return i == n - 1
+        i = i + 1
+    false
+
 # Resolve a query length to px. Only units whose px value this environment
 # actually determines are resolvable; anything else is nil, because a query
 # comparing against a unit we cannot convert has no truth value here.
@@ -145,6 +209,8 @@ fn _length_px(raw: text, env: MediaEnvironment) -> f64?:
         return None
     val num_text: text = s.slice(0, i)
     val magnitude = num_text.to_f64()
+    if not _is_finite_f64(magnitude):
+        return None
     val unit: text = s.slice(i, slen)
     if unit.byte_len() == 0:
         # A unitless non-zero length is invalid in a media query.
@@ -194,6 +260,8 @@ fn _resolution_dppx(raw: text) -> f64?:
         return None
     val num_text: text = s.slice(0, i)
     val magnitude = num_text.to_f64()
+    if not _is_finite_f64(magnitude):
+        return None
     val unit: text = s.slice(i, slen)
     if unit == "dppx" or unit == "x":
         return magnitude
@@ -288,8 +356,9 @@ fn _eval_feature(name: text, op: text, raw_value: text, env: MediaEnvironment) -
     if name == "color":
         if value.len() == 0:
             return env.color_bits > 0
-        val bits = value.to_i64()
-        return _compare(env.color_bits as f64, op, bits as f64)
+        if val Some(bits) = _parse_strict_uint(value):
+            return _compare(env.color_bits as f64, op, bits as f64)
+        return None
 
     if name == "aspect-ratio":
         val slash = value.index_of("/")
@@ -297,11 +366,20 @@ fn _eval_feature(name: text, op: text, raw_value: text, env: MediaEnvironment) -
             return None
         val w_text: text = value.slice(0, slash)
         val h_text: text = value.slice(slash + 1, value.byte_len())
-        val w = w_text.trim().to_f64()
-        val h = h_text.trim().to_f64()
-        if h == 0.0 or env.height_px == 0.0:
+        val w_opt = _parse_strict_ufloat(w_text)
+        val h_opt = _parse_strict_ufloat(h_text)
+        val w = match w_opt:
+            case Some(v): v
+            case None: return None
+        val h = match h_opt:
+            case Some(v): v
+            case None: return None
+        if h <= 0.0 or w < 0.0 or env.height_px == 0.0:
             return None
-        return _compare(env.width_px / env.height_px, op, w / h)
+        val ratio = w / h
+        if not _is_finite_f64(ratio):
+            return None
+        return _compare(env.width_px / env.height_px, op, ratio)
 
     # Unknown feature. Not false — unevaluated.
     None
@@ -316,9 +394,7 @@ fn _eval_paren(source: text, env: MediaEnvironment, depth: i64) -> bool?:
     if depth > _max_media_depth():
         return None
     var inner: text = source.trim()
-    if inner.byte_len() < 2 or not inner.starts_with("("):
-        return None
-    if not inner.ends_with(")"):
+    if not _match_outer_paren(inner):
         return None
     val stripped: text = inner.slice(1, inner.byte_len() - 1)
     inner = stripped.trim()
@@ -327,7 +403,7 @@ fn _eval_paren(source: text, env: MediaEnvironment, depth: i64) -> bool?:
     if inner.starts_with("("):
         return _eval_condition_depth(inner, env, depth + 1)
     val lowered_head = _lower_trim(inner)
-    if lowered_head.starts_with("not ") or _split_top_level(inner, "and").len() > 1:
+    if lowered_head.starts_with("not ") or _split_top_level(inner, "and").len() > 1 or _split_top_level(inner, "or").len() > 1:
         return _eval_condition_depth(inner, env, depth + 1)
 
     val colon = inner.index_of(":")
