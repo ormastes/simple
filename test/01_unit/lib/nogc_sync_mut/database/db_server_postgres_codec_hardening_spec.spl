@@ -1,0 +1,234 @@
+# Hardening regression spec for database/server, database/postgres_mimic, and database/codec.
+
+use std.spec
+use std.database.core.{SdnDatabase, SdnRow, SdnTable}
+use std.database.sql.types.{DbRow, DbValue}
+use std.database.codec.secret_ref.{secret_ref_parse, secret_ref_env_key}
+use std.database.codec.sqlcipher4.{Sqlcipher4Error, sqlcipher4_profile}
+use std.database.codec.sqlcipher4_manifest.{
+    sqlcipher4_manifest, sqlcipher4_manifest_parse
+}
+use std.database.codec.codec_registry.{
+    CodecRegistry, codec_registry_sqlcipher4_entry
+}
+use std.database.codec.sqlcipher4_page.{sqlcipher4_page_factory}
+use std.database.postgres_mimic.wire.{
+    pgwire_valid_utf8, pgwire_find_nul, pgwire_text
+}
+use std.database.postgres_mimic.wire_encode.{
+    PgWireRowWriter, pgwire_be16, pgwire_be32, pgwire_column_oid,
+    pgwire_describe_columns, pgwire_encode_startup, pgwire_encode_results
+}
+use std.database.postgres_mimic.sql_split.{pg_split_statements, pg_first_keyword}
+use std.database.postgres_mimic.scram.{
+    PgScramExchange, pg_scram_make_verifier, pg_scram_parse_verifier, pg_scram_parse_users
+}
+use std.database.postgres_mimic.server.{
+    PostgresMimicServer, PgResponse, PgResponseKind,
+    postgres_mimic_join_text, postgres_mimic_row_tsv
+}
+use std.database.postgres_mimic.extended.{PgExtendedSession}
+use std.database.postgres_mimic.transport.{pgwire_transport_tail}
+use std.database.server.protocol.{
+    MAX_REQUEST_ARGS, parse_response
+}
+use std.database.server.session.{SessionRegistry}
+use std.database.server.txn.{
+    TxnState, TxnWrite, WRITE_PUT, INVALID_PERSISTED_VERSION,
+    overlay_key, begin_txn, txn_apply
+}
+use std.database.server.durability.{
+    CRASH_PERSIST_FAILS, durability_crash_at, durable_commit
+}
+use std.database.server.capability.{CapabilityTable, capability_with, grant_key}
+use std.database.server.server.{DbServerCapsule}
+
+fn _ascii_bytes(value: text) -> [u8]:
+    var out: [u8] = []
+    for byte in value.bytes():
+        out.push(byte.to_u8())
+    out
+
+fn _ascii_i64(value: text) -> [i64]:
+    var out: [i64] = []
+    for byte in value.bytes():
+        out.push(byte as i64)
+    out
+
+describe "codec hardening":
+    it "parses valid SecretRef and folds separators to uppercase env key":
+        match secret_ref_parse("secret://messenger/main-key.v1"):
+            Ok(r):
+                expect(secret_ref_env_key(r)).to_equal("SIMPLE_SECRET_MESSENGER_MAIN_KEY_V1")
+            Err(_):
+                expect(false).to_equal(true)
+
+    it "rejects SecretRef names exceeding 128 bytes or containing non-ASCII":
+        var long_name = ""
+        var i = 0
+        while i < 129:
+            long_name = long_name + "a"
+            i = i + 1
+        expect(secret_ref_parse("secret://{long_name}").is_err()).to_equal(true)
+        expect(secret_ref_parse("secret://키").is_err()).to_equal(true)
+
+    it "rejects overflowing decimal versions in sqlcipher4_manifest_parse":
+        val digest = sqlcipher4_manifest().profile_digest
+        val huge_ver = "codec:\n    id: sqlcipher4\n    profile_name: sqlcipher4_4k_sha512\n    profile_digest: {digest}\n    codec_version: 99999999999999999999999999999\n    interface_version: 1\n"
+        match sqlcipher4_manifest_parse(huge_ver):
+            Err(Sqlcipher4Error.CorruptPage(_)):
+                expect(true).to_equal(true)
+            _:
+                expect(false).to_equal(true)
+
+    it "resolves highest registered codec version in single pass":
+        var reg = CodecRegistry.new()
+        val _p = reg.register_profile(sqlcipher4_profile(), 1)
+        expect(reg.register_codec(codec_registry_sqlcipher4_entry(sqlcipher4_page_factory, 1)).is_ok()).to_equal(true)
+        expect(reg.register_codec(codec_registry_sqlcipher4_entry(sqlcipher4_page_factory, 3)).is_ok()).to_equal(true)
+        expect(reg.register_codec(codec_registry_sqlcipher4_entry(sqlcipher4_page_factory, 2)).is_ok()).to_equal(true)
+        match reg.latest_entry("sqlcipher4"):
+            Some(entry):
+                expect(entry.codec_version).to_equal(3)
+            None:
+                expect(false).to_equal(true)
+
+describe "postgres_mimic hardening":
+    it "rejects negative byte values in pgwire_valid_utf8 and clamps bounds":
+        expect(pgwire_valid_utf8([-1])).to_equal(false)
+        expect(pgwire_valid_utf8([65, 66])).to_equal(true)
+        expect(pgwire_find_nul([65, 0, 66], -5, 100)).to_equal(1)
+        expect(pgwire_text([65, 66, 67], -1, 100)).to_equal("ABC")
+        expect(pgwire_text([65, 66], 5, 1)).to_equal("")
+
+    it "encodes negative integers with bit-shift semantics in pgwire_be16/be32":
+        expect(pgwire_be16(-1)).to_equal([255u8, 255u8])
+        expect(pgwire_be32(-1)).to_equal([255u8, 255u8, 255u8, 255u8])
+        expect(pgwire_be32(0)).to_equal([0u8, 0u8, 0u8, 0u8])
+        expect(pgwire_be32(258)).to_equal([0u8, 0u8, 1u8, 2u8])
+
+    it "handles short oids and enforces max_response on startup and non-row results":
+        val row = DbRow(columns: ["a"], values: [DbValue.Integer(value: 7)])
+        expect(pgwire_column_oid([row], 5, 0)).to_equal(25)
+        val desc = pgwire_describe_columns(["a", "b"], [20], [])
+        expect(desc.len() > 0).to_equal(true)
+        var writer = PgWireRowWriter(bytes: [])
+        expect(writer.data_row([DbValue.Text(value: "ok")], [true], [])).to_equal(true)
+
+        val ok_resp = PgResponse(kind: PgResponseKind.CommandComplete, tag: "SELECT 1", columns: [], rows: [], sqlstate: "", message: "", transaction_status: "I")
+        expect(pgwire_encode_startup([ok_resp], -1).is_err()).to_equal(true)
+        expect(pgwire_encode_results([ok_resp], -1).is_err()).to_equal(true)
+        expect(pgwire_encode_results([ok_resp], 4).is_err()).to_equal(true)
+
+    it "splits statements with doubled quotes and skips leading whitespace in pg_first_keyword":
+        val parts = pg_split_statements("SELECT 'it''s;ok'; SELECT \"a\"\"b;c\"; SELECT 3")
+        expect(parts.len()).to_equal(3)
+        expect(parts[0]).to_equal("SELECT 'it''s;ok'")
+        expect(parts[1]).to_equal("SELECT \"a\"\"b;c\"")
+        expect(parts[2]).to_equal("SELECT 3")
+        val unclosed = pg_split_statements("SELECT 'unterminated")
+        expect(unclosed.len()).to_equal(1)
+        expect(pg_first_keyword("  \n\tselect 1")).to_equal("SELECT")
+
+    it "hardens SCRAM verifier parsing and exchange nonce validation":
+        val verifier = pg_scram_make_verifier("secret", _ascii_bytes("0123456789abcdef"))
+        val bad_iter = verifier.replace("4096:", "4096abc:")
+        expect(pg_scram_parse_verifier(bad_iter).is_none()).to_equal(true)
+        expect(pg_scram_parse_users("   :{verifier}").is_err()).to_equal(true)
+
+        val users = pg_scram_parse_users("alice:{verifier}").unwrap()
+        var exchange = PgScramExchange.start(users, "alice", _ascii_bytes("decoy-key-012345"))
+        expect(exchange.first("n,,n=alice,r=clientnonce", "").is_err()).to_equal(true)
+        expect(exchange.first("n,,n=alice,r=bad nonce", "srvnonce").is_err()).to_equal(true)
+        expect(exchange.first("n,,n=alice,r=clientnonce", "srvnonce").is_ok()).to_equal(true)
+        expect(exchange.first("n,,n=alice,r=clientnonce", "srvnonce2").is_err()).to_equal(true)
+
+    it "rejects malformed extended Parse/Bind with inflated counts or negative param lengths":
+        var srv = PostgresMimicServer.memory().unwrap()
+        val sid = srv.startup("app", "db", "test").unwrap()
+        var ext = PgExtendedSession.new(sid)
+
+        # Valid unnamed Parse first: "SELECT 1"
+        val valid_parse = _ascii_i64("") + [0] + _ascii_i64("SELECT 1") + [0, 0, 0]
+        val ok_parse = ext.handle(srv, 80, valid_parse, false, 65536)
+        expect(ok_parse[0]).to_equal(49u8)
+
+        # Malformed Parse claiming 100 parameter OIDs in a tiny buffer must fail closed (08P01)
+        val bad_parse = _ascii_i64("") + [0] + _ascii_i64("SELECT 2") + [0, 0, 100]
+        val err_parse = ext.handle(srv, 80, bad_parse, false, 65536)
+        expect(err_parse[0]).to_equal(69u8)
+        val _s1 = ext.handle(srv, 83, [], false, 65536)
+
+        # Malformed Bind with parameter length -2 (0xFFFFFFFE) must fail closed (08P01)
+        val bad_bind = _ascii_i64("") + [0] + _ascii_i64("") + [0, 0, 0, 0, 1, 255, 255, 255, 254, 0, 0]
+        val err_bind = ext.handle(srv, 66, bad_bind, false, 65536)
+        expect(err_bind[0]).to_equal(69u8)
+
+    it "ignores unknown counter/session mutations and preserves join/tsv helpers":
+        var srv = PostgresMimicServer.memory().unwrap()
+        srv.count("does_not_exist")
+        expect(srv.counters.contains_key("does_not_exist")).to_equal(false)
+        srv.make_read_only(999)
+        expect(postgres_mimic_join_text(["a", "b", "c"], ",")).to_equal("a,b,c")
+        val row = DbRow(columns: ["x", "y"], values: [DbValue.Text(value: "hi"), DbValue.Integer(value: 42)])
+        expect(postgres_mimic_row_tsv(row)).to_equal("hi\t42")
+        expect(pgwire_transport_tail([1, 2, 3], -2)).to_equal([1, 2, 3])
+
+describe "db server hardening":
+    it "rejects duplicate keys and excessive fields in parse_response":
+        expect(parse_response("OK a=1 a=2").is_err()).to_equal(true)
+        var line = "OK"
+        var i = 0
+        while i <= MAX_REQUEST_ARGS:
+            line = line + " k{i}=v"
+            i = i + 1
+        expect(parse_response(line).is_err()).to_equal(true)
+
+    it "does not leak orphan txn entries for closed sessions":
+        var reg = SessionRegistry.new()
+        val cap = capability_with("alice", [grant_key("t", "read")])
+        val sid = reg.open_session("alice", cap)
+        expect(reg.close_session(sid)).to_equal(true)
+        reg.set_txn(sid, begin_txn())
+        expect(reg.txns.contains_key(sid)).to_equal(false)
+
+    it "avoids overlay_key collisions and rejects INVALID_PERSISTED_VERSION in txn_apply":
+        expect(overlay_key("a\nb", "c") == overlay_key("a", "b\nc")).to_equal(false)
+        expect(overlay_key("a:b", "c") == overlay_key("a", "b:c")).to_equal(false)
+        var db = SdnDatabase.new("")
+        db.set_table("t", SdnTable.new("t", ["id", "value", "valid"]))
+        val bad_write = TxnWrite(table: "t", key: "k1", kind: WRITE_PUT, fields: {}, base_version: INVALID_PERSISTED_VERSION)
+        val state = TxnState(open: true, writes: [bad_write], slots: {})
+        expect(txn_apply(db, state).ok).to_equal(false)
+
+    it "rolls back multiple inserted rows cleanly on persist failure":
+        var db = SdnDatabase.new("/tmp/db_server_hardening_restore_undo.sdn")
+        var tbl = SdnTable.new("t", ["id", "value", "valid"])
+        val existing = SdnRow(fields: {"id": "old", "value": "keep", "valid": "true"}, _version: 0)
+        tbl.add_row(existing)
+        db.set_table("t", tbl)
+        var writes: [TxnWrite] = []
+        var slots: Dict<text, i64> = {}
+        var i = 0
+        while i < 5:
+            val k = "new{i}"
+            slots[overlay_key("t", k)] = i
+            writes.push(TxnWrite(table: "t", key: k, kind: WRITE_PUT, fields: {"value": "tmp"}, base_version: -1))
+            i = i + 1
+        val state = TxnState(open: true, writes: writes, slots: slots)
+        val outcome = durable_commit(db, state, durability_crash_at(CRASH_PERSIST_FAILS))
+        expect(outcome.ok).to_equal(false)
+        val after = db.get_table("t").unwrap()
+        expect(after.rows.len()).to_equal(1)
+        expect(after.get_row("old").unwrap().get("value")).to_equal(Some("keep"))
+
+    it "rejects empty ids in BATCH_GET":
+        var db = SdnDatabase.new("")
+        db.set_table("kv", SdnTable.new("kv", ["id", "value", "valid"]))
+        var policy = CapabilityTable.new()
+        policy.register_authenticated(capability_with("alice", [grant_key("kv", "read")]), "pw")
+        var srv = DbServerCapsule.new(db, policy)
+        expect(srv.handle_message("OPEN as=alice credential=pw").contains("session=1")).to_equal(true)
+        val rep = srv.handle_message("BATCH_GET session=1 tbl=kv ids=a,,b")
+        expect(rep.contains("ERR")).to_equal(true)
+        expect(rep.contains("code=malformed")).to_equal(true)
