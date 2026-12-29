@@ -63,7 +63,7 @@ extern SplArray* rt_array_repeat(int64_t value, int64_t count);
 extern int64_t rt_dict_new(int64_t cap_hint);
 extern int8_t rt_dict_set(int64_t dict, int64_t key, int64_t value);
 extern int64_t rt_dict_values(int64_t dict);
-extern int8_t rt_array_extend_i64(SplArray* dst, SplArray* src);
+extern int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count);
 extern int64_t rt_array_write_span(SplArray* dst, SplArray* src, int64_t dst_off, int64_t src_off, int64_t count);
 extern int64_t rt_array_take(int64_t array, int64_t n);
 extern int64_t rt_take(int64_t receiver, int64_t n);
@@ -320,7 +320,8 @@ int main(void) {
     check(rt_num_box_rc_retain(wide_val) == 1, "caller retains once before rt_array_repeat");
     SplArray* repeated = rt_array_repeat(wide_val, 4);
     SplArray* extended = rt_array_new(2);
-    check(rt_array_extend_i64(extended, src_wide) == 1, "rt_array_extend_i64 succeeded");
+    check(rt_array_extend_i64(handle(extended), handle(src_wide), -1) == 1 && rt_array_len(extended) == 1,
+          "rt_array_extend_i64 copied 1 element");
     SplArray* spanned = rt_array_new(2);
     rt_array_push(spanned, 0);
     check(rt_array_write_span(spanned, src_wide, 0, 0, 1) == 1, "rt_array_write_span succeeded");
