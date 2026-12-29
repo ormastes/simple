@@ -817,6 +817,8 @@ fn _vulkan_read_buffer_strided_bytes_abi(handle: i64, src_offset: i64, row_bytes
         var packed: [u8] = []
         var row = 0
         while row < row_count:
+            if row > 0 and src_stride > 0 and row > (9223372036854775807 - src_offset) / src_stride:
+                return []
             val bytes = rt_vulkan_read_buffer_bytes(
                 handle, row_bytes, src_offset + row * src_stride)
             if bytes.len().to_i64() != row_bytes:
@@ -1238,6 +1240,8 @@ pub fn vulkan_sffi_destroy_shader(module: i64) -> bool:
 
 @unsafe(reason: "raw Vulkan pipeline creation and call-scoped text pointer", capabilities: [ffi, raw_ptr])
 fn vulkan_sffi_create_compute_pipeline(shader_module: i64, entry_point: text, push_constant_size: i64) -> i64:
+    if entry_point == "" or entry_point.contains("\0"):
+        return 0
     if _vk_provider_ensure():
         val eb = rt_text_to_bytes(entry_point)
         val elen = eb.len().to_i64()
@@ -1248,9 +1252,10 @@ fn vulkan_sffi_create_compute_pipeline(shader_module: i64, entry_point: text, pu
     if gpu_sffi_uses_interpreter_array_abi():
         return rt_vulkan_create_compute_pipeline(
             shader_module, entry_point, push_constant_size)
+    val entry_bytes = rt_text_to_bytes(entry_point)
     rt_vulkan_create_compute_pipeline_raw(
         shader_module, spl_str_ptr(entry_point),
-        entry_point.len().to_i64(), push_constant_size)
+        entry_bytes.len().to_i64(), push_constant_size)
 
 @unsafe(reason: "raw Vulkan pipeline release facade", capabilities: [ffi])
 # reason: raw Vulkan handles, sizes and status codes at the SFFI boundary
@@ -1968,8 +1973,12 @@ pub fn vulkan_sffi_selected_processing_device_v1(expected_token: i64) -> Result<
         return Err("selected-vulkan-queue-family-count-invalid")
     val queue_count = if encoded_queue_count == 0: None else: Some(encoded_queue_count.to_u32())
     val encoded_allocation = if use_prov: _vk_call2(_fp_vk_selected_device_resource_bounds_v1, expected_token, 1) else: rt_vulkan_selected_device_resource_bounds_v1(expected_token, 1)
+    if encoded_allocation < 0:
+        return Err("selected-vulkan-allocation-limit-invalid")
     val allocation_limit = if encoded_allocation == 0: None else: Some(encoded_allocation as u64)
     val encoded_buffer = if use_prov: _vk_call2(_fp_vk_selected_device_resource_bounds_v1, expected_token, 2) else: rt_vulkan_selected_device_resource_bounds_v1(expected_token, 2)
+    if encoded_buffer < 0:
+        return Err("selected-vulkan-buffer-limit-invalid")
     val buffer_limit = if encoded_buffer == 0: None else: Some(encoded_buffer as u64)
     val ring_abi = vulkan_sffi_async_session_supported() == 1
     val tile_fp32 = vulkan_sffi_selected_device_tile_fp32_admitted_v1(expected_token)

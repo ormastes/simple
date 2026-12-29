@@ -21,6 +21,7 @@ use std.io_runtime.{file_hash_sha256_or_shell}
 use std.common.string_core.{text_to_bytes}
 use std.common.browser.chrome_render_shim_twin.{chrome_render_create_status,
     chrome_render_status_text}
+use common.text.{escape_json}
 
 # Bounded byte-payload call. Using this rather than projecting a raw data pointer means
 # this binding introduces NO new `rt_*` call site at all: the facade owns the buffer
@@ -183,7 +184,7 @@ fn _chrome_render_result(request: ChromeRenderLoadRequest, ok: bool, status: tex
 
 """Request-shape admission, independent of any filesystem or dynamic loader."""
 fn chrome_render_request_valid(request: ChromeRenderLoadRequest) -> bool:
-    if not request.library_path.starts_with("/") or request.manifest_sha256 == "":
+    if not request.library_path.starts_with("/") or request.library_path.contains("\0") or request.manifest_sha256 == "":
         return false
     if request.expected_abi_version != 1:
         return false
@@ -288,11 +289,13 @@ fn chrome_render_load(request: ChromeRenderLoadRequest) -> ChromeRenderLoadResul
 fn chrome_render_create(handle: ChromeRenderHandle, config_json: text) -> i64:
     if not _chrome_render_handle_live(handle) or handle.symbols.create <= 0:
         return 0 - 2
-    if config_json == "" or config_json.len() > 1048576:
+    if config_json == "":
+        return 0 - 1
+    val payload: [u8] = text_to_bytes(config_json)
+    if payload.len() == 0 or payload.len() > 1048576:
         return 0 - 1
     if not native_session_owner_claim_create_v1(handle.session_owner.?):
         return 0 - 2
-    val payload: [u8] = text_to_bytes(config_json)
     if not _chrome_render_begin_call(handle):
         _ = native_session_owner_end_create_v1(handle.session_owner.?)
         return 0 - 2
@@ -325,9 +328,11 @@ fn chrome_render_sequence_steps() -> [text]:
 fn chrome_render_load_html(handle: ChromeRenderHandle, session_handle: i64, html: text) -> i64:
     if not _chrome_render_handle_live(handle) or handle.symbols.load_html <= 0:
         return 2
-    if html == "" or html.len() > 1048576:
+    if html == "":
         return 1
     val payload: [u8] = text_to_bytes(html)
+    if payload.len() == 0 or payload.len() > 1048576:
+        return 1
     val raw = _chrome_render_begin_session(handle, session_handle)
     if raw <= 0:
         return 2
@@ -442,9 +447,11 @@ fn chrome_render_read_pixels_into(handle: ChromeRenderHandle, session_handle: i6
 fn chrome_render_event(handle: ChromeRenderHandle, session_handle: i64, event_json: text) -> i64:
     if not _chrome_render_handle_live(handle) or handle.symbols.event <= 0:
         return 2
-    if event_json == "" or event_json.len() > 1048576:
+    if event_json == "":
         return 1
     val payload: [u8] = text_to_bytes(event_json)
+    if payload.len() == 0 or payload.len() > 1048576:
+        return 1
     val raw = _chrome_render_begin_session(handle, session_handle)
     if raw <= 0:
         return 2
@@ -459,7 +466,7 @@ fn chrome_render_pointer_event_json(x: i64, y: i64) -> text:
 
 """A synthetic key event for one key name."""
 fn chrome_render_key_event_json(key: text) -> text:
-    "{\"kind\":\"key\",\"type\":\"down\",\"key\":\"" + key + "\"}"
+    "{\"kind\":\"key\",\"type\":\"down\",\"key\":\"" + escape_json(key) + "\"}"
 
 """Calls the provider's `destroy` after claiming an exclusive session ticket.
 

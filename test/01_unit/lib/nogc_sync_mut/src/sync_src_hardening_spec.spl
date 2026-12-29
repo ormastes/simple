@@ -1,0 +1,90 @@
+"""
+Regression specs for bounds, overflow, path validation, escaping, and loop
+termination guards in std.nogc_sync_mut.src.
+"""
+use std.spec
+use std.nogc_sync_mut.src.infra.{relative_path}
+use std.nogc_sync_mut.src.app.mapped_file.{MappedFile}
+use std.nogc_sync_mut.src.core.regex.{findall, compile}
+use std.nogc_sync_mut.src.core.random.{randrange}
+use std.nogc_sync_mut.src.core.synchronization.{Semaphore}
+use std.nogc_sync_mut.src.collections.hashset.{HashSet}
+use std.nogc_sync_mut.src.exp.storage.{
+    run_dir_path, run_exists, read_blob, blob_exists, delete_blob, Event
+}
+use std.nogc_sync_mut.src.exp.config.{interpolate_string, ConfigValue, sha256_hex}
+use std.nogc_sync_mut.src.db.{Table}
+use std.nogc_sync_mut.src.time.{sleep_micros}
+use std.nogc_sync_mut.src.testing.gpu_helpers.{bytes_to_f32}
+
+describe "Sync src hardening":
+    it "enforces segment boundaries in infra.relative_path":
+        expect(relative_path("/a/b/c/file.txt", "/a/b")).to_equal("c/file.txt")
+        expect(relative_path("/a/b2/file.txt", "/a/b")).to_equal("/a/b2/file.txt")
+        expect(relative_path("/a/b", "/a/b")).to_equal("")
+        expect(relative_path("/x/y", "/")).to_equal("x/y")
+
+    it "prevents offset+length overflow in MappedFile and bytes_to_f32":
+        val mf = MappedFile(address: 1, size: 100, path: "dummy")
+        val huge: i64 = 9223372036854775807
+        expect(mf.read_bytes(10, huge).is_err()).to_equal(true)
+        expect(mf.read_string(10, huge).is_err()).to_equal(true)
+        expect(mf.read_bytes(200, 1).is_err()).to_equal(true)
+
+        val bytes: [u8] = [0, 0, 0, 0]
+        expect(bytes_to_f32(bytes, huge)).to_equal(0.0)
+
+    it "terminates on empty pattern in regex.findall and Pattern.findall":
+        val ms = findall("", "abc")
+        expect(ms.len()).to_equal(3)
+        val pat = compile("")
+        expect(pat.findall("abc").len()).to_equal(0)
+
+    it "guards randrange against zero step and Semaphore against non-positive permits":
+        expect(randrange(5, 10, 0)).to_equal(5)
+
+        var sem = Semaphore.create(2)
+        sem.acquire(-5)
+        expect(sem.available_permits()).to_equal(2)
+        expect(sem.try_acquire(0)).to_equal(false)
+        sem.release(-3)
+        expect(sem.available_permits()).to_equal(2)
+
+    it "handles negative capacity normalization and full-table guard in HashSet":
+        expect(HashSet._normalize_capacity(0)).to_equal(1)
+        expect(HashSet._normalize_capacity(4611686018427387904)).to_equal(4611686018427387904)
+        var hs = HashSet.with_capacity(4)
+        expect(hs.insert("a")).to_equal(true)
+        expect(hs.insert_known_new_no_resize("b")).to_equal(true)
+        expect(hs.contains("b")).to_equal(true)
+
+    it "rejects traversal run_ids and invalid blob hashes in exp.storage":
+        expect(run_dir_path("../escape")).to_equal("")
+        expect(run_dir_path("a/b")).to_equal("")
+        expect(run_exists("../escape")).to_equal(false)
+        expect(read_blob("../xx").is_none()).to_equal(true)
+        expect(read_blob("z").is_none()).to_equal(true)
+        expect(blob_exists("zz/../../etc")).to_equal(false)
+        expect(delete_blob("../xx")).to_equal(false)
+        val ev = Event(timestamp: "t1", kind: "k\"1\n", data: {"a": "x\"y"})
+        val line = ev.to_sdnl()
+        expect(line).to_contain("\\\"")
+        expect(line).to_contain("\\n")
+
+    it "terminates on self-referential interpolation and hashes non-ASCII in exp.config":
+        var root: Dict<text, ConfigValue> = {}
+        root["a"] = ConfigValue.Str(r"${config:a}")
+        val out = interpolate_string(r"${config:a}", root)
+        expect(out).to_equal(r"${config:a}")
+        val h1 = sha256_hex("caf\u00e9")
+        val h2 = sha256_hex("caf\u00f6")
+        expect(h1.len()).to_equal(64)
+        expect(h1 == h2).to_equal(false)
+
+    it "bounds-checks db.Table.get_value and skips sleep on non-positive micros":
+        val t = Table(name: "t", columns: ["a"], rows: [["1"]], path: "")
+        expect(t.get_value(-1, "a")).to_equal("")
+        expect(t.get_value(5, "a")).to_equal("")
+        expect(t.get_value(0, "missing")).to_equal("")
+        sleep_micros(0)
+        sleep_micros(-100)
