@@ -1,0 +1,135 @@
+"""Focused security and hardening tests for std.common.ftp."""
+
+use std.spec.*
+use std.common.text_bytes.{text_to_bytes, bytes_to_text}
+use std.common.ftp.wire_text.{ftp_text_line_safe, ftp_display_text, ftp_wire_text}
+use std.common.ftp.command.{ftp_command_parse, ftp_command_render, cmd_port}
+use std.common.ftp.data_addr.{
+    FtpDataAddr, ftp_pasv_parse, ftp_port_parse, ftp_port_render,
+    ftp_epsv_parse, ftp_epsv_render, ftp_eprt_parse, ftp_eprt_render,
+    ftp_data_addr_admitted
+}
+use std.common.ftp.path.{ftp_path_quote, ftp_path_unquote, ftp_path_normalize}
+use std.common.ftp.reply.{FtpReply, ftp_reply_parse, ftp_reply_render}
+use std.common.ftp.listing.{
+    FtpListEntry, FtpEntryKind, ftp_list_bytes_parse, ftp_mlsd_bytes_parse,
+    ftp_list_line_render, ftp_mlsd_line_render
+}
+use std.common.ftp.legacy.{
+    join_paths, build_rename_command, format_response, is_valid_response,
+    parse_unix_listing_line, parse_connection_string, change_directory_relative,
+    create_connection, resolve_path, format_connection_string
+}
+
+describe "FTP control-character and CRLF hardening":
+    it "rejects C0 controls and DEL in wire_text and commands":
+        expect(ftp_text_line_safe("hello")).to_equal(true)
+        expect(ftp_text_line_safe("a\r\nb")).to_equal(false)
+        expect(ftp_text_line_safe("a\0b")).to_equal(false)
+        expect(ftp_text_line_safe("a\u{1b}[2Jb")).to_equal(false)
+        expect(ftp_text_line_safe("a\u{7f}b")).to_equal(false)
+        expect(ftp_command_parse(text_to_bytes("CWD a\u{1b}b\r\n")).is_err()).to_equal(true)
+        expect(ftp_command_parse(text_to_bytes("CWD a\u{09}b\r\n")).is_err()).to_equal(true)
+        expect(ftp_command_render("USER admin", "x").is_err()).to_equal(true)
+        expect(ftp_command_render("", "x").is_err()).to_equal(true)
+        expect(ftp_command_render("DELE", "a\u{1b}b").is_err()).to_equal(true)
+
+    it "rejects C0 controls in replies and sanitizes rendered replies":
+        expect(ftp_reply_parse(text_to_bytes("220 hi\u{1b}[31m\r\n")).is_err()).to_equal(true)
+        expect(ftp_reply_parse(text_to_bytes("220 hi\u{7f}\r\n")).is_err()).to_equal(true)
+        val rendered = ftp_reply_render(FtpReply(code: 220, lines: ["ok\u{1b}[2J\r\n226 bad"]))
+        val as_text = bytes_to_text(rendered)
+        expect(as_text.contains("\u{1b}")).to_equal(false)
+        match ftp_reply_parse(rendered):
+            case Ok(step):
+                expect(step.is_some()).to_equal(true)
+                if val parsed = step:
+                    expect(parsed[0].code).to_equal(220)
+                    expect(parsed[0].lines.len()).to_equal(1)
+            case Err(_):
+                fail("sanitized reply failed to parse")
+
+    it "handles invalid UTF-8 and control bytes safely in ftp_display_text":
+        val safe = ftp_display_text(ftp_wire_text([0xC2u8]))
+        expect(safe).to_equal("\u{fffd}")
+        expect(ftp_display_text("a\u{00}b\u{7f}c")).to_equal("a<U+0000>b<U+007F>c")
+
+describe "FTP data address strict validation":
+    it "rejects privileged ports below 1024, zero, and unspecified addresses":
+        expect(ftp_pasv_parse("(127,0,0,1,0,22)").is_err()).to_equal(true)
+        expect(ftp_pasv_parse("(127,0,0,1,3,255)").is_err()).to_equal(true)
+        expect(ftp_pasv_parse("(0,0,0,0,7,138)").is_err()).to_equal(true)
+        expect(ftp_pasv_parse("(127,0,0,1,7,138)\r\n").is_err()).to_equal(true)
+        expect(ftp_port_parse("127,0,0,1,0,21").is_err()).to_equal(true)
+        expect(ftp_port_parse("0,0,0,0,4,1").is_err()).to_equal(true)
+        expect(ftp_port_render(FtpDataAddr(host: "127.0.0.1", port: 80)).is_err()).to_equal(true)
+        expect(ftp_port_render(FtpDataAddr(host: "0.0.0.0", port: 4000)).is_err()).to_equal(true)
+        expect(ftp_epsv_parse("(|||22|)").is_err()).to_equal(true)
+        expect(ftp_epsv_parse("(|||1023|)").is_err()).to_equal(true)
+        expect(ftp_epsv_render(0)).to_equal("")
+        expect(ftp_epsv_render(80)).to_equal("")
+        expect(ftp_epsv_render(65536)).to_equal("")
+        expect(ftp_epsv_render(2048)).to_equal("(|||2048|)")
+        expect(ftp_eprt_parse("|1|127.0.0.1|22|").is_err()).to_equal(true)
+        expect(ftp_eprt_parse("|1|0.0.0.0|4000|").is_err()).to_equal(true)
+        expect(ftp_eprt_parse("|2|::|4000|").is_err()).to_equal(true)
+        expect(ftp_eprt_render(FtpDataAddr(host: "::", port: 4000)).is_err()).to_equal(true)
+        expect(ftp_data_addr_admitted("0.0.0.0:4000", "0.0.0.0:2000")).to_equal(false)
+        expect(ftp_data_addr_admitted("[::]:4000", "[::]:2000")).to_equal(false)
+
+    it "validates IP and port in cmd_port":
+        expect(cmd_port("127.0.0.1", 1025)).to_equal("PORT 127,0,0,1,4,1\r\n")
+        expect(cmd_port("127.0.0.1", 22)).to_equal("")
+        expect(cmd_port("127.0.0.1", 0)).to_equal("")
+        expect(cmd_port("127.0.0.1", 65536)).to_equal("")
+        expect(cmd_port("999.0.0.1", 4000)).to_equal("")
+        expect(cmd_port("10.0.0.1,255,255", 4000)).to_equal("")
+        expect(cmd_port("0.0.0.0", 4000)).to_equal("")
+
+describe "FTP path, listing, and legacy hardening":
+    it "normalizes backslashes and refuses control bytes in quoted paths":
+        expect(ftp_path_normalize("/a/b\\..\\c")).to_equal("/a/c")
+        expect(ftp_path_normalize("/a\\..\\..\\b")).to_equal("/b")
+        expect(ftp_path_quote("/ok\r\n226 forged")).to_equal("")
+        expect(ftp_path_unquote("\"/ok\0bad\"")).to_equal("")
+
+    it "prevents traversal and prefix confusion in legacy join_paths":
+        expect(join_paths("/srv/ftp", "pub/file.txt")).to_equal("/srv/ftp/pub/file.txt")
+        expect(join_paths("/srv/ftp", "../../etc/passwd")).to_equal("")
+        expect(join_paths("/srv/ftp", "../ftp2/secret")).to_equal("")
+        expect(join_paths("/srv/ftp", "..\\ftp2\\secret")).to_equal("")
+        expect(join_paths("/srv/ftp", "a\0b")).to_equal("")
+        val conn = create_connection("host", 21, "user")
+        val confined = change_directory_relative(change_directory_relative(conn, "srv/ftp"), "../ftp2")
+        expect(confined[4]).to_equal("/srv/ftp")
+        expect(resolve_path(conn, "a\0b")).to_equal("")
+
+    it "hardens legacy response and command builders":
+        expect(build_rename_command("good", "bad\r\nQUIT")).to_equal("")
+        expect(format_response(220, "ok\r\n226 evil")).to_equal("")
+        expect(format_response(999, "bad")).to_equal("")
+        expect(format_response(220, "ready")).to_equal("220 ready")
+        expect(is_valid_response("999 ok")).to_equal(false)
+        expect(is_valid_response("001 ok")).to_equal(false)
+        expect(is_valid_response("220x")).to_equal(false)
+        expect(is_valid_response("220 ok")).to_equal(true)
+        expect(parse_unix_listing_line("drwxr-xr-x 2 u g 4096 Jan 1 12:00 a\0b")[3]).to_equal("")
+        expect(parse_connection_string("ftp://u:p@h\r\n:21")).to_equal(("", 0, ""))
+        expect(format_connection_string("host\r\n", 21, "u")).to_equal("")
+
+    it "validates bounds and sanitizes control bytes in listings":
+        val raw = text_to_bytes("type=file; a")
+        expect(ftp_list_bytes_parse(raw, -1, 0).is_err()).to_equal(true)
+        expect(ftp_list_bytes_parse(raw, 999, 0).is_err()).to_equal(true)
+        expect(ftp_mlsd_bytes_parse(raw, -1).is_err()).to_equal(true)
+        expect(ftp_mlsd_bytes_parse(raw, 999).is_err()).to_equal(true)
+        expect(ftp_mlsd_bytes_parse(text_to_bytes("type=file; a\u{1b}b"), 14).is_err()).to_equal(true)
+        val entry = FtpListEntry(name: "a\r\nb\u{1b}c", kind: FtpEntryKind.File, size: 1, mtime_us: 0, mode: 420)
+        val list_line = ftp_list_line_render(entry, 0)
+        val mlsd_line = ftp_mlsd_line_render(entry)
+        expect(list_line.contains("\r")).to_equal(false)
+        expect(list_line.contains("\n")).to_equal(false)
+        expect(list_line.contains("\u{1b}")).to_equal(false)
+        expect(mlsd_line.contains("\r")).to_equal(false)
+        expect(mlsd_line.contains("\n")).to_equal(false)
+        expect(mlsd_line.contains("\u{1b}")).to_equal(false)

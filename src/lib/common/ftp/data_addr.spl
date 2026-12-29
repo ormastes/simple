@@ -5,15 +5,29 @@
 use std.common.net.addr.{IpAddr, ip_addr_parse, ip_addr_to_bytes}
 use std.common.net.peer_address.{addr_port_split}
 use std.common.text_bytes.{text_to_bytes}
-use std.common.ftp.wire_text.{ftp_decimal, ftp_find_byte, ftp_text_slice}
+use std.common.ftp.wire_text.{ftp_decimal, ftp_find_byte, ftp_text_line_safe, ftp_text_slice}
+
+val _MIN_UNPRIVILEGED_PORT: i64 = 1024
+val _MAX_PORT: i64 = 65535
 
 pub struct FtpDataAddr:
-    """A literal IP address (no brackets) and a port in 1..65535."""
+    """A literal IP address (no brackets) and an unprivileged port in 1024..65535."""
     host: text
     port: i64
 
 fn _is_digit(c: i64) -> bool:
     c >= 48 and c <= 57
+
+fn _is_unspecified(address: [u8]) -> bool:
+    val raw = _unmapped(address)
+    if raw.len() == 0:
+        return true
+    var i = 0
+    while i < raw.len():
+        if (raw[i] as i64) != 0:
+            return false
+        i = i + 1
+    true
 
 # Six comma-separated octets from `start`, and the index after the last one.
 fn _six_octets(bytes: [u8], start: i64) -> Result<(FtpDataAddr, i64), text>:
@@ -35,10 +49,17 @@ fn _six_octets(bytes: [u8], start: i64) -> Result<(FtpDataAddr, i64), text>:
     val port = octets[4] * 256 + octets[5]
     if port == 0:
         return Err("data port is zero")
-    Ok((FtpDataAddr(host: "{octets[0]}.{octets[1]}.{octets[2]}.{octets[3]}", port: port), at))
+    if port < _MIN_UNPRIVILEGED_PORT or port > _MAX_PORT:
+        return Err("data port is out of unprivileged range")
+    val host = "{octets[0]}.{octets[1]}.{octets[2]}.{octets[3]}"
+    if _is_unspecified(_address_bytes(host)):
+        return Err("data address is unspecified")
+    Ok((FtpDataAddr(host: host, port: port), at))
 
 pub fn ftp_pasv_parse(reply_text: text) -> Result<FtpDataAddr, text>:
     """Address of a 227 reply text. Parentheses are optional (RFC 1123 4.1.2.6)."""
+    if not ftp_text_line_safe(reply_text):
+        return Err("PASV reply holds a control byte")
     val bytes = text_to_bytes(reply_text)
     val open = ftp_find_byte(bytes, 40, 0)
     var start = open + 1
@@ -54,6 +75,8 @@ pub fn ftp_pasv_parse(reply_text: text) -> Result<FtpDataAddr, text>:
 
 pub fn ftp_port_parse(argument: text) -> Result<FtpDataAddr, text>:
     """Argument of PORT: exactly h1,h2,h3,h4,p1,p2."""
+    if not ftp_text_line_safe(argument):
+        return Err("PORT argument holds a control byte")
     val bytes = text_to_bytes(argument)
     val (addr, end) = _six_octets(bytes, 0)?
     if end != bytes.len():
@@ -62,15 +85,17 @@ pub fn ftp_port_parse(argument: text) -> Result<FtpDataAddr, text>:
 
 pub fn ftp_port_render(addr: FtpDataAddr) -> Result<text, text>:
     """h1,h2,h3,h4,p1,p2 for PORT and for the parentheses of a 227 reply."""
-    if addr.port < 1 or addr.port > 65535:
+    if addr.port < _MIN_UNPRIVILEGED_PORT or addr.port > _MAX_PORT:
         return Err("data port is out of range")
     val octets = _address_bytes(addr.host)
-    if octets.len() != 4:
-        return Err("PASV and PORT need an IPv4 address")
+    if octets.len() != 4 or _is_unspecified(octets):
+        return Err("PASV and PORT need a valid IPv4 address")
     Ok("{octets[0]},{octets[1]},{octets[2]},{octets[3]},{addr.port / 256},{addr.port % 256}")
 
 pub fn ftp_epsv_parse(reply_text: text) -> Result<i64, text>:
     """Port of a 229 reply text: `(<d><d><d>port<d>)`, any printable delimiter."""
+    if not ftp_text_line_safe(reply_text):
+        return Err("EPSV reply holds a control byte")
     val bytes = text_to_bytes(reply_text)
     val open = ftp_find_byte(bytes, 40, 0)
     if open < 0 or open + 5 >= bytes.len():
@@ -83,16 +108,20 @@ pub fn ftp_epsv_parse(reply_text: text) -> Result<i64, text>:
     val end = ftp_find_byte(bytes, delimiter, open + 4)
     if end < 0 or end + 1 >= bytes.len() or (bytes[end + 1] as i64) != 41:
         return Err("EPSV reply is not closed")
-    val port = ftp_decimal(bytes, open + 4, end, 65535)
-    if port < 1:
+    val port = ftp_decimal(bytes, open + 4, end, _MAX_PORT)
+    if port < _MIN_UNPRIVILEGED_PORT:
         return Err("EPSV port is out of range")
     Ok(port)
 
 pub fn ftp_epsv_render(port: i64) -> text:
+    if port < _MIN_UNPRIVILEGED_PORT or port > _MAX_PORT:
+        return ""
     "(|||{port}|)"
 
 pub fn ftp_eprt_parse(argument: text) -> Result<FtpDataAddr, text>:
     """Argument of EPRT: `<d>family<d>address<d>port<d>`, family 1 or 2."""
+    if not ftp_text_line_safe(argument):
+        return Err("EPRT argument holds a control byte")
     val bytes = text_to_bytes(argument)
     if bytes.len() < 2:
         return Err("EPRT argument is malformed")
@@ -106,18 +135,22 @@ pub fn ftp_eprt_parse(argument: text) -> Result<FtpDataAddr, text>:
         return Err("EPRT argument is malformed")
     val family = ftp_decimal(bytes, 1, family_end, 2)
     val host = ftp_text_slice(bytes, family_end + 1, host_end)
-    val size = _address_bytes(host).len()
+    val addr_bytes = _address_bytes(host)
+    val size = addr_bytes.len()
     if not ((family == 1 and size == 4) or (family == 2 and size == 16)):
         return Err("EPRT address does not match its family")
-    val port = ftp_decimal(bytes, host_end + 1, port_end, 65535)
-    if port < 1:
+    if _is_unspecified(addr_bytes):
+        return Err("EPRT address is unspecified")
+    val port = ftp_decimal(bytes, host_end + 1, port_end, _MAX_PORT)
+    if port < _MIN_UNPRIVILEGED_PORT:
         return Err("EPRT port is out of range")
     Ok(FtpDataAddr(host: host, port: port))
 
 pub fn ftp_eprt_render(addr: FtpDataAddr) -> Result<text, text>:
-    val size = _address_bytes(addr.host).len()
-    if size == 0 or addr.port < 1 or addr.port > 65535:
-        return Err("EPRT needs an IP address and a port")
+    val addr_bytes = _address_bytes(addr.host)
+    val size = addr_bytes.len()
+    if size == 0 or _is_unspecified(addr_bytes) or addr.port < _MIN_UNPRIVILEGED_PORT or addr.port > _MAX_PORT:
+        return Err("EPRT needs a valid IP address and an unprivileged port")
     val family = if size == 4: 1 else: 2
     Ok("|{family}|{addr.host}|{addr.port}|")
 
@@ -161,4 +194,10 @@ pub fn ftp_data_addr_admitted(control_peer: text, requested: text) -> bool:
             match addr_port_split(requested):
                 case Err(_): false
                 case Ok(wanted):
-                    wanted.port >= 1024 and _same_address(_address_bytes(peer.host), _address_bytes(wanted.host))
+                    val peer_bytes = _address_bytes(peer.host)
+                    val wanted_bytes = _address_bytes(wanted.host)
+                    peer.port >= 1 and peer.port <= _MAX_PORT
+                        and wanted.port >= _MIN_UNPRIVILEGED_PORT and wanted.port <= _MAX_PORT
+                        and not _is_unspecified(peer_bytes)
+                        and not _is_unspecified(wanted_bytes)
+                        and _same_address(peer_bytes, wanted_bytes)

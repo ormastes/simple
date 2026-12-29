@@ -925,7 +925,10 @@ pub extern "C" fn rt_option_release_local(value: RuntimeValue) -> i64 {
 }
 
 fn release_owned_wide_int_payload(payload: RuntimeValue) {
-    if !payload.is_heap() || super::rc_graph::rc_is_rooted(payload) {
+    if !payload.is_heap()
+        || super::rc_graph::rc_is_rooted(payload)
+        || super::rc_graph::num_rc_is_rooted(payload)
+    {
         return;
     }
     let ptr = payload.as_heap_ptr();
@@ -1093,6 +1096,9 @@ pub extern "C" fn rt_float_unscoped_token(value: RuntimeValue) -> RuntimeValue {
 #[no_mangle]
 pub extern "C" fn rt_float_release_fresh(value: RuntimeValue) -> i64 {
     if !value.is_heap() {
+        return 0;
+    }
+    if super::rc_graph::num_rc_is_rooted(value) || super::rc_graph::rc_is_rooted(value) {
         return 0;
     }
     if super::collections::transient_or_session_heap_live() {
