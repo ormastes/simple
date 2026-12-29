@@ -45,3 +45,11 @@ Build and run the fixture with a self-hosted compiler that contains the fix.
 
 Met on 2026-12-23: a Stage 2 built from `92c632e24ed` (sha256 `c977f89e6f12…`, not admitted), which contains the
 fix `2db85905710`, prints every value right. Receipt `rcpt_bcc1_float_native_20261223`, details in `doc/08_tracking/evidence/bugclose_c1_2026-12-23.md`.
+
+## 2026-12-30: seen again in rc.89
+
+`(v / step).to_i64()` died with SIGFPE in 1.0.0-rc.89, and `*`, `+`, `-` before `.to_i64()` or `.to_int()`
+lost their fraction. Same cause: those two conversions branch, so the result of the last operation is used
+in a later block. rc.89 was cut from `bb99504482e`, which does not contain `2db85905710`. `as i64`, the other
+widths and a named local do not branch or are copied, and were right. The forms are now in
+`test/01_unit/compiler/50.mir/text_to_fixed_width_int_spec.spl` and `test/fixtures/native/text_and_float_to_int`.
