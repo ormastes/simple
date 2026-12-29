@@ -57,6 +57,95 @@ val TELNET_CR: i64 = 13    # Carriage Return
 val TELNET_LF: i64 = 10    # Line Feed
 val TELNET_NUL: i64 = 0    # Null
 
+# Safety / resource bounds
+val TELNET_MAX_NEGOTIATIONS_PER_CHUNK: i64 = 64
+val TELNET_MAX_SB_BYTES: i64 = 4096
+val TELNET_MAX_OUTPUT_BYTES: i64 = 1048576
+val TELNET_MAX_HOST_BYTES: i64 = 255
+
+# ============================================================================
+# Input Validation & Safety Helpers
+# ============================================================================
+
+fn _telnet_is_hex_digit(code: i64) -> bool:
+    (code >= 48 and code <= 57) or (code >= 65 and code <= 70) or (code >= 97 and code <= 102)
+
+fn _telnet_validate_host(host: text) -> Result<bool, text>:
+    val hlen = host.byte_len()
+    if hlen == 0:
+        return Err("host must not be empty")
+    if hlen > TELNET_MAX_HOST_BYTES:
+        return Err("host exceeds maximum length")
+    var has_colon = false
+    for byte in host.bytes():
+        val code = byte.to_i64()
+        if code < 33 or code == 127:
+            return Err("host contains whitespace or control character")
+        if code == 47 or code == 63 or code == 35 or code == 64 or code == 92:
+            return Err("host contains disallowed delimiter")
+        if code == 58:
+            has_colon = true
+    if host.starts_with("[") or host.ends_with("]"):
+        if not (host.starts_with("[") and host.ends_with("]")):
+            return Err("host has malformed IPv6 brackets")
+        val inner = host.substring(1, hlen - 1)
+        if inner.byte_len() == 0:
+            return Err("host has empty IPv6 literal")
+        var saw_colon = false
+        for byte in inner.bytes():
+            val code = byte.to_i64()
+            if code == 58:
+                saw_colon = true
+            elif code != 46 and not _telnet_is_hex_digit(code):
+                return Err("host has invalid IPv6 literal character")
+        if not saw_colon:
+            return Err("host has invalid IPv6 literal")
+        return Ok(true)
+    if has_colon:
+        return Err("unbracketed colon in host is not allowed")
+    Ok(true)
+
+fn _telnet_validate_port(port: i64) -> Result<bool, text>:
+    if port < 1 or port > 65535:
+        return Err("port must be in 1..65535")
+    Ok(true)
+
+fn _telnet_clamp_timeout(timeout_ms: i64) -> i64:
+    if timeout_ms < 0:
+        return 0
+    timeout_ms
+
+fn _telnet_contains_ctl(s: text) -> bool:
+    for byte in s.bytes():
+        val code = byte.to_i64()
+        if code == TELNET_NUL or code == TELNET_CR or code == TELNET_LF:
+            return true
+    false
+
+fn _telnet_escape_iac(data: [u8]) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    val n = data.length() as i64
+    while i < n:
+        val b = data[i]
+        out.push(b)
+        if b.to_i64() == TELNET_IAC:
+            out.push(b)
+        i = i + 1
+    out
+
+fn _telnet_tail_window(text_val: text, max_bytes: i64) -> text:
+    if max_bytes <= 0:
+        return ""
+    val total = text_val.byte_len()
+    if total <= max_bytes:
+        return text_val
+    var start = total - max_bytes
+    val raw = text_val.bytes()
+    while start > 0 and ((raw[start].to_i64() & 0xC0) == 0x80):
+        start = start - 1
+    text_val.substring(start, total)
+
 # ============================================================================
 # Telnet Connection State
 # ============================================================================
@@ -133,15 +222,26 @@ fn telnet_connect(host: text, port: i64, timeout_ms: i64) -> Result<TelnetConnec
     Example:
         val conn = telnet_connect("192.168.1.200", 23, 5000)?
     """
+    match _telnet_validate_host(host):
+        case Err(msg):
+            return Err(error("Telnet invalid host: {msg}"))
+        case Ok(_):
+            pass_do_nothing
+    match _telnet_validate_port(port):
+        case Err(msg):
+            return Err(error("Telnet invalid port: {msg}"))
+        case Ok(_):
+            pass_do_nothing
+    val safe_timeout = _telnet_clamp_timeout(timeout_ms)
     val addr = "{host}:{port}"
-    val stream_result = TcpStream.connect_timeout(addr, timeout_ms)
+    val stream_result = TcpStream.connect_timeout(addr, safe_timeout)
     match stream_result:
         Err(e):
             # live TCP reports IoError; this API contract is SimpleError
             return Err(error("Telnet connect to {addr} failed: {e.message}"))
         Ok(stream):
             # Set read timeout for negotiation
-            stream.set_read_timeout(timeout_ms)
+            stream.set_read_timeout(safe_timeout)
 
             var conn = TelnetConnection(
                 stream: stream,
@@ -151,7 +251,7 @@ fn telnet_connect(host: text, port: i64, timeout_ms: i64) -> Result<TelnetConnec
             )
 
             # Read and process any initial IAC negotiation from server
-            val initial_data = telnet_receive_raw(conn, timeout_ms)
+            val initial_data = telnet_receive_raw(conn, safe_timeout)
             if initial_data.length() > 0:
                 val clean = telnet_process_iac(conn, initial_data)
                 # Discard initial banner text (or could be returned)
@@ -209,18 +309,25 @@ fn telnet_negotiate_option(mut conn: TelnetConnection, command: i64, option: i64
         command: Received command (WILL/WONT/DO/DONT)
         option: Option code
     """
+    if not conn.connected:
+        return
+    if option < 0 or option > 255:
+        return
+
     if command == TELNET_WILL:
         if option == TELOPT_SGA:
-            # Accept Suppress Go Ahead
-            val resp = telnet_build_response(TELNET_DO, TELOPT_SGA)
-            conn.stream.write(resp)
-            conn.sga_enabled = true
+            # Accept Suppress Go Ahead once to avoid negotiation loops
+            if not conn.sga_enabled:
+                val resp = telnet_build_response(TELNET_DO, TELOPT_SGA)
+                conn.stream.write(resp)
+                conn.sga_enabled = true
         else:
             if option == TELOPT_ECHO:
-                # Accept server echo
-                val resp = telnet_build_response(TELNET_DO, TELOPT_ECHO)
-                conn.stream.write(resp)
-                conn.echo_enabled = true
+                # Accept server echo once to avoid negotiation loops
+                if not conn.echo_enabled:
+                    val resp = telnet_build_response(TELNET_DO, TELOPT_ECHO)
+                    conn.stream.write(resp)
+                    conn.echo_enabled = true
             else:
                 # Refuse all other WILL offers
                 val resp = telnet_build_response(TELNET_DONT, option)
@@ -228,10 +335,11 @@ fn telnet_negotiate_option(mut conn: TelnetConnection, command: i64, option: i64
 
     if command == TELNET_DO:
         if option == TELOPT_SGA:
-            # Agree to suppress go-ahead
-            val resp = telnet_build_response(TELNET_WILL, TELOPT_SGA)
-            conn.stream.write(resp)
-            conn.sga_enabled = true
+            # Agree to suppress go-ahead once to avoid negotiation loops
+            if not conn.sga_enabled:
+                val resp = telnet_build_response(TELNET_WILL, TELOPT_SGA)
+                conn.stream.write(resp)
+                conn.sga_enabled = true
         else:
             # Refuse all other DO requests
             val resp = telnet_build_response(TELNET_WONT, option)
@@ -262,6 +370,7 @@ fn telnet_process_iac(conn: TelnetConnection, data: [u8]) -> [u8]:
     var clean: [u8] = []
     val len = data.length()
     var i = 0
+    var negotiations: i64 = 0
 
     while i < len:
         val byte = data[i].to_i64()
@@ -273,13 +382,15 @@ fn telnet_process_iac(conn: TelnetConnection, data: [u8]) -> [u8]:
 
                 if cmd == TELNET_IAC:
                     # Escaped IAC (literal 255 byte)
-                    clean.push(iac_byte(TELNET_IAC))
+                    if (clean.length() as i64) < TELNET_MAX_OUTPUT_BYTES:
+                        clean.push(iac_byte(TELNET_IAC))
                     i = i + 2
                 else:
                     if cmd == TELNET_SB:
-                        # Sub-negotiation: skip until IAC SE
+                        # Sub-negotiation: skip until unescaped IAC SE (RFC 854)
                         i = i + 2
-                        while i < len:
+                        var sb_bytes: i64 = 0
+                        while i < len and sb_bytes < TELNET_MAX_SB_BYTES:
                             val sb_byte = data[i].to_i64()
                             if sb_byte == TELNET_IAC:
                                 if i + 1 < len:
@@ -287,16 +398,28 @@ fn telnet_process_iac(conn: TelnetConnection, data: [u8]) -> [u8]:
                                     if next == TELNET_SE:
                                         i = i + 2
                                         break
+                                    if next == TELNET_IAC:
+                                        # Escaped literal 255 inside subnegotiation
+                                        i = i + 2
+                                        sb_bytes = sb_bytes + 1
+                                        continue
                                 i = i + 1
+                                sb_bytes = sb_bytes + 1
                             else:
                                 i = i + 1
+                                sb_bytes = sb_bytes + 1
+                        if sb_bytes >= TELNET_MAX_SB_BYTES:
+                            # Stop processing oversized/unclosed subnegotiation
+                            break
                     else:
                         if (cmd == TELNET_WILL or cmd == TELNET_WONT or
                             cmd == TELNET_DO or cmd == TELNET_DONT):
                             # Option negotiation: 3 bytes total
                             if i + 2 < len:
                                 val option = data[i + 2].to_i64()
-                                telnet_negotiate_option(conn, cmd, option)
+                                if negotiations < TELNET_MAX_NEGOTIATIONS_PER_CHUNK:
+                                    telnet_negotiate_option(conn, cmd, option)
+                                    negotiations = negotiations + 1
                                 i = i + 3
                             else:
                                 i = i + 2
@@ -308,7 +431,8 @@ fn telnet_process_iac(conn: TelnetConnection, data: [u8]) -> [u8]:
                 i = i + 1
         else:
             # Regular data byte
-            clean.push(data[i])
+            if (clean.length() as i64) < TELNET_MAX_OUTPUT_BYTES:
+                clean.push(data[i])
             i = i + 1
 
     clean
@@ -330,7 +454,7 @@ fn telnet_receive_raw(conn: TelnetConnection, timeout_ms: i64) -> [u8]:
     if not conn.connected:
         return []
 
-    conn.stream.set_read_timeout(timeout_ms)
+    conn.stream.set_read_timeout(_telnet_clamp_timeout(timeout_ms))
     val result = conn.stream.read(4096)
     match result:
         Ok(data):
@@ -355,7 +479,8 @@ fn telnet_receive(conn: TelnetConnection, timeout_ms: i64) -> text:
         val output = telnet_receive(conn, 3000)
         print "Server says: {output}"
     """
-    val raw = telnet_receive_raw(conn, timeout_ms)
+    val safe_timeout = _telnet_clamp_timeout(timeout_ms)
+    val raw = telnet_receive_raw(conn, safe_timeout)
     if raw.length() == 0:
         return ""
 
@@ -363,22 +488,28 @@ fn telnet_receive(conn: TelnetConnection, timeout_ms: i64) -> text:
         case Ok(value): value
         case Err(_): return ""
     var clean = telnet_process_iac(conn, raw)
-    var output = ""
+    var output_parts: [text] = []
+    var total_bytes: i64 = 0
     var refills = 0
     while true:
         match decoder.push(clean):
-            case Ok(part): output = output + part
+            case Ok(part):
+                if part.byte_len() > 0:
+                    total_bytes = total_bytes + part.byte_len()
+                    if total_bytes > TELNET_MAX_OUTPUT_BYTES:
+                        break
+                    output_parts.push(part)
             # Truly invalid UTF-8 is an error (empty result), never lossy text.
             case Err(_): return ""
         # A scalar split across reads needs at most 3 more bytes; finish it.
         if decoder.pending_byte_count() == 0 or refills >= 3:
             break
-        val more = telnet_receive_raw(conn, timeout_ms)
+        val more = telnet_receive_raw(conn, safe_timeout)
         if more.length() == 0:
             break
         clean = telnet_process_iac(conn, more)
         refills = refills + 1
-    output
+    output_parts.join("")
 
 fn telnet_send(conn: TelnetConnection, data: text) -> bool:
     """Send text data over telnet connection.
@@ -397,9 +528,13 @@ fn telnet_send(conn: TelnetConnection, data: text) -> bool:
     """
     if not conn.connected:
         return false
+    for byte in data.bytes():
+        if byte.to_i64() == TELNET_NUL:
+            return false
 
-    val line = data + "\r\n"
-    val bytes = line.as_bytes()
+    var bytes = _telnet_escape_iac(data.bytes())
+    bytes.push(iac_byte(TELNET_CR))
+    bytes.push(iac_byte(TELNET_LF))
     val result = conn.stream.write_all(bytes)
     match result:
         Ok(_):
@@ -453,6 +588,8 @@ fn telnet_login(conn: TelnetConnection, username: text, password: text, timeout_
             print "Logged in successfully"
     """
     if not conn.connected:
+        return false
+    if _telnet_contains_ctl(username) or _telnet_contains_ctl(password):
         return false
 
     # Wait for login prompt
@@ -535,14 +672,16 @@ fn telnet_command(conn: TelnetConnection, cmd: text, timeout_ms: i64) -> text:
     # Send the command
     telnet_send(conn, cmd)
 
-    # Collect output until we see a prompt
+    # Collect output until we see a prompt (bounded)
     var output_parts: [text] = []
+    var total_bytes: i64 = 0
     var attempts = 0
-    while attempts < 20:
+    while attempts < 20 and total_bytes < TELNET_MAX_OUTPUT_BYTES:
         val chunk = telnet_receive(conn, timeout_ms)
         if chunk.length() == 0:
             # Timeout - return what we have
             break
+        total_bytes = total_bytes + chunk.byte_len()
         output_parts.push(chunk)
 
         # Check for shell prompt indicating command completed
@@ -575,15 +714,21 @@ fn telnet_command_wait(conn: TelnetConnection, cmd: text, wait_for: text, timeou
     telnet_send(conn, cmd)
 
     var output_parts: [text] = []
+    var total_bytes: i64 = 0
+    var tail = ""
+    val wait_len = wait_for.byte_len()
+    val tail_keep = if wait_len > 1: wait_len - 1 else: 0
     var attempts = 0
-    while attempts < 30:
+    while attempts < 30 and total_bytes < TELNET_MAX_OUTPUT_BYTES:
         val chunk = telnet_receive(conn, timeout_ms)
         if chunk.length() == 0:
             break
+        total_bytes = total_bytes + chunk.byte_len()
         output_parts.push(chunk)
-        val output_so_far = output_parts.join("")
-        if output_so_far.contains(wait_for):
-            return output_so_far
+        val window = if tail_keep > 0: tail + chunk else: chunk
+        if wait_len > 0 and window.contains(wait_for):
+            return output_parts.join("")
+        tail = _telnet_tail_window(window, tail_keep)
         attempts = attempts + 1
 
     output_parts.join("")
