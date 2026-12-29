@@ -107,6 +107,46 @@ val NET_WAIT_STEP_MS: i64 = 1000
 # The driver copies the span of a write that is not the whole list, once for each
 # try, however little the socket takes.
 val NET_WRITE_SPAN_BYTES: i64 = 65536
+val TLS_MAX_IN_BYTES: i64 = 262144
+val TLS_MAX_OUT_BYTES: i64 = 524288
+val TLS_MAX_ALPN_ENTRIES: i64 = 32
+val TLS_MAX_ALPN_WIRE_BYTES: i64 = 65535
+val TLS_MAX_SNI_BYTES: i64 = 253
+val NET_MAX_I64: i64 = 9223372036854775807
+
+fn _net_sat_add(a: i64, b: i64) -> i64:
+    if b <= 0:
+        return a
+    if a > NET_MAX_I64 - b:
+        return NET_MAX_I64
+    a + b
+
+fn _net_has_ctrl(value: text) -> bool:
+    var i = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i) & 255
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _validate_tls_client_params(sni: text, trust_path: text, alpn: [text]) -> text:
+    if sni.byte_len() == 0 or sni.byte_len() > TLS_MAX_SNI_BYTES or _net_has_ctrl(sni):
+        return "invalid TLS server name"
+    if _net_has_ctrl(trust_path):
+        return "TLS trust path contains control character"
+    if alpn.len() > TLS_MAX_ALPN_ENTRIES:
+        return "too many ALPN protocols"
+    var wire_bytes = 0
+    for proto in alpn:
+        val plen = proto.byte_len()
+        if plen < 1 or plen > 255 or _net_has_ctrl(proto):
+            return "invalid ALPN protocol"
+        wire_bytes = wire_bytes + 1 + plen
+        if wire_bytes > TLS_MAX_ALPN_WIRE_BYTES:
+            return "ALPN list exceeds maximum size"
+    ""
 
 val OP_FREE: i64 = 0
 val OP_CONNECT: i64 = 1
@@ -143,9 +183,10 @@ class NetBytes:
 fn _tls_append(dst: [u8], off: i64, more: [u8]) -> [u8]:
     if more.len() == 0:
         return if off == 0: dst else: dst[off:dst.len()]
+    if off >= dst.len():
+        return more
     var out: [u8] = if off == 0: dst else: dst[off:dst.len()]
-    for b in more:
-        out.push(b)
+    out.extend(more)
     out
 
 fn _tls_feed_bounded(engine: TlsEngine, buf: [u8], off: i64) -> Result<i64, text>:
@@ -251,6 +292,9 @@ pub class NetClient:
             case NetSecurity.Plain: pass_do_nothing
             case NetSecurity.Tls(server_name, trust_path, alpn):
                 val sni = if server_name != "": server_name else: target.host
+                val tls_bad = _validate_tls_client_params(sni, trust_path, alpn)
+                if tls_bad != "":
+                    return Err(NetError(kind: NetErrorKind.Tls, message: tls_bad))
                 match TlsEngineConfig.client(trust_path, sni, alpn):
                     case Err(msg):
                         return Err(NetError(kind: NetErrorKind.Tls, message: msg))
@@ -451,6 +495,11 @@ pub class NetClient:
                     self.close(op.conn)
                     self._fail(i, NetErrorKind.Tls, "TLS handshake closed before completion")
                     return
+                val avail_in = self.sockets[s].tls_in.len() - self.sockets[s].tls_in_off
+                if avail_in > TLS_MAX_IN_BYTES - bytes.len():
+                    self.close(op.conn)
+                    self._fail(i, NetErrorKind.Tls, "TLS input buffer limit exceeded")
+                    return
                 self.sockets[s].tls_in = _tls_append(self.sockets[s].tls_in, self.sockets[s].tls_in_off, bytes)
                 self.sockets[s].tls_in_off = 0
                 self._tls_step_handshake(i, s)
@@ -512,6 +561,12 @@ pub class NetClient:
                             op.data.wipe()
                             op.state = NetStep.Done
                     return
+                val avail_in = self.sockets[s].tls_in.len() - self.sockets[s].tls_in_off
+                if avail_in > TLS_MAX_IN_BYTES - bytes.len():
+                    self.sockets[s].tls_in = []
+                    self.sockets[s].tls_in_off = 0
+                    self._fail(i, NetErrorKind.Tls, "TLS input buffer limit exceeded")
+                    return
                 self.sockets[s].tls_in = _tls_append(self.sockets[s].tls_in, self.sockets[s].tls_in_off, bytes)
                 self.sockets[s].tls_in_off = 0
                 self._tls_step_read(i, s)
@@ -538,11 +593,17 @@ pub class NetClient:
             else:
                 self._send_next(i)
 
-    me _tls_drain_out(s: i64):
+    me _tls_drain_out(s: i64) -> bool:
         val more = self.sockets[s].tls.take_cipher_out()
         if more.len() > 0:
+            val avail_out = self.sockets[s].tls_out.len() - self.sockets[s].tls_out_off
+            if avail_out > TLS_MAX_OUT_BYTES - more.len():
+                self.sockets[s].tls_out = []
+                self.sockets[s].tls_out_off = 0
+                return false
             self.sockets[s].tls_out = _tls_append(self.sockets[s].tls_out, self.sockets[s].tls_out_off, more)
             self.sockets[s].tls_out_off = 0
+        true
 
     me _tls_submit_out(i: i64, s: i64):
         val left = self.sockets[s].tls_out.len() - self.sockets[s].tls_out_off
@@ -566,7 +627,10 @@ pub class NetClient:
         if self.sockets[s].tls_in_off >= self.sockets[s].tls_in.len():
             self.sockets[s].tls_in = []
             self.sockets[s].tls_in_off = 0
-        self._tls_drain_out(s)
+        if not self._tls_drain_out(s):
+            self.close(self.ops[i].conn)
+            self._fail(i, NetErrorKind.Tls, "TLS output buffer limit exceeded")
+            return
         if self.sockets[s].tls_out_off < self.sockets[s].tls_out.len():
             self._tls_submit_out(i, s)
             return
@@ -592,6 +656,8 @@ pub class NetClient:
         while self.sockets[s].tls_in_off < self.sockets[s].tls_in.len():
             match _tls_feed_bounded(self.sockets[s].tls, self.sockets[s].tls_in, self.sockets[s].tls_in_off):
                 case Err(msg):
+                    self.sockets[s].tls_in = []
+                    self.sockets[s].tls_in_off = 0
                     self._fail(i, NetErrorKind.Tls, "TLS read failed: {msg}")
                     return
                 case Ok(next_off):
@@ -599,12 +665,16 @@ pub class NetClient:
         if self.sockets[s].tls_in_off >= self.sockets[s].tls_in.len():
             self.sockets[s].tls_in = []
             self.sockets[s].tls_in_off = 0
-        self._tls_drain_out(s)
+        if not self._tls_drain_out(s):
+            self._fail(i, NetErrorKind.Tls, "TLS output buffer limit exceeded")
+            return
         if self.sockets[s].tls_out_off < self.sockets[s].tls_out.len():
             self._tls_submit_out(i, s)
             return
         match self.sockets[s].tls.read_plain(self.ops[i].read_max):
             case Err(msg):
+                self.sockets[s].tls_in = []
+                self.sockets[s].tls_in_off = 0
                 self._fail(i, NetErrorKind.Tls, "TLS read failed: {msg}")
             case Ok(TlsRead.CleanEnd):
                 self.ops[i].data.wipe()
@@ -628,7 +698,9 @@ pub class NetClient:
                     self.ops[i].written = self.ops[i].written + accepted
         if self.ops[i].secret and self.ops[i].written >= self.ops[i].data.buf.len():
             self.ops[i].data.wipe_secret()
-        self._tls_drain_out(s)
+        if not self._tls_drain_out(s):
+            self._fail(i, NetErrorKind.Tls, "TLS output buffer limit exceeded")
+            return
         if self.sockets[s].tls_out_off < self.sockets[s].tls_out.len():
             self._tls_submit_out(i, s)
         elif self.ops[i].written >= self.ops[i].data.buf.len():
@@ -882,6 +954,8 @@ pub class NetClient:
                 return Err(NetError(kind: NetErrorKind.Invalid, message: "not a peer address: {peer_addr}"))
             host = peer_addr[0:cidx]
             val port_text = peer_addr[cidx + 1:]
+            if port_text.len() == 0 or port_text.len() > 5:
+                return Err(NetError(kind: NetErrorKind.Invalid, message: "not a peer address: {peer_addr}"))
             var parsed_port: i64 = 0
             for b in port_text.bytes():
                 val d = b.to_i64() - 48
@@ -1082,7 +1156,7 @@ pub class NetClient:
         op.handle = self._next_id(row)
         op.kind = kind
         op.state = NetStep.Pending
-        op.deadline_ms = _now_ms() + timeout_ms
+        op.deadline_ms = _net_sat_add(_now_ms(), timeout_ms)
         op.conn = conn
         op.main_op = 0
         op.timer_op = 0

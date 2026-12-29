@@ -53,6 +53,17 @@ val PUMP_SCOPE_HIGH_WATER_BYTES: i64 = 8388608
 val PUMP_ACCEPTS_PER_ROUND: i64 = 64
 # What the pump may keep beyond its slots before it reports unhealthy memory.
 val PUMP_RETAINED_SLACK_BYTES: i64 = 67108864
+val PUMP_SHELL_MAX_I64: i64 = 9223372036854775807
+val PUMP_MAX_NOTE_BYTES: i64 = 512
+val PUMP_MAX_BACKLOG: i64 = 4096
+val PUMP_MAX_FD_TRACK: i64 = 1048576
+
+fn _shell_sat_add(a: i64, b: i64) -> i64:
+    if b <= 0:
+        return a
+    if a > PUMP_SHELL_MAX_I64 - b:
+        return PUMP_SHELL_MAX_I64
+    a + b
 
 # A row of the listener table, reused.
 class PumpListener:
@@ -67,7 +78,13 @@ class PumpListener:
     addr: [u8]
 
 fn _budget_bytes(limits: SvcLimits, session_bytes: i64) -> i64:
-    limits.max_connections * (limits.max_send_queue_bytes + 2 * PUMP_RECV_MAX_BYTES + session_bytes) + PUMP_RETAINED_SLACK_BYTES
+    val safe_session = if session_bytes < 0: 0 else: session_bytes
+    if limits.max_connections <= 0 or limits.max_send_queue_bytes <= 0:
+        return PUMP_RETAINED_SLACK_BYTES
+    val recv_pair = 2 * PUMP_RECV_MAX_BYTES
+    val per_conn = _shell_sat_add(_shell_sat_add(limits.max_send_queue_bytes, recv_pair), safe_session)
+    val total_conn = if limits.max_connections > PUMP_SHELL_MAX_I64 / per_conn: PUMP_SHELL_MAX_I64 else: limits.max_connections * per_conn
+    _shell_sat_add(total_conn, PUMP_RETAINED_SLACK_BYTES)
 
 fn _peer_addr_of(fd: i64) -> text:
     match TcpStream.from_accepted_fd(fd).peer_addr():
@@ -160,8 +177,9 @@ pub class ServicePump:
     # queues of its connection. Call it before listen(): without it a server
     # with many connections meets its memory budget early.
     me sessions_hold(bytes: i64):
-        self.session_bytes = bytes
-        self.reclaim.budget_bytes = _budget_bytes(self.core.limits, bytes)
+        val safe_bytes = if bytes < 0: 0 else: bytes
+        self.session_bytes = safe_bytes
+        self.reclaim.budget_bytes = _budget_bytes(self.core.limits, safe_bytes)
 
     # Wall time at start plus monotonic progress: never steps.
     fn now_ms() -> i64:
@@ -251,7 +269,7 @@ pub class ServicePump:
         val budget = self.reclaim.budget_bytes
         val retained = self.reclaim.retained_bytes()
         self.core.memory_full = self.reclaim.functional and self.reclaim.over_budget()
-        if self.budget_reported and budget > 0 and retained * 4 < budget * 3:
+        if self.budget_reported and budget > 0 and (if budget > PUMP_SHELL_MAX_I64 / 4: retained < (budget / 4) * 3 else: retained * 4 < budget * 3):
             self.budget_reported = false
         self.batch_began = event_begin(self.reclaim)
         val count = self._run_scoped(max_events)
@@ -262,9 +280,9 @@ pub class ServicePump:
             self.error_note.clear()
             return Err(message)
         val post_retained = self.reclaim.retained_bytes()
-        if self.budget_reported and budget > 0 and post_retained * 4 < budget * 3:
+        if self.budget_reported and budget > 0 and (if budget > PUMP_SHELL_MAX_I64 / 4: post_retained < (budget / 4) * 3 else: post_retained * 4 < budget * 3):
             self.budget_reported = false
-        if self.reclaim.functional and budget > 0 and post_retained > 2 * budget:
+        if self.reclaim.functional and budget > 0 and budget <= PUMP_SHELL_MAX_I64 / 2 and post_retained > 2 * budget:
             return Err("retained memory exceeded hard ceiling ({post_retained / 1048576} > {2 * budget / 1048576} MB)")
         if self.reclaim.functional and not self.health_reported and not self.reclaim.reclaims():
             self.health_reported = true
@@ -493,7 +511,7 @@ pub class ServicePump:
             self.begin_drain()
         if self.lifecycle.state != ServerLifecycleState.Draining:
             return Err("service is not running")
-        val end = self.now_ms() + self.lifecycle.quota.drain_timeout_ms
+        val end = _shell_sat_add(self.now_ms(), self.lifecycle.quota.drain_timeout_ms)
         var left = self.lifecycle.quota.drain_timeout_ms
         while (self.core.active > 0 or self.core.passwords.is_working()) and left > 0:
             # A failed audit write must not keep a draining service alive.
@@ -600,8 +618,12 @@ pub class ServicePump:
         if not self.audit_fault:
             self.audit_fault = true
             self.audit_note.clear()
-            for byte in message.bytes():
-                self.audit_note.push(byte)
+            val mbytes = message.bytes()
+            val mlen = if mbytes.len() > PUMP_MAX_NOTE_BYTES: PUMP_MAX_NOTE_BYTES else: mbytes.len()
+            var mi = 0
+            while mi < mlen:
+                self.audit_note.push(mbytes[mi])
+                mi = mi + 1
 
     # Puts the login entries of this round on disk. When that fails, their
     # connections end without an answer: closing cancels what is queued.
@@ -649,12 +671,15 @@ pub class ServicePump:
 
     # Returns the row of the new listener, or -1.
     me _open_listener(parent_id: i64, addr: text, kind: i64) -> i64:
+        if addr.trim() == "":
+            return -1
         val family = if addr.contains("["): 1 else: 0
         val fd = tcp_backend_socket_create(family)
         if fd < 0:
             return -1
         tcp_backend_set_reuseaddr(fd, true)
-        val backlog = if self.core.limits.max_connections > 128: self.core.limits.max_connections else: 128
+        val raw_backlog = if self.core.limits.max_connections > 128: self.core.limits.max_connections else: 128
+        val backlog = if raw_backlog > PUMP_MAX_BACKLOG: PUMP_MAX_BACKLOG else: raw_backlog
         if not tcp_backend_bind_fd(fd, addr) or not tcp_backend_listen(fd, backlog):
             tcp_backend_close(fd)
             return -1
@@ -701,12 +726,14 @@ pub class ServicePump:
         self.fd_slot[base].to_i64() + self.fd_slot[base + 1].to_i64() * 256 + self.fd_slot[base + 2].to_i64() * 65536 - 1
 
     me _set_slot_of_fd(fd: i64, slot: i64):
-        if fd < 0:
+        if fd < 0 or fd >= PUMP_MAX_FD_TRACK:
+            return
+        val stored = slot + 1
+        if stored < 0 or stored > 16777215:
             return
         while self.fd_slot.len() < fd * 4 + 4:
             self.fd_slot.push(0u8)
         val base = fd * 4
-        val stored = slot + 1
         self.fd_slot[base] = (stored % 256).to_u8()
         self.fd_slot[base + 1] = (stored / 256 % 256).to_u8()
         self.fd_slot[base + 2] = (stored / 65536).to_u8()
@@ -818,8 +845,12 @@ pub class ServicePump:
             self.core.child_event(parent_id, SvcChildPhase.Failed, kind, listener_id, -1, addr, "", "listen failed", now_ms)
         else:
             self.error_note.clear()
-            for byte in "the event loop refuses the listener on {addr}".bytes():
-                self.error_note.push(byte)
+            val ebytes = "the event loop refuses the listener on {addr}".bytes()
+            val elen = if ebytes.len() > PUMP_MAX_NOTE_BYTES: PUMP_MAX_NOTE_BYTES else: ebytes.len()
+            var ei = 0
+            while ei < elen:
+                self.error_note.push(ebytes[ei])
+                ei = ei + 1
 
     # False: refused by a limit, or the client has left; its socket is closed.
     me _adopt(fd: i64, listener_id: i64, parent_id: i64, kind: i64, now_ms: i64) -> bool:

@@ -9,6 +9,7 @@ val SVC_SEND_QUEUE_MIN_BYTES: i64 = 65536
 # Input held back per connection while its session has paused reading; also
 # the largest receive.
 val SVC_HELD_BYTES: i64 = 65536
+val _LIMITS_MAX_I64: i64 = 9223372036854775807
 
 pub struct SvcLimits:
     max_connections: i64
@@ -47,12 +48,24 @@ pub fn svc_limits_error(limits: SvcLimits) -> text:
     if bad != "": return "{bad} must be positive"
     if limits.max_send_queue_bytes < SVC_SEND_QUEUE_MIN_BYTES:
         return "max_send_queue_bytes is {limits.max_send_queue_bytes}, must be at least {SVC_SEND_QUEUE_MIN_BYTES}"
+    if limits.max_send_queue_bytes > _LIMITS_MAX_I64 - SVC_HELD_BYTES:
+        return "max_send_queue_bytes overflows memory calculation"
+    val per_conn = limits.max_send_queue_bytes + SVC_HELD_BYTES
+    if limits.max_connections > _LIMITS_MAX_I64 / per_conn:
+        return "max_connections overflows memory calculation"
     ""
 
 # The most memory the connection slots can need. A slot is made when first
 # used and keeps its buffers for the life of the server.
 pub fn svc_limits_memory_bytes(limits: SvcLimits) -> i64:
-    limits.max_connections * (limits.max_send_queue_bytes + SVC_HELD_BYTES)
+    if limits.max_connections <= 0 or limits.max_send_queue_bytes <= 0:
+        return 0
+    if limits.max_send_queue_bytes > _LIMITS_MAX_I64 - SVC_HELD_BYTES:
+        return _LIMITS_MAX_I64
+    val per_conn = limits.max_send_queue_bytes + SVC_HELD_BYTES
+    if limits.max_connections > _LIMITS_MAX_I64 / per_conn:
+        return _LIMITS_MAX_I64
+    limits.max_connections * per_conn
 
 # One line for the start log of a service.
 pub fn svc_limits_memory_note(limits: SvcLimits) -> text:
