@@ -5,6 +5,12 @@
 # the full editor app (editor_mcp_dispatch in mcp_tools_helpers.spl); this module
 # exposes the stable tool catalog. Every tool listed here is dispatched there.
 
+use std.common.code_mode.contracts.{
+    ToolParamV1, ToolDescriptorV1, ToolCatalogSnapshotV1,
+    cm_param, cm_tool_descriptor_from_mcp
+}
+use std.common.code_mode.catalog.{cm_catalog_build}
+
 struct McpToolDef:
     name: text
     description: text
@@ -88,3 +94,65 @@ fn editor_mcp_tools() -> [McpToolDef]:
         mcp_tool_with_params("editor.wiki_daily_note", "Preview path and content of a daily note", ["date"], ["folder", "template", "title_format", "extension"]),
         mcp_tool_with_params("editor.wiki_daily_note_create", "Create and open a daily note", ["date"], ["folder", "template", "title_format", "extension"])
     ]
+
+fn _editor_tool_is_read_only(name: text) -> bool:
+    if name == "editor.run_command" or name == "editor.lsp_rename" or name == "editor.lsp_formatting" or name == "editor.lsp_range_formatting":
+        return false
+    if name == "editor.wiki_set_property" or name == "editor.wiki_create_note" or name == "editor.wiki_attachment_insert" or name == "editor.wiki_template_insert" or name == "editor.wiki_daily_note_create":
+        return false
+    true
+
+# Project the full Editor MCP tool catalog into the shared Code Mode snapshot
+# without initializing the editor controller or activating extensions.
+pub fn editor_mcp_tools_code_mode_snapshot() -> ToolCatalogSnapshotV1:
+    val defs = editor_mcp_tools()
+    var descs: [ToolDescriptorV1] = []
+    for td in defs:
+        var params: [ToolParamV1] = []
+        var prop_parts: [text] = []
+        var req_parts: [text] = []
+        for p in td.params:
+            val json_ty = if p.param_type == "text": "string" else: p.param_type
+            params.push(cm_param(p.name, json_ty, p.name, p.required))
+            prop_parts.push("\"" + p.name + "\":{\"type\":\"" + json_ty + "\"}")
+            if p.required:
+                req_parts.push("\"" + p.name + "\"")
+        val schema = "{\"type\":\"object\",\"properties\":{" + prop_parts.join(",") + "},\"required\":[" + req_parts.join(",") + "]}"
+        val is_ro = _editor_tool_is_read_only(td.name)
+        val base = cm_tool_descriptor_from_mcp(
+            "editor-mcp",
+            "editor",
+            td.name,
+            td.description,
+            schema,
+            is_ro,
+            false,
+            is_ro,
+            false,
+            ["editor"]
+        )
+        descs.push(ToolDescriptorV1(
+            provider_instance_id: base.provider_instance_id,
+            operation_id: base.operation_id,
+            tool_name: base.tool_name,
+            namespace_alias: base.namespace_alias,
+            simple_fn_name: base.simple_fn_name,
+            summary: base.summary,
+            tags: base.tags,
+            params: params,
+            input_schema_json: base.input_schema_json,
+            output_schema_json: base.output_schema_json,
+            effect: base.effect,
+            approval: base.approval,
+            placement: base.placement,
+            required_grants: base.required_grants,
+            timeout_ms: base.timeout_ms,
+            max_result_bytes: base.max_result_bytes,
+            binding_kind: base.binding_kind,
+            binding_ref: base.binding_ref,
+            read_only: base.read_only,
+            destructive: base.destructive,
+            idempotent: base.idempotent,
+            open_world: base.open_world
+        ))
+    cm_catalog_build("editor-mcp-tools-v1", "policy-v1", "ws:editor", descs)

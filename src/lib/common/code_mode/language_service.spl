@@ -1,0 +1,394 @@
+#![allow(primitive_api)]
+# reason: Language service cursor positions (1-based line/UTF-8 byte column), sort priorities, and diagnostics expose integer coordinates directly.
+# Common Code Mode Source-Aware Language Service
+#
+# Shared completion, hover, and diagnostic engine for:
+#   - Simple CLI (`simple code-mode check` / `simple code-mode complete`)
+#   - Simple LSP (`src/app/lsp/nogc_sync_mut/lsp_dsl_service.spl`)
+#   - Caret / IDE scratch buffers
+#
+# Zero tool executions, zero plugin activations, and zero origin requests occur
+# in this module. All cursor positions use 1-based lines and 1-based UTF-8 byte
+# columns (matching CLI `--line <n> --column <n>`).
+
+use std.common.code_mode.contracts.{
+    ToolDescriptorV1, ToolCatalogSnapshotV1, CodeModeRunLimitsV1,
+    cm_effect_name, cm_placement_name, cm_default_limits
+}
+use std.common.code_mode.catalog.{
+    cm_catalog_find, cm_project_simple_signature
+}
+use std.common.code_mode.broker.{cm_parse_and_validate_program}
+use std.common.code_mode.mcp_adapter.{cm_json_str}
+
+pub struct CodeModeCompletionItemV1:
+    label: text
+    kind: text
+    detail: text
+    documentation: text
+    insert_text: text
+    sort_priority: i64
+
+pub struct CodeModeDiagnosticV1:
+    line: i64
+    column: i64
+    severity: text
+    code: text
+    message: text
+
+pub struct CodeModeHoverV1:
+    symbol: text
+    signature: text
+    summary: text
+    effect: text
+    placement: text
+    catalog_revision: text
+
+# --- Cursor & lexical extraction helpers ---
+
+fn _cm_is_ident_byte(b: i64) -> bool:
+    (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
+
+fn _cm_line_at(source: text, line1: i64) -> text:
+    if line1 <= 0:
+        return ""
+    val lines = source.split("\n")
+    val idx = line1 - 1
+    if idx < 0 or idx >= lines.len():
+        return ""
+    lines[idx]
+
+fn _cm_prefix_before_cursor(line: text, col1: i64) -> text:
+    val n = line.byte_len()
+    val stop = if col1 <= 1: 0 elif col1 - 1 > n: n else: col1 - 1
+    line.substring(0, stop)
+
+fn _cm_word_at_end(prefix: text) -> text:
+    var i = prefix.byte_len()
+    while i > 0 and _cm_is_ident_byte(prefix.byte_at(i - 1)):
+        i = i - 1
+    prefix.substring(i)
+
+fn _cm_word_around_col(line: text, col1: i64) -> text:
+    val n = line.byte_len()
+    if n == 0:
+        return ""
+    var pos = if col1 <= 1: 0 elif col1 - 1 >= n: n - 1 else: col1 - 1
+    if not _cm_is_ident_byte(line.byte_at(pos)) and pos > 0 and _cm_is_ident_byte(line.byte_at(pos - 1)):
+        pos = pos - 1
+    if not _cm_is_ident_byte(line.byte_at(pos)):
+        return ""
+    var start = pos
+    while start > 0 and _cm_is_ident_byte(line.byte_at(start - 1)):
+        start = start - 1
+    var stop = pos + 1
+    while stop < n and _cm_is_ident_byte(line.byte_at(stop)):
+        stop = stop + 1
+    line.substring(start, stop)
+
+fn _cm_collect_visible_locals(source: text, max_line1: i64) -> [text]:
+    var locals: [text] = []
+    val lines = source.split("\n")
+    var ln: i64 = 0
+    for raw in lines:
+        ln = ln + 1
+        if max_line1 > 0 and ln > max_line1:
+            break
+        val t = raw.trim()
+        if t.starts_with("val ") or t.starts_with("var "):
+            val rest = t.substring(4).trim()
+            var end = 0
+            while end < rest.byte_len() and _cm_is_ident_byte(rest.byte_at(end)):
+                end = end + 1
+            if end > 0:
+                val name = rest.substring(0, end)
+                if not locals.contains(name):
+                    locals.push(name)
+        elif t.starts_with("fn ") and t.contains("(") and t.contains(")"):
+            val lp = t.split("(")
+            if lp.len() >= 2:
+                val param_part = lp[1].split(")")[0]
+                for seg in param_part.split(","):
+                    val p = seg.trim()
+                    if p != "":
+                        val pname = p.split(":")[0].trim()
+                        if pname != "" and not locals.contains(pname):
+                            locals.push(pname)
+    locals
+
+fn _cm_collect_imported_tools(source: text) -> [text]:
+    var imported: [text] = []
+    for raw in source.split("\n"):
+        val t = raw.trim()
+        if t.starts_with("use tools.") and t.contains("{") and t.contains("}"):
+            val inside = t.split("{")[1].split("}")[0]
+            for item in inside.split(","):
+                val name = item.trim()
+                if name != "" and not imported.contains(name):
+                    imported.push(name)
+    imported
+
+fn _cm_sort_completions(items: [CodeModeCompletionItemV1]) -> [CodeModeCompletionItemV1]:
+    var out: [CodeModeCompletionItemV1] = []
+    for it in items:
+        out.push(it)
+    var i = 1
+    while i < out.len():
+        val cur = out[i]
+        var j = i - 1
+        while j >= 0 and (out[j].sort_priority > cur.sort_priority or (out[j].sort_priority == cur.sort_priority and out[j].label > cur.label)):
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = cur
+        i = i + 1
+    out
+
+# --- Cursor-aware completion ---
+
+pub fn cm_complete_buffer(
+    source: text,
+    line1: i64,
+    col1: i64,
+    snapshot: ToolCatalogSnapshotV1
+) -> [CodeModeCompletionItemV1]:
+    val line = _cm_line_at(source, line1)
+    val prefix = _cm_prefix_before_cursor(line, col1)
+    val trimmed = prefix.trim()
+    var out: [CodeModeCompletionItemV1] = []
+
+    # 1. Namespace/import completion: `tools.` or `use tools.<prefix>`
+    if trimmed.contains("tools."):
+        val after_tools = trimmed.split("tools.")[trimmed.split("tools.").len() - 1]
+        if after_tools.contains("."):
+            val ns_part = after_tools.split(".")[0].trim()
+            for d in snapshot.descriptors:
+                if d.namespace_alias == ns_part:
+                    out.push(CodeModeCompletionItemV1(
+                        label: d.simple_fn_name,
+                        kind: "tool_function",
+                        detail: cm_project_simple_signature(d),
+                        documentation: d.summary,
+                        insert_text: d.simple_fn_name,
+                        sort_priority: 20
+                    ))
+            return _cm_sort_completions(out)
+        var seen_ns: [text] = []
+        val ns_filter = after_tools.trim().to_lower()
+        for d in snapshot.descriptors:
+            if not seen_ns.contains(d.namespace_alias):
+                if ns_filter == "" or d.namespace_alias.to_lower().starts_with(ns_filter):
+                    seen_ns.push(d.namespace_alias)
+                    out.push(CodeModeCompletionItemV1(
+                        label: d.namespace_alias,
+                        kind: "namespace",
+                        detail: "tools." + d.namespace_alias + " (" + snapshot.revision + ")",
+                        documentation: "Authorized Code Mode namespace",
+                        insert_text: d.namespace_alias,
+                        sort_priority: 15
+                    ))
+        return _cm_sort_completions(out)
+
+    # 2. Call-site parameter / signature completion: `<tool_fn>(`
+    if trimmed.ends_with("(") or (trimmed.contains("(") and not trimmed.ends_with(")")):
+        val before_lp = trimmed.split("(")[trimmed.split("(").len() - 2]
+        val callee = _cm_word_at_end(before_lp)
+        match cm_catalog_find(snapshot, callee):
+            case Some(desc):
+                out.push(CodeModeCompletionItemV1(
+                    label: desc.simple_fn_name + "(...)",
+                    kind: "signature",
+                    detail: cm_project_simple_signature(desc),
+                    documentation: desc.summary + " [" + cm_effect_name(desc.effect) + "]",
+                    insert_text: "{}",
+                    sort_priority: 5
+                ))
+                for p in desc.params:
+                    out.push(CodeModeCompletionItemV1(
+                        label: p.name,
+                        kind: "param",
+                        detail: p.json_type + (if p.required: " (required)" else: " (optional)"),
+                        documentation: p.description,
+                        insert_text: "\"" + p.name + "\": ",
+                        sort_priority: 10
+                    ))
+                val locals = _cm_collect_visible_locals(source, line1)
+                for loc in locals:
+                    out.push(CodeModeCompletionItemV1(
+                        label: loc,
+                        kind: "local",
+                        detail: "local binding",
+                        documentation: "Visible local variable",
+                        insert_text: loc,
+                        sort_priority: 12
+                    ))
+                return _cm_sort_completions(out)
+            case None:
+                pass_do_nothing
+
+    # 3. Member completion on inferred result / fallback JSON: `<var>.`
+    if trimmed.ends_with("."):
+        val owner = _cm_word_at_end(trimmed.substring(0, trimmed.byte_len() - 1))
+        val locals = _cm_collect_visible_locals(source, line1)
+        if owner != "" and locals.contains(owner):
+            out.push(CodeModeCompletionItemV1(
+                label: "get",
+                kind: "member",
+                detail: "fn get(key: text) -> JsonValue?",
+                documentation: "Fallback JSON field lookup (dynamic schema note)",
+                insert_text: "get(\"\")",
+                sort_priority: 10
+            ))
+            out.push(CodeModeCompletionItemV1(
+                label: "to_text",
+                kind: "member",
+                detail: "fn to_text() -> text",
+                documentation: "Render tool result payload as text",
+                insert_text: "to_text()",
+                sort_priority: 15
+            ))
+            return _cm_sort_completions(out)
+
+    # 4. General expression / partial identifier: rank locals > explicit imports > catalog tools
+    val partial = _cm_word_at_end(prefix).to_lower()
+    val locals = _cm_collect_visible_locals(source, line1)
+    for loc in locals:
+        if partial == "" or loc.to_lower().starts_with(partial):
+            out.push(CodeModeCompletionItemV1(
+                label: loc,
+                kind: "local",
+                detail: "local binding",
+                documentation: "Visible local binding in current buffer",
+                insert_text: loc,
+                sort_priority: 10
+            ))
+
+    val imported = _cm_collect_imported_tools(source)
+    for d in snapshot.descriptors:
+        val fn_l = d.simple_fn_name.to_lower()
+        val tn_l = d.tool_name.to_lower()
+        if partial == "" or fn_l.starts_with(partial) or tn_l.starts_with(partial):
+            val is_imp = imported.contains(d.simple_fn_name) or imported.contains(d.tool_name)
+            out.push(CodeModeCompletionItemV1(
+                label: d.simple_fn_name,
+                kind: "tool_function",
+                detail: cm_project_simple_signature(d),
+                documentation: d.summary + " [" + cm_effect_name(d.effect) + "]",
+                insert_text: d.simple_fn_name + "({})?",
+                sort_priority: if is_imp: 20 else: 40
+            ))
+
+    _cm_sort_completions(out)
+
+# --- Diagnostics & hover ---
+
+pub fn cm_check_buffer(
+    source: text,
+    snapshot: ToolCatalogSnapshotV1,
+    limits: CodeModeRunLimitsV1
+) -> [CodeModeDiagnosticV1]:
+    var diags: [CodeModeDiagnosticV1] = []
+    val prog = cm_parse_and_validate_program(source, snapshot, limits)
+    if not prog.valid:
+        diags.push(CodeModeDiagnosticV1(
+            line: 1,
+            column: 1,
+            severity: "error",
+            code: "CM-VALIDATE",
+            message: prog.error_message
+        ))
+    # Verify explicit `use tools.<ns>.{...}` declarations resolve in pinned catalog
+    var ln: i64 = 0
+    for raw in source.split("\n"):
+        ln = ln + 1
+        val t = raw.trim()
+        if t.starts_with("use tools.") and t.contains("{") and t.contains("}"):
+            val inside = t.split("{")[1].split("}")[0]
+            for item in inside.split(","):
+                val sym = item.trim()
+                if sym == "" or sym == "ToolError" or sym == "JsonValue":
+                    continue
+                match cm_catalog_find(snapshot, sym):
+                    case None:
+                        diags.push(CodeModeDiagnosticV1(
+                            line: ln,
+                            column: 1,
+                            severity: "error",
+                            code: "CM-UNRESOLVED-IMPORT",
+                            message: "imported symbol '" + sym + "' is not present in authorized catalog " + snapshot.revision
+                        ))
+                    case Some(_):
+                        pass_do_nothing
+    diags
+
+pub fn cm_hover_at(
+    source: text,
+    line1: i64,
+    col1: i64,
+    snapshot: ToolCatalogSnapshotV1
+) -> CodeModeHoverV1?:
+    val line = _cm_line_at(source, line1)
+    val word = _cm_word_around_col(line, col1)
+    if word == "":
+        return None
+    match cm_catalog_find(snapshot, word):
+        case Some(desc):
+            return Some(CodeModeHoverV1(
+                symbol: desc.operation_id,
+                signature: cm_project_simple_signature(desc),
+                summary: desc.summary,
+                effect: cm_effect_name(desc.effect),
+                placement: cm_placement_name(desc.placement),
+                catalog_revision: snapshot.revision
+            ))
+        case None:
+            return None
+
+# --- JSON renderers ---
+
+pub fn cm_completions_to_json(items: [CodeModeCompletionItemV1], catalog_revision: text) -> text:
+    var parts: [text] = []
+    for it in items:
+        var obj = "{"
+        obj = obj + "\"label\":" + cm_json_str(it.label)
+        obj = obj + ",\"kind\":" + cm_json_str(it.kind)
+        obj = obj + ",\"detail\":" + cm_json_str(it.detail)
+        obj = obj + ",\"documentation\":" + cm_json_str(it.documentation)
+        obj = obj + ",\"insert_text\":" + cm_json_str(it.insert_text)
+        obj = obj + ",\"sort_priority\":" + "{it.sort_priority}"
+        obj = obj + "}"
+        parts.push(obj)
+    "{\"catalog_revision\":" + cm_json_str(catalog_revision) + ",\"items\":[" + parts.join(",") + "]}"
+
+pub fn cm_diagnostics_to_json(diags: [CodeModeDiagnosticV1], catalog_revision: text) -> text:
+    var parts: [text] = []
+    for d in diags:
+        var obj = "{"
+        obj = obj + "\"line\":" + "{d.line}"
+        obj = obj + ",\"column\":" + "{d.column}"
+        obj = obj + ",\"severity\":" + cm_json_str(d.severity)
+        obj = obj + ",\"code\":" + cm_json_str(d.code)
+        obj = obj + ",\"message\":" + cm_json_str(d.message)
+        obj = obj + "}"
+        parts.push(obj)
+    val ok_flag = if diags.len() == 0: "true" else: "false"
+    "{\"ok\":" + ok_flag + ",\"catalog_revision\":" + cm_json_str(catalog_revision) + ",\"diagnostics\":[" + parts.join(",") + "]}"
+
+pub fn cm_hover_to_json(hover_opt: CodeModeHoverV1?) -> text:
+    match hover_opt:
+        case None:
+            return "{\"found\":false}"
+        case Some(h):
+            var out = "{"
+            out = out + "\"found\":true"
+            out = out + ",\"symbol\":" + cm_json_str(h.symbol)
+            out = out + ",\"signature\":" + cm_json_str(h.signature)
+            out = out + ",\"summary\":" + cm_json_str(h.summary)
+            out = out + ",\"effect\":" + cm_json_str(h.effect)
+            out = out + ",\"placement\":" + cm_json_str(h.placement)
+            out = out + ",\"catalog_revision\":" + cm_json_str(h.catalog_revision)
+            out = out + "}"
+            return out
+
+export CodeModeCompletionItemV1, CodeModeDiagnosticV1, CodeModeHoverV1
+export cm_complete_buffer, cm_check_buffer, cm_hover_at
+export cm_completions_to_json, cm_diagnostics_to_json, cm_hover_to_json
