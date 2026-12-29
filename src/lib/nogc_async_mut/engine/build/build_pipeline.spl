@@ -25,6 +25,17 @@ struct BuildStep:
 # BuildResult — outcome of building for a single target
 # ============================================================================
 
+fn _is_safe_path_segment(s: text) -> bool:
+    if s.len() == 0 or s == "." or s == "..":
+        return false
+    if (s.contains("/") or s.contains("\\") or s.contains("\0") or
+        s.contains("\r") or s.contains("\n") or s.contains("..")):
+        return false
+    true
+
+fn _is_non_negative_finite(v: f64) -> bool:
+    v == v and v - v == 0.0 and v >= 0.0
+
 class BuildResult:
     """Collects the outcome of a build: steps executed, errors, and output."""
     success: bool
@@ -48,7 +59,8 @@ impl BuildResult:
 
     me add_step(step: BuildStep):
         """Add a completed build step and accumulate duration."""
-        self.total_duration_ms = self.total_duration_ms + step.duration_ms
+        if _is_non_negative_finite(step.duration_ms):
+            self.total_duration_ms = self.total_duration_ms + step.duration_ms
         self.steps.push(step)
 
     me add_error(error: text):
@@ -99,6 +111,8 @@ impl BuildPipeline:
 
     me add_step(name: text, step_type: text):
         """Add a custom build step to the pipeline."""
+        if name.len() == 0 or name.contains("\0") or name.contains("\r") or name.contains("\n"):
+            return
         val step = BuildStep(
             name: name,
             step_type: step_type,
@@ -117,6 +131,8 @@ impl BuildPipeline:
         """Mark a step as completed with the given duration. Returns false if index is out of range."""
         if index < 0 or index >= self.steps.len():
             return false
+        if not _is_non_negative_finite(duration_ms):
+            return false
         self.steps[index] = BuildStep(
             name: self.steps[index].name,
             step_type: self.steps[index].step_type,
@@ -133,6 +149,9 @@ impl BuildPipeline:
         completed. The result is marked successful if no errors are added.
         """
         var result = BuildResult.new(target)
+        if not _is_safe_path_segment(target.arch) or not _is_safe_path_segment(target.platform):
+            result.add_error("invalid target triple segment")
+            return result
         result.output_path = "build/" + target.triple() + "/game"
         var i = 0
         while i < self.steps.len():

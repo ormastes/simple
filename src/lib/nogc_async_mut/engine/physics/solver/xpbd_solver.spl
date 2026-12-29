@@ -45,8 +45,12 @@ struct XpbdWorld:
     sub_steps: i64
     damping: f64
 
+fn _is_finite_xpbd(v: f64) -> bool:
+    v == v and v - v == 0.0
+
 impl XpbdWorld:
     static fn create(sub_steps: i64) -> XpbdWorld:
+        val safe_subs = if sub_steps < 1: 1 else: sub_steps
         XpbdWorld(
             particles: [],
             distance_constraints: [],
@@ -55,13 +59,13 @@ impl XpbdWorld:
             gravity_x: 0.0,
             gravity_y: -9.81,
             gravity_z: 0.0,
-            sub_steps: sub_steps,
+            sub_steps: safe_subs,
             damping: 0.99
         )
 
     me add_particle(x: f64, y: f64, z: f64, mass: f64) -> i64:
         val idx = self.particle_count
-        val im = if mass > 0.0: 1.0 / mass else: 0.0
+        val im = if _is_finite_xpbd(mass) and mass > 0.0: 1.0 / mass else: 0.0
         self.particles.push(XpbdParticle(
             pos_x: x, pos_y: y, pos_z: z,
             prev_x: x, prev_y: y, prev_z: z,
@@ -75,13 +79,15 @@ impl XpbdWorld:
         self.add_particle(x, y, z, 0.0)
 
     me add_distance_constraint(a: i64, b: i64, stiffness: f64):
+        if a < 0 or a >= self.particle_count or b < 0 or b >= self.particle_count:
+            return
         val pa = self.particles[a]
         val pb = self.particles[b]
         val dx = pb.pos_x - pa.pos_x
         val dy = pb.pos_y - pa.pos_y
         val dz = pb.pos_z - pa.pos_z
         val rest = math_sqrt(dx * dx + dy * dy + dz * dz)
-        val compliance = if stiffness > 0.0: 1.0 / stiffness else: 0.0
+        val compliance = if _is_finite_xpbd(stiffness) and stiffness > 0.0: 1.0 / stiffness else: 0.0
         self.distance_constraints.push(XpbdDistanceConstraint(
             particle_a: a,
             particle_b: b,
@@ -92,6 +98,8 @@ impl XpbdWorld:
         self.constraint_count = self.constraint_count + 1
 
     me step(dt: f64):
+        if not _is_finite_xpbd(dt) or dt <= 0.0 or self.sub_steps <= 0:
+            return
         val sub_dt = dt / self.sub_steps.to_f64()
         var sub = 0
         while sub < self.sub_steps:
@@ -127,10 +135,18 @@ impl XpbdWorld:
             i = i + 1
 
     me solve_constraints(dt: f64):
-        val alpha_tilde_inv = 1.0 / (dt * dt)
+        if not _is_finite_xpbd(dt) or dt <= 0.0:
+            return
+        val dt_sq = dt * dt
+        if not _is_finite_xpbd(dt_sq) or dt_sq <= 0.0:
+            return
+        val alpha_tilde_inv = 1.0 / dt_sq
         var i = 0
         while i < self.constraint_count:
             var c = self.distance_constraints[i]
+            if c.particle_a < 0 or c.particle_a >= self.particle_count or c.particle_b < 0 or c.particle_b >= self.particle_count:
+                i = i + 1
+                continue
             val pa = self.particles[c.particle_a]
             val pb = self.particles[c.particle_b]
             val dx = pb.pos_x - pa.pos_x
@@ -150,7 +166,11 @@ impl XpbdWorld:
                 i = i + 1
                 continue
             val alpha_tilde = c.compliance * alpha_tilde_inv
-            val delta_lambda = (-constraint_val - alpha_tilde * c.lambda) / (w_sum + alpha_tilde)
+            val denom = w_sum + alpha_tilde
+            if not _is_finite_xpbd(denom) or denom <= 0.0:
+                i = i + 1
+                continue
+            val delta_lambda = (-constraint_val - alpha_tilde * c.lambda) / denom
             c.lambda = c.lambda + delta_lambda
             self.distance_constraints[i] = c
             val corr_a_x = -nx * delta_lambda * pa.inv_mass
@@ -174,6 +194,8 @@ impl XpbdWorld:
             i = i + 1
 
     me update_velocities(dt: f64):
+        if not _is_finite_xpbd(dt) or dt <= 0.0:
+            return
         val inv_dt = 1.0 / dt
         var i = 0
         while i < self.particle_count:

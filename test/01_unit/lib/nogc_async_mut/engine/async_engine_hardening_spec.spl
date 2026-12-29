@@ -1,0 +1,308 @@
+# Targeted unit tests for async engine hardening (Lane S69a)
+
+use std.spec.{describe, it, expect}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.engine.math2d.{Vec2}
+use std.common.engine.math3d.{Vec3}
+use std.nogc_async_mut.engine.net.client.{GameClient}
+use std.nogc_async_mut.engine.net.server.{GameServer}
+use std.nogc_async_mut.engine.net.rpc.{RPCDispatcher}
+use std.nogc_async_mut.engine.net.sync.{StateSync}
+use std.nogc_async_mut.engine.build.build_config.{BuildTarget, AssetBundle, AssetBundleEntry}
+use std.nogc_async_mut.engine.build.build_pipeline.{BuildPipeline, BuildResult, BuildStep}
+use std.nogc_async_mut.engine.ai.navmesh.{NavPoint, NavPolygon, NavMesh}
+use std.nogc_async_mut.engine.component.mesh.{Vertex3D, MeshData, compute_aabb}
+use std.nogc_async_mut.engine.mesh_authoring.mesh_edit.{capture_vertex_edit, translate_vertices, undo_vertex_edit}
+use std.nogc_async_mut.engine.mesh_authoring.mesh_obj.{obj_parse, mesh_save_obj}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_2d, default_physics_config_3d}
+use std.nogc_async_mut.engine.physics.backend_gpu.gpu_solver.{GpuSolver, SpatialHashBroadphase}
+use std.nogc_async_mut.engine.physics.broadphase.pair_manager.{PairManager}
+use std.nogc_async_mut.engine.physics.broadphase.bvh2d.{DynamicBvh2D, AABB2D, NULL_NODE}
+use std.nogc_async_mut.engine.physics.backend_cpu.simd_broadphase.{test_4wide_overlap_soa}
+use std.nogc_async_mut.engine.physics.solver.xpbd_solver.{XpbdWorld}
+use std.nogc_async_mut.engine.physics.data.solver_body2d.{SolverBodyStore2D}
+use std.nogc_async_mut.engine.physics.data.solver_body3d.{SolverBodyStore3D}
+use std.nogc_async_mut.engine.physics.data.constraint.{ContactConstraintSoA}
+use std.nogc_async_mut.engine.physics.data.constraint3d.{ContactConstraint3DSoA}
+use std.nogc_async_mut.engine.physics.data.contact_cache.{ContactCache}
+use std.nogc_async_mut.engine.physics.data.aosoa.{extract_color_batch}
+use std.nogc_async_mut.engine.physics.graph.graph_coloring.{ColorAssignment, greedy_color}
+use std.nogc_async_mut.engine.physics.graph.island_manager.{IslandManager}
+use std.nogc_async_mut.engine.physics.graph.sleeping.{wake_bodies_in_contact}
+use std.nogc_async_mut.engine.physics.query.raycast2d.{ray_vs_circle}
+use std.nogc_async_mut.engine.physics.query.overlap.{circle_vs_collider}
+use std.nogc_async_mut.engine.physics.narrowphase.shapes2d.{Collider2D}
+use std.nogc_async_mut.engine.physics.narrowphase.collision2d.{collide_circle_circle, collide_circle_aabb}
+use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{collide_sphere_sphere, collide_sphere_aabb_3d}
+use std.nogc_async_mut.engine.physics.narrowphase.capsule3d.{collide_capsule_obb_3d, collide_capsule_plane_3d}
+use std.nogc_async_mut.engine.physics.ccd.{sweep_circle_vs_circle, sweep_circle_vs_line}
+use std.nogc_async_mut.engine.physics.cloth.{ClothSimulation}
+use std.nogc_async_mut.engine.physics.vehicle.{Vehicle, VehicleConfig}
+use std.nogc_async_mut.engine.physics.destruction.{Destructible, ChunkCluster, ClusterMotion}
+use std.nogc_async_mut.engine.physics.trigger.{TriggerSystem, TriggerZone, BodyPosition}
+use std.nogc_async_mut.engine.physics.events3d.{ContactPairTracker3D}
+use std.nogc_async_mut.engine.physics.world2d.{PhysicsWorld2D}
+use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+use std.nogc_async_mut.engine.physics.world3d_queries.{raycast_world3d, sweep_capsule_world3d}
+
+fn _nan() -> f64:
+    0.0 / 0.0
+
+fn _inf() -> f64:
+    1.0 / 0.0
+
+fn _nid(idx: i64) -> NodeId:
+    NodeId(raw: RawHandle.new(idx, 1))
+
+fn _sample_mesh() -> MeshData:
+    val v0 = Vertex3D.create(Vec3(x: 0.0, y: 0.0, z: 0.0), Vec3(x: 0.0, y: 0.0, z: 1.0), 0.0, 0.0)
+    val v1 = Vertex3D.create(Vec3(x: 1.0, y: 0.0, z: 0.0), Vec3(x: 0.0, y: 0.0, z: 1.0), 1.0, 0.0)
+    val v2 = Vertex3D.create(Vec3(x: 0.0, y: 1.0, z: 0.0), Vec3(x: 0.0, y: 0.0, z: 1.0), 0.0, 1.0)
+    compute_aabb(MeshData(vertices: [v0, v1, v2], indices: [0, 1, 2], aabb_min: Vec3.zero(), aabb_max: Vec3.zero()))
+
+describe "async engine net hardening":
+    it "bounds GameClient input_buffer and ignores non-finite updates":
+        var cl = GameClient.new("127.0.0.1")
+        cl.connect(1)
+        var i = 0
+        while i < 150:
+            cl.send_input(1.0, 0.0, 0.0)
+            i = i + 1
+        expect(cl.input_count()).to_be_less_than(121)
+        val before_in = cl.input_count()
+        cl.send_input(_nan(), 0.0, 0.0)
+        cl.send_input(_inf(), 0.0, 0.0)
+        expect(cl.input_count()).to_equal(before_in)
+        cl.receive_state(5, 1.0, 2.0, 3.0, 0.0, 0.0, 0.0)
+        cl.receive_state(99, _nan(), 0.0, 0.0, 0.0, 0.0, 0.0)
+        expect(cl.get_server_tick()).to_equal(5)
+
+    it "validates GameServer addresses, capacity reuse, and latency":
+        var srv = GameServer.new(1, 0)
+        expect(srv.tick_rate).to_equal(1)
+        expect(srv.connect_client("")).to_equal(-1)
+        expect(srv.connect_client("10.0.0.1\r\nX: y")).to_equal(-1)
+        expect(srv.connect_client("10.0.0.1\0bad")).to_equal(-1)
+        val c1 = srv.connect_client("10.0.0.1")
+        expect(c1).to_be_greater_than(0)
+        expect(srv.connect_client("10.0.0.2")).to_equal(-1)
+        srv.update_client_latency(c1, 25.0)
+        srv.update_client_latency(c1, -5.0)
+        srv.update_client_latency(c1, _nan())
+        if val Some(info) = srv.get_client(c1):
+            expect(info.latency_ms).to_equal(25.0)
+        expect(srv.disconnect_client(c1)).to_equal(true)
+        val c2 = srv.connect_client("10.0.0.3")
+        expect(c2).to_be_greater_than(0)
+        expect(srv.client_count()).to_equal(1)
+
+    it "validates RPCDispatcher names and negative max_log":
+        var rpc = RPCDispatcher.new(-5)
+        expect(rpc.register("", "server", true)).to_equal(false)
+        expect(rpc.register("bad\nname", "server", true)).to_equal(false)
+        expect(rpc.register("ok", "srv\0bad", true)).to_equal(false)
+        expect(rpc.register("ok", "server", true)).to_equal(true)
+        expect(rpc.dispatch("ok", 1, [], 1.0)).to_equal(true)
+        expect(rpc.call_count()).to_equal(0)
+
+    it "updates StateSync fields in place and clamps interval":
+        var ss = StateSync.new(0)
+        expect(ss.sync_interval).to_equal(1)
+        expect(ss.register_entity(7, 1)).to_equal(true)
+        ss.set_field(7, "hp", "100")
+        ss.set_field(7, "hp", "80")
+        expect(ss.get_field_value(7, "hp")).to_equal("80")
+        expect(ss.get_dirty_count(7)).to_equal(1)
+        ss.mark_synced(7)
+        expect(ss.get_dirty_count(7)).to_equal(0)
+
+describe "async engine build hardening":
+    it "ignores negative AssetBundle size_bytes":
+        var bundle = AssetBundle.new("assets")
+        bundle.add_entry(AssetBundleEntry(
+            name: "bad", source_path: "a.bin", asset_type: "data", compressed: true, size_bytes: -10
+        ))
+        expect(bundle.entry_count()).to_equal(0)
+        expect(bundle.total_size).to_equal(0)
+
+    it "rejects path traversal triples, invalid step names, and negative durations":
+        var pipe = BuildPipeline.new()
+        pipe.add_step("", "compile")
+        pipe.add_step("bad\nstep", "compile")
+        pipe.add_step("compile", "compile")
+        expect(pipe.step_count()).to_equal(1)
+        expect(pipe.complete_step(0, -1.0)).to_equal(false)
+        expect(pipe.complete_step(0, _nan())).to_equal(false)
+        expect(pipe.complete_step(0, 12.5)).to_equal(true)
+        val bad_target = BuildTarget(platform: "../evil", arch: "x86_64", debug_mode: false)
+        val bad_res = pipe.build_for_target(bad_target)
+        expect(bad_res.is_success()).to_equal(false)
+        expect(bad_res.output_path).to_equal("")
+        val slash_target = BuildTarget(platform: "linux", arch: "a/b", debug_mode: false)
+        expect(pipe.build_for_target(slash_target).is_success()).to_equal(false)
+        var res = BuildResult.new(BuildTarget.linux_x64())
+        res.add_step(BuildStep(name: "s1", step_type: "compile", completed: true, duration_ms: -5.0))
+        expect(res.total_duration_ms).to_equal(0.0)
+
+describe "async engine ai and mesh_authoring hardening":
+    it "guards NavMesh non-finite points and self-loops":
+        var mesh = NavMesh.new()
+        val id0 = mesh.add_polygon([
+            NavPoint(x: 0.0, y: 0.0), NavPoint(x: 10.0, y: 0.0), NavPoint(x: 10.0, y: 10.0), NavPoint(x: 0.0, y: 10.0)
+        ])
+        val id1 = mesh.add_polygon([
+            NavPoint(x: 10.0, y: 0.0), NavPoint(x: 20.0, y: 0.0), NavPoint(x: 20.0, y: 10.0), NavPoint(x: 10.0, y: 10.0)
+        ])
+        mesh.connect(id0, id0)
+        if val Some(p0) = mesh.get_polygon(id0):
+            expect(p0.has_neighbor(id0)).to_equal(false)
+        mesh.connect(id0, id1)
+        expect(mesh.find_path(_nan(), 5.0, 15.0, 5.0).len()).to_equal(0)
+        expect(mesh.find_path(5.0, 5.0, 15.0, 5.0).len()).to_equal(2)
+
+    it "guards mesh_edit capture/translate/undo and OBJ save/parse":
+        val m = _sample_mesh()
+        val edit = capture_vertex_edit(m, [-1, 0, 99])
+        expect(edit.ids.len()).to_equal(1)
+        val moved = translate_vertices(m, [0, 2], Vec3(x: 1.0, y: 0.0, z: 0.0))
+        expect(moved.vertices[0].position.x).to_equal(1.0)
+        val restored = undo_vertex_edit(moved, edit)
+        expect(restored.vertices[0].position.x).to_equal(0.0)
+        val dup_face = obj_parse("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 1 2\n")
+        expect(dup_face.is_err()).to_equal(true)
+        expect(mesh_save_obj("", m, "tri").is_err()).to_equal(true)
+        expect(mesh_save_obj("bad\0.obj", m, "tri").is_err()).to_equal(true)
+
+describe "async engine physics hardening":
+    it "hardens SpatialHashBroadphase and GpuSolver guards":
+        var sh = SpatialHashBroadphase.create(-1.0)
+        expect(sh.cell_size).to_be_greater_than(0.0)
+        sh.insert(0, _nan(), 0.0, 1.0)
+        sh.insert(0, 0.0, 0.0, -2.0)
+        sh.insert(0, 0.0, 0.0, 1000000.0)
+        expect(sh.pool_used).to_be_less_than(300)
+
+        var solver = GpuSolver.create_cuda(default_physics_config_2d())
+        var bodies = SolverBodyStore2D.create()
+        val _ = bodies.add_dynamic(_nid(0), 0.0, 0.0, 1.0)
+        var constraints = ContactConstraintSoA.create()
+        constraints.add(0, 5, 0.0, 1.0, 0.0, 0.0, 0.1, 0.3, 0.4, 0, 0)
+        val ok_c = unsafe(capabilities: [ffi, raw_ptr]):
+            solver.upload_constraints(constraints)
+        expect(ok_c).to_equal(false)
+        val rc_dim = unsafe(capabilities: [ffi, raw_ptr]):
+            solver._launch_kernel_i64_args(1, "k", 0, 1, 1, 128, 1, 1, [])
+        expect(rc_dim < 0).to_equal(true)
+        val ptr_bad = unsafe(capabilities: [ffi]):
+            solver.ensure_f64_buf(0, 0, -4)
+        expect(ptr_bad).to_equal(0)
+        unsafe(capabilities: [ffi]):
+            solver.destroy()
+            solver.destroy()
+
+    it "hardens PairManager, DynamicBvh2D, simd_broadphase, and XpbdWorld":
+        var pm = PairManager.create()
+        val r1 = pm.update_from_bvh([(1, 2), (3, 4)])
+        expect(r1.0.len()).to_equal(2)
+        val r2 = pm.update_from_bvh([(2, 1), (4, 5)])
+        expect(r2.0.len()).to_equal(1)
+        expect(r2.1.len()).to_equal(1)
+
+        var bvh = DynamicBvh2D.create(0.1)
+        expect(bvh.insert(AABB2D.empty(), -1)).to_equal(NULL_NODE)
+
+        val soa = test_4wide_overlap_soa(0.0, 0.0, 1.0, 1.0, [0.0, 0.0], [0.0], [1.0, 1.0], [1.0, 1.0])
+        expect(soa.len()).to_equal(1)
+
+        var xpbd = XpbdWorld.create(0)
+        expect(xpbd.sub_steps).to_equal(1)
+        val _ = xpbd.add_particle(0.0, 0.0, 0.0, 0.0)
+        xpbd.add_distance_constraint(-1, 5, 100.0)
+        expect(xpbd.constraint_count).to_equal(0)
+        xpbd.step(_nan())
+        xpbd.step(-1.0)
+
+    it "hardens bodies, contacts, graph, queries, narrowphase, and worlds":
+        var b2 = SolverBodyStore2D.create()
+        val i2 = b2.add_dynamic(_nid(0), 0.0, 0.0, 0.0)
+        expect(b2.inv_mass[i2]).to_be_greater_than(0.0)
+
+        var b3 = SolverBodyStore3D.create()
+        val i3 = b3.add_dynamic(_nid(0), 0.0, 0.0, 0.0, -3.0)
+        expect(b3.inv_mass[i3]).to_be_greater_than(0.0)
+        b3.set_inverse_inertia(i3, [1.0])
+        b3.set_box_inertia(99, 1.0, 1.0, 1.0)
+
+        var c3 = ContactConstraint3DSoA.create()
+        c3.tag_last(0, 1)
+        expect(c3.count).to_equal(0)
+
+        var cache = ContactCache.create()
+        cache.store_from_constraints([0], [1], [0], [0], [1.0], [0.0], 10)
+        expect(cache.count).to_equal(1)
+
+        val empty_batch = extract_color_batch(ContactConstraintSoA.create(), ColorAssignment.empty(), 5)
+        expect(empty_batch.count).to_equal(0)
+
+        var cc = ContactConstraintSoA.create()
+        cc.add(-1, 10, 0.0, 1.0, 0.0, 0.0, 0.1, 0.2, 0.3, 0, 0)
+        val col = greedy_color(cc, 2)
+        expect(col.colors.len()).to_equal(1)
+
+        var im = IslandManager.create(-2, 0.01, 0.5)
+        expect(im.find(-1)).to_equal(-1)
+        expect(im.is_island_sleeping(99)).to_equal(false)
+        wake_bodies_in_contact([-1, 0], [0, 99], 5, im)
+
+        expect(ray_vs_circle(0.0, 0.0, 1.0, 0.0, 5.0, 0.0, 0.0).has_hit).to_equal(false)
+        expect(circle_vs_collider(0.0, 0.0, -1.0, Collider2D.circle(0, _nid(0), 1.0), 0.0, 0.0)).to_equal(false)
+        expect(collide_circle_circle(0.0, 0.0, -1.0, 0.0, 0.0, 1.0).has_contact).to_equal(false)
+        expect(collide_circle_aabb(0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 1.0).has_contact).to_equal(false)
+        expect(collide_sphere_sphere(0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0).has_contact).to_equal(false)
+        expect(collide_sphere_aabb_3d(0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0).has_contact).to_equal(false)
+        expect(collide_capsule_obb_3d(0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0).has_contact).to_equal(false)
+        expect(collide_capsule_plane_3d(0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 1.0, 0.0, 0.0).has_contact).to_equal(false)
+        expect(sweep_circle_vs_circle(0.0, 0.0, 1.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.1).hit).to_equal(false)
+        expect(sweep_circle_vs_line(0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 1.0, _nan()).hit).to_equal(false)
+
+        var cloth = ClothSimulation.new(-9.8, 0.99, 2)
+        expect(cloth.add_constraint(0, 1)).to_equal(-1)
+        cloth.simulate(_nan())
+
+        var veh = Vehicle.new(0.0, 0.0, VehicleConfig(mass: 0.0, max_steer_angle: 30.0, engine_force: 100.0, brake_force: 50.0, drag: 100.0))
+        veh.set_throttle(1.0)
+        veh.update(1.0)
+        expect(veh.velocity_x).to_equal(0.0)
+
+        var dest = Destructible.new("crate", 100.0)
+        expect(dest.apply_damage(-50.0)).to_equal(false)
+        expect(dest.get_health()).to_equal(100.0)
+        expect(dest.apply_damage(_nan())).to_equal(false)
+        var clus = ChunkCluster.create()
+        val _ = clus.add_box_chunk(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+        expect(clus.extract([-1, 5]).chunks.len()).to_equal(0)
+        val pieces = clus.split(ClusterMotion(x: 0.0, y: 0.0, z: 0.0, rot_w: 1.0, rot_x: 0.0, rot_y: 0.0, rot_z: 0.0, vel_x: 0.0, vel_y: 0.0, vel_z: 0.0, ang_x: 0.0, ang_y: 0.0, ang_z: 0.0), -2)
+        expect(pieces.len()).to_equal(1)
+
+        var ts = TriggerSystem.new()
+        val _ = ts.add_zone(TriggerZone.circle(0.0, 0.0, 2.0, "z1"))
+        ts.update([BodyPosition(body_id: 1, x: 0.0, y: 0.0, radius: 1.0)])
+        expect(ts.drain_events().len()).to_equal(1)
+        ts.update([BodyPosition(body_id: 1, x: 0.0, y: 0.0, radius: 1.0)])
+        expect(ts.drain_events().len()).to_equal(1)
+        ts.update([BodyPosition(body_id: 1, x: 10.0, y: 0.0, radius: -1.0)])
+        expect(ts.drain_events().len()).to_equal(1)
+
+        var tracker = ContactPairTracker3D.create()
+        expect(tracker.diff([0], [1], 10).len()).to_equal(1)
+
+        var w2 = PhysicsWorld2D.create(default_physics_config_2d())
+        w2.step(_nan())
+        w2.step(_inf())
+        var w3 = PhysicsWorld3D.create(default_physics_config_3d())
+        w3.step(_nan())
+        w3.step(_inf())
+        w3.set_body_position(_nid(-1), 1.0, 2.0, 3.0)
+        expect(raycast_world3d(w3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, NodeId.invalid()).has_hit).to_equal(false)
+        expect(raycast_world3d(w3, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, _nan(), NodeId.invalid()).has_hit).to_equal(false)
+        expect(sweep_capsule_world3d(w3, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 0.0, 0.0, _inf(), NodeId.invalid()).has_hit).to_equal(false)
