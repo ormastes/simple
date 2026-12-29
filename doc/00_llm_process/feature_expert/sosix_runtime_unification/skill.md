@@ -129,3 +129,24 @@ via `src/app/shs/main.spl`; the only kind on SimpleOS) or `native`
 native on hosts unless `SIMPLE_PTY_SHELL=shs`. Unix `rt_pty_spawn` accepts a
 command line with arguments (falls back to `/bin/sh -c "exec <line>"`).
 Design and open phases: `doc/05_design/pty_shell_kinds_shs_default.md`.
+
+## Window and host doors of the hosted window manager (2026-12-30)
+
+The hosted WM (`ormastes/simple-os`, `hosted/` and the hosted part of
+`compositor/`) reaches the host only through `std.nogc_sync_mut.sosix.*`. Windows:
+`window_winit` (loop, window, events, present), `window_winit_buffer` (buffers the
+Winit owner keeps, surface selector, BMP writer), `window_sdl2`, `window_win32`,
+`window_cocoa`. Host: `memory_map` (raw map, protect, unmap), `env_read` and
+`nano_clock` (both small enough for the SimpleOS kernel, which links the shared
+compositor), `host`, `time`, `fs_v1`, `process`.
+
+- One owner file per window system under `nogc_sync_mut/sffi/window_*_host.spl`, so
+  a program links only the window system it uses.
+- A window title is `text` for Win32 and SDL2. Cocoa takes a runtime value; pass 0.
+- `rt_winit_event_keyboard_input`, `rt_winit_event_mouse_moved` and
+  `rt_winit_window_present_rgba` exist in the seed interpreter only; a native
+  program has no provider for them. Read key, position
+  and button with the `sosix_window_event_*` accessors and present `[u32]`.
+- `rt_winit_buffer_get_pixels`, `rt_winit_buffer_save_bmp` and
+  `rt_winit_save_pixels_bmp` take raw pointers natively, and only the interpreter
+  fills them in. The doors of `window_winit_buffer` do this work in Simple.
