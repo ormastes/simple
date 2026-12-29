@@ -179,13 +179,34 @@ fn ensure_i64_vreg<M: Module>(
     ensure_i64_typed(builder, val, signed)
 }
 
+/// Convert an integer Cranelift value to a floating-point value (`F32` or `F64`),
+/// widening narrow integers with the right extension (`sextend` for signed,
+/// `uextend` for unsigned or unknown) and emitting `fcvt_from_uint` when the
+/// operand is statically unsigned (`Some(false)`), else `fcvt_from_sint`.
+pub(crate) fn int_to_float(
+    builder: &mut FunctionBuilder,
+    val: cranelift_codegen::ir::Value,
+    target_float: cranelift_codegen::ir::Type,
+    signed: Option<bool>,
+) -> cranelift_codegen::ir::Value {
+    let wide = ensure_i64_typed(builder, val, signed);
+    if signed == Some(false) {
+        builder.ins().fcvt_from_uint(target_float, wide)
+    } else {
+        builder.ins().fcvt_from_sint(target_float, wide)
+    }
+}
+
 /// Coerce both operands to matching types for binary operations.
-/// If either is float, convert the other to float too.
+/// If either is float, convert the other to float too (honoring unsigned
+/// integers via `fcvt_from_uint` and narrow signed integers via `sextend`).
 /// If both are int, ensure both are i64.
 fn coerce_binop_operands(
     builder: &mut FunctionBuilder,
     lhs: cranelift_codegen::ir::Value,
     rhs: cranelift_codegen::ir::Value,
+    lhs_signed: Option<bool>,
+    rhs_signed: Option<bool>,
 ) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value, bool) {
     let lhs_type = builder.func.dfg.value_type(lhs);
     let rhs_type = builder.func.dfg.value_type(rhs);
@@ -205,14 +226,12 @@ fn coerce_binop_operands(
     } else if lhs_is_float && !rhs_is_float {
         // lhs float, rhs int - convert rhs to float
         let target_float = if lhs_type == types::F32 { types::F32 } else { types::F64 };
-        let rhs_i64 = ensure_i64(builder, rhs);
-        let rhs_f = builder.ins().fcvt_from_sint(target_float, rhs_i64);
+        let rhs_f = int_to_float(builder, rhs, target_float, rhs_signed);
         (lhs, rhs_f, true)
     } else if !lhs_is_float && rhs_is_float {
         // lhs int, rhs float - convert lhs to float
         let target_float = if rhs_type == types::F32 { types::F32 } else { types::F64 };
-        let lhs_i64 = ensure_i64(builder, lhs);
-        let lhs_f = builder.ins().fcvt_from_sint(target_float, lhs_i64);
+        let lhs_f = int_to_float(builder, lhs, target_float, lhs_signed);
         (lhs_f, rhs, true)
     } else {
         // Both int - ensure both are i64
@@ -361,10 +380,11 @@ pub(crate) fn compile_binop<M: Module>(
     // sshr vs ushr and sextend vs uextend on shift operations — the RHS is a
     // non-negative shift count and always widens uextend.
     let lhs_signed = vreg_is_signed(ctx, left_vreg);
+    let rhs_signed = vreg_is_signed(ctx, right_vreg);
     // Division and remainder are unsigned when EITHER operand is statically
     // unsigned, the same rule the ordering comparisons below use: in
     // `100 / x_u64` the literal is typed i64 but the quotient is a u64.
-    let unsigned_divide = lhs_signed == Some(false) || vreg_is_signed(ctx, right_vreg) == Some(false);
+    let unsigned_divide = lhs_signed == Some(false) || rhs_signed == Some(false);
 
     // A cross-block f64 operand is carried through an i64-typed Cranelift
     // Variable (cross-block VRegs are declared i64; `def_var` bitcasts f64->i64
@@ -405,7 +425,7 @@ pub(crate) fn compile_binop<M: Module>(
     let pre_rhs_is_int = !matches!(builder.func.dfg.value_type(pre_rhs), types::F32 | types::F64);
 
     // Coerce operands to matching types (handles mixed int/float)
-    let (lhs, rhs, is_float) = coerce_binop_operands(builder, lhs, rhs);
+    let (lhs, rhs, is_float) = coerce_binop_operands(builder, lhs, rhs, lhs_signed, rhs_signed);
     // Sandboxed module: a zero integer divisor leaves the sandbox with a trap
     // code instead of raising #DE (SIGFPE/SIGILL) in the host process.
     if !is_float
@@ -871,7 +891,7 @@ pub(crate) fn compile_binop<M: Module>(
                 } else if rhs_type.is_float() {
                     rhs
                 } else {
-                    builder.ins().fcvt_from_sint(types::F64, rhs)
+                    int_to_float(builder, rhs, types::F64, rhs_signed)
                 };
                 let res = call_runtime_2(ctx, builder, "rt_math_pow", lhs_f64, rhs_f64);
                 if lhs_type == types::F32 {
@@ -1335,8 +1355,11 @@ pub(crate) fn compile_interp_call<M: Module>(
 
 #[cfg(test)]
 mod ordering_dispatch_tests {
-    use super::ordering_needs_dynamic_cmp;
+    use super::{coerce_binop_operands, int_to_float, ordering_needs_dynamic_cmp};
     use crate::hir::TypeId;
+    use cranelift_codegen::ir::{types, AbiParam, Function, InstBuilder, Signature};
+    use cranelift_codegen::isa::CallConv;
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 
     #[test]
     fn only_explicit_any_selects_tag_aware_ordering_for_untyped_values() {
@@ -1346,5 +1369,89 @@ mod ordering_dispatch_tests {
         assert!(!ordering_needs_dynamic_cmp(Some(TypeId::I64), None));
         assert!(!ordering_needs_dynamic_cmp(None, None));
         assert!(!ordering_needs_dynamic_cmp(Some(TypeId::ANY), Some(TypeId::I64)));
+    }
+
+    fn build_coerce_clif(
+        lhs_ty: types::Type,
+        rhs_ty: types::Type,
+        lhs_signed: Option<bool>,
+        rhs_signed: Option<bool>,
+    ) -> String {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(lhs_ty));
+        sig.params.push(AbiParam::new(rhs_ty));
+        sig.returns.push(AbiParam::new(types::F64));
+        let mut func = Function::with_name_signature(cranelift_codegen::ir::UserFuncName::user(0, 0), sig);
+        let mut fb_ctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut func, &mut fb_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let lhs = builder.block_params(entry)[0];
+        let rhs = builder.block_params(entry)[1];
+        let (l, r, is_float) = coerce_binop_operands(&mut builder, lhs, rhs, lhs_signed, rhs_signed);
+        assert!(is_float);
+        let sum = builder.ins().fadd(l, r);
+        let ret = if builder.func.dfg.value_type(sum) == types::F32 {
+            builder.ins().fpromote(types::F64, sum)
+        } else {
+            sum
+        };
+        builder.ins().return_(&[ret]);
+        builder.finalize();
+        func.display().to_string()
+    }
+
+    #[test]
+    fn coerce_binop_u64_beside_float_emits_fcvt_from_uint() {
+        let clif_fu = build_coerce_clif(types::F64, types::I64, None, Some(false));
+        assert!(clif_fu.contains("fcvt_from_uint"), "expected fcvt_from_uint:\n{clif_fu}");
+        assert!(
+            !clif_fu.contains("fcvt_from_sint"),
+            "unexpected fcvt_from_sint:\n{clif_fu}"
+        );
+
+        let clif_uf = build_coerce_clif(types::I64, types::F64, Some(false), None);
+        assert!(clif_uf.contains("fcvt_from_uint"), "expected fcvt_from_uint:\n{clif_uf}");
+        assert!(
+            !clif_uf.contains("fcvt_from_sint"),
+            "unexpected fcvt_from_sint:\n{clif_uf}"
+        );
+
+        let clif_f32u = build_coerce_clif(types::F32, types::I64, None, Some(false));
+        assert!(
+            clif_f32u.contains("fcvt_from_uint.f32"),
+            "expected fcvt_from_uint.f32:\n{clif_f32u}"
+        );
+    }
+
+    #[test]
+    fn coerce_binop_narrow_signed_int_beside_float_sextends_and_uses_sint() {
+        let clif = build_coerce_clif(types::I32, types::F64, Some(true), None);
+        assert!(clif.contains("sextend.i64"), "expected sextend.i64:\n{clif}");
+        assert!(clif.contains("fcvt_from_sint"), "expected fcvt_from_sint:\n{clif}");
+        assert!(!clif.contains("fcvt_from_uint"), "unexpected fcvt_from_uint:\n{clif}");
+    }
+
+    #[test]
+    fn int_to_float_dispatches_signedness_for_pow_and_calls() {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::F64));
+        let mut func = Function::with_name_signature(cranelift_codegen::ir::UserFuncName::user(0, 1), sig);
+        let mut fb_ctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut func, &mut fb_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let p = builder.block_params(entry)[0];
+        let u = int_to_float(&mut builder, p, types::F64, Some(false));
+        builder.ins().return_(&[u]);
+        builder.finalize();
+        let clif = func.display().to_string();
+        assert!(clif.contains("fcvt_from_uint.f64"), "expected fcvt_from_uint:\n{clif}");
+        assert!(!clif.contains("fcvt_from_sint"), "unexpected fcvt_from_sint:\n{clif}");
     }
 }

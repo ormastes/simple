@@ -6421,6 +6421,32 @@ impl<'a> MirLowerer<'a> {
         Ok(())
     }
 
+    /// Return whether `target` is reachable from `start` via current MIR CFG edges.
+    fn is_block_reachable_from(&self, start: BlockId, target: BlockId) -> MirLowerResult<bool> {
+        if start == target {
+            return Ok(true);
+        }
+        let LowererState::Lowering { func, .. } = &self.state else {
+            return Err(LowererState::idle_state_error());
+        };
+        let mut visited = std::collections::HashSet::new();
+        let mut stack = vec![start];
+        visited.insert(start);
+        while let Some(bb) = stack.pop() {
+            if let Some(block) = func.block(bb) {
+                for succ in block.terminator.successors() {
+                    if succ == target {
+                        return Ok(true);
+                    }
+                    if visited.insert(succ) {
+                        stack.push(succ);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Emit the defers registered at or above `depth` in LIFO order (reverse
     /// of registration order), keeping the tail value. `depth` 0 is every
     /// open scope (a `return`); a loop's depth is its body (`break`/`continue`);
@@ -6430,12 +6456,15 @@ impl<'a> MirLowerer<'a> {
         depth: usize,
         contract: Option<&HirContract>,
     ) -> MirLowerResult<()> {
-        let deferred: Vec<Vec<HirStmt>> = self
+        let orig_tail: Vec<Vec<HirStmt>> = self
             .state
             .try_defer_stack()?
             .get(depth..)
             .map(|d| d.to_vec())
             .unwrap_or_default();
+        if orig_tail.is_empty() {
+            return Ok(());
+        }
 
         // Deferred code runs AFTER the scope's value is computed and must not
         // replace it: the implicit-tail return reads `last_expr_value` after
@@ -6444,13 +6473,46 @@ impl<'a> MirLowerer<'a> {
         // handle). See doc/08_tracking/bug/
         // seed_mir_defer_clobbers_implicit_tail_return_2026-11-06.md
         let tail_value = self.last_expr_value;
-        for body in deferred.iter().rev() {
-            for stmt in body {
-                self.lower_stmt(stmt, contract)?;
+        let result = (|| -> MirLowerResult<()> {
+            for idx in (1..=orig_tail.len()).rev() {
+                let target_depth = depth + idx - 1;
+                // Pop the currently-running defer (and any already-emitted
+                // later defers) before lowering its body so `?` / `return`
+                // inside it emits only earlier defers `[0..target_depth]` once
+                // and never re-enters this defer (which overflowed the stack).
+                // See doc/08_tracking/bug/
+                // seed_question_mark_in_defer_block_overflows_stack_2026-12-24.md
+                self.state.try_defer_stack_mut()?.truncate(target_depth);
+                let start_bb = self.with_func(|_, bb| bb)?;
+                for stmt in &orig_tail[idx - 1] {
+                    self.lower_stmt(stmt, contract)?;
+                }
+                let after_body_bb = self.with_func(|_, bb| bb)?;
+                if !self.is_block_reachable_from(start_bb, after_body_bb)? {
+                    // This defer unconditionally diverged (`return`/`break`/`continue`),
+                    // so its exit edge already emitted any nested and earlier defers.
+                    break;
+                }
+                if self.state.try_defer_stack()?.len() > target_depth {
+                    self.close_defer_scope(target_depth, contract)?;
+                    let after_nested_bb = self.with_func(|_, bb| bb)?;
+                    if !self.is_block_reachable_from(start_bb, after_nested_bb)? {
+                        break;
+                    }
+                }
             }
+            Ok(())
+        })();
+
+        // Always restore `[0..depth] + orig_tail` (on both Ok and Err paths) so
+        // conditional exits (`if c: return`) preserve outer defers for
+        // fallthrough code; `close_defer_scope` truncates to `depth` afterwards.
+        if let Ok(stack) = self.state.try_defer_stack_mut() {
+            stack.truncate(depth);
+            stack.extend(orig_tail);
         }
         self.last_expr_value = tail_value;
-        Ok(())
+        result
     }
 
     /// Emit all deferred blocks in LIFO order: the exit of every open scope
