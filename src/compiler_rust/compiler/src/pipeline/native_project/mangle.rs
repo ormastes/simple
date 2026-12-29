@@ -714,6 +714,15 @@ pub(crate) fn mangle_mir(
         }
     }
 
+    let old_dynamic = std::mem::take(&mut mir.dynamic_init_globals);
+    for name in old_dynamic {
+        if let Some(mangled) = local_global_mangled.get(&name) {
+            mir.dynamic_init_globals.insert(mangled.clone());
+        } else {
+            mir.dynamic_init_globals.insert(name);
+        }
+    }
+
     // Build a set of all known mangled names.
     let known_mangled: std::collections::HashSet<String> = {
         let mut set: std::collections::HashSet<String> = import_map

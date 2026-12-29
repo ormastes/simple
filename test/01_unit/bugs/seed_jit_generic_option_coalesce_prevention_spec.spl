@@ -1,0 +1,106 @@
+# Prevention spec for bug seed_jit_generic_option_coalesce_refused_2026-12-24.
+# Verifies generic Option<A> ?? d parity with A? ?? d across scalars, text,
+# structs, arrays, chained coalescing, and ensures genuine uncoalesced generic
+# Option<A> returns are still rejected with E1003.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+struct Boxed:
+    v: i64
+
+fn opt<A>(x: Option<A>, d: A) -> A:
+    x ?? d
+
+fn opt_q<A>(x: A?, d: A) -> A:
+    x ?? d
+
+fn opt_chain<A>(x: Option<A>, y: Option<A>, d: A) -> A:
+    (x ?? y) ?? d
+
+fn keep_opt<A>(x: Option<A>, d: Option<A>) -> Option<A>:
+    x ?? d
+
+fn runner_bin() -> text:
+    self_exe_path() ?? "missing"
+
+describe "seed_jit_generic_option_coalesce prevention":
+    it "handles i64, bool, text, and f64 payloads with parity between Option<A> and A?":
+        val i_some: Option<i64> = Some(3)
+        val i_zero: Option<i64> = Some(0)
+        val i_none: Option<i64> = None
+        expect(opt(i_some, 9)).to_equal(3)
+        expect(opt(i_zero, 9)).to_equal(0)
+        expect(opt(i_none, 9)).to_equal(9)
+        expect(opt_q(Some(3), 9)).to_equal(3)
+        expect(opt_q(nil, 9)).to_equal(9)
+
+        val b_false: Option<bool> = Some(false)
+        val b_true: Option<bool> = Some(true)
+        val b_none: Option<bool> = None
+        expect(opt(b_false, true)).to_equal(false)
+        expect(opt(b_true, false)).to_equal(true)
+        expect(opt(b_none, true)).to_equal(true)
+
+        val s_some: Option<text> = Some("hello")
+        val s_empty: Option<text> = Some("")
+        val s_none: Option<text> = None
+        expect(opt(s_some, "fallback")).to_equal("hello")
+        expect(opt(s_empty, "fallback")).to_equal("")
+        expect(opt(s_none, "fallback")).to_equal("fallback")
+
+        val f_some: Option<f64> = Some(3.5)
+        val f_none: Option<f64> = None
+        expect(opt(f_some, 9.0)).to_equal(3.5)
+        expect(opt(f_none, 9.0)).to_equal(9.0)
+
+    it "handles struct and array payloads plus chained Option<A> coalescing":
+        val st_some: Option<Boxed> = Some(Boxed(v: 42))
+        val st_none: Option<Boxed> = None
+        expect(opt(st_some, Boxed(v: 7)).v).to_equal(42)
+        expect(opt(st_none, Boxed(v: 7)).v).to_equal(7)
+
+        val arr_some: Option<[i64]> = Some([10, 20, 30])
+        val arr_none: Option<[i64]> = None
+        expect(opt(arr_some, [1]).len()).to_equal(3)
+        expect(opt(arr_none, [1, 2]).len()).to_equal(2)
+
+        val a: Option<i64> = None
+        val b: Option<i64> = Some(11)
+        val c: Option<i64> = None
+        expect(opt_chain(a, b, 99)).to_equal(11)
+        expect(opt_chain(a, c, 99)).to_equal(99)
+        val kept = keep_opt(a, b)
+        expect(kept ?? 0).to_equal(11)
+
+    it "still rejects uncoalesced or Option-constructor defaults returned as A under strict JIT":
+        val bin = runner_bin()
+        val fixtures = [
+            "test/fixtures/compiler/seed_jit_generic_option_coalesce/bad_opt_default_return.spl",
+            "test/fixtures/compiler/seed_jit_generic_option_coalesce/bad_some_default_return.spl",
+            "test/fixtures/compiler/seed_jit_generic_option_coalesce/bad_option_dot_some_return.spl",
+            "test/fixtures/compiler/seed_jit_generic_option_coalesce/bad_option_colon_none_return.spl",
+            "test/fixtures/compiler/seed_jit_generic_option_coalesce/bad_nil_default_return.spl",
+            "test/fixtures/compiler/seed_jit_generic_option_coalesce/bad_none_default_return.spl"
+        ]
+        for fixture in fixtures:
+            val res = shell("SIMPLE_RUST_SEED_WARNING=0 SIMPLE_LIB=src SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 \"" + bin + "\" run \"" + fixture + "\" 2>&1")
+            expect(res.exit_code).to_be_greater_than(0)
+            expect(res.stdout).to_contain("E1003")
+
+    it "achieves strict JIT and interpreter parity across the full generic Option<A> coalesce matrix":
+        val fixture = "test/fixtures/compiler/seed_jit_generic_option_coalesce/prevention_matrix.spl"
+        val bin = runner_bin()
+        val jit_res = shell("SIMPLE_RUST_SEED_WARNING=0 SIMPLE_LIB=src SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 \"" + bin + "\" run \"" + fixture + "\"")
+        val interp_res = shell("SIMPLE_RUST_SEED_WARNING=0 SIMPLE_LIB=src SIMPLE_EXECUTION_MODE=interpret \"" + bin + "\" run \"" + fixture + "\"")
+        expect(jit_res.exit_code).to_equal(0)
+        expect(interp_res.exit_code).to_equal(0)
+        expect(jit_res.stdout.trim()).to_equal(interp_res.stdout.trim())
+        expect(jit_res.stdout).to_contain("i=3,0,9,3,9")
+        expect(jit_res.stdout).to_contain("b=false,true,true")
+        expect(jit_res.stdout).to_contain("s=hello,||,fb")
+        expect(jit_res.stdout).to_contain("f=3.5,9.0")
+        expect(jit_res.stdout).to_contain("st=42,7")
+        expect(jit_res.stdout).to_contain("arr=3,2")
+        expect(jit_res.stdout).to_contain("ch=11,99,11")
