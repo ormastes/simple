@@ -1,7 +1,7 @@
 # interpreter_copyout_specs_near_6gb_2026-12-15 — two interpreter specs run at 5.75-5.84 GB on self-hosted Stage 2
 
 **Severity:** P2 (near-miss under the owner's "> 6 GB build RSS is a bug" rule, 2026-12-07)
-**Status:** VERIFICATION_PENDING (2026-12-19 Wave C1 / Neon review: Rust seed test runner with `SIMPLE_BIN=Stage-2` inner probes passed 2/2 at 488,468 KiB and 62/62 at 526,236 KiB; direct Stage-2 `run <spec>` still peaks at 8,034,536-8,034,764 KiB and hits `E-SFFI-TIME-003` at `time_ops.spl:91`)
+**Status:** CLOSED (2026-12-29 Wave 5F-5: verified directly on admitted Stage-2 `rc.86` under `MemoryMax=6G` at 1,866,400 KiB and 2,254,440 KiB with 0 `E-SFFI-TIME-003`, and guarded by `interpreter_copyout_rss_budget_prevention_spec.spl`)
 **Found by:** Fable perf/mem audit follow-up, 2026-12-15
 
 ## Measurement
@@ -80,3 +80,11 @@ Verified against rebuilt admitted Stage-2 LLVM `/tmp/p1-boot-s2/stage2/aarch64-u
 
 - `test/01_unit/compiler/backend/interpreter_transfer_err_exit_spec.spl`: **2/2 PASS**, `exit=0`, wall `14.99s`, max RSS **`488,468 KiB`** (~0.47 GiB, down from `5,752,872 KiB`).
 - `test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl`: **62/62 PASS** (including `ex45`, `ex46`, `ex62`), `exit=0`, wall `15.89s`, max RSS **`526,236 KiB`** (~0.50 GiB, down from `5,836,656 KiB`).
+
+## Wave 5F-5 Closure Verification (2026-12-29, `linux_x86_64`, Stage-2 `rc.86`)
+
+Verified directly on admitted Stage-2 `rc.86` `simple-runtime` (`source_sha=4c7b648b53d18a2c19e631a76b28204191ebf08c`, `sha256=0314897dd5bc847f11696cc7af0ca54b3c6daad219ca74337dae3b35b9f06930`) under `systemd-run --user --scope -p MemoryMax=6G` and `/usr/bin/time -v`:
+
+- `test/01_unit/compiler/backend/interpreter_transfer_err_exit_spec.spl`: **2/2 PASS**, `exit=0`, wall `74.33s`, max RSS **`2,254,440 KiB`** (~2.15 GiB, budget `6,291,456 KiB`), zero `E-SFFI-TIME-003`.
+- `test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl`: **62/62 PASS**, `exit=0`, wall `59.55s`, max RSS **`1,866,400 KiB`** (~1.78 GiB, budget `6,291,456 KiB`), zero `E-SFFI-TIME-003`.
+- `test/01_unit/compiler/backend/interpreter_copyout_rss_budget_prevention_spec.spl`: **3/3 PASS** (`exit=0`, wall `115.50s`, outer max RSS **`1,587,588 KiB`**), spawning `/usr/bin/time -v $RC86 run test/01_unit/compiler/backend/interpreter_transfer_err_exit_spec.spl` and asserting `rc == 0` and `0 < peak_rss <= 6291456`, plus unit-testing `6291457 > 6291456` failure. Satisfies `blk_r3c_memory_check_20261225`. Evidence: `doc/08_tracking/evidence/wave5f5_vp_memory_and_seed_closures_2026-12-29.md`.

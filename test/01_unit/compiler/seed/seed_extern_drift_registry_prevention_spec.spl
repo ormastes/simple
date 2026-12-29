@@ -1,0 +1,52 @@
+# Prevention spec for seed_extern_drift_test_five_unregistered_2026-12-23
+#
+# Prevents regression of the five extern symbols flagged by
+# extern_dispatch_covers_declared_runtime_symbols_with_live_callers:
+#   1. rt_unwrap_or_self must stay registered in interpreter_extern/mod.rs
+#      (enum_sffi::rt_unwrap_or_self_fn) and out of ALLOWED_KNOWN_GAPS.
+#   2. rt_bdd_describe_start_rv, rt_bdd_describe_end, rt_bdd_it_start_rv, and
+#      rt_bdd_it_end (native-only spipe_inline_helpers) must stay explicitly
+#      documented in ALLOWED_KNOWN_GAPS in extern_drift_tests.rs with rationale.
+#   3. The extern_drift_tests.rs drift guard must remain intact so no declared
+#      runtime symbol with live callers can silently go unregistered.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+fn _allowed_known_gaps_section(src: text) -> text:
+    val start = src.index_of("const ALLOWED_KNOWN_GAPS:")
+    if start < 0:
+        return ""
+    val rest = src.slice(start, src.len())
+    val end = rest.index_of("];")
+    if end < 0:
+        return ""
+    rest.slice(0, end + 2)
+
+describe "Seed extern drift registry prevention":
+    it "keeps rt_unwrap_or_self registered in EXTERN_DISPATCH and absent from ALLOWED_KNOWN_GAPS":
+        val mod_rs = file_read("src/compiler_rust/compiler/src/interpreter_extern/mod.rs")
+        val enum_rs = file_read("src/compiler_rust/compiler/src/interpreter_extern/enum_sffi.rs")
+        val drift_rs = file_read("src/compiler_rust/compiler/src/interpreter_extern/extern_drift_tests.rs")
+        val gaps = _allowed_known_gaps_section(drift_rs)
+
+        expect(mod_rs).to_contain("insert_simple!(\"rt_unwrap_or_self\", enum_sffi::rt_unwrap_or_self_fn);")
+        expect(enum_rs).to_contain("pub fn rt_unwrap_or_self_fn(")
+        expect(gaps.len() > 0).to_equal(true)
+        expect(gaps.contains("\"rt_unwrap_or_self\"")).to_equal(false)
+
+    it "documents all four native-only rt_bdd_* symbols in ALLOWED_KNOWN_GAPS with rationale":
+        val drift_rs = file_read("src/compiler_rust/compiler/src/interpreter_extern/extern_drift_tests.rs")
+        val gaps = _allowed_known_gaps_section(drift_rs)
+        expect(gaps.len() > 0).to_equal(true)
+
+        expect(gaps).to_contain("(\"rt_bdd_describe_end\", \"declared and called only in the helper text the test runner prepends to a spec it compiles natively (spipe_inline_helpers); see rt_bdd_clear_state\")")
+        expect(gaps).to_contain("(\"rt_bdd_describe_start_rv\", \"see rt_bdd_describe_end\")")
+        expect(gaps).to_contain("(\"rt_bdd_it_end\", \"see rt_bdd_describe_end\")")
+        expect(gaps).to_contain("(\"rt_bdd_it_start_rv\", \"see rt_bdd_describe_end\")")
+
+    it "keeps the extern_drift_tests live-caller drift guard active":
+        val drift_rs = file_read("src/compiler_rust/compiler/src/interpreter_extern/extern_drift_tests.rs")
+        expect(drift_rs).to_contain("fn extern_dispatch_covers_declared_runtime_symbols_with_live_callers()")
+        expect(drift_rs).to_contain("missing.is_empty()")
+        expect(drift_rs).to_contain("!EXTERN_DISPATCH.contains_key(name)")
