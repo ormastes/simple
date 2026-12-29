@@ -1219,6 +1219,7 @@ int64_t  rt_box_flat_bool_option_for_any(int64_t raw);
 int64_t  rt_box_flat_f64_option_for_any(int64_t raw);
 int64_t  rt_box_tagged_option_for_any(int64_t v);
 int64_t  rt_unwrap_or_value(int64_t value, int64_t default_val);
+int64_t  rt_unwrap_or_else(int64_t value, int64_t closure_value);
 int64_t  rt_unwrap_or_trap(int64_t value);
 
 /* Codegen-emitted entry points recovered 2026-08-21 -- see

@@ -1932,7 +1932,11 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::BuiltinCall { name, args }
                 if matches!(
                     name.as_str(),
-                    "rt_unwrap_or_self" | "rt_unwrap_or_trap" | "rt_unwrap_or_value" | "rt_enum_payload"
+                    "rt_unwrap_or_self"
+                        | "rt_unwrap_or_trap"
+                        | "rt_unwrap_or_value"
+                        | "rt_unwrap_or_else"
+                        | "rt_enum_payload"
                 ) =>
             {
                 !matches!(
@@ -1943,7 +1947,7 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::MethodCall { method, .. }
                 if matches!(
                     method.as_str(),
-                    "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "first" | "last" | "get" | "at"
+                    "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "unwrap_or_else" | "first" | "last" | "get" | "at"
                 ) =>
             {
                 true
@@ -1983,7 +1987,11 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::BuiltinCall { name, args }
                 if matches!(
                     name.as_str(),
-                    "rt_unwrap_or_self" | "rt_unwrap_or_trap" | "rt_unwrap_or_value" | "rt_enum_payload"
+                    "rt_unwrap_or_self"
+                        | "rt_unwrap_or_trap"
+                        | "rt_unwrap_or_value"
+                        | "rt_unwrap_or_else"
+                        | "rt_enum_payload"
                 ) =>
             {
                 !matches!(
@@ -1994,7 +2002,7 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::MethodCall { method, .. }
                 if matches!(
                     method.as_str(),
-                    "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "first" | "last" | "get" | "at"
+                    "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "unwrap_or_else" | "first" | "last" | "get" | "at"
                 ) =>
             {
                 true
@@ -2021,7 +2029,7 @@ impl<'a> MirLowerer<'a> {
             }
             HirExprKind::MethodCall { method, .. } => !matches!(
                 method.as_str(),
-                "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "first" | "last" | "get" | "at"
+                "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "unwrap_or_else" | "first" | "last" | "get" | "at"
             ),
             _ => false,
         }

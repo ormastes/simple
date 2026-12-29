@@ -11110,6 +11110,53 @@ fn native_module_alias_static_call_lowers_as_a_plain_call() {
     assert_eq!(aliased, direct, "g.Thing.make(5) must lower like Thing.make(5)");
 }
 
+/// Shadowed `alias.Type.static_fn(...)` when bare `Type` is bound to another
+/// class must refuse the call instead of falling through to `MethodCallStatic`
+/// (which hands the receiver word as the first parameter on LLVM).
+/// doc/08_tracking/bug/seed_llvm_module_alias_static_call_wrong_value_2026-12-23.md
+#[test]
+fn native_module_alias_static_call_refuses_shadowed_bare_name() {
+    use crate::hir::Lowerer;
+    use crate::module_resolver::ModuleResolver;
+    use std::sync::Arc;
+
+    const LOCAL: &str = "class Thing:\n    z: text\n    w: i64\n\n";
+    const REMOTE: &str = "class Thing:\n    a: i64\n    b: i64\n\nimpl Thing:\n    static fn make(n: i64) -> Thing:\n        Thing(a: n, b: 0)\n";
+    let lower = |entry: &str| {
+        let dir = crate::test_helpers::create_test_project();
+        let root = dir.path().join("src");
+        let sources: Vec<_> = [
+            ("main.spl", entry),
+            ("a/shapes.spl", REMOTE),
+            ("b/shapes.spl", LOCAL),
+        ]
+        .into_iter()
+        .map(|(name, source)| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, source).unwrap();
+            (path, source.to_string())
+        })
+        .collect();
+        let imports = super::imports::build_import_map(&sources, std::slice::from_ref(&root), &root);
+        let ast = simple_parser::Parser::new(entry).parse().unwrap();
+        let use_map = super::imports::build_use_map_from_ast(&ast, &imports.all_mangled, &imports.re_exports);
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), root.clone());
+        let mut lowerer = Lowerer::with_module_resolver(resolver, root.join("main.spl"));
+        lowerer.set_lenient_types(true);
+        lowerer.set_qualified_import_functions(Arc::new(use_map));
+        lowerer.lower_module(&ast)
+    };
+
+    for entry in [
+        "use b.shapes.{Thing}\nuse a.shapes as g\n\nfn build() -> i64:\n    val t = g.Thing.make(5)\n    t.a\n".to_string(),
+        format!("use a.shapes as g\n\n{LOCAL}fn build() -> i64:\n    val t = g.Thing.make(5)\n    t.a\n"),
+    ] {
+        let error = format!("{:?}", lower(&entry).err().expect("a bound bare name must refuse alias.Type.static_fn"));
+        assert!(error.contains("already names another type"), "{error}");
+    }
+}
+
 /// `alias.Type(...)` must never change what a bare `Type` means in the
 /// module: a same-named class bound there (imported from a module with the
 /// same file stem, or declared locally) refuses the construction, and a plain

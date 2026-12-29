@@ -167,7 +167,7 @@ impl<'a> MirLowerer<'a> {
             | "to_i64" => TypeId::I64,
             "find" if args.len() == 1 && !arg_is_callable => TypeId::I64,
             "get" | "remove" | "slice" | "pop" | "keys" | "values" | "items" | "entries" | "unwrap"
-            | "unwrap_or" | "expect" | "map" | "and_then" | "or_else" | "to_int" | "parse_f64"
+            | "unwrap_or" | "unwrap_or_else" | "expect" | "map" | "and_then" | "or_else" | "to_int" | "parse_f64"
             | "parse_float" | "parse_f64_safe" => TypeId::ANY,
             "to_string" | "to_text" => TypeId::STRING,
             "to_i8" => TypeId::I8,

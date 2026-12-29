@@ -293,7 +293,15 @@ fn requalify_enum_check_variant_ids(
 fn is_enum_helper_method(name: &str) -> bool {
     matches!(
         name,
-        "unwrap" | "unwrap_or" | "unwrap_err" | "expect" | "is_some" | "is_none" | "is_ok" | "is_err"
+        "unwrap"
+            | "unwrap_or"
+            | "unwrap_or_else"
+            | "unwrap_err"
+            | "expect"
+            | "is_some"
+            | "is_none"
+            | "is_ok"
+            | "is_err"
     )
 }
 
@@ -1229,7 +1237,7 @@ fn resolve_call_target(
     if !lookup_name.contains('.')
         && matches!(
             lookup_name,
-            "unwrap" | "unwrap_or" | "unwrap_err" | "is_some" | "is_none" | "is_ok" | "is_err"
+            "unwrap" | "unwrap_or" | "unwrap_or_else" | "unwrap_err" | "is_some" | "is_none" | "is_ok" | "is_err"
         )
     {
         // Preserve bare enum-helper call targets so codegen can route them to the
@@ -1490,7 +1498,7 @@ fn resolve_method_call_static(
         if !has_type_qualifier
             && matches!(
                 method,
-                "unwrap" | "unwrap_or" | "unwrap_err" | "is_some" | "is_none" | "is_ok" | "is_err"
+                "unwrap" | "unwrap_or" | "unwrap_or_else" | "unwrap_err" | "is_some" | "is_none" | "is_ok" | "is_err"
             )
         {
             // Preserve enum helper method names when the receiver type could not be

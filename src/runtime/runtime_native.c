@@ -18241,6 +18241,45 @@ int64_t rt_option_map(int64_t value, int64_t closure_value) {
     return rt_enum_new(1, 0, mapped);
 }
 
+typedef int64_t (*RtClosure0Fn)(int64_t closure);
+
+/* Option/Result::unwrap_or_else. Mirrors Rust rt_unwrap_or_else in
+ * runtime/src/value/objects.rs: returns the payload of a present Option.Some,
+ * Result.Ok, or flat-nullable value without invoking the closure; invokes
+ * closure() on nil/Option.None and closure(err_payload) on Result.Err. */
+int64_t rt_unwrap_or_else(int64_t value, int64_t closure_value) {
+    if (value == rt_core_nil()) {
+        int64_t func_ptr = rt_closure_func_ptr(closure_value);
+        if (!func_ptr) return rt_core_nil();
+        return ((RtClosure0Fn)(uintptr_t)func_ptr)(closure_value);
+    }
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (!e) return value; /* bare/flat-nullable present payload */
+
+    if (e->enum_id == RT_OPTION_ENUM_ID) {
+        if (e->discriminant == 0 || e->discriminant == RT_DISC_SOME) return e->payload;
+        if (e->discriminant == 1 || e->discriminant == RT_DISC_NONE) {
+            int64_t func_ptr = rt_closure_func_ptr(closure_value);
+            if (!func_ptr) return rt_core_nil();
+            return ((RtClosure0Fn)(uintptr_t)func_ptr)(closure_value);
+        }
+        return value;
+    }
+
+    if (rt_is_result_enum_id(e->enum_id)) {
+        if (rt_result_disc_is_ok(e->discriminant)) return e->payload;
+        if (rt_result_disc_is_err(e->discriminant)) {
+            int64_t func_ptr = rt_closure_func_ptr(closure_value);
+            if (!func_ptr) return rt_core_nil();
+            RtArrayElemFn func = (RtArrayElemFn)(uintptr_t)func_ptr;
+            return func(closure_value, e->payload);
+        }
+    }
+
+    /* Arbitrary user enum: preserve the pre-existing "return self" fallback. */
+    return value;
+}
+
 /* Receiver-polymorphic map: arrays go to rt_array_map, everything else keeps
  * the exact rt_option_map result. Mirrors the Rust rt_map. The in-tree comment
  * that claimed rt_option_map "also works for arrays" was WRONG in the silent

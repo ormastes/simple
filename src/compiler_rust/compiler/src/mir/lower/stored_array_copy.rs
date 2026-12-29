@@ -2303,7 +2303,10 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             }
             None => {
                 if (self.builtin_receiver)(receiver.ty)
-                    && !matches!(method.as_str(), "first" | "last" | "get" | "unwrap" | "unwrap_or")
+                    && !matches!(
+                        method.as_str(),
+                        "first" | "last" | "get" | "unwrap" | "unwrap_or" | "unwrap_or_else"
+                    )
                 {
                     return None;
                 }
@@ -5244,7 +5247,7 @@ fn extracted_container_place(v: &HirExpr) -> Option<&HirExpr> {
         }
         HirExprKind::MethodCall {
             receiver, method, ..
-        } if matches!(method.as_str(), "unwrap" | "unwrap_or") => Some(receiver),
+        } if matches!(method.as_str(), "unwrap" | "unwrap_or" | "unwrap_or_else") => Some(receiver),
         _ => None,
     }
 }
@@ -5511,7 +5514,7 @@ fn holder_names(
             }
             HirExprKind::MethodCall {
                 receiver, method, ..
-            } if matches!(method.as_str(), "unwrap" | "unwrap_or") => held(receiver, set, ia)
+            } if matches!(method.as_str(), "unwrap" | "unwrap_or" | "unwrap_or_else") => held(receiver, set, ia)
                 .into_iter()
                 .map(|p| if p.is_empty() { p } else { p[1..].to_vec() })
                 .collect(),
@@ -5717,6 +5720,7 @@ fn is_builtin_early_method(method: &str) -> bool {
             | "reversed"
             | "unwrap"
             | "unwrap_or"
+            | "unwrap_or_else"
             | "is_some"
             | "is_none"
             | "is_ok"

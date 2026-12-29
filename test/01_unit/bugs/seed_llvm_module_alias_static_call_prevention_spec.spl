@@ -1,0 +1,36 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: shadowed alias.Type.static_fn() is refused instead of silently miscompiling on LLVM
+
+Bug: seed_llvm_module_alias_static_call_wrong_value_2026-12-23
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, getpid}
+
+val FIXTURES = "test/fixtures/compiler/seed_module_alias_static_call"
+
+fn build_and_run(backend: text, name: text) -> text:
+    val dir = "build/test/seed_llvm_module_alias_static_call_prev_{backend}_{name}_{getpid()}"
+    if not dir_create_all(dir): return "cannot create {dir}"
+    val (log, err, built) = process_run("env", ["SIMPLE_NATIVE_BUILD_RUST=1", simple_binary(), "native-build", "--backend", backend,
+        "--source", FIXTURES, "--entry", "{FIXTURES}/{name}.spl", "--entry-closure", "--cache-dir", dir + "/cache", "-o", dir + "/program"])
+    var result = "build {built}: {log}{err}"
+    if built == 0:
+        val (out, run_err, code) = process_run(dir + "/program", [])
+        result = if code == 0: out.trim() else: "exit {code}: {run_err}"
+    val removed = dir_remove_all(dir)
+    if not removed: return "cannot remove {dir}"
+    result
+
+describe "module alias static method call shadowed name prevention":
+    it "refuses alias.Type.static_fn when bare Type already names another class on cranelift":
+        val res = build_and_run("cranelift", "entry_shadowed")
+        expect(res.starts_with("build 0")).to_equal(false)
+        expect(res).to_contain("already names another type")
+
+    it "refuses alias.Type.static_fn when bare Type already names another class on llvm":
+        val res = build_and_run("llvm", "entry_shadowed")
+        expect(res.starts_with("build 0")).to_equal(false)
+        expect(res).to_contain("already names another type")

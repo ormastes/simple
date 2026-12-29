@@ -4,7 +4,9 @@
 
 use std::sync::Arc;
 use crate::error::{codes, CompileError, ErrorContext};
-use crate::interpreter::interpreter_call::{evaluate_arguments_with_places, exec_function_with_values_and_writeback};
+use crate::interpreter::interpreter_call::{
+    evaluate_arguments_with_places_for_candidates, exec_function_with_values_and_writeback,
+};
 use crate::interpreter::{
     evaluate_expr, find_and_exec_method, Enums, ImplMethods, BLOCK_SCOPED_ENUMS,
     GLOBAL_ENUMS, GLOBAL_IMPL_METHODS, TRAIT_IMPLS,
@@ -324,8 +326,6 @@ pub fn handle_constructor_methods(
     impl_methods: &ImplMethods,
 ) -> Result<Option<Value>, CompileError> {
     if let Some(class_def) = crate::interpreter::resolve_class_in_scope(classes, class_name)? {
-        let (mut positional_values, mut arg_places) =
-            evaluate_arguments_with_places(args, env, functions, classes, enums, impl_methods)?;
         let mut candidates: Vec<&FunctionDef> = class_def
             .methods
             .iter()
@@ -339,6 +339,15 @@ pub fn handle_constructor_methods(
                     .map(|m| m.as_ref()),
             );
         }
+        let (mut positional_values, mut arg_places) = evaluate_arguments_with_places_for_candidates(
+            args,
+            &candidates,
+            env,
+            functions,
+            classes,
+            enums,
+            impl_methods,
+        )?;
         if let Some(res) = exec_static_method_candidates(
             class_name,
             method,
@@ -546,8 +555,15 @@ pub fn handle_constructor_methods(
         .filter(|m| m.name == method && (m.is_static || !m.params.iter().any(|p| p.name == "self")))
         .collect();
     if !static_candidates.is_empty() {
-        let (mut positional_values, mut arg_places) =
-            evaluate_arguments_with_places(args, env, functions, classes, enums, impl_methods)?;
+        let (mut positional_values, mut arg_places) = evaluate_arguments_with_places_for_candidates(
+            args,
+            &static_candidates,
+            env,
+            functions,
+            classes,
+            enums,
+            impl_methods,
+        )?;
         if let Some(res) = exec_static_method_candidates(
             class_name,
             method,

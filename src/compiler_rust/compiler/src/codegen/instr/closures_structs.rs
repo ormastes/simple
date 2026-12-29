@@ -75,7 +75,15 @@ fn erased_receiver_bind_diag_enabled() -> bool {
 pub(crate) fn is_enum_helper_method_name(method: &str) -> bool {
     matches!(
         method,
-        "unwrap" | "unwrap_or" | "unwrap_err" | "expect" | "is_some" | "is_none" | "is_ok" | "is_err"
+        "unwrap"
+            | "unwrap_or"
+            | "unwrap_or_else"
+            | "unwrap_err"
+            | "expect"
+            | "is_some"
+            | "is_none"
+            | "is_ok"
+            | "is_err"
     )
 }
 
@@ -3651,6 +3659,7 @@ fn try_compile_builtin_method_call<M: Module>(
         // below already threads through unmodified.
         // See doc/08_tracking/bug/native_unwrap_returns_enum_wrapper_instead_of_payload_2026-08-11.md.
         "unwrap_or" => "rt_unwrap_or_value",
+        "unwrap_or_else" => "rt_unwrap_or_else",
         // `opt.or(other)` / `opt.ok_or(err)` (interpreter_method/special/
         // types.rs): `Some` keeps the receiver / wraps its payload in `Ok`,
         // `None` yields `other` / `Err(err)`. Both sides are built eagerly and
