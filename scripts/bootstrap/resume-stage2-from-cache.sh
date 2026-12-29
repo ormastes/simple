@@ -322,5 +322,27 @@ printf 'resume-stage2: fresh output: %s\n' "$fresh_output"
 # immutable private admission, and parent-receipt publication. It preserves
 # content-addressed Stage 2 cache scopes unless explicitly passed --fresh-cache;
 # this wrapper never passes that option.
+resume_bls_helper="$script_dir/bootstrap-local-scheduler.shs"
+if [ -n "${SIMPLE_LOCAL_SCHEDULER_DIR:-}" ] && [ -r "$resume_bls_helper" ]; then
+    . "$resume_bls_helper"
+    bls_acquire_phase_grant "$root" phase2_resume bootstrap_coarse "$threads" 12288 \
+        "$fresh_output" "$fresh_output/phase2-resume-scheduler-grant.sdn" 60000 || exit $?
+    if [ "${BLS_GRANT_HELD:-0}" -eq 1 ]; then
+        if [ "$BLS_ADMITTED_JOBS" -lt "$threads" ]; then
+            threads=$BLS_ADMITTED_JOBS
+        fi
+        trap 'bls_release_phase_grant 129 signal 0; exit 129' HUP
+        trap 'bls_release_phase_grant 130 cancelled 0; exit 130' INT
+        trap 'bls_release_phase_grant 143 cancelled 0; exit 143' TERM
+        res_rc=0
+        sh "$canonical_bootstrap" --full-bootstrap --backend="$backend" \
+            --mode="$mode" --jobs="$threads" --stop-after-stage2 --output="$fresh_output" || res_rc=$?
+        trap - HUP INT TERM
+        res_term=exited
+        [ "$res_rc" -eq 0 ] || res_term=error
+        bls_release_phase_grant "$res_rc" "$res_term" 0
+        exit "$res_rc"
+    fi
+fi
 exec sh "$canonical_bootstrap" --full-bootstrap --backend="$backend" \
     --mode="$mode" --jobs="$threads" --stop-after-stage2 --output="$fresh_output"

@@ -1,0 +1,52 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_method.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Seed native compile: array pop().expect(msg) links and runs without rt_expect_or_trap
+
+Reproducer spec for `seed_native_expect_on_array_pop_undefined_rt_expect_or_trap_2026-12-24`:
+Verifies `native_expect_on_array_pop.spl` and the Decision 21 oracle
+`empty_accessor/tested.spl` under `compile --native --runtime-bundle=core-c-bootstrap`
+for both `--backend=cranelift` and `--backend=llvm`.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_delete, getpid}
+
+val POP_FIXTURE = "test/fixtures/repro/boot_seed/native_expect_on_array_pop.spl"
+val ORACLE_FIXTURE = "test/fixtures/compiler/seed_group2/empty_accessor/tested.spl"
+
+fn compile_and_run_core_c(backend: text, fixture: text, tag: text) -> (i64, text, text):
+    val out_bin = "/tmp/seed_native_expect_pop_repro_{getpid()}_{backend}_{tag}"
+    val (co, ce, c_rc) = process_run(
+        simple_binary(),
+        ["compile", "--native", "--backend={backend}", "--runtime-bundle=core-c-bootstrap", "-o", out_bin, fixture]
+    )
+    if c_rc != 0:
+        return (c_rc, co.trim(), ce.trim())
+    val (ro, re, r_rc) = process_run(out_bin, [])
+    file_delete(out_bin)
+    (r_rc, ro.trim(), re.trim())
+
+describe "Seed native expect on array pop under core-c-bootstrap (reproducer)":
+    it "compiles and prints expect 3 on both Cranelift and LLVM without rt_expect_or_trap":
+        val (c_rc, c_out, c_err) = compile_and_run_core_c("cranelift", POP_FIXTURE, "pop")
+        expect(c_rc).to_equal(0)
+        expect(c_out).to_equal("expect 3")
+        expect(c_err.contains("rt_expect_or_trap")).to_equal(false)
+
+        val (l_rc, l_out, l_err) = compile_and_run_core_c("llvm", POP_FIXTURE, "pop")
+        expect(l_rc).to_equal(0)
+        expect(l_out).to_equal("expect 3")
+        expect(l_err.contains("rt_expect_or_trap")).to_equal(false)
+
+    it "compiles and runs the full Decision 21 empty_accessor/tested.spl oracle on Cranelift and LLVM":
+        val (c_rc, c_out, c_err) = compile_and_run_core_c("cranelift", ORACLE_FIXTURE, "oracle")
+        expect(c_rc).to_equal(0)
+        expect(c_out.ends_with("expect 3")).to_equal(true)
+        expect(c_err.contains("rt_expect_or_trap")).to_equal(false)
+
+        val (l_rc, l_out, l_err) = compile_and_run_core_c("llvm", ORACLE_FIXTURE, "oracle")
+        expect(l_rc).to_equal(0)
+        expect(l_out.ends_with("expect 3")).to_equal(true)
+        expect(l_err.contains("rt_expect_or_trap")).to_equal(false)

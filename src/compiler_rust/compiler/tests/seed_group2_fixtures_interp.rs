@@ -57,3 +57,41 @@ fn an_empty_array_stops_the_program() {
         assert!(out.is_empty() && error.contains(&format!("{method} on empty array")), "{name}: `{out}` `{error}`");
     }
 }
+
+#[test]
+fn accessor_argument_type_alias_is_resolved_in_interpreter() {
+    for (label, source, want_err) in [
+        (
+            "plain_alias_u8_pop",
+            "type Count = i64\nfn take(n: Count) -> i64:\n    n + 1\nvar bytes: [u8] = [5]\nprint take(bytes.pop())\n",
+            Some("argument type mismatch at 0: optional 'i64?' value from `.pop()` into non-optional parameter (declared 'i64')"),
+        ),
+        (
+            "plain_alias_i64_last",
+            "type Count = i64\nfn take(n: Count) -> i64:\n    n + 1\nval xs: [i64] = [5]\nprint take(xs.last())\n",
+            Some("argument type mismatch at 0: optional 'i64?' value from `.last()` into non-optional parameter (declared 'i64')"),
+        ),
+        (
+            "optional_alias_accepted",
+            "type MaybeCount = i64?\nfn keep(n: MaybeCount) -> i64:\n    n ?? 9\nvar full: [i64] = [5]\nvar empty: [i64] = []\nprint \"{keep(full.pop())} {keep(empty.pop())}\"\n",
+            None,
+        ),
+    ] {
+        let ast = Parser::new(source).parse().expect(label);
+        simple_compiler::interpreter::clear_module_cache();
+        simple_compiler::interpreter::clear_interpreter_state();
+        rt_capture_stdout_start();
+        let result = evaluate_module(&ast.items);
+        let out = rt_capture_stdout_stop().trim().to_string();
+        match want_err {
+            Some(expected) => {
+                let err = result.expect_err(label).to_string();
+                assert!(out.is_empty() && err.contains(expected), "{label}: out=`{out}` err=`{err}`");
+            }
+            None => {
+                result.unwrap_or_else(|e| panic!("{label}: unexpected error {e}"));
+                assert_eq!(out, "5 9", "{label}");
+            }
+        }
+    }
+}
