@@ -9,12 +9,13 @@
 # Uses std.io_runtime facades only (no direct rt_env_get / rt_process_run calls).
 
 use common.ui.embedded_runtime.{
+    MobileGuiBackendKind,
     MobilePlatformTarget,
     embedded_execution_mode_label,
     mobile_platform_target_label,
     mobile_gui_backend_label
 }
-use std.io_runtime.{dir_create_all, file_exists, file_read, file_write, process_run}
+use std.io_runtime.{dir_create_all, env_get, file_delete, file_exists, file_read, file_write, process_run}
 use app.io.cli_ops.{cli_get_args}
 use std.nogc_sync_mut.package.mobile.manifest.{
     MobilePackageManifest,
@@ -53,7 +54,6 @@ use std.nogc_sync_mut.package.mobile.app_catalog.{
     mobile_app_manifest_for_entry,
     mobile_app_catalog_format_table
 }
-use std.io_runtime.{env_get}
 
 struct MobileCliResult:
     exit_code: i64
@@ -385,7 +385,7 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
     if spm_plan and project == "" and not req.dry_run:
         return _err_result(false, ["SPM app packaging requires --dry-run for an app without gui.project; there is no shell project to build"])
     if project != "":
-        val problem = _shell_project_problem(req, project)
+        val problem = _shell_project_problem(req, ov.stage_only, project)
         if problem != "":
             return _err_result(req.dry_run, [problem])
         manifest = _with_environment_signing(req, manifest)
@@ -410,6 +410,8 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
         Ok(v): v
         Err(e): return _err_result(req.dry_run, [e])
     if project != "":
+        if plan.gui_backend != MobileGuiBackendKind.TauriWebView:
+            return _err_result(req.dry_run, ["gui.project is a Tauri shell; pass --gui tauri (or --renderer=tauri)"])
         # The project's own compiler resolves imports. The app may live outside
         # the repository that holds the standard library.
         var closure = plan.closure
@@ -587,11 +589,11 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
 
 # An app with its own shell project is built by that project, so the artifact is
 # the one its tests and checks cover. SPM only fixes the inputs and the output.
-fn _shell_project_problem(req: MobileBuildRequest, project: text) -> text:
-    if req.gui != MobileGuiChoice.Tauri:
-        return "gui.project is a Tauri shell; pass --gui tauri (or --renderer=tauri)"
+fn _shell_project_problem(req: MobileBuildRequest, stage_only: bool, project: text) -> text:
     if not req.release:
         return "An app with gui.project is packaged only with --release"
+    if stage_only and not req.dry_run:
+        return "--stage-only is not supported for an app with gui.project"
     if not file_exists("{project}/scripts/package.shs"):
         return "gui.project has no scripts/package.shs: {project}"
     ""
@@ -601,13 +603,13 @@ fn _shell_project_problem(req: MobileBuildRequest, project: text) -> text:
 fn _with_environment_signing(req: MobileBuildRequest, manifest: MobilePackageManifest) -> MobilePackageManifest:
     var out = manifest
     if req.target == MobilePlatformTarget.Android:
-        val key_file = env_get("SIMPLE_ANDROID_KEYSTORE_PROPERTIES")
+        val key_file = env_get("SIMPLE_ANDROID_KEYSTORE_PROPERTIES").trim()
         if key_file != "" and file_exists(key_file):
             var android = out.android
             android.keystore_path = "SIMPLE_ANDROID_KEYSTORE_PROPERTIES"
             android.keystore_alias = "SIMPLE_ANDROID_KEYSTORE_PROPERTIES"
             out.android = android
-    elif env_get("APPLE_DEVELOPMENT_TEAM") != "":
+    elif env_get("APPLE_DEVELOPMENT_TEAM").trim() != "":
         var ios = out.ios
         ios.development_team = "APPLE_DEVELOPMENT_TEAM"
         out.ios = ios
@@ -631,6 +633,8 @@ fn _package_shell_project(
     val command = "sh " + argv.join(" ")
     var problem = ""
     if not req.dry_run:
+        if file_exists(plan.output_artifact):
+            file_delete(plan.output_artifact)
         val (stdout, stderr, code) = process_run("sh", argv)
         if code != 0:
             problem = "Mobile build failed (exit={code}): {_last_lines(stdout + stderr, 8)}"
