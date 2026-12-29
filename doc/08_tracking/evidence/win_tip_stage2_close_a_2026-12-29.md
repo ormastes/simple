@@ -21,13 +21,15 @@
 
 | # | Bug ID | Verdict | Summary |
 |---|--------|---------|---------|
-| 1 | `windows_stage_runnable_pe_admission_2026-11-07` | **CLOSED (`fixed`)** | Live `check-stage-binaries-runnable.shs --verbose` against temp-staged `cc2c5d385200` Stage-2 MSVC `simple.exe` PASSED (`--version rc=0`, `compile rc=0`, `native-build rc=0`, `selftest 15/15`, 54s). Both specs PASS (`1/1` + `4/4`). Temp staging removed immediately. |
+| 1 | `windows_stage_runnable_pe_admission_2026-11-07` | **HELD (`verification_pending`)** | Live `check-stage-binaries-runnable.shs --verbose` against temp-staged `cc2c5d385200` Stage-2 MSVC `simple.exe` PASSED (`--version rc=0`, `compile rc=0`, `native-build rc=0`, `selftest 15/15`, 54s; `executed_count=18 = 15 selftest fixtures + 3 live invocations`). Both specs PASS (`1/1` + `4/4`). Temp staging removed immediately. Held per PR #22079 Carbon review (P1) pending post-`ea2b636e318` GNU PE (`x86_64-pc-windows-gnu`, `todo:919`) live scan. |
 | 2 | `candidate_hir_typekind_escapes_codec_visitor_2026-11-14` | **HELD (`verification_pending`)** | `check-hir-codec-complete.shs` (seed) PASS (`100 decls fresh`, 40s), both HIR specs PASS (`4/4` + `5/5`). Uncached Stage-2 `compile watcher_client.spl --format=smf` under 8192 MiB / 300s timed out (`rc=124`, `peak_commit_mib=3057.75 MiB`) in `phase=parse 972/1606` before entering `phase=hir`. Held under `blk_win_msvc_stage2_watcher_client`. |
 | 3 | `win32_process_observation_v4_unimplemented_hir_warmup_pool_refused_stage2_timeout_2026-12-16` | **HELD (`verification_pending`)** | LLVM 23.1.1 C selfcheck PASS (`0 failure(s)`, `rc=0`, 2s), both unit specs PASS (`2/2` + `3/3`). `native_build_phased_pools_admitted_v1` (`src/app/cli/native_build_output_plan.spl:200-217`) unconditionally returns `false`, making `native_build_main.spl:5229` (`native_build_route: hir_workers=<n> verdict=admitted`) permanently unreachable under `file -> obj`-only policy. Held honestly; never confused `[file-worker]` with `hir-shard`. |
 
-## Bug 1: `windows_stage_runnable_pe_admission_2026-11-07` — CLOSED (`fixed`)
+## Bug 1: `windows_stage_runnable_pe_admission_2026-11-07` — HELD (`verification_pending`)
 
 - Timestamp: `2026-12-29T08:45:19Z` .. `2026-12-29T08:47:02Z`
+- Provenance: Executed Stage-2 MSVC `simple.exe` (`sha256=77603158443092fdc10bb5128c002af8349bc5cde9a0d82db4e0d6302b205991`) was built from `cc2c5d38520034e0fee7d4f773ace4c02a3cf185`, while the guard script checkout is `1030c5fad36ab65fcbbaeab7bf1b3465c2ba4110` (`git diff cc2c5d385200..1030c5fad36 -- scripts/check/check-stage-binaries-runnable.shs src/compiler/80.driver/smf_group_object_adapter.spl` is empty).
+- Receipt `win_vtip_a_20261229_stage_live`: `executed_count=18` = **15 selftest fixtures + 3 live invocations**.
 - Temporary staging: copied `cc2c5d385200` Stage-2 `simple.exe` to `bootstrap/stage2/x86_64-pc-windows-msvc/simple.exe`, ran `git add -f` (index-only), ran guard, then immediately ran `git rm --cached -f -r -- bootstrap/` and `rm -rf bootstrap/` (`bootstrap exists: NO`).
 - Command: `SIMPLE_WINDOWS_ABI=msvc sh scripts/check/check-stage-binaries-runnable.shs --verbose`
   ```text
@@ -43,7 +45,7 @@
 - Specs (Rust seed `f9e2a738...`, `--mode=interpreter`, short `TMP=$WT/.tmp_spec_b1`, removed afterwards):
   - `test/01_unit/scripts/windows_stage_runnable_pe_repro_spec.spl`: `outcome=OK declared>=1 executed=1 passed=1 failed=0 skipped=0 blocked=0 dropped=0` (`rc=0`, 36s; also verified `passes check-stage-binaries-runnable.shs --selftest (15 fixtures)`)
   - `test/01_unit/scripts/stage_binary_platform_format_prevention_spec.spl`: `outcome=OK declared>=4 executed=4 passed=4 failed=0 skipped=0 blocked=0 dropped=0` (`rc=0`, 10s)
-- Note: The COFF debug/discardable section skip fix (`ea2b636e318`) is in `cc2c5d385200` and `HEAD`. Live scan verified the MSVC x86_64 Stage-2 PE (`77603158443092fdc10bb5128c002af8349bc5cde9a0d82db4e0d6302b205991`); GNU PE was not separately scanned in this lane.
+- Verdict (updated per PR #22079 Carbon review P1): **HELD as `verification_pending`** under `blk_w4_stage_pe_binaries`. The COFF debug/discardable section skip fix (`ea2b636e318`) passed live scanning on the MSVC x86_64 Stage-2 PE (`77603158443092fdc10bb5128c002af8349bc5cde9a0d82db4e0d6302b205991`). Confirmed no post-`ea2b636e318` GNU Stage-2 `simple.exe` (`x86_64-pc-windows-gnu`) exists under `C:\dev\wt-win-tip-msvc-bootstrap\build\bootstrap`; GNU PE live scan (`todo:919`) remains pending.
 
 ## Bug 2: `candidate_hir_typekind_escapes_codec_visitor_2026-11-14` — HELD (`verification_pending`)
 
