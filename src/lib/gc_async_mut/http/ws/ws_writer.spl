@@ -83,11 +83,13 @@ fn _xor_u8(a: i64, b: i64) -> i64:
 #   transformed-octet-i = original-octet-i XOR masking-key-octet-(i MOD 4)
 fn _apply_mask_inplace(mut bytes_out: [u8], start: i64, len: i64, key: [u8]):
     var i = 0
+    val key_len = key.len()
     loop:
         if i >= len:
             break
-        val k = key[i % WS_MASK_KEY_LEN]
-        bytes_out[start + i] = _xor_u8(bytes_out[start + i], k)
+        val idx = i % WS_MASK_KEY_LEN
+        val k = if idx < key_len: (key[idx] as i64) & 0xff else: 0
+        bytes_out[start + i] = _xor_u8((bytes_out[start + i] as i64) & 0xff, k)
         i = i + 1
 
 # ============================================================================
@@ -133,20 +135,23 @@ fn _write_header(
     b1 = b1 | (opcode & 0x0f)
     bytes_out.push(b1 & 0xff)
 
+    var safe_len = payload_len
+    if safe_len < 0:
+        safe_len = 0
     var b2: i64 = 0
     if masked:
         b2 = b2 | WS_MASK_BIT
-    if payload_len < WS_LEN_THRESH_16:
-        b2 = b2 | (payload_len & 0x7f)
+    if safe_len < WS_LEN_THRESH_16:
+        b2 = b2 | (safe_len & 0x7f)
         bytes_out.push(b2 & 0xff)
-    elif payload_len < WS_LEN_THRESH_64:
+    elif safe_len < WS_LEN_THRESH_64:
         b2 = b2 | WS_LEN_EXT_16
         bytes_out.push(b2 & 0xff)
-        _push_u16_be(bytes_out, payload_len)
+        _push_u16_be(bytes_out, safe_len)
     else:
         b2 = b2 | WS_LEN_EXT_64
         bytes_out.push(b2 & 0xff)
-        _push_u64_be(bytes_out, payload_len)
+        _push_u64_be(bytes_out, safe_len)
 
     if masked:
         # Caller must supply a 4-byte key. Defensive: if key is short, pad
