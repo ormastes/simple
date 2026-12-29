@@ -875,7 +875,7 @@ static int reaper_owner(int argc, char **argv) {
     if (argc < 7 || strcmp(argv[5], "--") ||
         !reap_number(argv[2], INT_MAX, &input) || input < 3 ||
         !reap_number(argv[3], INT_MAX, &output) || output < 3 || input == output ||
-        !reap_number(argv[4], 30000, &budget) || budget < 1000) return reject("invalid reaper owner arguments");
+        !reap_number(argv[4], 60000, &budget) || budget < 1000) return reject("invalid reaper owner arguments");
     pid_t parent = getppid();
     struct sigaction sa = {0};
     sa.sa_handler = reap_interrupted;
