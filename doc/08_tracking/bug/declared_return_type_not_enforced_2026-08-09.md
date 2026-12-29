@@ -3,7 +3,7 @@
 - **Filed:** 2026-08-09
 - **Lane:** G4
 - **Severity:** High (silent wrong values; hides entire defect classes)
-- Status: VERIFICATION_PENDING (all 4 forms — early return, `?` error-type mismatch, trailing expression, last return — enforced as `error[E1003] [E-RETURN-TYPE]` in default builds and `check` as of `1a4e912dd670`; `SIMPLE_BOOTSTRAP=1` / `SIMPLE_BOOTSTRAP_STAGE3=1` counted-warning fallback awaits P4 zero-hit replay; state and counts in `db/declared_return_type_not_enforced_2026-08-09.sdn`). The Rust seed was changed by e147dec7638 and refuses a wrong last value in `check`.
+- Status: CLOSED (2026-12-29; all 4 forms enforced as `error[E1003] [E-RETURN-TYPE]`, `_is_bootstrap_selfhost_env_v1()` removed in `d514c3fa9384`, 0 hits in fresh Stage-2 bootstrap & matrix Run 1 logs, verified by Stage-2 `check` fixtures and seed unit specs; evidence: `doc/08_tracking/evidence/rel100_close_return_type_2026-12-29.md`).
 - Status re-verified 2026-08-17 by source inspection (triage shard 00).
 - **Discovered via:** `dotq_tail_position_in_bool_returning_fns_2026-08-09.md`
 
@@ -264,3 +264,11 @@ unmeasured.
 - Promoted `[W-RETURN-TYPE] (?)` to `error[E1003] [E-RETURN-TYPE] (?)` in `src/compiler/30.types/type_infer/inference_expr.spl` (`report_return_type_v1`), alongside `plain` and `other` (`f1052870dbbd`).
 - Verified `return_type_mismatch_spec.spl` (14/14 PASS), `declared_return_type_prevention_spec.spl` (7/7 PASS), `gateway_question_mark_error_conversion_spec.spl` (4/4 PASS), and `simple check test/fixtures/repro/rel100_c21f/return_question_mark_of_another_error_type.spl` (RC=1, `error[E1003]: [E-RETURN-TYPE] (?)`).
 - Transitioned to **VERIFICATION_PENDING** pending full Stage-2/P4 self-hosted bootstrap zero-hit replay before removing the `_is_bootstrap_selfhost_env_v1()` (`SIMPLE_BOOTSTRAP=1` / `SIMPLE_BOOTSTRAP_STAGE3=1`) counted-warning fallback in `src/compiler/80.driver/hir_typecheck_consumer_v1.spl`.
+
+## 2026-12-29 — CLOSED (`f0fb3fd587a7`, fresh Stage-2 `78be8750d44b`)
+
+- Confirmed `_is_bootstrap_selfhost_env_v1()` is already removed from `src/compiler/80.driver/hir_typecheck_consumer_v1.spl` (`d514c3fa9384`).
+- Fresh Stage-2 bootstrap (`1996` modules rebuilt, exit `0`) and Stage-2 matrix Run 1 (`compiler_cli_build` + `test_runner_build`): **0 `[E-RETURN-TYPE]` and 0 `[W-RETURN-TYPE]` hits**.
+- Fresh Stage-2 `check` rejects `return_early_of_another_type.spl` (`RC=1`, `error[E1003] [E-RETURN-TYPE] (plain)`) and `return_question_mark_of_another_error_type.spl` (`RC=1`, `error[E1003] [E-RETURN-TYPE] (?)`).
+- Seed unit specs PASS: `return_type_mismatch_spec.spl` (`14/14 PASS`), `declared_return_type_prevention_spec.spl` (`7/7 PASS`).
+- Evidence: `doc/08_tracking/evidence/rel100_close_return_type_2026-12-29.md`.

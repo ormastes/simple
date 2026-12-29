@@ -21,6 +21,7 @@ use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
 use compiler.common.config.{Logger}
 use std.nogc_sync_mut.sffi.platform.{platform_name_raw}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.sffi.fs.{file_mode}
 use std.nogc_sync_mut.io_runtime.{cwd, file_delete, file_read, file_write, hash_text}
 
 fn gap_run(src: text) -> text:
@@ -270,6 +271,19 @@ describe "native interpreter: io_runtime extern pass-through":
         val decls = "extern fn rt_file_fsync(path: text) -> bool\n"
         val body = "        val p = \"build/gap_io_sync.txt\"\n        file_write(p, \"abc\")\n        var r = 0\n        if rt_file_fsync(p): r = r + 10\n        if not rt_file_fsync(\"build/gap_io_absent.txt\"): r = r + 1\n        file_delete(p)\n        r\n"
         expect(io_run(decls, "i64", body)).to_equal("int:11")
+
+    it "binds rt_file_atomic_write_mode with its mode, and reports why a write failed":
+        val path = "build/gap_atomic_mode.txt"
+        val args = [Value.String(path), Value.String("abc"), Value.Int(0o600)]
+        expect(abi_call(FS, "rt_file_atomic_write_mode", args)).to_equal("true")
+        expect(file_read(path)).to_equal("abc")
+        expect(file_mode(path) & 0o777).to_equal(0o600)
+        expect(abi_int(FS, "rt_file_atomic_write_last_error", [])).to_equal(0)
+        file_delete(path)
+        expect(abi_call(FS, "rt_file_atomic_write_mode", [Value.String(path)])).to_equal("rt_file_atomic_write_mode takes three arguments")
+        val refused = [Value.String("build"), Value.String("abc"), Value.Int(0o600)]
+        expect(abi_call(FS, "rt_file_atomic_write_mode", refused)).to_equal("false")
+        expect(abi_int(FS, "rt_file_atomic_write_last_error", []) != 0).to_equal(true)
 
     it "binds rt_file_read_under_root_bytes, and refuses a path that leaves the root":
         val decls = "extern fn rt_file_read_under_root_bytes(root: text, rel: text, max_bytes: i64) -> [u8]?\n"
