@@ -17,7 +17,8 @@ use compiler.interp.execution.sprof_hotspot_bridge.{
     SprofHotspot, sprof_hotspot_new, sprof_hotspots_above_threshold
 }
 use compiler.interp.execution.tiered_jit.{TieredJitConfig}
-use std.io.{file_exists, file_read, file_write}
+use std.io.{file_exists, file_read}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_is_regular_no_follow}
 
 struct ProfileLayoutBridgeResult:
     status: text
@@ -59,9 +60,28 @@ fn _profile_layout_i64(value: text) -> i64:
     value.trim().to_int() ?? -1
 
 fn _profile_layout_unescape(value: text) -> text:
-    val tabs = value.replace("\\t", "\t")
-    val newlines = tabs.replace("\\n", "\n")
-    newlines.replace("\\\\", "\\")
+    var parts: [text] = []
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b == 92 and i + 1 < n:
+            val next = value.byte_at(i + 1) as i64
+            if next == 116:
+                parts.push("\t")
+                i = i + 2
+                continue
+            elif next == 110:
+                parts.push("\n")
+                i = i + 2
+                continue
+            elif next == 92:
+                parts.push("\\")
+                i = i + 2
+                continue
+        parts.push(value.substring(i, i + 1))
+        i = i + 1
+    parts.join("")
 
 fn _profile_layout_function_from_key(key: text) -> text:
     val parts = key.split(":")
@@ -149,19 +169,26 @@ pub fn profile_layout_profiles_from_sprof_records(
     records: [SprofCounterRecord],
     entries: [ExecutableLayoutManifestEntry]
 ) -> [ExecutableLayoutFunctionProfile]:
+    var entry_sizes: Dict<text, i64> = {}
+    var ei = 0
+    while ei < entries.len():
+        val entry = entries[ei]
+        if not entry_sizes.contains_key(entry.symbol_name):
+            entry_sizes[entry.symbol_name] = entry.size_bytes
+        ei = ei + 1
     var profiles: [ExecutableLayoutFunctionProfile] = []
     var i = 0
     while i < records.len():
         val record = records[i]
         if record.record_kind == "function":
             val symbol = _profile_layout_function_from_key(record.key)
-            val entry = _profile_layout_entry_for_symbol(entries, symbol)
-            if symbol != "" and record.count >= 0 and entry.size_bytes > 0:
+            val size_bytes = entry_sizes.get(symbol) ?? -1
+            if symbol != "" and record.count >= 0 and size_bytes > 0:
                 profiles.push(ExecutableLayoutFunctionProfile(
                     symbol_name: symbol,
                     sample_count: record.count,
                     call_count: 0,
-                    size_bytes: entry.size_bytes,
+                    size_bytes: size_bytes,
                     original_index: profiles.len() as i64
                 ))
         i = i + 1
@@ -384,7 +411,11 @@ pub fn profile_layout_native_evidence_report(
         diagnostics.push("layout_section_map_not_applied")
 
     val speedup = if baseline_ms > 0 and optimized_ms > 0:
-        ((baseline_ms - optimized_ms) * 100) / baseline_ms
+        val delta = baseline_ms - optimized_ms
+        if delta > 92233720368547758 or delta < -92233720368547758:
+            (delta / baseline_ms) * 100
+        else:
+            (delta * 100) / baseline_ms
     else:
         0
     val size_delta = optimized_size_bytes - baseline_size_bytes
@@ -439,12 +470,19 @@ pub fn profile_layout_write_manifest_file(
             diagnostic_count: 1,
             diagnostics: ["manifest_not_found"]
         )
-    if out_path == "":
+    if out_path == "" or out_path.contains("\0"):
         return ProfileLayoutBridgeResult(
             status: "invalid",
             manifest_text: "",
             diagnostic_count: 1,
             diagnostics: ["missing_output_path"]
+        )
+    if file_exists(out_path) and not file_is_regular_no_follow(out_path):
+        return ProfileLayoutBridgeResult(
+            status: "invalid",
+            manifest_text: "",
+            diagnostic_count: 1,
+            diagnostics: ["invalid_output_path"]
         )
 
     val result = profile_layout_build_manifest(
@@ -457,7 +495,7 @@ pub fn profile_layout_write_manifest_file(
     )
     if result.status != "ok":
         return result
-    if not file_write(out_path, result.manifest_text):
+    if not file_atomic_write(out_path, result.manifest_text):
         return ProfileLayoutBridgeResult(
             status: "invalid",
             manifest_text: "",
@@ -490,12 +528,19 @@ pub fn profile_layout_write_artifact_file(
             diagnostic_count: 1,
             diagnostics: ["manifest_not_found"]
         )
-    if out_path == "":
+    if out_path == "" or out_path.contains("\0"):
         return ProfileLayoutBridgeResult(
             status: "invalid",
             manifest_text: "",
             diagnostic_count: 1,
             diagnostics: ["missing_output_path"]
+        )
+    if file_exists(out_path) and not file_is_regular_no_follow(out_path):
+        return ProfileLayoutBridgeResult(
+            status: "invalid",
+            manifest_text: "",
+            diagnostic_count: 1,
+            diagnostics: ["invalid_output_path"]
         )
 
     val result = profile_layout_build_artifact(
@@ -509,7 +554,7 @@ pub fn profile_layout_write_artifact_file(
     )
     if result.status != "ok":
         return result
-    if not file_write(out_path, result.manifest_text):
+    if not file_atomic_write(out_path, result.manifest_text):
         return ProfileLayoutBridgeResult(
             status: "invalid",
             manifest_text: "",

@@ -29,19 +29,30 @@
 
 use std.play.types.*
 
-use std.io_runtime.{mkdir_p}
-use std.io_runtime.{file_write}
-use std.io_runtime.{file_read}
-use std.io_runtime.{file_exists}
-use std.io_runtime.{file_delete}
-use std.io_runtime.{dir_list_or_empty}
+use std.io_runtime.{mkdir_p, file_read, file_exists, file_delete, dir_list_or_empty}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_is_regular_no_follow}
 
 val SESSION_STORE_ROOT = "/tmp/simple-play"
+
+fn _valid_session_id(session_id: text) -> bool:
+    if session_id == "" or session_id == "." or session_id == ".." or session_id.byte_len() > 128:
+        return false
+    val allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
+    var i: i64 = 0
+    val n = session_id.byte_len()
+    while i < n:
+        val ch = session_id.substring(i, i + 1)
+        if not allowed.contains(ch):
+            return false
+        i = i + 1
+    true
 
 fn session_store_init() -> bool:
     mkdir_p(SESSION_STORE_ROOT)
 
 fn _session_path(session_id: text) -> text:
+    if not _valid_session_id(session_id):
+        return ""
     "{SESSION_STORE_ROOT}/{session_id}.session"
 
 fn _encode(s: text) -> text:
@@ -49,10 +60,12 @@ fn _encode(s: text) -> text:
     r = r.replace("\n", "%0A")
     r = r.replace("\r", "%0D")
     r = r.replace("=", "%3D")
+    r = r.replace("|", "%7C")
     r
 
 fn _decode(s: text) -> text:
-    var r = s.replace("%3D", "=")
+    var r = s.replace("%7C", "|")
+    r = r.replace("%3D", "=")
     r = r.replace("%0D", "\r")
     r = r.replace("%0A", "\n")
     r = r.replace("%25", "%")
@@ -147,13 +160,18 @@ fn _deserialize(body: text) -> PlaySession:
     sess
 
 fn session_store_save(sess: PlaySession) -> bool:
-    session_store_init()
     val path = _session_path(sess.id)
-    file_write(path, _serialize(sess))
+    if path == "":
+        return false
+    if not session_store_init():
+        return false
+    if file_exists(path) and not file_is_regular_no_follow(path):
+        return false
+    file_atomic_write(path, _serialize(sess))
 
 fn session_store_load(session_id: text) -> PlaySession?:
     val path = _session_path(session_id)
-    if not file_exists(path):
+    if path == "" or not file_is_regular_no_follow(path):
         return nil
     val body = file_read(path)
     if body == "":
@@ -162,9 +180,11 @@ fn session_store_load(session_id: text) -> PlaySession?:
 
 fn session_store_delete(session_id: text) -> bool:
     val path = _session_path(session_id)
-    if file_exists(path):
+    if path == "":
+        return false
+    if file_is_regular_no_follow(path):
         return file_delete(path)
-    true
+    not file_exists(path)
 
 fn session_store_list() -> [PlaySession]:
     var out: [PlaySession] = []
@@ -172,9 +192,9 @@ fn session_store_list() -> [PlaySession]:
         return out
     val entries = dir_list_or_empty(SESSION_STORE_ROOT)
     for name in entries:
-        if name.ends_with(".session"):
+        if name.ends_with(".session") and not name.contains("/") and not name.contains("\\"):
             val path = "{SESSION_STORE_ROOT}/{name}"
-            if file_exists(path):
+            if file_is_regular_no_follow(path):
                 val body = file_read(path)
                 if body != "":
                     out.push(_deserialize(body))

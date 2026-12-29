@@ -134,30 +134,35 @@ fn _replace_ctx_refs(source: text) -> text:
 # A word boundary means the character immediately before the match is NOT
 # alphanumeric and NOT '_'.
 fn _replace_word_boundary(source: text, target: text, replacement: text) -> text:
-    val tlen = target.len()
-    val slen = source.len()
-    var result = ""
-    var i = 0
+    val tlen = target.byte_len()
+    val slen = source.byte_len()
+    if tlen == 0:
+        return source
+    var parts: [text] = []
+    var run_start: i64 = 0
+    var i: i64 = 0
     while i < slen:
-        # Check if target matches here
         val remaining = slen - i
         if remaining >= tlen:
-            val chunk = source[i:i + tlen]
-            if chunk == target:
-                # Check word boundary: char before i must not be [a-z A-Z 0-9 _]
-                val at_boundary = _is_word_boundary(source, i)
-                if at_boundary:
-                    result = result + replacement
-                    i = i + tlen
-                    continue
-        result = result + source[i:i + 1]
+            val chunk = source.substring(i, i + tlen)
+            if chunk == target and _is_word_boundary(source, i):
+                if i > run_start:
+                    parts.push(source.substring(run_start, i))
+                parts.push(replacement)
+                i = i + tlen
+                run_start = i
+                continue
         i = i + 1
-    result
+    if run_start == 0:
+        return source
+    if run_start < slen:
+        parts.push(source.substring(run_start, slen))
+    parts.join("")
 
 fn _is_word_boundary(source: text, pos: i64) -> bool:
     if pos == 0:
         return true
-    val prev = source[pos - 1:pos]
+    val prev = source.substring(pos - 1, pos)
     # Not a boundary if previous char is a word character, or '.' -- a
     # preceding '.' means NAME is a field access on some other receiver
     # (e.g. `obj.logger.log(x)`), not the bare context-variable reference,
@@ -168,9 +173,14 @@ fn _is_word_boundary(source: text, pos: i64) -> bool:
     not is_word_char
 
 fn _is_alpha_num_underscore(ch: text) -> bool:
+    if ch == "":
+        return false
     if ch == "_":
         return true
-    val code = ch.bytes()[0]
+    val bytes = ch.bytes()
+    if bytes.len() == 0:
+        return false
+    val code = bytes[0]
     # a-z: 97-122, A-Z: 65-90, 0-9: 48-57
     val is_lower = code >= 97 and code <= 122
     val is_upper = code >= 65 and code <= 90
@@ -198,11 +208,15 @@ fn _is_alpha_num_underscore(ch: text) -> bool:
 # N is a unique integer counter to avoid name collisions in nested blocks.
 var _with_ctx_counter: i64 = 0
 
+val MAX_WITH_CONTEXT_DEPTH: i64 = 64
+
 fn _transform_with_context(source: text) -> text:
     _with_ctx_counter = 0
-    _transform_with_context_inner(source)
+    _transform_with_context_inner(source, 0)
 
-fn _transform_with_context_inner(source: text) -> text:
+fn _transform_with_context_inner(source: text, depth: i64) -> text:
+    if depth >= MAX_WITH_CONTEXT_DEPTH:
+        return source
     val lines = source.split("\n")
     var result_lines: [text] = []
     var i = 0
@@ -272,7 +286,7 @@ fn _transform_with_context_inner(source: text) -> text:
                     val new_indent_str = " ".repeat(new_indent)
                     deindented_lines.push("{new_indent_str}{body_line.trim()}")
 
-            val transformed_body = _transform_with_context_inner(deindented_lines.join("\n"))
+            val transformed_body = _transform_with_context_inner(deindented_lines.join("\n"), depth + 1)
             for tline in transformed_body.split("\n"):
                 result_lines.push(tline)
 
