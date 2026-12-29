@@ -1,0 +1,94 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `f()?.member` on a Result returns the Err, as `(f()?).member` does
+
+The meaning of `?.` follows the receiver. On a `Result`, `f()?.field` and
+`f()?.method()` are `(f()?).field` and `(f()?).method()`: an `Err` leaves the
+enclosing function. On an optional (`T?`) `?.` stays safe navigation. When the
+type of the receiver is not known, the value decides at run time, so an `Err`
+is never dropped.
+
+One program is run by the seed interpreter, by the seed JIT and by the HIR
+interpreter of the self-hosted compiler, and its output is compared line by line.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.process_ops.{env_mode_pin_save, env_mode_pin_restore}
+use std.io_runtime.{process_run, env_get, env_set}
+
+val PROGRAM = "test/fixtures/language/result_member_chain/main.spl"
+
+val EXPECTED: [text] = [
+    "after field 4",
+    "field ok: Ok(5)",
+    "field err: Err(no leaf)",
+    "after method 8",
+    "method ok: Ok(9)",
+    "method err: Err(no leaf)",
+    "text ok: Ok(A)",
+    "text err: Err(no leaf)",
+    "gate ok: Ok(big)",
+    "gate err: Err(no leaf)",
+    "local ok: Ok(4)",
+    "local err: Err(no leaf)",
+    "after chain a/p",
+    "chain ok ok: Ok(a/p)",
+    "chain ok err: Err(no parent)",
+    "chain err: Err(no leaf)",
+    "mixed present: Ok(14)",
+    "mixed absent: Ok(-5)",
+    "mixed err: Err(no leaf)",
+    "opt result ok: Ok(o/p)",
+    "opt result err: Err(no parent)",
+    "opt result nil: Ok(absent)",
+    "fallback ok: Ok(4)",
+    "fallback err: Err(no leaf)",
+    "once ok: Ok(2) hits 1",
+    "once err: Err(load 2) hits 2",
+    "optional value: 7",
+    "optional nil: -1",
+    "optional method: 14",
+    "optional method nil: -1",
+    "optional is nil: true",
+    "after any",
+    "any ok: Ok(a)",
+    "any err: Err(no leaf)",
+    "after any",
+    "any plain: Ok(p)",
+    "after any",
+    "any nil: Ok(nil)",
+    "any method ok: Ok(8)",
+    "any method err: Err(no leaf)",
+]
+
+fn simple_binary() -> text:
+    for name in ["SIMPLE_TEST_BINARY", "SIMPLE_BIN", "SIMPLE_BINARY", "SIMPLE_RUNTIME"]:
+        val found = env_get(name)
+        if found != "": return found
+    "bin/simple"
+
+fn run_in_mode(mode: text) -> (text, text, i64):
+    val saved = env_mode_pin_save("SIMPLE_EXECUTION_MODE")
+    env_set("SIMPLE_EXECUTION_MODE", mode)
+    val outcome = process_run(simple_binary(), ["run", PROGRAM])
+    env_mode_pin_restore(saved)
+    outcome
+
+fn lines_of(output: text) -> [text]:
+    var kept: [text] = []
+    for line in output.split("\n"):
+        val clean = line.trim()
+        if clean != "": kept.push(clean)
+    kept
+
+describe "`?.` on a Result, an optional and an unknown receiver":
+    it "propagates Err and navigates optionals in the interpreter":
+        val outcome = run_in_mode("interpret")
+        expect(lines_of(outcome.0)).to_equal(EXPECTED)
+        expect(outcome.2).to_equal(0)
+
+    it "propagates Err and navigates optionals under the JIT":
+        val outcome = run_in_mode("jit")
+        expect(lines_of(outcome.0)).to_equal(EXPECTED)
+        expect(outcome.2).to_equal(0)
