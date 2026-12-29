@@ -231,9 +231,9 @@ void *calloc(size_t n, size_t sz);
  * spl_start finished (run-20260925_130440: "[PANIC] heap exhausted
  * requested=131088 used=167709904 total=167772160"). */
 #ifndef SIMPLEOS_ARM64_HEAP_MIB
-#define SIMPLEOS_ARM64_HEAP_MIB 768UL
+#define SIMPLEOS_ARM64_HEAP_MIB 640UL
 #endif
-static char   _heap[SIMPLEOS_ARM64_HEAP_MIB * 1024UL * 1024UL] __attribute__((aligned(16)));
+static char   _heap[SIMPLEOS_ARM64_HEAP_MIB * 1024UL * 1024UL] __attribute__((section(".bss.arm64_heap"), aligned(16)));
 static size_t _heap_off = 0;
 
 /* Boot-time heap allocation profile (bring-up instrumentation): one line per
