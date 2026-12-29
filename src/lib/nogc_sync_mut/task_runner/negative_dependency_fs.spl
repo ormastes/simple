@@ -38,16 +38,31 @@ pub struct NegativeDependencyMembershipIndexV1:
     content_digests: Dict<text, text> = {}
     valid: bool = false
 
+fn _nd_has_ctrl_byte_v1(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
 fn _nd_norm_path_v1(raw: text) -> text:
-    if raw == "" or raw.contains("\n") or raw.contains("\r"):
+    if raw == "" or _nd_has_ctrl_byte_v1(raw):
         return ""
     var path = if host_os() == "windows": raw.replace("\\", "/") else: raw
+    val is_abs = path.starts_with("/")
+    var parts: [text] = []
     for part in path.split("/"):
+        if part == "" or part == ".":
+            continue
         if part == "..":
             return ""
-    while path.byte_len() > 1 and path.ends_with("/"):
-        path = path.substring(0, path.byte_len() - 1)
-    path
+        parts.push(part)
+    if parts.len() == 0:
+        return if is_abs: "/" else: ""
+    if is_abs: "/" + parts.join("/") else: parts.join("/")
 
 fn _nd_path_covered_v1(norm_path: text, covered_roots: [text]) -> bool:
     for root in covered_roots:
@@ -99,24 +114,37 @@ pub fn negative_dependency_membership_from_inventory_v1(
     snapshot_root: text, inventory_digest: text, manifest_text: text
 ) -> NegativeDependencyMembershipIndexV1:
     val norm_root = _nd_norm_path_v1(snapshot_root)
-    if norm_root == "" or inventory_digest == "":
+    if norm_root == "" or inventory_digest == "" or manifest_text.byte_len() > 16777216:
         return NegativeDependencyMembershipIndexV1()
     if sha256_text(manifest_text) != inventory_digest:
         return NegativeDependencyMembershipIndexV1()
     var present_map: Dict<text, bool> = {}
     var digest_map: Dict<text, text> = {}
     if manifest_text != "":
+        var row_count: i64 = 0
         for row in manifest_text.split("\n"):
             if row == "":
                 continue
+            row_count = row_count + 1
+            if row_count > 200000 or _nd_has_ctrl_byte_v1(row):
+                return NegativeDependencyMembershipIndexV1()
             val fields = row.split("|")
             if fields.len() != 3 or fields[0] == "" or not fields[1].starts_with("sha256_"):
                 return NegativeDependencyMembershipIndexV1()
-            val full = _nd_norm_path_v1(norm_root + "/" + fields[0])
-            if full == "":
+            val rel = fields[0]
+            if rel.starts_with("/") or rel.contains("\\") or rel.contains(":"):
+                return NegativeDependencyMembershipIndexV1()
+            for seg in rel.split("/"):
+                if seg == "" or seg == "." or seg == "..":
+                    return NegativeDependencyMembershipIndexV1()
+            val digest_hex = fields[1].substring(7)
+            if digest_hex == "":
+                return NegativeDependencyMembershipIndexV1()
+            val full = _nd_norm_path_v1(norm_root + "/" + rel)
+            if full == "" or present_map.contains_key(full):
                 return NegativeDependencyMembershipIndexV1()
             present_map[full] = true
-            digest_map[full] = fields[1].substring(7)
+            digest_map[full] = digest_hex
     NegativeDependencyMembershipIndexV1(
         generation_id: inventory_digest,
         covered_roots: [norm_root],

@@ -9,7 +9,7 @@ resolves the peer-access and peer-copy entrypoints without adding new static
 
 use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free, rt_ptr_read_i32, rt_ptr_write_i32}
-use std.nogc_sync_mut.sffi.dynamic.{spl_dlopen, spl_dlsym, spl_wffi_call_i64}
+use std.nogc_sync_mut.sffi.dynamic.{spl_dlopen, spl_dlclose, spl_dlsym, spl_wffi_call_i64}
 
 var _peer_probe_done: bool = false
 var _peer_lib_handle: i64 = 0
@@ -57,6 +57,8 @@ fn _peer_ensure_loaded() -> bool:
         val fp_cpa = unsafe(capabilities: [ffi, raw_ptr]):
             spl_dlsym(h, "cuMemcpyPeerAsync")
         if fp_can == 0 or fp_en == 0 or fp_dis == 0 or fp_cp == 0 or fp_cpa == 0:
+            unsafe(capabilities: [ffi]):
+                spl_dlclose(h)
             continue
         _peer_lib_handle = h
         _fp_can_access_peer = fp_can
@@ -72,12 +74,12 @@ fn _peer_call_status(fptr: i64, args: [i64]) -> i64:
         return -3
     val raw = unsafe(capabilities: [ffi, raw_ptr]):
         spl_wffi_call_i64(fptr, args, args.len().to_i64())
+    if raw < 0:
+        return raw
     val code = raw & 0xFFFFFFFF
     if code == 0:
         return 0
-    if code > 0:
-        return -code
-    code
+    -code
 
 pub fn cuda_driver_peer_symbols_available() -> bool:
     """Return true when `libcuda` and all 5 peer Driver API symbols resolve."""
@@ -102,7 +104,7 @@ pub fn cuda_driver_can_access_peer(dev: i64, peer_dev: i64) -> i64:
 
 pub fn cuda_driver_ctx_enable_peer_access(peer_ctx: i64, flags: i64) -> i64:
     """Enable peer memory access from current CUDA context to `peer_ctx`."""
-    if peer_ctx <= 0 or flags < 0:
+    if peer_ctx <= 0 or flags != 0:
         return -1
     if not _peer_ensure_loaded():
         return -3

@@ -1,0 +1,249 @@
+# Hardening unit spec for src/lib/nogc_sync_mut compute, gfx, runtime & sync subsystems.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.sfm.manifest.{FeatureManifest, LayerDescriptor, LayerKind, SfmSecurityLevel, layer_kind_from_byte, security_level_from_byte}
+use std.nogc_sync_mut.sfm.codec.{encode_sfm, decode_sfm}
+use std.nogc_sync_mut.buffer.types.{Buffer}
+use std.nogc_sync_mut.buffer.create.{buffer_create, buffer_allocate}
+use std.nogc_sync_mut.buffer.read.{buffer_read_byte, buffer_read_i16_be, buffer_read_i32_be, buffer_read_i64_be}
+use std.nogc_sync_mut.buffer.seek.{buffer_skip, buffer_rewind, buffer_fill_range}
+use std.nogc_sync_mut.buffer.write.{buffer_write_bytes}
+use std.nogc_sync_mut.buffer.utilities.{bytes_to_i32_be, slice_bytes}
+use std.nogc_sync_mut.ecs.entity.{Entity, EntityAllocator}
+use std.nogc_sync_mut.ecs.component_store.{ComponentStore}
+use std.nogc_sync_mut.ecs.query.{for_each}
+use std.nogc_sync_mut.ptr.pin.{pin_table_reset, pin_resource_acquire, pin_token_read, pin_with_foreign_borrow_result, PinnedBorrowToken}
+use std.nogc_sync_mut.ptr.handle.{handle_pool_new, handle_alloc, handle_free, handle_deref}
+use std.nogc_sync_mut.ptr.raw.{raw_read_u32s, raw_write_fill_u32s_checksum}
+use std.nogc_sync_mut.drawing.rasterizer.{StampPoint, interpolate_points, stamp_round, stamp_square}
+use std.nogc_sync_mut.drawing.compositor.{round_channel, separable_channel}
+use std.common.drawing.document.{BlendMode, DrawingDocument}
+use std.nogc_sync_mut.drawing.compositor.{default_compositor_config}
+use std.nogc_sync_mut.drawing.paint_file.{export_png_bytes}
+use std.nogc_sync_mut.media.daw_session.{daw_session_load}
+use std.nogc_sync_mut.benchmark.stats.{calculate_stddev}
+use std.nogc_sync_mut.benchmark.compare.{speedup_ratio, is_significant_difference}
+use std.nogc_sync_mut.benchmark.benchmark_stats.{calculate_stats}
+use std.nogc_sync_mut.benchmark.report.{format_comparison}
+use std.nogc_sync_mut.cuda.mod.{cuda_mem_alloc, cuda_mem_free, cuda_launch_kernel, cuda_stream_sync, CudaStream}
+use std.nogc_sync_mut.gpu_driver.mod.{GpuLaunchConfig, gpu_alloc}
+use std.nogc_sync_mut.gpu_profile.mem_profile.{DeviceAllocEvent, device_trace_to_memory_viz, device_mem_report_tsv, run_under_compute_sanitizer}
+use std.nogc_sync_mut.ui_test.http.{test_get}
+use std.nogc_sync_mut.ui_test.tui_pty_driver.{tui_spawn, tui_click_bytes}
+use std.nogc_sync_mut.linalg.blas_cpu.{CpuBlasProvider}
+use std.nogc_sync_mut.linalg.lapack_cpu.{CpuLapackProvider}
+use std.nogc_sync_mut.linalg.fortran_wrapper.{row_major_to_col_major, alloc_ipiv_buf, write_ipiv_buf, read_ipiv_buf}
+use std.nogc_sync_mut.torch.ops.{rt_sqrt, lr_warmup_linear, lr_warmup_cosine, clip_grad_norm}
+use std.nogc_sync_mut.task_runner.negative_dependency_fs.{negative_dependency_membership_from_inventory_v1}
+use std.common.crypto.sha256.{sha256_text}
+
+fn _nan() -> f64:
+    0.0 / 0.0
+
+fn _inf() -> f64:
+    1.0 / 0.0
+
+var _ecs_visited: i64 = 0
+var _pin_cross_ok: bool = false
+
+describe "sfm hardening":
+    it "fails closed on invalid security level and layer kind bytes":
+        expect(security_level_from_byte(0).is_ok()).to_equal(true)
+        expect(security_level_from_byte(1).is_ok()).to_equal(true)
+        expect(security_level_from_byte(2).is_err()).to_equal(true)
+        expect(security_level_from_byte(255).is_err()).to_equal(true)
+        expect(layer_kind_from_byte(0).is_ok()).to_equal(true)
+        expect(layer_kind_from_byte(4).is_ok()).to_equal(true)
+        expect(layer_kind_from_byte(5).is_err()).to_equal(true)
+        expect(layer_kind_from_byte(-1).is_err()).to_equal(true)
+
+    it "round-trips valid sfm and rejects bad version and trailing bytes":
+        val m = FeatureManifest(
+            name: "demo",
+            version: "1.0.0",
+            security_level: SfmSecurityLevel.Trusted,
+            layers: [LayerDescriptor(role: "ui", kind: LayerKind.FrontTui, entry_symbol: "main", privileged: true)]
+        )
+        val encoded = encode_sfm(m, [1u8, 2u8, 3u8])
+        val decoded = decode_sfm(encoded)
+        expect(decoded.is_ok()).to_equal(true)
+
+        var with_trailing: [u8] = []
+        for b in encoded:
+            with_trailing.push(b)
+        with_trailing.push(0u8)
+        expect(decode_sfm(with_trailing).is_err()).to_equal(true)
+
+        var bad_ver: [u8] = []
+        for b in encoded:
+            bad_ver.push(b)
+        bad_ver[4] = 9u8
+        expect(decode_sfm(bad_ver).is_err()).to_equal(true)
+
+describe "buffer hardening":
+    it "clamps negative capacity and masks fill bytes":
+        val b = buffer_create(-10)
+        expect(b.capacity()).to_equal(0)
+        val a = buffer_allocate(4, 300)
+        expect(buffer_read_byte(a)).to_equal(44)
+
+    it "rejects short reads without EOF bit corruption":
+        val b = buffer_create(4)
+        buffer_write_bytes(b, [1, 2])
+        expect(b.size()).to_equal(2)
+        expect(buffer_read_i32_be(b)).to_equal(0)
+        expect(buffer_read_i64_be(b)).to_equal(0)
+        expect(buffer_read_i16_be(b)).to_equal(258)
+
+    it "guards negative skip, rewind, fill_range, and slice":
+        val b = buffer_allocate(4, 7)
+        buffer_skip(b, -5)
+        expect(b.get_read_pos()).to_equal(0)
+        buffer_skip(b, 2)
+        buffer_rewind(b, -5)
+        expect(b.get_read_pos()).to_equal(2)
+        buffer_fill_range(b, -3, 1, 9)
+        expect(slice_bytes([10, 20, 30], -5, 2).len()).to_equal(2)
+        expect(bytes_to_i32_be([256, 0, 0, 1])).to_equal(1)
+
+describe "ecs hardening":
+    it "guards negative entity ids and skips despawned entities in queries":
+        var alloc = EntityAllocator.new()
+        var store = ComponentStore<i64>.new()
+        expect(store.insert(Entity.null(), 99, 1)).to_equal(false)
+        expect(store.entity_at(-1)).to_equal(-1)
+        expect(store.tick_at(99)).to_equal(0)
+        val e1 = alloc.alloc()
+        val e2 = alloc.alloc()
+        store.insert(e1, 10, 1)
+        store.insert(e2, 20, 1)
+        alloc.free(e1)
+        _ecs_visited = 0
+        for_each(store, alloc, fn(ent: Entity, v: i64):
+            _ecs_visited = _ecs_visited + v
+        )
+        expect(_ecs_visited).to_equal(20)
+
+describe "ptr hardening":
+    it "binds pin borrow tokens to their acquiring handle":
+        pin_table_reset()
+        val h1 = pin_resource_acquire(111)
+        val h2 = pin_resource_acquire(222)
+        _pin_cross_ok = false
+        val _r = pin_with_foreign_borrow_result(h1, fn(tok1: PinnedBorrowToken) -> Result<i64, text>:
+            val forged = PinnedBorrowToken(slot_id: h2.slot_id, generation: h2.generation, epoch: tok1.epoch)
+            val _r2 = pin_with_foreign_borrow_result(h2, fn(_tok2: PinnedBorrowToken) -> Result<i64, text>:
+                if pin_token_read(forged).is_some():
+                    _pin_cross_ok = true
+                Ok(0)
+            )
+            Ok(0)
+        )
+        expect(_pin_cross_ok).to_equal(false)
+
+    it "handles negative handle pool capacity and guards raw helpers":
+        handle_pool_new(-4)
+        expect(handle_alloc(1).index).to_equal(-1)
+        handle_pool_new(2)
+        val h = handle_alloc(42)
+        expect(handle_deref(h)).to_equal(42)
+        expect(handle_free(h)).to_equal(true)
+        val h2 = handle_alloc(99)
+        expect(handle_deref(h2)).to_equal(99)
+        expect(raw_read_u32s(0, 4).len()).to_equal(0)
+        expect(raw_write_fill_u32s_checksum(0, [1u32], 1, 1u32)).to_equal(0)
+
+describe "drawing & media hardening":
+    it "guards NaN/Inf in rasterizer and compositor":
+        val pts = interpolate_points(StampPoint(x: 0.0, y: 0.0, pressure: 1.0), StampPoint(x: 10.0, y: 0.0, pressure: 1.0), _nan())
+        expect(pts.len()).to_equal(1)
+        expect(stamp_round(0.0, 0.0, _nan(), 0.5, 1.0, 0, 8, 8).len()).to_equal(0)
+        expect(stamp_square(0.0, 0.0, 2.0, _nan(), 0, 8, 8).len()).to_equal(0)
+        expect(round_channel(_nan())).to_equal(0)
+        expect(round_channel(_inf())).to_equal(255)
+        expect(separable_channel(BlendMode.ColorDodge, _nan(), 0.5)).to_equal(0.0)
+
+    it "rejects oversized paint PNG export and missing DAW session cleanly":
+        val big_doc = DrawingDocument(width: 100000, height: 100000, layers: [], active_layer_id: 0, next_layer_id: 1)
+        expect(export_png_bytes(big_doc, default_compositor_config()).is_err()).to_equal(true)
+        expect(daw_session_load("/nonexistent/daw_session_missing.sdn").is_err()).to_equal(true)
+
+describe "benchmark hardening":
+    it "avoids integer overflow in stddev, compare, and formatting":
+        val sd = calculate_stddev([0, 200000000])
+        expect(sd).to_be_greater_than(0)
+        expect(speedup_ratio(100, 0)).to_equal(0)
+        expect(speedup_ratio(-10, 5)).to_equal(0)
+        expect(is_significant_difference(-10, 5)).to_equal(false)
+        val st = calculate_stats([_nan(), 10.0, 20.0], -1.0)
+        expect(st.mean_ns).to_equal(15.0)
+        val cmp_txt = format_comparison(("a", "b", 105, "a", false))
+        expect(cmp_txt).to_contain("1.05x")
+
+describe "cuda, gpu_driver & gpu_profile hardening":
+    it "rejects invalid cuda and gpu_driver args":
+        expect(cuda_mem_alloc(-16)).to_equal(-1)
+        expect(cuda_mem_free(0)).to_equal(-1)
+        expect(cuda_launch_kernel(0, "k", 1, 1, 1, 1, 1, 1, 0)).to_equal(-1)
+        expect(cuda_stream_sync(CudaStream(handle: 0, is_valid: false))).to_equal(false)
+        val cfg = GpuLaunchConfig.grid_3d(10000000, 10000000, 10000000, 1, 1, 1)
+        expect(cfg.total_threads()).to_equal(-1)
+        expect(gpu_alloc(0).is_err()).to_equal(true)
+
+    it "escapes JSON control bytes, sanitizes TSV, and allowlists sanitizer tools":
+        val js = device_trace_to_memory_viz([DeviceAllocEvent(ts: 1, owner: "a\x01b\"c", ptr: 2, bytes: 3, kind: "alloc")])
+        expect(js).to_contain("\\u0001")
+        expect(js).to_contain("\\\"")
+        val tsv = device_mem_report_tsv("cuda\tFAKE\nROW")
+        expect(tsv.contains("cuda FAKE ROW")).to_equal(true)
+        val (_, stderr, code) = run_under_compute_sanitizer("--evil", ["prog"])
+        expect(code).to_equal(2)
+        expect(stderr).to_contain("unsupported sanitizer tool")
+
+describe "ui_test hardening":
+    it "rejects CRLF, bad port, and bad path in HTTP requests":
+        expect(test_get("127.0.0.1\r\nX: y", 80, "/").is_err()).to_equal(true)
+        expect(test_get("127.0.0.1", 0, "/").is_err()).to_equal(true)
+        expect(test_get("127.0.0.1", 80, "relative").is_err()).to_equal(true)
+
+    it "rejects NUL/empty program and clamps click coords":
+        expect(tui_spawn("", [], [], 24, 80).is_err()).to_equal(true)
+        expect(tui_spawn("sh\0evil", [], [], 24, 80).is_err()).to_equal(true)
+        expect(tui_spawn("sh", [], [], 0, 80).is_err()).to_equal(true)
+        expect(tui_click_bytes(0, -5)).to_contain("1;1")
+
+describe "linalg hardening":
+    it "rejects negative dimensions, overflow, and NaN pivots":
+        val blas = CpuBlasProvider()
+        expect(blas.blas_gemm(1.0, [1.0], -1, -1, [1.0], -1, 0.0, [1.0]).is_err()).to_equal(true)
+        expect(blas.blas_nrm2(-1, []).is_err()).to_equal(true)
+        val lapack = CpuLapackProvider()
+        expect(lapack.gesv(-1, [], []).is_err()).to_equal(true)
+        expect(lapack.gesv(1, [_nan()], [1.0]).is_err()).to_equal(true)
+        expect(lapack.det(1, [_nan()]).is_err()).to_equal(true)
+        expect(row_major_to_col_major([1.0], 2, 2).len()).to_equal(0)
+        expect(alloc_ipiv_buf(-1)).to_equal(0)
+        expect(write_ipiv_buf(0, [0])).to_equal(0)
+        expect(read_ipiv_buf(0, 4).len()).to_equal(0)
+
+describe "torch hardening":
+    it "handles NaN/Inf in rt_sqrt and clamps LR schedules":
+        val s_nan = rt_sqrt(_nan())
+        expect(s_nan == s_nan).to_equal(false)
+        expect(rt_sqrt(-4.0)).to_equal(0.0)
+        expect(rt_sqrt(9.0)).to_equal(3.0)
+        expect(lr_warmup_linear(-1, 10, 100, 1.0)).to_equal(0.0)
+        expect(lr_warmup_linear(200, 10, 100, 1.0)).to_equal(0.0)
+        expect(lr_warmup_cosine(10, 10, 10, 1.0, 0.1)).to_equal(0.1)
+        expect(clip_grad_norm([], -1.0).is_err()).to_equal(true)
+
+describe "task_runner hardening":
+    it "rejects bad inventory paths, control bytes, and duplicates":
+        val bad_path = "../evil.spl|sha256_abcd|1\n"
+        expect(negative_dependency_membership_from_inventory_v1("/repo", sha256_text(bad_path), bad_path).valid).to_equal(false)
+        val bad_dup = "a.spl|sha256_abcd|1\na.spl|sha256_ef01|1\n"
+        expect(negative_dependency_membership_from_inventory_v1("/repo", sha256_text(bad_dup), bad_dup).valid).to_equal(false)
+        val bad_ctrl = "a\x00.spl|sha256_abcd|1\n"
+        expect(negative_dependency_membership_from_inventory_v1("/repo", sha256_text(bad_ctrl), bad_ctrl).valid).to_equal(false)
+        val good = "a.spl|sha256_abcd|1\n"
+        expect(negative_dependency_membership_from_inventory_v1("/repo/./", sha256_text(good), good).valid).to_equal(true)
