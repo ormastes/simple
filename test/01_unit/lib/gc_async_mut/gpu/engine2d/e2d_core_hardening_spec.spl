@@ -1,0 +1,233 @@
+# Purpose and audience: executable specification evidence for Engine2D core hardening.
+# @req REQ-SSPEC-LIB
+# @cover src/lib/gc_async_mut/gpu/engine2d/compositor.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/css_opacity_group.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/bitmap_font_offload.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/cpu_session.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/generated_kernel_args.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/generated_kernel_dispatch.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/helpers/upload_download.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/helpers/clip_mask.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/helpers/blur_kernel.spl 40%
+# @cover src/lib/gc_async_mut/gpu/engine2d/helpers/glass_tail_slots.spl 40%
+# @cover src/lib/gc_async_mut/gpu/engine2d/helpers/round_clip.spl 40%
+# @cover src/lib/gc_async_mut/gpu/engine2d/helpers/rrect_coverage.spl 40%
+# @cover src/lib/gc_async_mut/gpu/engine2d/helpers/shadow_knockout.spl 40%
+# @cover src/lib/gc_async_mut/gpu/engine2d/helpers/path_coverage.spl 40%
+# @cover src/lib/gc_async_mut/gpu/engine2d/helpers/path_edge_clip.spl 40%
+# @cover src/lib/gc_async_mut/gpu/engine2d/helpers_clip.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/helpers_pixel.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/gradient_image_cache.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/gradient_tiles.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/render_2d_vulkan_cross.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/rendering_parity_adapter.spl 40%
+# @tag: unit, gpu, engine2d, hardening
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.compositor.{Layer, Compositor}
+use std.gc_async_mut.gpu.engine2d.css_opacity_group.{
+    css_opacity_group_composite_pixel,
+    css_opacity_group_composite_into,
+    css_opacity_group_composite_region
+}
+use std.gc_async_mut.gpu.engine2d.bitmap_font_offload.{
+    bitmap_glyph_raster_expected_pixels,
+    bitmap_glyph_raster_mask_checksum
+}
+use std.gc_async_mut.gpu.engine2d.cpu_session.{CpuSession}
+use std.gc_async_mut.gpu.engine2d.generated_kernel_args.{
+    generated_glyph_raster_args_reason,
+    generated_glyph_raster_staging_create
+}
+use std.gc_async_mut.gpu.engine2d.generated_kernel_dispatch.{
+    GENERATED_2D_FILL,
+    generated_2d_launch_plan
+}
+use std.gc_async_mut.gpu.engine2d.helpers.upload_download.{BufferTransfer}
+use std.gc_async_mut.gpu.engine2d.helpers.clip_mask.{ClipRect}
+use std.gc_async_mut.gpu.engine2d.helpers_clip.{
+    clip_point_in_rect,
+    clip_rect_to_viewport,
+    mask_blocks_at
+}
+use std.gc_async_mut.gpu.engine2d.helpers_pixel.{buf_get_pixel, buf_set_pixel}
+use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{
+    engine2d_glass_region_copy,
+    engine2d_blur_step_profile
+}
+use std.gc_async_mut.gpu.engine2d.helpers.glass_tail_slots.{
+    engine2d_glass_tail_slots,
+    engine2d_glass_tail_slots_in_place
+}
+use std.gc_async_mut.gpu.engine2d.helpers.round_clip.{
+    engine2d_round_clip_parse,
+    engine2d_round_clip_blocks,
+    engine2d_round_clip_coverage,
+    engine2d_round_clip_apply
+}
+use std.gc_async_mut.gpu.engine2d.helpers.rrect_coverage.{
+    engine2d_rrect_corner_coverage,
+    engine2d_rrect_hairline_coverage
+}
+use std.gc_async_mut.gpu.engine2d.helpers.shadow_knockout.{engine2d_shadow_knockout_plane}
+use std.gc_async_mut.gpu.engine2d.helpers.path_coverage.{
+    Engine2dPathPoly,
+    engine2d_path_row_band,
+    engine2d_path_band_pixel_coverage
+}
+use std.gc_async_mut.gpu.engine2d.helpers.path_edge_clip.{engine2d_path_clip_open}
+use std.gc_async_mut.gpu.engine2d.gradient_image_cache.{
+    gradient_image_cache_limit_set,
+    gradient_image_cache_stats,
+    gradient_image_keep
+}
+use std.gc_async_mut.gpu.engine2d.gradient_tiles.{
+    gradient_tile_spans,
+    rounded_rect_coverage256,
+    gradient_pixels_round_clip
+}
+use std.gc_async_mut.gpu.engine2d.render_2d_vulkan_cross.{VulkanCrossRenderer}
+
+describe "Engine2D core hardening":
+
+    it "rejects negative-negative dimensions and short buffers in Compositor":
+        val neg_layer = Layer.create(0, 0, -10, -10)
+        expect(neg_layer.width).to_equal(0)
+        expect(neg_layer.height).to_equal(0)
+        expect(neg_layer.pixels.len()).to_equal(0)
+
+        val short_layer = Layer.from_pixels(0, 0, 4, 4, [0xFFFFFFFFu32])
+        expect(short_layer.width).to_equal(0)
+        expect(short_layer.height).to_equal(0)
+        expect(short_layer.get_pixel(0, 0)).to_equal(0u32)
+
+        var c = Compositor.create()
+        c.add_layer(Layer.from_pixels(0, 0, 2, 2, [0xFFFF0000u32, 0xFFFF0000u32, 0xFFFF0000u32, 0xFFFF0000u32]))
+        var dst: [u32] = [0u32, 0u32]
+        c.composite_to_buffer(dst, 2, 2)
+        expect(dst[0]).to_equal(0u32)
+
+    it "guards css_opacity_group against negative dims and clamped alpha":
+        val dst: [u32] = [0xFF000000u32, 0xFF000000u32, 0xFF000000u32, 0xFF000000u32]
+        val layer: [u32] = [0x80FFFFFFu32, 0x80FFFFFFu32, 0x80FFFFFFu32, 0x80FFFFFFu32]
+        val neg_out = css_opacity_group_composite_region(layer, dst, -2, -2, 128)
+        expect(neg_out.len()).to_equal(4)
+        expect(neg_out[0]).to_equal(0xFF000000u32)
+
+        val bad_fb = css_opacity_group_composite_into([0u32], 4, 4, layer, 2, 2, 0, 0, 128)
+        expect(bad_fb.len()).to_equal(1)
+
+        val clamped = css_opacity_group_composite_pixel(0xFFFFFFFFu32, 0xFF000000u32, 500)
+        val exact = css_opacity_group_composite_pixel(0xFFFFFFFFu32, 0xFF000000u32, 255)
+        expect(clamped).to_equal(exact)
+
+    it "guards bitmap glyph raster helpers against i64 multiply overflow":
+        val huge: i64 = 5000000000
+        val pixels = bitmap_glyph_raster_expected_pixels([1u32], huge, huge, 0xFFFFFFFFu32)
+        expect(pixels.len()).to_equal(0)
+        val cs = bitmap_glyph_raster_mask_checksum([1u32], huge, huge, 0xFFFFFFFFu32)
+        expect(cs).to_equal(0)
+
+    it "prevents retaining an uninitialized CpuSession":
+        var sess = CpuSession.create()
+        sess.retain()
+        expect(sess.ref_count).to_equal(0)
+        expect(sess.is_valid()).to_be(false)
+
+    it "rejects oversized and overflowing glyph raster arg dimensions":
+        val huge: i64 = 5000000000
+        expect(generated_glyph_raster_args_reason(1, 2, huge, huge, 12)).to_equal("invalid-dimensions")
+        expect(generated_glyph_raster_args_reason(1, 2, 100000, 100000, 12)).to_equal("dimensions-too-large")
+        val staging = generated_glyph_raster_staging_create(100000, 100000, 12, true)
+        expect(staging.ready()).to_be(false)
+        expect(staging.reason()).to_equal("generated-glyph-dst-too-large")
+
+    it "rejects overflowing dimensions in generated kernel dispatch launch_plan":
+        val huge: i64 = 5000000000
+        val plan = generated_2d_launch_plan("vulkan", GENERATED_2D_FILL, huge, huge)
+        expect(plan.dispatch_ready).to_be(false)
+        expect(plan.reason).to_equal("invalid-dimensions")
+
+    it "guards BufferTransfer against negative offsets and i64 overflow":
+        var bt = BufferTransfer.create()
+        expect(bt.upload(-1, 0, 16)).to_start_with("error:")
+        expect(bt.download(0, -1, 16)).to_start_with("error:")
+        val ok = bt.upload(0, 0, 100)
+        expect(ok).to_start_with("upload(")
+        expect(bt.upload(0, 0, 9223372036854775807)).to_start_with("error:")
+        expect(bt.bytes_transferred).to_equal(100)
+
+    it "saturates ClipRect area on i64 overflow":
+        var cr = ClipRect.create(0, 0, 5000000000, 5000000000)
+        expect(cr.area()).to_equal(9223372036854775807)
+
+    it "guards helpers_clip and helpers_pixel against wrapping and invalid masks":
+        expect(clip_point_in_rect(10, 10, 2000000000, 0, 2000000000, 100)).to_be(false)
+        expect(clip_point_in_rect(5, 5, 0, 0, 0, 10)).to_be(false)
+        expect(clip_rect_to_viewport(0, 0, -5, 10, 100, 100)).to_be(false)
+        val mask: [u8] = [0u8, 255u8, 255u8, 255u8]
+        expect(mask_blocks_at(mask, 2, -1, 1)).to_be(false)
+        expect(mask_blocks_at(mask, 2, 2, 0)).to_be(false)
+        expect(mask_blocks_at(mask, 0, 0, 0)).to_be(false)
+        expect(mask_blocks_at(mask, 2, 0, 0)).to_be(true)
+        val buf: [u32] = [0x11223344u32]
+        expect(buf_get_pixel(buf, 0, 0, 1, 1)).to_equal(0x11223344u32)
+        val unchanged = buf_set_pixel(buf, 0, 1, 1, 1, 0xFFFFFFFFu32)
+        expect(unchanged[0]).to_equal(0x11223344u32)
+
+    it "rejects out-of-bounds glass region copy and extreme blur profiles":
+        val fb: [u32] = [1u32, 2u32, 3u32, 4u32]
+        expect(engine2d_glass_region_copy(fb, 2, -1, 0, 2, 2).len()).to_equal(0)
+        expect(engine2d_glass_region_copy(fb, 2, 1, 0, 2, 2).len()).to_equal(0)
+        expect(engine2d_glass_region_copy(fb, 2, 0, 0, 2, 3).len()).to_equal(0)
+        expect(engine2d_blur_step_profile(0, 10, -2000000000, 2000000000, 1000).len()).to_equal(0)
+
+    it "rejects overflowing dims in glass_tail_slots and shadow_knockout":
+        val huge: i64 = 5000000000
+        expect(engine2d_glass_tail_slots([0u32], [0u32], huge, huge, 0, 1000, 0u32, [0u32])).to_be(false)
+        expect(engine2d_glass_tail_slots_in_place([0u32], huge, huge, 0, 1000, 0u32, [0u32])).to_be(false)
+        val ko = engine2d_shadow_knockout_plane([1u32], [2u32], 0, 0, 100000, 100000, 0, 0, 10, 10, 0, 0, 0, 0)
+        expect(ko[0]).to_equal(2u32)
+
+    it "bounds round_clip parse count and rejects malformed blocks/tables/arrays":
+        var many = ""
+        var i = 0
+        while i < 80:
+            if i > 0:
+                many = many + ";"
+            many = many + "1,0,0,20,20,4,4,4,4"
+            i = i + 1
+        val parsed = engine2d_round_clip_parse(many, 0, 0)
+        expect(parsed.len()).to_equal(64 * 8)
+        expect(engine2d_round_clip_blocks(parsed, [0, 0]).len()).to_equal(0)
+        expect(engine2d_round_clip_coverage([], [], [], -1).len()).to_equal(0)
+        expect(engine2d_round_clip_coverage([], [], [0, 0, 50000, 50000], 0).len()).to_equal(0)
+        val before: [u32] = [0xFF010203u32]
+        val applied = engine2d_round_clip_apply(before, [], 0xFFFFFFFFu32, [])
+        expect(applied[0]).to_equal(0xFF010203u32)
+
+    it "rejects malformed rrect_coverage, path_coverage, and path_edge_clip inputs":
+        expect(engine2d_rrect_corner_coverage([0, 0], [1, 1, 1, 1], [1, 1, 1, 1]).len()).to_equal(0)
+        expect(engine2d_rrect_corner_coverage([10, 10, 5, 5], [1, 1, 1, 1], [1, 1, 1, 1]).len()).to_equal(0)
+        expect(engine2d_rrect_hairline_coverage([0, 0, 10], [1, 1, 1, 1]).len()).to_equal(0)
+        val mismatched = Engine2dPathPoly(xs: [0.0, 1.0, 2.0], ys: [0.0, 1.0])
+        val band = engine2d_path_row_band(mismatched, 0)
+        expect(engine2d_path_band_pixel_coverage(band, 0)).to_equal(0.0)
+        val empty_clip = engine2d_path_clip_open(([], [], []), 0.0, 0.0, 10.0, 10.0, true)
+        expect(empty_clip.0.len()).to_equal(0)
+
+    it "clamps negative gradient cache limits and guards gradient tiles":
+        gradient_image_cache_limit_set(-100)
+        gradient_image_keep("k", [0u32; 300])
+        val stats = gradient_image_cache_stats()
+        expect(stats[0]).to_equal(0)
+        expect(gradient_tile_spans(0, 100000, 0, 1, true).len()).to_equal(0)
+        expect(rounded_rect_coverage256(0, 0, 0, 0, 0, 10, 0, 0, 0, 0)).to_equal(0)
+        val clipped = gradient_pixels_round_clip([0xFF0000FFu32], 0, 0, -1, -1, [0, 0, 10, 10, 0, 0, 0, 0])
+        expect(clipped.len()).to_equal(1)
+
+    it "guards VulkanCrossRenderer fill_rect against i32 overflow":
+        var r = VulkanCrossRenderer.create_for_target("riscv32")
+        val _ = r.init_device()
+        r.fill_rect(0, 0, 50000, 50000, 0xFFFF0000u32)
+        expect(r.host_buf.len()).to_equal(0)

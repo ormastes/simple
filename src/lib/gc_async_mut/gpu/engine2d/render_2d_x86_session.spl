@@ -226,6 +226,8 @@ class Render2dX86Session:
 
     me retain() -> Render2dX86Session:
         """Increment reference count for ManagedShared mode."""
+        if not self.is_initialized or self.ref_count <= 0:
+            return self
         self.ref_count = self.ref_count + 1
         if self.active_kind == BackendSessionKind.Cuda:
             self.cuda_session.retain()
@@ -268,9 +270,10 @@ class Render2dX86Session:
             return
         # Host-side scratch buffer fill (used when the session owns a host buf)
         if self.buf_w > 0 and self.buf_h > 0:
-            val total = self.buf_w * self.buf_h
-            var idx = 0
-            while idx < total:
+            val total64 = self.buf_w.to_i64() * self.buf_h.to_i64()
+            val limit = if total64 < self.host_buf.len().to_i64(): total64 else: self.host_buf.len().to_i64()
+            var idx: i64 = 0
+            while idx < limit:
                 self.host_buf[idx] = color
                 idx = idx + 1
 
@@ -283,18 +286,24 @@ class Render2dX86Session:
         """
         if not self.is_initialized:
             return
-        if self.buf_w <= 0 or self.buf_h <= 0:
+        if self.buf_w <= 0 or self.buf_h <= 0 or src_w <= 0 or src_h <= 0:
             return
+        val buf_len = self.host_buf.len().to_i64()
+        val src_len = src.len().to_i64()
+        val buf_w64 = self.buf_w.to_i64()
+        val buf_h64 = self.buf_h.to_i64()
+        val src_w64 = src_w.to_i64()
         var row = 0
         while row < src_h:
             var col = 0
             while col < src_w:
-                val dst_px = dst_x + col
-                val dst_py = dst_y + row
-                if dst_px >= 0 and dst_py >= 0 and dst_px < self.buf_w and dst_py < self.buf_h:
-                    val dst_idx = dst_py * self.buf_w + dst_px
-                    val src_idx = row * src_w + col
-                    self.host_buf[dst_idx] = src[src_idx]
+                val dst_px = dst_x.to_i64() + col.to_i64()
+                val dst_py = dst_y.to_i64() + row.to_i64()
+                if dst_px >= 0 and dst_py >= 0 and dst_px < buf_w64 and dst_py < buf_h64:
+                    val dst_idx = dst_py * buf_w64 + dst_px
+                    val src_idx = row.to_i64() * src_w64 + col.to_i64()
+                    if dst_idx >= 0 and dst_idx < buf_len and src_idx >= 0 and src_idx < src_len:
+                        self.host_buf[dst_idx] = src[src_idx]
                 col = col + 1
             row = row + 1
 

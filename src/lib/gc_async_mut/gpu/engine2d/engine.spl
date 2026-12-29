@@ -337,19 +337,25 @@ pub fn engine2d_composite_region_milli(src: [u32], fb: [u32], fb_width: i32, fb_
     # the sole caller (draw_ir_composite_readback) guarantees
     # src.len() == w*h, so sizing to the region -- not src.len() -- keeps the
     # array exactly the written extent.
-    val total = (width.to_i64() * height.to_i64()).to_i32()
+    val total64 = width.to_i64() * height.to_i64()
+    if width <= 0 or height <= 0 or total64 <= 0 or total64 > 2147483647 or src.len().to_i64() < total64:
+        return []
+    val fb_len = fb.len().to_i64()
+    val total = total64.to_i32()
     var out: [u32] = [0u32; total]
     var row = 0
     while row < height:
         var col = 0
         while col < width:
-            val idx = (row * width + col).to_i64()
+            val idx = row.to_i64() * width.to_i64() + col.to_i64()
             val s = src[idx]
-            val fx = dst_x + col
-            val fy = dst_y + row
+            val fx = dst_x.to_i64() + col.to_i64()
+            val fy = dst_y.to_i64() + row.to_i64()
             var d = 0u32
-            if fx >= 0 and fx < fb_width and fy >= 0 and fy < fb_height:
-                d = fb[(fy * fb_width + fx).to_i64()]
+            if fx >= 0 and fx < fb_width.to_i64() and fy >= 0 and fy < fb_height.to_i64():
+                val fb_idx = fy * fb_width.to_i64() + fx
+                if fb_idx >= 0 and fb_idx < fb_len:
+                    d = fb[fb_idx]
             # The layer's own per-pixel alpha scales the group opacity: a
             # transparent child pixel leaves the parent untouched. ece10b378c8
             # dropped this (the replaced alpha-scale path kept it), so a
@@ -1005,8 +1011,18 @@ fn _e2d_ceil_i32(v: f64) -> i32:
 fn _e2d_abs_f64(v: f64) -> f64:
     if v < 0.0: 0.0 - v else: v
 
+fn _e2d_font_path_safe(path: text) -> bool:
+    if path == "" or path.contains("\u0000"):
+        return false
+    val norm = path.replace("\\", "/")
+    if norm == ".." or norm.starts_with("../") or norm.ends_with("/..") or norm.contains("/../"):
+        return false
+    true
+
 pub fn engine2d_sfnt_resolve_path(font_path: text) -> text:
     if font_path != "":
+        if not _e2d_font_path_safe(font_path):
+            return ""
         if file_exists(font_face_spec_path(font_path)):
             return font_path
         return ""
@@ -1077,7 +1093,7 @@ pub fn engine2d_sfnt_resolve_text_path(primary: text, value: text) -> text:
     primary
 
 fn _e2d_sfnt_load_slot(path: text) -> i64:
-    if path == "":
+    if not _e2d_font_path_safe(path):
         return -1
     var ci: i64 = 0
     while ci < _e2d_sfnt_cache.len():
@@ -1313,10 +1329,12 @@ fn _e2d_sfnt_xform_y(lx: f64, ly: f64, use_ctm: bool, m10: f64, m11: f64, m12: f
         ly
 
 fn _e2d_sfnt_rasterize_edges_cov(ex0: [f64], ey0: [f64], ex1: [f64], ey1: [f64], gx0: i32, gy0: i32, gw: i32, gh: i32) -> [i32]:
-    val total = (gw as i64) * (gh as i64)
-    var cov: [i32] = [0i32; total]
     if gw <= 0 or gh <= 0 or ex0.len() == 0:
-        return cov
+        return []
+    val total = (gw as i64) * (gh as i64)
+    if total <= 0 or total > 67108864:
+        return []
+    var cov: [i32] = [0i32; total]
     val edge_count = ex0.len()
     var row: i32 = 0
     while row < gh:
