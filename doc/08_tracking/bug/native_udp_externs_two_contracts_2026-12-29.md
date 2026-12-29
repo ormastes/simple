@@ -16,6 +16,6 @@ Unsupported feature: Too many return values to fit in registers. (#9510)
 It then runs interpreted, with only that log line to say so.
 
 Remaining user: `src/lib/nogc_async_mut/io/quic/quic_udp_socket.spl`.
-`game_net/udp_transport.spl` moved to `std.nogc_sync_mut.io.udp.UdpSocket`
+`net_service/udp_peer.spl` moved to `std.nogc_sync_mut.io.udp.UdpSocket`
 (`rt_io_udp_*`), whose contract is the same in both lanes; the same move is the
 fix for the remaining user.

@@ -388,6 +388,8 @@ Traps hit while doing it:
   `two_container_session_live_spec.spl` on Linux; CI job
   `two-container-session.yml` (label `ci:full`, or by hand). Off Linux it is
   `ERROR`, exit 2, never a pass.
+- The game peers talk UDP through `std.nogc_async_mut.net_service.udp_peer`
+  (`UdpTransport`): low-level sockets are imported only in `net_service/` and `io/`.
 - Both containers share one host, kernel and clock. This is not evidence for two
   physical computers. The descriptor-based endpoint broker
   (`endpoint_broker_v1.spl`) is a different path and still fails closed.
