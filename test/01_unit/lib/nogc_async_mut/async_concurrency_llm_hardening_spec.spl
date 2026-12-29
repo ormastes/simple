@@ -1,0 +1,214 @@
+# Unit tests for async, concurrency, actor, fiber, LLM, and diagnostics hardening
+
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.llm.local_torch.{build_torch_script, local_torch_send}
+use std.nogc_async_mut.llm.claude_cli.{claude_cli_send, claude_cli_stream, build_claude_args}
+use std.nogc_async_mut.llm.claude_api.{build_claude_api_body, build_single_message_json, claude_api_send}
+use std.nogc_async_mut.llm.openai_api.{build_openai_body, build_openai_messages_json, openai_send}
+use std.nogc_async_mut.llm.openai_compat.{build_compat_body, compat_send}
+use std.nogc_async_mut.llm.gemini_api.{build_gemini_messages_json, build_gemini_vision_messages_json, gemini_api_send}
+use std.nogc_async_mut.llm.chat.{
+    chat_clear, chat_set_max_history, chat_add_message, chat_history_len,
+    chat_truncate, chat_build_messages_json, chat_get_content
+}
+use std.nogc_async_mut.llm.config.{reset_config, parse_config_text, config_max_history, config_openai_base_url}
+use std.nogc_async_mut.llm.server.{build_chat_completion_response, build_anthropic_response}
+use std.nogc_async_mut.llm_diagnostics.mcp_tracker.{mcp_servers_by_tokens}
+use std.nogc_async_mut.llm_diagnostics.types.{new_mcp_server_stats, new_diag_event, EVENT_TOOL_PRE}
+use std.nogc_async_mut.llm_diagnostics.token_estimator.{estimate_tokens, truncate_content}
+use std.nogc_async_mut.llm_diagnostics.formatters.json_formatter.{escape_json_simple}
+use std.nogc_async_mut.llm_diagnostics.timeline.{events_last_n_seconds}
+use std.nogc_async_mut.async.executor.{Executor}
+use std.nogc_async_mut.async.task.{Task}
+use std.nogc_async_mut.async.sleep.{sleep}
+use std.nogc_async_mut.async.timer.{timer_new, timeout_with_deadline}
+use std.nogc_async_mut.async.future.{Future}
+use std.nogc_async_mut.async.poll.{Poll}
+use std.nogc_async_mut.async_host.thread_safe_queue.{ThreadSafeQueue}
+use std.nogc_async_mut.concurrent.atomic_map.{AtomicMap}
+use std.nogc_async_mut.fiber.work_queue.{
+    work_queue_new, work_queue_free, work_queue_len, work_queue_push,
+    work_queue_pop, work_queue_steal, WORK_QUEUE_EMPTY
+}
+
+describe "LLM hardening":
+    it "avoids interpolating paths into local torch python script":
+        val injected = "m'); import os; os.system('id') #"
+        val script = build_torch_script(injected, "p'); x", "o'); y", 999999)
+        expect(script).to_contain("sys.argv[1]")
+        expect(script).to_contain("sys.argv[2]")
+        expect(script).to_contain("sys.argv[3]")
+        expect(script).to_contain("max_new_tokens=32768")
+        expect(script.contains(injected)).to_equal(false)
+
+    it "rejects control bytes in local_torch_send paths":
+        val resp = local_torch_send("python3", "bad\npath", "hi", 16)
+        expect(resp.is_error).to_equal(true)
+        expect(resp.error).to_contain("control character")
+
+    it "rejects invalid cli_path in claude_cli":
+        val resp = claude_cli_send("", "hi", "", "", "", 0, 0, "", [], [])
+        expect(resp.is_error).to_equal(true)
+        expect(resp.error).to_contain("invalid cli_path")
+        val events = claude_cli_stream("bad\ncli", "hi", "", "", "", 0)
+        expect(events.len()).to_equal(1)
+        expect(events[0].event_type).to_equal("error")
+
+    it "builds claude args cleanly with push":
+        val args = build_claude_args("hello", "sonnet", "json", "sys", "s1", 2, 100, "", ["Read"], ["--x"], true)
+        expect(args).to_contain("-p")
+        expect(args).to_contain("hello")
+        expect(args).to_contain("--allowedTools")
+        expect(args).to_contain("--verbose")
+
+    it "escapes JSON fields in claude, openai, compat, gemini, and server builders":
+        val evil = "a\"b\\c\nd"
+        val cb = build_claude_api_body(evil, "[]", "", 10)
+        expect(cb).to_contain("a\\\"b\\\\c\\nd")
+        val cm = build_single_message_json(evil, "ok")
+        expect(cm).to_contain("\"role\":\"a\\\"b\\\\c\\nd\"")
+        val ob = build_openai_body(evil, "[]", 10, -1.0)
+        expect(ob).to_contain("a\\\"b\\\\c\\nd")
+        val om = build_openai_messages_json([evil], ["ok"])
+        expect(om).to_contain("\"role\":\"a\\\"b\\\\c\\nd\"")
+        val xb = build_compat_body(evil, "[]", 10, -1.0)
+        expect(xb).to_contain("a\\\"b\\\\c\\nd")
+        val gm = build_gemini_messages_json([evil, "assistant"], ["only-one"])
+        expect(gm).to_contain("\"role\":\"a\\\"b\\\\c\\nd\"")
+        expect(gm).to_contain("\"role\":\"model\"")
+        val gv = build_gemini_vision_messages_json("d\"ata", "image/\"png", "hi")
+        expect(gv).to_contain("d\\\"ata")
+        expect(gv).to_contain("image/\\\"png")
+        val sc = build_chat_completion_response("hi", "m", evil, 1, 2)
+        expect(sc).to_contain("\"finish_reason\":\"a\\\"b\\\\c\\nd\"")
+        val sa = build_anthropic_response("hi", "m", evil, 1, 2)
+        expect(sa).to_contain("\"stop_reason\":\"a\\\"b\\\\c\\nd\"")
+
+    it "rejects CRLF API keys and invalid base URLs":
+        val c1 = claude_api_send("k\r\nX-Evil: 1", "https://api.anthropic.com", "", "[]", "", 10)
+        expect(c1.is_error).to_equal(true)
+        val c2 = claude_api_send("key", "ftp://example.com", "", "[]", "", 10)
+        expect(c2.is_error).to_equal(true)
+        val o1 = openai_send("k\nX", "https://api.openai.com", "", "[]", 10, -1.0)
+        expect(o1.is_error).to_equal(true)
+        val o2 = openai_send("key", "", "", "[]", 10, -1.0)
+        expect(o2.is_error).to_equal(true)
+        val x1 = compat_send("https://example.com", "k\rX", "m", "[]", 10, -1.0)
+        expect(x1.is_error).to_equal(true)
+        val x2 = compat_send("file:///etc/passwd", "", "m", "[]", 10, -1.0)
+        expect(x2.is_error).to_equal(true)
+        val g1 = gemini_api_send("k\nX", "https://generativelanguage.googleapis.com", "", "[]", "", 10)
+        expect(g1.is_error).to_equal(true)
+        val g2 = gemini_api_send("key", "https://generativelanguage.googleapis.com", "m\rX", "[]", "", 10)
+        expect(g2.is_error).to_equal(true)
+
+    it "clamps chat history bounds and escapes role":
+        chat_clear()
+        chat_set_max_history(0)
+        chat_add_message("u\"ser", "first")
+        chat_add_message("assistant", "second")
+        expect(chat_history_len()).to_equal(1)
+        expect(chat_get_content(0)).to_equal("second")
+        chat_truncate(-5)
+        expect(chat_history_len()).to_equal(0)
+        chat_add_message("r\"1", "ok")
+        expect(chat_build_messages_json()).to_contain("\"role\":\"r\\\"1\"")
+        chat_clear()
+        chat_set_max_history(100)
+
+    it "clamps config max_history and ignores control bytes":
+        reset_config()
+        parse_config_text("defaults:\n    max_history: -5\nopenai:\n    base_url: https://good.example\n")
+        expect(config_max_history()).to_equal(100)
+        expect(config_openai_base_url()).to_equal("https://good.example")
+        parse_config_text("defaults:\n    max_history: 999999\nopenai:\n    base_url: https://bad\r.example\n")
+        expect(config_max_history()).to_equal(10000)
+        expect(config_openai_base_url()).to_equal("https://good.example")
+        reset_config()
+
+describe "LLM diagnostics hardening":
+    it "sorts MCP servers by total tokens accurately":
+        var a = new_mcp_server_stats("low")
+        a.estimated_request_tokens = 10
+        a.estimated_response_tokens = 5
+        var b = new_mcp_server_stats("high")
+        b.estimated_request_tokens = 50
+        b.estimated_response_tokens = 60
+        var c = new_mcp_server_stats("mid")
+        c.estimated_request_tokens = 20
+        c.estimated_response_tokens = 20
+        val sorted = mcp_servers_by_tokens([a, b, c])
+        expect(sorted[0].server_name).to_equal("high")
+        expect(sorted[1].server_name).to_equal("mid")
+        expect(sorted[2].server_name).to_equal("low")
+
+    it "guards token_estimator against zero/negative ratio and negative max_size":
+        expect(estimate_tokens("hello world", 0.0)).to_equal(0)
+        expect(estimate_tokens("hello world", -2.0)).to_equal(0)
+        expect(estimate_tokens("hello world", 4.0)).to_be_greater_than(0)
+        expect(truncate_content("hello", 0)).to_equal("")
+        expect(truncate_content("hello", -3)).to_equal("")
+        expect(truncate_content("hello", 3)).to_equal("hel")
+
+    it "escapes ASCII control characters in escape_json_simple":
+        val escaped = escape_json_simple("a\b\f\n\r\t\u{0001}z")
+        expect(escaped).to_contain("\\b")
+        expect(escaped).to_contain("\\f")
+        expect(escaped).to_contain("\\n")
+        expect(escaped).to_contain("\\r")
+        expect(escaped).to_contain("\\t")
+        expect(escaped).to_contain("\\u0001")
+
+    it "handles negative and huge durations in events_last_n_seconds":
+        var e = new_diag_event(EVENT_TOOL_PRE, "s1")
+        e.timestamp = 1000
+        expect(events_last_n_seconds([e], 1000, -10).len()).to_equal(1)
+        expect(events_last_n_seconds([e], 1000, 9223372036854775800).len()).to_equal(1)
+
+describe "Async, concurrency, and fiber hardening":
+    it "terminates Executor.run when ready_queue is empty":
+        var ex = Executor.new()
+        ex.tasks.push(Task.new(\: Future.from_value(0)))
+        ex.run()
+        expect(ex.is_running()).to_equal(false)
+
+    it "clamps negative and huge durations in sleep and timer":
+        val s_neg = sleep(-5)
+        expect(s_neg.is_elapsed()).to_equal(true)
+        val s_huge = sleep(9223372036854775800)
+        expect(s_huge.deadline_us).to_equal(9223372036854775807)
+        val t_neg = timer_new(-5)
+        expect(t_neg.poll()).to_equal(Poll.Ready(()))
+        val f_to = timeout_with_deadline(Future.pending<text>(), -1)
+        expect(f_to.poll()).to_equal(Poll.Ready("timed out"))
+
+    it "returns 0 immediately for negative timeout on empty ThreadSafeQueue":
+        var q = ThreadSafeQueue.new()
+        expect(q.pop_blocking(-1)).to_equal(0)
+        q.push(42)
+        expect(q.try_pop()).to_equal(42)
+        q.destroy()
+
+    it "creates AtomicMap with non-overflowing load limit":
+        val m_res = AtomicMap.with_capacity(4)
+        expect(m_res.is_ok()).to_equal(true)
+        var m = m_res.unwrap()
+        expect(m.insert(1, 10).is_ok()).to_equal(true)
+        expect(m.insert(2, 20).is_ok()).to_equal(true)
+        expect(m.insert(3, 30).is_ok()).to_equal(true)
+        expect(m.insert(4, 40).is_err()).to_equal(true)
+        m.free()
+
+    it "rejects oversized work_queue capacities and handles null pointers":
+        expect(work_queue_new(0)).to_equal(0)
+        expect(work_queue_new(-4)).to_equal(0)
+        expect(work_queue_new(9223372036854775807)).to_equal(0)
+        expect(work_queue_len(0)).to_equal(0)
+        expect(work_queue_push(0, 1)).to_equal(false)
+        expect(work_queue_pop(0)).to_equal(WORK_QUEUE_EMPTY)
+        expect(work_queue_steal(0)).to_equal(WORK_QUEUE_EMPTY)
+        val q = work_queue_new(4)
+        expect(q).to_be_greater_than(0)
+        expect(work_queue_push(q, 7)).to_equal(true)
+        expect(work_queue_pop(q)).to_equal(7)
+        work_queue_free(q)
