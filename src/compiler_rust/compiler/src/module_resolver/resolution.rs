@@ -508,6 +508,7 @@ impl ModuleResolver {
         package_root: &Path,
         segments: &[String],
         path: &ModulePath,
+        from_file: &Path,
     ) -> Option<ResolvedModule> {
         if segments.is_empty() {
             return None;
@@ -573,6 +574,13 @@ impl ModuleResolver {
 
         for (base, remaining) in attempts {
             if let Ok(resolved) = self.resolve_from_base(base, remaining, path) {
+                // An import never names the file it stands in: `std.sffi.x` inside
+                // the facade `nogc_sync_mut/sffi/x.spl` is its owner `lib/sffi/x.spl`.
+                // Taking the facade left the owner out of the file closure of a
+                // native build, and each name re-exported by it became a stub.
+                if resolved.path == from_file {
+                    continue;
+                }
                 return Some(resolved);
             }
         }
@@ -752,7 +760,8 @@ impl ModuleResolver {
                     }
 
                     if let Some(package_root) = find_stdlib_package_root(from_file) {
-                        if let Some(resolved) = self.resolve_from_stdlib_package_aliases(&package_root, segments, path)
+                        if let Some(resolved) =
+                            self.resolve_from_stdlib_package_aliases(&package_root, segments, path, from_file)
                         {
                             return Ok(resolved);
                         }
