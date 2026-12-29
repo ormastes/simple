@@ -1,6 +1,6 @@
 # Distributed build: local container fixture qualification
 
-Status: BLOCKED
+Status: VERIFICATION_PENDING (reconciled 2026-12-29 with `todo_db.sdn` id=358; prior header: Status: BLOCKED)
 
 The Darwin arm64 host has Docker 29.2.1 configured for OrbStack, but the managed workspace cannot open its Unix socket (`docker info` returned `permission denied`). A separate local `orb status` reported `Stopped` (exit 1). An agent with host-side access must start OrbStack if appropriate, establish fresh daemon state, and run the fixed binary-output fixture. Socket file existence does not prove connectivity.
 

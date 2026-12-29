@@ -1,6 +1,6 @@
 # Distributed build: continue qualification on another host
 
-Status: BLOCKED on a clean Linux checkout with two scoped workers and a source-matched admitted Stage 4 compiler.
+Status: OPEN (reconciled 2026-12-29 with `todo_db.sdn` id=364; prior header: Status: BLOCKED on a clean Linux checkout with two scoped workers and a source-matched admitted Stage 4 compiler.)
 
 Run `sh scripts/check/check-dist-build-host-handoff.shs` for a Docker worker,
 or `sh scripts/check/check-dist-build-rootless-podman-host.shs` for a local

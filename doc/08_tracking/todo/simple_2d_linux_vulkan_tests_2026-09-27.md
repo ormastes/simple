@@ -1,7 +1,7 @@
 # TODO: [2D] Run the full Vulkan test corpus on physical Linux
 
 Date: 2026-09-27
-Status: BLOCKED — no physical Linux Vulkan host has been supplied; the
+Status: OPEN (reconciled 2026-12-29 with `todo_db.sdn` id=416; prior header: Status: BLOCKED — no physical Linux Vulkan host has been supplied; the)
 macOS-side bootstrap lanes are additionally gated on
 `doc/08_tracking/bug/macos_stage2_compiler_cli_build_host_gpu_link_2026-09-27.md`.
 Scope: full 2D/Web/GUI Vulkan test corpus behind
