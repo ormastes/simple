@@ -1,0 +1,34 @@
+"""
+Regression spec for vulkan_provider_unpacked_bytes_refused_2026-12-23.
+
+Verifies that `sffi_vulkan.spl` routes every Vulkan provider bytes-in call
+through `_vk_call_with_bytes` (packing unpacked `[u8]` arrays before invoking
+`spl_wffi_call_i64_with_bytes`) rather than passing unpacked byte literals
+directly, and that the native integration reproducer exists and exercises
+shader compile, push constants, generic pushed uploads, packed text uploads,
+and prefix uploads.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+fn _count_token(haystack: text, needle: text) -> i64:
+    haystack.split(needle).len() - 1
+
+describe "vulkan_provider_unpacked_bytes_refused_2026-12-23 reproducer contract":
+    it "routes spl_wffi_call_i64_with_bytes exclusively through _vk_call_with_bytes":
+        val src = file_read("src/lib/nogc_sync_mut/gpu/engine2d/sffi_vulkan.spl") ?? ""
+        expect(src).to_contain("fn _vk_call_with_bytes(")
+        expect(src).to_contain("val packed_opt = _vulkan_pack_u8_prefix(data, byte_count)")
+        expect(_count_token(src, "spl_wffi_call_i64_with_bytes(")).to_equal(3)
+        expect(_count_token(src, "return _vk_call_with_bytes(")).to_equal(5)
+
+    it "keeps the native provider-bytes reproducer covering all 5 unpacked/packed upload paths":
+        val fx = file_read("test/02_integration/gpu/vulkan_provider_bytes_native.spl") ?? ""
+        expect(fx).to_contain("vulkan_sffi_compile_spirv(code)")
+        expect(fx).to_contain("vulkan_sffi_create_compute_pipeline(shader, \"main\", 64)")
+        expect(fx).to_contain("vulkan_sffi_dispatch_buffer_compute_checked(")
+        expect(fx).to_contain("vulkan_sffi_copy_to_buffer(buf, generic, 4)")
+        expect(fx).to_contain("vulkan_sffi_copy_to_buffer(buf, packed, 16)")
+        expect(fx).to_contain("vulkan_sffi_copy_to_buffer_prefix(buf, generic, 4, 32)")
+        expect(fx).to_contain("if failures == 0: 0 else: 1")
