@@ -1,6 +1,7 @@
 # Prevention spec for question_dot_drops_result_err_2026-12-23
 # Covers unannotated locals, generic returns, and direct HirExprKind.OptionalChain
-# on Result receivers, while confirming bound `?`, explicit `.ok?.`, `Option<T>`,
+# on Result receivers, which are `(recv?).member` since 2026-12-29, while
+# confirming bound `?`, explicit `.ok?.`, `Option<T>`,
 # and `Option<Result<T, E>>` remain accepted without false positives.
 # @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
 # @cover src/compiler/30.types/type_infer/inference_control.spl
@@ -44,28 +45,41 @@ fn qdot_prev_receipt(body: text) -> HirTypecheckReceiptV1:
     expect(lowering.errors.len()).to_equal(0)
     collect_module_fn_value_receipt_v1("qdot_result_prev", module)
 
-fn qdot_error_count(body: text) -> i64:
-    val receipt = qdot_prev_receipt(body)
-    receipt.errors.filter(\m: m.contains("[E-RESULT-OPTIONAL-CHAIN]")).len()
+fn err_named() -> Result<text, text>:
+    Err("lost")
+
+fn keep<T>(value: T) -> T:
+    value
+
+fn through_local() -> Result<i64, text>:
+    val r = err_named()
+    val n = r?.len()
+    Ok(n)
+
+fn through_generic() -> Result<i64, text>:
+    val n = keep(err_named())?.len()
+    Ok(n ?? 0)
 
 describe "Prevention: question_dot_drops_result_err_2026-12-23":
-    it "refuses ?. on an unannotated local holding a Result and on a generic Result return":
+    it "accepts ?. on an unannotated local holding a Result and on a generic Result return":
         val local_src = """
 fn probe() -> Result<text, text>:
     val r = make_res()
     val n = r?.name
     Ok("ok")
 """
-        expect(qdot_error_count(local_src)).to_equal(1)
+        expect(qdot_prev_receipt(local_src).errors).to_equal([])
+        expect(through_local()).to_equal(Err("lost"))
 
         val generic_src = """
 fn probe() -> Result<text, text>:
     val n = passthrough(make_res())?.name
     Ok("ok")
 """
-        expect(qdot_error_count(generic_src)).to_equal(1)
+        expect(qdot_prev_receipt(generic_src).errors).to_equal([])
+        expect(through_generic()).to_equal(Err("lost"))
 
-    it "refuses direct HirExprKind.OptionalChain on a Result in type inference":
+    it "types a direct HirExprKind.OptionalChain on a Result as the member, not an optional":
         var ctx = HmInferContext.with_builtins()
         val sym = SymbolId(id: 901)
         val res_ty = HirType(
@@ -79,9 +93,12 @@ fn probe() -> Result<text, text>:
         ctx.current_fn_name = "direct_probe"
         val base = HirExpr(kind: HirExprKind.Var(sym), has_type_: true, type_: res_ty, span: Span.empty())
         val chain = HirExpr(kind: HirExprKind.OptionalChain(base, "trim"), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty())
-        val _ = ctx.synthesize_expr(chain)
-        val matched = ctx.errors.filter(\e: e.message().contains("[E-RESULT-OPTIONAL-CHAIN]"))
-        expect(matched.len()).to_equal(1)
+        val typed = ctx.synthesize_expr(chain)
+        expect(ctx.errors.len()).to_equal(0)
+        val optional = match typed.unwrap().kind:
+            case HirTypeKind.Optional(_): true
+            case _: false
+        expect(optional).to_equal(false)
 
     it "accepts bound ?, explicit .ok?., Option<T>?., and Option<Result<T, E>>?.":
         val allowed_src = """

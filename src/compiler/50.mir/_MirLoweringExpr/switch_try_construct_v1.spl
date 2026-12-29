@@ -98,6 +98,25 @@ use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
 use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
 use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
 
+# Answers of `chain_temp_kind_v1`.
+val CHAIN_TEMP_UNKNOWN: i64 = 0
+val CHAIN_TEMP_RESULT: i64 = 1
+val CHAIN_TEMP_PLAIN: i64 = 2
+
+fn chain_temp_type_kind_v1(found: HirType?, symbols: SymbolTable) -> i64:
+    if val known = found:
+        match known.kind:
+            case HirTypeKind.Result(_, _): return CHAIN_TEMP_RESULT
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.Any: return CHAIN_TEMP_UNKNOWN
+            case HirTypeKind.TypeParam(_, _) | HirTypeKind.Projection(_, _) | HirTypeKind.Union(_): return CHAIN_TEMP_UNKNOWN
+            case HirTypeKind.Named(symbol, _):
+                # HIR expands an alias; one that is left can stand for a Result.
+                if val info = symbols.get_symbol_raw(symbol.id):
+                    if info.kind != SymbolKind.TypeAlias: return CHAIN_TEMP_PLAIN
+                return CHAIN_TEMP_UNKNOWN
+            case _: return CHAIN_TEMP_PLAIN
+    CHAIN_TEMP_UNKNOWN
+
 impl MirLowering:
     me option_none_discriminant_v1() -> i64:
         var none_disc = 1
@@ -141,6 +160,15 @@ impl MirLowering:
         """TRY_EXITS_METHOD: the exit condition of `lower_try_expr`, as a bool."""
         val base_local = self.lower_expr(base)
         var optional = false
+        if hir_is_chain_temp(base.kind):
+            val opened = self.chain_temp_kind_v1(base, base_local)
+            if opened == CHAIN_TEMP_PLAIN:
+                var b_no = self.builder
+                val never = b_no.emit_const_bool(false)
+                self.builder = b_no
+                return never
+            if opened == CHAIN_TEMP_UNKNOWN:
+                return self.chain_temp_is_err_v1(base_local)
         # No loop over the two: see optional_inner_eq_type_v1.
         val scrutinee = self.enum_match_expr_type(base)
         val held = self.find_local_hir_type(base_local.id)
@@ -182,6 +210,48 @@ impl MirLowering:
         self.builder = b
         result ?? LocalId(id: 0)
 
+    me chain_temp_kind_v1(base: HirExpr, base_local: LocalId) -> i64:
+        """What the opened receiver of a `?.` link is known to be at this point:
+        a Result, another type, or unknown."""
+        val declared = chain_temp_type_kind_v1(self.enum_match_expr_type(base), self.symbols)
+        if declared != CHAIN_TEMP_UNKNOWN: return declared
+        chain_temp_type_kind_v1(self.find_local_hir_type(base_local.id), self.symbols)
+
+    me chain_temp_is_err_v1(word: LocalId) -> LocalId:
+        """Is `word`, which is not nil, the Err of a builtin Result?"""
+        val callee = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_try_is_absent"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val any_result = b.emit_const_int(0)
+        val err_index = b.emit_const_int(1)
+        val result = b.emit_call(callee, [mir_operand_copy(word), mir_operand_copy(any_result), mir_operand_copy(err_index)], MirType.bool())
+        self.builder = b
+        result ?? LocalId(id: 0)
+
+    me lower_chain_temp_try_v1(word: LocalId) -> LocalId:
+        """`<temp>?` for a value of unknown type: return an Err, open an Ok, and
+        give any other value back as it is."""
+        val is_err = self.chain_temp_is_err_v1(word)
+        var b = self.builder
+        val err_block = b.new_block(Some("chain_err"))
+        val open_block = b.new_block(Some("chain_open"))
+        b.terminate_if(mir_operand_copy(is_err), err_block, open_block)
+        b.switch_to_block(err_block)
+        self.builder = b
+        self.emit_pending_resource_drops(None)
+        self.emit_pending_struct_releases_for_return_v1()
+        self.emit_mcdc_abort_if_active()
+        var b_err = self.builder
+        if self.current_mir_signature_returns_unit():
+            b_err.terminate_return(None)
+        else:
+            b_err.terminate_return(Some(mir_operand_copy(word)))
+        b_err.switch_to_block(open_block)
+        self.builder = b_err
+        self.emit_word_query_v1("rt_unwrap_or_trap", word, MirType.i64())
+
     me lower_try_expr(base: HirExpr) -> LocalId:
         """Lower `expr?` (Try) on a Result or flat-nullable Option value.
 
@@ -222,6 +292,12 @@ impl MirLowering:
         # call. Evaluate it once and retain its Optional payload declaration,
         # as the Result path below already does for imported methods.
         val base_local = self.lower_expr(base)
+        if hir_is_chain_temp(base.kind):
+            val opened = self.chain_temp_kind_v1(base, base_local)
+            if opened == CHAIN_TEMP_PLAIN:
+                return base_local
+            if opened == CHAIN_TEMP_UNKNOWN:
+                return self.lower_chain_temp_try_v1(base_local)
         var static_optional = false
         if val static_type = try_base_type:
             match static_type.kind:

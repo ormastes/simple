@@ -17,7 +17,7 @@
 
 use compiler.types.type_infer.inference_control.*
 use compiler.hir.hir.*
-use compiler.hir.hir_definitions.{HirExpr, HirInterpolation, HirParam, HirStruct, HirClass, HirEnum, HirVariant, HirVariantKind, HirField, HirConst, HirFunction, HirCompClause}
+use compiler.hir.hir_definitions.{HirExpr, HirInterpolation, HirParam, HirStruct, HirClass, HirEnum, HirVariant, HirVariantKind, HirField, HirConst, HirFunction, HirCompClause, hir_is_chain_temp}
 use compiler.hir.hir_types.{HirModule}
 use compiler.hir.hir_exists_places_v1.*
 use compiler.frontend.core.lexer.*
@@ -752,9 +752,6 @@ impl HmInferContext:
             case HirTypeKind.Named(sym, args):
                 (args.len() == 0 or args.len() == 2) and self.symbol_names.contains_key(sym.id) and self.symbol_names[sym.id] == "Result"
             case _: false
-
-    me report_optional_chain_on_result_v1(at: Span):
-        self.report_array_elem_message("error[E1003] [E-RESULT-OPTIONAL-CHAIN] `?.` on a Result in function '{self.current_fn_name}' drops the error value; write `val v = expr?` then `v.member`, or `expr.ok?.member`", at)
 
     me result_coalesce_type(ok_type: HirType, default_type: HirType, at: Span) -> HirType:
         """`result ?? d` takes d for an Err and for an Ok without a value, so it
@@ -2526,7 +2523,9 @@ impl HmInferContext:
                     case Ok(base_ty):
                         val resolved_base = self.resolve(base_ty)
                         if self.is_result_type_v1(resolved_base):
-                            self.report_optional_chain_on_result_v1(span)
+                            # `(base?).member`; the member is not looked up here.
+                            self.note_try_error_v1(resolved_base, span)
+                            return Ok(self.fresh_var(span))
                         Ok(HirType(kind: HirTypeKind.Optional(self.fresh_var(span)), span: span))
                     case Err(e): Err(e)
 
@@ -2569,6 +2568,8 @@ impl HmInferContext:
                 match self.synthesize_expr(inner):
                     case Ok(inner_ty):
                         val resolved_inner = self.resolve(inner_ty)
+                        if hir_is_chain_temp(inner.kind) and not self.is_result_type_v1(resolved_inner):
+                            return Ok(resolved_inner)
                         self.note_try_error_v1(resolved_inner, span)
                         match resolved_inner.kind:
                             case Result(ok, _): Ok(self.resolve(ok))

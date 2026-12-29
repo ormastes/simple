@@ -129,3 +129,11 @@ change is made and no failing spec applies (the premise "lexes wrongly" is inval
 Residual (not a lexer bug, not tracked here): safe-nav on a `Result`-typed base reaches MIR with
 only the "indirect callable" diagnostic; a targeted HIR diagnostic ("did you mean `(expr?).member`")
 would be a nicer error. File as a separate diagnostics feature request if wanted.
+
+## Superseded (2026-12-29)
+
+The owner decided that `?.` on a `Result` is `?` followed by the member, as in
+Rust. `f(x)?.m()` now means `(f(x)?).m()` when `f` returns a `Result`; only an
+optional receiver navigates. HIR lowering makes the choice
+(`optional_chain_mode` in `_Expressions/expression_core.spl`); the token is
+unchanged. See item 10 of `drawable_cad_office_lane_findings_2026-12-29.md`.
