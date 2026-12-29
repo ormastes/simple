@@ -924,7 +924,20 @@ impl<'a> MirLowerer<'a> {
 
     /// `A?` of a type parameter, or `any?`.
     pub(super) fn is_optional_any(&self, ty: TypeId) -> bool {
-        self.type_registry.and_then(|tr| tr.optional_inner(ty)) == Some(TypeId::ANY)
+        let Some(tr) = self.type_registry else {
+            return false;
+        };
+        if tr.optional_inner(ty) == Some(TypeId::ANY) {
+            return true;
+        }
+        matches!(
+            tr.get(ty),
+            Some(HirType::Enum { name, variants, .. })
+                if name.as_str() == "Option"
+                    && variants
+                        .iter()
+                        .any(|(v, p)| v == "Some" && matches!(p.as_deref(), Some([TypeId::ANY])))
+        )
     }
 
     fn is_non_float_optional_for_any(&self, ty: TypeId) -> bool {

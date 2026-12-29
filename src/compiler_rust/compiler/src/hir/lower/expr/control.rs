@@ -5688,6 +5688,23 @@ impl Lowerer {
                 inner,
                 ..
             }) if *inner == TypeId::ANY => TypeId::ANY,
+            // The `Option<A>` / `Option<any>` spelling of `A?` / `any?`:
+            // generic parameter `A` erases to `TypeId::ANY`, so `x ?? d` in
+            // `fn opt<A>(x: Option<A>, d: A) -> A` must coalesce to `TypeId::ANY`
+            // (matching `A?` above) instead of retaining `Option<A>` and
+            // failing `reject_generic_option_return` with E1003. Preserve
+            // optionality when the default itself is optional or nil.
+            // Bug: doc/08_tracking/bug/db/seed_jit_generic_option_coalesce_refused_2026-12-24.sdn
+            Some(HirType::Enum { name, .. })
+                if name == "Option"
+                    && self.result_like_payload_type(result_ty) == Some(TypeId::ANY)
+                    && !self.is_option_type(default_hir.ty)
+                    && default_hir.ty != TypeId::NIL
+                    && !Self::is_option_constructor_ast(default)
+                    && !Self::is_erased_option_expr(&default_hir) =>
+            {
+                TypeId::ANY
+            }
             _ => result_ty,
         };
 
@@ -5727,7 +5744,12 @@ impl Lowerer {
             }
             Some(HirType::Enum { name, .. }) if name == "Option" => {
                 match self.optional_enum_payload_inner(result_ty) {
-                    Some(inner) if default_matches_owner(inner) => inner,
+                    Some(inner)
+                        if matches!(self.module.types.get(inner), Some(HirType::Array { .. } | HirType::Dict { .. }))
+                            || default_matches_owner(inner) =>
+                    {
+                        inner
+                    }
                     _ => result_ty,
                 }
             }
@@ -5765,6 +5787,77 @@ impl Lowerer {
             kind: HirExprKind::Block(stores),
             ty: result_ty,
         })
+    }
+
+    /// True when an AST expression constructs an Option (`Some(...)`,
+    /// `Option.Some(...)`, `Option::Some(...)`, `None`, `Option.None`,
+    /// `Option::None`, `nil`), even if HIR erases its static type to `ANY`.
+    fn is_option_constructor_ast(expr: &Expr) -> bool {
+        match expr {
+            Expr::Nil => true,
+            Expr::Identifier(name) => name == "None",
+            Expr::Path(segments) => {
+                segments.len() >= 2
+                    && segments[segments.len() - 2] == "Option"
+                    && matches!(segments[segments.len() - 1].as_str(), "Some" | "None")
+            }
+            Expr::FieldAccess { receiver, field } => {
+                matches!(receiver.as_ref(), Expr::Identifier(n) if n == "Option")
+                    && matches!(field.as_str(), "Some" | "None")
+            }
+            Expr::Call { callee, .. } => {
+                matches!(callee.as_ref(), Expr::Identifier(n) if n == "Some" || n == "None")
+                    || Self::is_option_constructor_ast(callee)
+            }
+            Expr::MethodCall { receiver, method, .. } => {
+                matches!(receiver.as_ref(), Expr::Identifier(n) if n == "Option")
+                    && matches!(method.as_str(), "Some" | "None")
+            }
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                Self::is_option_constructor_ast(then_branch)
+                    || else_branch.as_deref().is_some_and(Self::is_option_constructor_ast)
+            }
+            _ => false,
+        }
+    }
+
+    /// True when a lowered HIR expression constructs an Option whose static
+    /// type may have been erased to `TypeId::ANY`.
+    fn is_erased_option_expr(expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::Nil => true,
+            HirExprKind::Global(name) => matches!(name.as_str(), "None" | "Option::None" | "Option_dot_None"),
+            HirExprKind::Call { func, .. } => matches!(
+                &func.kind,
+                HirExprKind::Global(name)
+                    if matches!(
+                        name.as_str(),
+                        "Some" | "None" | "Option::Some" | "Option::None" | "Option_dot_Some" | "Option_dot_None"
+                    )
+            ),
+            HirExprKind::MethodCall { receiver, method, .. } => {
+                matches!(&receiver.kind, HirExprKind::Global(n) if n == "Option")
+                    && matches!(method.as_str(), "Some" | "None")
+            }
+            HirExprKind::LetIn { body, .. } => Self::is_erased_option_expr(body),
+            HirExprKind::Block(stmts) => match stmts.last() {
+                Some(HirStmt::Expr(e)) => Self::is_erased_option_expr(e),
+                _ => false,
+            },
+            HirExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                Self::is_erased_option_expr(then_branch)
+                    || else_branch.as_deref().is_some_and(Self::is_erased_option_expr)
+            }
+            _ => false,
+        }
     }
 
     /// Evaluates `value` once: its store and the read of the slot.
