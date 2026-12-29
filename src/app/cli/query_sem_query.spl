@@ -13,7 +13,7 @@
 #   FIND import WHERE module contains "std"
 #   FIND impl WHERE trait = "Iterator"
 
-use app.cli.query_rich_common.{query_process_run}
+use app.cli.query_rich_common.{query_process_run, query_dir_list, query_json_escape}
 use app.cli.query_helpers.{_extract_params_from, _extract_ident_from, _extract_return_from, _count_indent}
 use app.cli.query_outline.{OutlineSymbol, OutlineOptions, parse_outline_snapshot}
 
@@ -461,12 +461,27 @@ fn _eval_imports(sym_name: text, module_pattern: text) -> bool:
         return _glob_match(sym_name, module_pattern)
     sym_name.contains(module_pattern)
 
+val _MAX_SEM_EXPANDED_FILES = 10000
+val _MAX_SEM_GLOB_PARTS = 64
+
+fn _sem_has_control_byte(value: text) -> bool:
+    val n = value.byte_len()
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
 fn _glob_match(value: text, pattern: text) -> bool:
     if pattern == "*":
         return true
     if not pattern.contains("*"):
         return value == pattern
     val parts = pattern.split("*")
+    if parts.len() > _MAX_SEM_GLOB_PARTS:
+        return false
     var pos = 0
     for part in parts:
         if part == "":
@@ -497,28 +512,60 @@ fn _index_of_from(s: text, needle: text, start: i64) -> i64:
 # File Expansion
 # ============================================================================
 
+fn _safe_find_root(dir_path: text) -> text:
+    if dir_path == "" or _sem_has_control_byte(dir_path):
+        return ""
+    if dir_path.starts_with("-"):
+        return "./" + dir_path
+    dir_path
+
+fn _sem_last_slash_byte(s: text) -> i64:
+    var i = s.byte_len() - 1
+    while i >= 0:
+        if s.byte_at(i) == 47:
+            return i
+        i = i - 1
+    -1
+
+fn _expand_glob_files(file_pattern: text) -> [text]:
+    var files: [text] = []
+    if _sem_has_control_byte(file_pattern):
+        return files
+    val slash = _sem_last_slash_byte(file_pattern)
+    val dir_path = if slash < 0: "." else: (if slash == 0: "/" else: file_pattern.substring(0, slash))
+    val base_pattern = if slash < 0: file_pattern else: file_pattern.substring(slash + 1)
+    if base_pattern == "" or dir_path.contains("*"):
+        return files
+    val entries = query_dir_list(dir_path)
+    for entry in entries:
+        if files.len() >= _MAX_SEM_EXPANDED_FILES:
+            break
+        if _glob_match(entry, base_pattern):
+            val joined = if dir_path == ".": entry elif dir_path == "/": "/" + entry else: dir_path + "/" + entry
+            files.push(joined)
+    files.sort()
+    files
+
 fn _expand_files(file_pattern: text) -> [text]:
     var files: [text] = []
-    if file_pattern == "":
+    if file_pattern == "" or _sem_has_control_byte(file_pattern):
         return files
     if file_pattern.ends_with("/"):
-        val (out, stderr, code) = query_process_run("find", [file_pattern, "-name", "*.spl", "-type", "f"])
+        val safe_dir = _safe_find_root(file_pattern)
+        if safe_dir == "":
+            return files
+        val (out, stderr, code) = query_process_run("find", [safe_dir, "-name", "*.spl", "-type", "f"])
         if code == 0 and out.trim() != "":
             val found = out.split("\n")
             for f in found:
                 val ft = f.trim()
                 if ft != "":
                     files.push(ft)
+                    if files.len() >= _MAX_SEM_EXPANDED_FILES:
+                        break
         return files
     if file_pattern.contains("*"):
-        val (out, stderr, code) = query_process_run("/bin/sh", ["-c", "ls " + file_pattern + " 2>/dev/null"])
-        if code == 0 and out.trim() != "":
-            val found = out.split("\n")
-            for f in found:
-                val ft = f.trim()
-                if ft != "":
-                    files.push(ft)
-        return files
+        return _expand_glob_files(file_pattern)
     files.push(file_pattern)
     files
 
@@ -534,7 +581,11 @@ fn _print_sem_results(results: [_SemResult], format_str: text):
             var comma = ","
             if i == results.len() - 1:
                 comma = ""
-            print "  {\"file\": \"{r.file}\", \"line\": {r.line}, \"kind\": \"{r.kind}\", \"name\": \"{r.name}\", \"signature\": \"{r.signature}\"}{comma}"
+            val efile = query_json_escape(r.file)
+            val ekind = query_json_escape(r.kind)
+            val ename = query_json_escape(r.name)
+            val esig = query_json_escape(r.signature)
+            print "  {\"file\": \"{efile}\", \"line\": {r.line}, \"kind\": \"{ekind}\", \"name\": \"{ename}\", \"signature\": \"{esig}\"}{comma}"
             i = i + 1
         print "]"
     elif format_str == "compact":

@@ -17,7 +17,7 @@
 use std.io_runtime.{read_file_text}
 use std.nogc_async_mut.io.file_meta.{file_exists}
 
-use app.io.mod (cwd, shell)
+use app.io.mod (cwd, process_run)
 # Code-vs-text is CoreLexer's fact. Replaces a per-line masker that could not
 # see `'…'` strings and a docstring tracker keyed on `contains("\"\"\"")`.
 use compiler.frontend.core.source_facts.{simple_code_lines, simple_string_continuation_lines}
@@ -465,19 +465,39 @@ struct ModuleTier:
     dir_path: text
     tier: text
 
+fn _tier_has_control_byte(value: text) -> bool:
+    val n = value.byte_len()
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _tier_safe_find_root(root: text) -> text:
+    if root == "" or _tier_has_control_byte(root):
+        return ""
+    if root.starts_with("-"):
+        return "./" + root
+    root
+
 fn scan_module_tiers(root: text) -> [ModuleTier]:
     """Find all __init__.spl files and extract tier configurations."""
     var result: [ModuleTier] = []
-
-    val find_result = shell("find '{root}' -name '__init__.spl' -type f 2>/dev/null | sort")
-    if find_result.exit_code != 0:
+    val safe_root = _tier_safe_find_root(root)
+    if safe_root == "":
         return result
 
-    val stdout = find_result.stdout
+    val (stdout, _stderr, exit_code) = process_run("find", [safe_root, "-name", "__init__.spl", "-type", "f"])
+    if exit_code != 0:
+        return result
+
     if stdout.len() == 0:
         return result
 
-    val files = stdout.split("\n")
+    var files = stdout.split("\n")
+    files.sort()
     for file_path in files:
         val trimmed = _trim(file_path)
         if trimmed.len() == 0:
@@ -606,18 +626,22 @@ fn run_check_tier(args: [text]) -> i64:
         else:
             search_root = "{root}/{scan_dir}"
 
-    # Find all .spl files to check
-    val find_result = shell("find '{search_root}' -name '*.spl' -type f ! -name '__init__.spl' 2>/dev/null | sort")
-    if find_result.exit_code != 0:
+    # Find all .spl files to check without invoking a shell
+    val safe_search_root = _tier_safe_find_root(search_root)
+    if safe_search_root == "":
+        print "Error: invalid search directory"
+        return 1
+    val (stdout, _stderr, exit_code) = process_run("find", [safe_search_root, "-name", "*.spl", "-type", "f", "!", "-name", "__init__.spl"])
+    if exit_code != 0:
         print "Error: could not scan {search_root}"
         return 1
 
-    val stdout = find_result.stdout
     if stdout.len() == 0:
         print "No .spl files found in {search_root}"
         return 0
 
-    val files = stdout.split("\n")
+    var files = stdout.split("\n")
+    files.sort()
 
     # Group files by effective tier for efficient checking
     var seed_files: [text] = []

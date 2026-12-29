@@ -1,0 +1,130 @@
+"""
+Unit tests for Batch 72 Lane S35 CLI query, check, visibility, and command hardening.
+"""
+
+use std.spec.step
+use std.io_runtime.{file_read}
+use app.cli.query_sanitize.{sanitize_path, sanitize_symbol, safe_grep, safe_grep_file}
+use app.cli.query_ast_query.{_parse_ast_pattern, _expand_files, _glob_match}
+use app.cli.query_sem_query.{_expand_files as sem_expand_files, _glob_match as sem_glob_match}
+use app.cli._QueryVisibility.query_commands.{_escape_ere_literal, grep_workspace_symbol_candidates}
+use app.cli.arch_check.{_arch_safe_find_root}
+use app.cli.check_tier.{_tier_safe_find_root}
+use app.cli.api_surface_snapshot.{SnapshotEntry, SnapshotResult, emit_sdn}
+use app.cli.theme_sync.{_escape_html}
+use app.cli.commands.test_analyze.{detect_pattern, detect_bare_imports}
+use app.cli.sbom_command.{sbom_positional}
+
+describe "query_sanitize strict input validation":
+    it "rejects bare dollar, leading dash, control chars, and traversal in sanitize_path":
+        step("Verify: sanitize_path rejects shell metachars, leading dash, NUL/newline, and parent traversal")
+        expect(sanitize_path("src/foo$bar.spl")).to_equal("")
+        expect(sanitize_path("-rf.spl")).to_equal("")
+        expect(sanitize_path("src/a\nb.spl")).to_equal("")
+        expect(sanitize_path("src/a\rb.spl")).to_equal("")
+        expect(sanitize_path("src/a\tb.spl")).to_equal("")
+        expect(sanitize_path("src/../etc/passwd")).to_equal("")
+        expect(sanitize_path("src/a`id`.spl")).to_equal("")
+        expect(sanitize_path("src/foo.spl")).to_equal("src/foo.spl")
+        expect(sanitize_path("/tmp/safe_file.spl")).to_equal("/tmp/safe_file.spl")
+
+    it "enforces strict ASCII word-character allowlist in sanitize_symbol":
+        step("Verify: sanitize_symbol accepts [a-zA-Z0-9_] and rejects all other characters")
+        expect(sanitize_symbol("Valid_Sym123")).to_equal("Valid_Sym123")
+        expect(sanitize_symbol("foo$bar")).to_equal("")
+        expect(sanitize_symbol("foo`bar")).to_equal("")
+        expect(sanitize_symbol("foo|bar")).to_equal("")
+        expect(sanitize_symbol("foo&bar")).to_equal("")
+        expect(sanitize_symbol("foo\\bar")).to_equal("")
+        expect(sanitize_symbol("foo!bar")).to_equal("")
+        expect(sanitize_symbol("foo\tbar")).to_equal("")
+        expect(sanitize_symbol("a" * 257)).to_equal("")
+
+    it "uses -e and -- terminators in safe_grep and safe_grep_file":
+        step("Verify: leading-dash patterns and unsafe include globs cannot inject grep options")
+        val (out1, _code1) = safe_grep("--version", "src/app/cli", "*.spl")
+        expect(out1.contains("GNU grep")).to_equal(false)
+        val (_out1b, code1b) = safe_grep("--s35-no-such-flag", "src/app/cli", "*.spl")
+        expect(code1b != 0).to_equal(true)
+        val (_out2, code2) = safe_grep("fn sanitize_path", "src/app/cli", "--exclude=*")
+        expect(code2).to_equal(2)
+        val (_out3, code3) = safe_grep("fn sanitize_path", "src/app/cli", "../bad*.spl")
+        expect(code3).to_equal(2)
+        val (out4, code4) = safe_grep_file("--help", "src/app/cli/query_sanitize.spl")
+        expect(code4 != 0).to_equal(true)
+        expect(out4.contains("Usage:")).to_equal(false)
+
+describe "AST and semantic query hardening":
+    it "does not shell out for glob expansion and escapes JSON fields":
+        step("Verify: query_ast_query and query_sem_query contain no /bin/sh invocations")
+        val ast_src = file_read("src/app/cli/query_ast_query.spl")
+        val sem_src = file_read("src/app/cli/query_sem_query.spl")
+        expect(ast_src.contains("/bin/sh")).to_equal(false)
+        expect(sem_src.contains("/bin/sh")).to_equal(false)
+        expect(ast_src.contains("query_json_escape(")).to_equal(true)
+        expect(sem_src.contains("query_json_escape(")).to_equal(true)
+
+    it "bounds AST pattern nesting depth and rejects control chars in file patterns":
+        step("Verify: unbalanced nested patterns terminate cleanly and control bytes expand to empty")
+        val deep = "(class methods: (class methods: (class methods: (class methods: (class methods: (class methods: (class methods: (class methods: (class methods: (fn name: \"x\"))))))))))"
+        val _pat = _parse_ast_pattern(deep)
+        val unbalanced = "(class methods: (fn name: \"x\""
+        val _pat2 = _parse_ast_pattern(unbalanced)
+        expect(_expand_files("src/app/cli\n*.spl").len()).to_equal(0)
+        expect(sem_expand_files("src/app/cli\n*.spl").len()).to_equal(0)
+
+    it "caps wildcard count in glob matching and expands real directory globs":
+        step("Verify: excessive wildcards return false; ordinary glob works")
+        val many_stars = "a*" * 70
+        expect(_glob_match("abc", many_stars)).to_equal(false)
+        expect(sem_glob_match("abc", many_stars)).to_equal(false)
+        val expanded = _expand_files("src/app/cli/query_san*.spl")
+        expect(expanded.len()).to_be_greater_than(0)
+
+describe "QueryVisibility and CLI shell-free discovery":
+    it "escapes ERE metacharacters and rejects control chars in symbol grep":
+        step("Verify: _escape_ere_literal neutralizes regex syntax and rejects oversized/control queries")
+        expect(_escape_ere_literal("a+(b|c).*^$")).to_equal("a\\+\\(b\\|c\\)\\.\\*\\^\\$")
+        expect(grep_workspace_symbol_candidates("src/app/cli", "bad\nquery").len()).to_equal(0)
+        expect(grep_workspace_symbol_candidates("src/app/cli", "x" * 260).len()).to_equal(0)
+
+    it "removes shell() calls from arch_check, check_tier, and doc_coverage_command":
+        step("Verify: find invocations use direct argv process_run and guard leading dashes")
+        val arch_src = file_read("src/app/cli/arch_check.spl")
+        val tier_src = file_read("src/app/cli/check_tier.spl")
+        val dc_src = file_read("src/app/cli/doc_coverage_command.spl")
+        expect(arch_src.contains("shell(\"find")).to_equal(false)
+        expect(tier_src.contains("shell(\"find")).to_equal(false)
+        expect(dc_src.contains("shell(\"find")).to_equal(false)
+        expect(_arch_safe_find_root("-weird")).to_equal("./-weird")
+        expect(_arch_safe_find_root("bad\nroot")).to_equal("")
+        expect(_tier_safe_find_root("-weird")).to_equal("./-weird")
+        expect(_tier_safe_find_root("bad\nroot")).to_equal("")
+
+describe "HTML escaping, SDN buffer emission, and option terminators":
+    it "escapes HTML special characters in theme_sync":
+        step("Verify: _escape_html neutralizes angle brackets, quotes, and ampersands")
+        expect(_escape_html("<script>\"'&")).to_equal("&lt;script&gt;&quot;&#39;&amp;")
+
+    it "preserves emit_sdn output using linear parts join":
+        step("Verify: emit_sdn emits deterministic SDN matching expected structure")
+        val result = SnapshotResult(
+            module_count: 1,
+            symbol_count: 1,
+            entries: [SnapshotEntry(module_key: "src/a.spl", symbol_name: "foo")]
+        )
+        val out = emit_sdn(result)
+        expect(out).to_contain("[api_surface]\n")
+        expect(out).to_contain("module_count = 1\n")
+        expect(out).to_contain("path = src/a.spl\n")
+        expect(out).to_contain("symbol = foo\n")
+
+    it "rejects control chars in test_analyze grep wrappers":
+        step("Verify: detect_pattern and detect_bare_imports reject control chars safely")
+        expect(detect_pattern("bad\ndir", "foo").count).to_equal(0)
+        expect(detect_pattern("src/app/cli", "bad\npat").count).to_equal(0)
+        expect(detect_bare_imports("bad\ndir").count).to_equal(0)
+
+    it "honors -- terminator in sbom_positional":
+        step("Verify: -- allows positional root starting with double dash")
+        expect(sbom_positional(["--out=build/x.json", "--", "--dir"], ".")).to_equal("--dir")

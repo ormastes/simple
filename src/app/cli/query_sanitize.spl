@@ -10,15 +10,56 @@ use app.cli.query_rich_common.{query_process_run}
 # Reject paths containing any of these.
 val _SHELL_DANGEROUS = "$`|;&><\n\r"
 
+val _MAX_SANITIZE_PATH_BYTES = 4096
+val _MAX_SANITIZE_SYMBOL_BYTES = 256
+val _MAX_GREP_PATTERN_BYTES = 4096
+val _MAX_GREP_INCLUDE_BYTES = 128
+
+fn _has_control_byte(value: text) -> bool:
+    val n = value.byte_len()
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _has_parent_segment(path: text) -> bool:
+    val parts = path.split("/")
+    for part in parts:
+        if part == "..":
+            return true
+    val bparts = path.split("\\")
+    for part in bparts:
+        if part == "..":
+            return true
+    false
+
+fn _is_safe_grep_include(include: text) -> bool:
+    val n = include.byte_len()
+    if n == 0 or n > _MAX_GREP_INCLUDE_BYTES:
+        return false
+    if include.starts_with("-") or _has_control_byte(include):
+        return false
+    if include.contains("/") or include.contains("\\") or include.contains(".."):
+        return false
+    true
+
 # Validate a file path is safe for use in shell commands.
-# Rejects paths containing: $ ` $( | ; & > < newlines carriage returns.
+# Rejects paths containing: $ ` | ; & > < control chars, leading '-', or '..'.
 # Returns "" on violation, the original path if safe.
 fn sanitize_path(path: text) -> text:
-    if path == "":
+    val n = path.byte_len()
+    if n == 0 or n > _MAX_SANITIZE_PATH_BYTES:
         return ""
-    if path.contains("$(") or path.contains("`") or path.contains("|") or path.contains(";") or path.contains("&") or path.contains(">") or path.contains("<") or path.contains("\n") or path.contains("\r"):
+    if path.starts_with("-"):
         return ""
-    if path.contains(".."):
+    if _has_control_byte(path):
+        return ""
+    if path.contains("$") or path.contains("`") or path.contains("|") or path.contains(";") or path.contains("&") or path.contains(">") or path.contains("<"):
+        return ""
+    if _has_parent_segment(path) or path.contains(".."):
         return ""
     if path.starts_with("/"):
         return path
@@ -46,15 +87,23 @@ fn _is_dangerous_char(ch: text) -> bool:
         return true
     if ch == "\r":
         return true
+    if ch == "\0":
+        return true
     return false
 
-# Validate a symbol name contains only word characters [a-zA-Z0-9_].
+# Validate a symbol name contains only ASCII word characters [a-zA-Z0-9_].
 # Returns "" on violation, the original name if safe.
 fn sanitize_symbol(name: text) -> text:
-    if name == "":
+    val n = name.byte_len()
+    if n == 0 or n > _MAX_SANITIZE_SYMBOL_BYTES:
         return ""
-    if name.contains(" ") or name.contains(".") or name.contains("/") or name.contains("-") or name.contains(":") or name.contains(";") or name.contains("(") or name.contains(")") or name.contains("{") or name.contains("}") or name.contains("[") or name.contains("]") or name.contains("\"") or name.contains("'") or name.contains("\n") or name.contains("\r"):
-        return ""
+    var i = 0
+    while i < n:
+        val b = name.byte_at(i)
+        val ok = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
+        if not ok:
+            return ""
+        i = i + 1
     return name
 
 # Wrapper around rt_process_run that returns (stdout, exit_code).
@@ -62,13 +111,23 @@ fn safe_process(cmd: text, args: [text]) -> (text, i64):
     val (stdout, stderr, code) = query_process_run(cmd, args)
     return (stdout, code)
 
-# Safe grep using array args instead of shell string concatenation.
-# Runs: grep -rn <pattern> <dir> --include=<include>
+# Safe grep using array args with explicit -e/-- terminators.
+# Runs: grep -rn --include=<include> -e <pattern> -- <dir>
 fn safe_grep(pattern: text, dir: text, include: text) -> (text, i64):
+    if pattern == "" or pattern.byte_len() > _MAX_GREP_PATTERN_BYTES or _has_control_byte(pattern):
+        return ("", 2)
+    if dir == "" or dir.byte_len() > _MAX_SANITIZE_PATH_BYTES or _has_control_byte(dir):
+        return ("", 2)
+    if not _is_safe_grep_include(include):
+        return ("", 2)
     val include_flag = "--include=" + include
-    return safe_process("grep", ["-rn", pattern, dir, include_flag])
+    return safe_process("grep", ["-rn", include_flag, "-e", pattern, "--", dir])
 
-# Safe grep on a single file using array args.
-# Runs: grep -n <pattern> <file>
+# Safe grep on a single file using array args with explicit -e/-- terminators.
+# Runs: grep -n -e <pattern> -- <file>
 fn safe_grep_file(pattern: text, file: text) -> (text, i64):
-    return safe_process("grep", ["-n", pattern, file])
+    if pattern == "" or pattern.byte_len() > _MAX_GREP_PATTERN_BYTES or _has_control_byte(pattern):
+        return ("", 2)
+    if file == "" or file.byte_len() > _MAX_SANITIZE_PATH_BYTES or _has_control_byte(file):
+        return ("", 2)
+    return safe_process("grep", ["-n", "-e", pattern, "--", file])
