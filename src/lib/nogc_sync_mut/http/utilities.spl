@@ -10,17 +10,47 @@ use std.nogc_sync_mut.http.common
 # Authentication Helpers
 # ============================================================================
 
+fn _has_util_control(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _strip_util_controls(s: text, strip_colon: bool) -> text:
+    val n = s.byte_len()
+    var parts: [text] = []
+    var start = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b < 32 or b == 127 or (strip_colon and b == 58):
+            if i > start:
+                parts.push(s.slice(start, i))
+            start = i + 1
+        i = i + 1
+    if start == 0:
+        return s
+    if start < n:
+        parts.push(s.slice(start, n))
+    parts.join("")
+
 # Parse Basic Authentication header
 # Returns: (username, password) or nil if invalid
 pub fn parse_basic_auth(header: text) -> tuple?:
+    if _has_util_control(header):
+        return None
     if not header.starts_with("Basic "):
         return None
 
     val encoded = header.substring(6, header.byte_len())
 
-    # In real implementation, would base64 decode
-    # For now, simplified version
     val decoded = base64_decode_simple(encoded: encoded)
+    if _has_util_control(decoded):
+        return None
 
     val colon_pos = decoded.index_of(":")
 
@@ -34,29 +64,27 @@ pub fn parse_basic_auth(header: text) -> tuple?:
 
 # Build Basic Authentication header value
 pub fn build_basic_auth(username: text, password: text) -> text:
-    var credentials = username
-    credentials = credentials + ":"
-    credentials = credentials + password
-
+    val safe_user = _strip_util_controls(username, true)
+    val safe_pass = _strip_util_controls(password, false)
+    val credentials = safe_user + ":" + safe_pass
     val encoded = base64_encode_simple(input: credentials)
-
-    var result = "Basic "
-    result = result + encoded
-
-    return result
+    return "Basic " + encoded
 
 # Parse Bearer token from Authorization header
 pub fn parse_bearer_token(header: text) -> text?:
+    if _has_util_control(header):
+        return None
     if not header.starts_with("Bearer "):
         return None
 
-    return header.substring(7, header.byte_len())
+    val token = trim(header.substring(7, header.byte_len()))
+    if token == "" or token.contains(" ") or token.contains("\t"):
+        return None
+    return token
 
 # Build Bearer Authorization header value
 pub fn build_bearer_auth(token: text) -> text:
-    var result = "Bearer "
-    result = result + token
-    return result
+    return "Bearer " + _strip_util_controls(token, false)
 
 # ============================================================================
 # Base64 Encoding/Decoding
@@ -67,20 +95,20 @@ pub fn base64_encode_simple(input: text) -> text:
     var alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     var parts: [text] = []
     var i = 0
-    var input_len = input.length()
+    var input_len = input.byte_len()
 
     while i < input_len:
-        var b0 = input.char_code_at(i)
+        var b0 = input.byte_at(i).to_i64()
         var b1 = 0
         var b2 = 0
         var has_b1 = false
         var has_b2 = false
 
         if i + 1 < input_len:
-            b1 = input.char_code_at(i + 1)
+            b1 = input.byte_at(i + 1).to_i64()
             has_b1 = true
         if i + 2 < input_len:
-            b2 = input.char_code_at(i + 2)
+            b2 = input.byte_at(i + 2).to_i64()
             has_b2 = true
 
         # First 6 bits of b0
@@ -118,6 +146,8 @@ pub fn base64_decode_simple(encoded: text) -> text:
     while i < enc_len:
         var c0 = _b64_char_val(encoded, i)
         var c1 = _b64_char_val(encoded, i + 1)
+        if c0 < 0 or c1 < 0:
+            break
         var c2 = _b64_char_val(encoded, i + 2)
         var c3 = _b64_char_val(encoded, i + 3)
 
@@ -172,41 +202,20 @@ fn _b64_char_val(s: text, pos: i64) -> i64:
 # Trim whitespace from text
 pub fn trim(text: text) -> text:
     var start = 0
-    var end_val = text.length()
+    var end_val = text.byte_len()
 
     # Trim from start
     while start < end_val:
-        val ch = text[start]
-        var is_space = false
-        if ch == " ":
-            is_space = true
-        if ch == "\t":
-            is_space = true
-        if ch == "\r":
-            is_space = true
-        if ch == "\n":
-            is_space = true
-
-        if is_space:
+        val b = text.byte_at(start).to_i64()
+        if b == 32 or b == 9 or b == 13 or b == 10:
             start = start + 1
         else:
             break
 
     # Trim from end
     while end_val > start:
-        val pos = end_val - 1
-        val ch = text[pos]
-        var is_space = false
-        if ch == " ":
-            is_space = true
-        if ch == "\t":
-            is_space = true
-        if ch == "\r":
-            is_space = true
-        if ch == "\n":
-            is_space = true
-
-        if is_space:
+        val b = text.byte_at(end_val - 1).to_i64()
+        if b == 32 or b == 9 or b == 13 or b == 10:
             end_val = end_val - 1
         else:
             break

@@ -15,6 +15,19 @@ use std.nogc_sync_mut.crypto.entropy_platform.{entropy_platform_bytes}
 
 # Most addresses taken from one answer.
 val NET_ADDRESSES_MAX: i64 = 16
+val NET_NAME_SERVERS_MAX: i64 = 16
+val NET_DOMAIN_MAX_BYTES: i64 = 253
+val NET_ANSWER_WIRE_MAX_BYTES: i64 = 4096
+
+fn _resolve_has_ctrl(value: text) -> bool:
+    var i = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i) & 255
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
 
 pub enum NetAnswer:
     Addresses(list: [text])
@@ -31,6 +44,7 @@ pub fn net_ipv4_number(host: text) -> i64:
     var address = 0
     for part in parts:
         if part.len() < 1 or part.len() > 3: return -1
+        if part.len() > 1 and part.bytes()[0].to_i64() == 48: return -1
         var number = 0
         for byte in part.bytes():
             val digit = byte.to_i64() - 48
@@ -50,9 +64,13 @@ pub fn net_is_ipv4(host: text) -> bool:
 # Addresses of `name` in the text of a hosts file, in the order of the file.
 pub fn net_hosts_lookup(content: text, name: text) -> [text]:
     var out: [text] = []
+    if name.trim() == "" or _resolve_has_ctrl(name):
+        return out
     val wanted = name.to_lower()
     for raw in content.split("\n"):
-        val line = raw.split("#")[0].replace("\t", " ").trim()
+        if out.len() >= NET_ADDRESSES_MAX:
+            break
+        val line = raw.split("#")[0].replace("\r", "").replace("\t", " ").trim()
         val fields = line.split(" ")
         if fields.len() < 2 or not net_is_ipv4(fields[0]): continue
         var i = 1
@@ -75,8 +93,10 @@ pub fn net_local_names(name: text) -> [text]:
 pub fn net_name_servers(content: text) -> [text]:
     var out: [text] = []
     for raw in content.split("\n"):
-        val fields = raw.replace("\t", " ").trim().split(" ")
-        if fields[0] != "nameserver": continue
+        if out.len() >= NET_NAME_SERVERS_MAX:
+            break
+        val fields = raw.replace("\r", "").replace("\t", " ").trim().split(" ")
+        if fields.len() < 2 or fields[0] != "nameserver": continue
         var i = 1
         while i < fields.len():
             if net_is_ipv4(fields[i]):
@@ -86,6 +106,8 @@ pub fn net_name_servers(content: text) -> [text]:
     out
 
 pub fn net_name_valid(name: text) -> bool:
+    if name.byte_len() == 0 or name.byte_len() > NET_DOMAIN_MAX_BYTES or _resolve_has_ctrl(name):
+        return false
     dns_validate_domain(name) == 1
 
 # A query id nobody can guess; -1 without a source of randomness.
@@ -99,6 +121,8 @@ pub fn net_query_bytes(id: i64, name: text) -> [u8]:
 
 # `name` and `id` are those of the question that is open.
 pub fn net_read_answer(data: [u8], id: i64, name: text) -> NetAnswer:
+    if id < 0 or id > 65535 or data.len() == 0 or data.len() > NET_ANSWER_WIRE_MAX_BYTES:
+        return NetAnswer.Ignore
     val parsed = dns_parse_wire_response(data)
     if not parsed.valid: return NetAnswer.Ignore
     val header = dns_get_message_header(parsed.message)

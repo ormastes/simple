@@ -2,8 +2,9 @@
 # layered paint document.
 #
 # A stroke is one history entry holding only the pixels it changed. A layer
-# property change is one entry holding the old and new properties. The
-# history is bounded by bytes, not by entry count.
+# property change is one entry holding the old and new properties, and a
+# reorder one entry holding the old and new position. The history is bounded
+# by bytes, not by entry count.
 
 use std.common.drawing.document.{BlendMode, DrawingDocument, DrawingLayer}
 
@@ -11,6 +12,8 @@ use std.common.drawing.document.{BlendMode, DrawingDocument, DrawingLayer}
 val PAINT_ENTRY_BYTES: i64 = 64
 # 64 MiB: about 2.8 million changed pixels.
 val PAINT_HISTORY_DEFAULT_BYTES: i64 = 67108864
+# Largest RGBA word: opaque white.
+pub val PAINT_MAX_WORD: i64 = 4294967295
 
 # ============================================================================
 # Errors
@@ -27,10 +30,10 @@ pub enum PaintError:
     InvalidValue(text)
     NothingToUndo
     NothingToRedo
-    UnsupportedBlendMode(text)
     Malformed(text)
     NewerVersion(i64)
     FileFailed(text)
+    UnsavedChanges
 
 impl PaintError:
     fn message(self) -> text:
@@ -44,10 +47,10 @@ impl PaintError:
             case InvalidValue(what): "invalid value: {what}"
             case NothingToUndo: "nothing to undo"
             case NothingToRedo: "nothing to redo"
-            case UnsupportedBlendMode(name): "blend mode is not implemented: {name}"
             case Malformed(what): "malformed paint document: {what}"
             case NewerVersion(version): "paint document version {version} is newer than this program supports"
             case FileFailed(what): "file operation failed: {what}"
+            case UnsavedChanges: "the drawing has unsaved changes"
 
 # ============================================================================
 # Layer property changes
@@ -133,9 +136,17 @@ pub struct LayerPatch:
     before: DrawingLayer
     after: DrawingLayer
 
+# @allow(primitive_api) reason: layer ids and list positions, no domain type exists
+pub struct LayerMove:
+    """A layer's position before and after a reorder, counted from the bottom."""
+    layer_id: i64
+    before: i64
+    after: i64
+
 pub enum PaintEdit:
     Pixels(PixelPatch)
     Properties(LayerPatch)
+    Order(LayerMove)
 
 # @allow(primitive_api) reason: byte charge of one entry
 pub struct PaintEntry:
@@ -157,6 +168,7 @@ fn _edit_bytes(edit: PaintEdit) -> i64:
     match edit:
         case Pixels(patch): PAINT_ENTRY_BYTES + patch.indices.len() * 24
         case Properties(patch): PAINT_ENTRY_BYTES + _mask_bytes(patch.before) + _mask_bytes(patch.after)
+        case Order(_): PAINT_ENTRY_BYTES
 
 fn _restore_pixels(doc: DrawingDocument, patch: PixelPatch, values: [i64]) -> Result<DrawingDocument, PaintError>:
     match doc.find_layer(patch.layer_id):
@@ -164,11 +176,13 @@ fn _restore_pixels(doc: DrawingDocument, patch: PixelPatch, values: [i64]) -> Re
         case Some(layer):
             if layer.locked:
                 return Err(PaintError.LayerLocked(layer.layer_id))
+            if values.len() != patch.indices.len():
+                return Err(PaintError.InvalidValue("history does not fit the document"))
             var pixels = layer.pixels
             var i = 0
             while i < patch.indices.len():
                 val index = patch.indices[i]
-                if index >= pixels.len():
+                if index < 0 or index >= pixels.len():
                     return Err(PaintError.InvalidValue("history does not fit the document"))
                 pixels[index] = values[i]
                 i = i + 1
@@ -178,6 +192,18 @@ fn _restore_properties(doc: DrawingDocument, props: DrawingLayer) -> Result<Draw
     match doc.find_layer(props.layer_id):
         case None: Err(PaintError.LayerMissing(props.layer_id))
         case Some(layer): _put_layer(doc, props.with_pixels(layer.pixels))
+
+# @allow(primitive_api) reason: layer ids and list positions, no domain type exists
+pub fn paint_move_layer(doc: DrawingDocument, layer_id: i64, position: i64) -> Result<DrawingDocument, PaintError>:
+    """Move a layer to a position counted from the bottom. A locked layer stays."""
+    match doc.find_layer(layer_id):
+        case None: Err(PaintError.LayerMissing(layer_id))
+        case Some(layer):
+            if layer.locked:
+                return Err(PaintError.LayerLocked(layer_id))
+            match doc.with_layer_at(layer_id, position):
+                case Some(next): Ok(next)
+                case None: Err(PaintError.InvalidValue("layer position"))
 
 fn _put_layer(doc: DrawingDocument, layer: DrawingLayer) -> Result<DrawingDocument, PaintError>:
     match doc.with_layer(layer):
@@ -201,8 +227,9 @@ pub class PaintHistory:
     """Undo/redo entries, oldest first, within one byte budget.
 
     Undone entries still count, because undo and redo only move them. When a
-    new entry does not fit, the oldest entries go first; an entry larger than
-    the whole budget is not kept, so that edit cannot be undone.
+    new entry does not fit, the oldest entries go first. An entry larger than
+    the whole budget is not kept and neither is any older one: an entry holds
+    only what it changed, so it cannot be undone across a missing one.
     """
     done: [PaintEntry]
     undone: [PaintEntry]
@@ -247,6 +274,7 @@ pub class PaintHistory:
         val restored = match entry.edit:
             case Pixels(patch): _restore_pixels(doc, patch, patch.before)
             case Properties(patch): _restore_properties(doc, patch.before)
+            case Order(reorder): paint_move_layer(doc, reorder.layer_id, reorder.before)
         if restored.is_ok():
             self.done = _without_last(self.done)
             self.undone.push(entry)
@@ -260,6 +288,7 @@ pub class PaintHistory:
         val restored = match entry.edit:
             case Pixels(patch): _restore_pixels(doc, patch, patch.after)
             case Properties(patch): _restore_properties(doc, patch.after)
+            case Order(reorder): paint_move_layer(doc, reorder.layer_id, reorder.after)
         if restored.is_ok():
             self.undone = _without_last(self.undone)
             self.done.push(entry)

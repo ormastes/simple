@@ -19,17 +19,43 @@ use app.llm_dashboard.web_login.{
     auth_identity_html
 }
 
+fn _sanitize_header_value(value: text) -> text:
+    val no_cr = value.split("\r")[0]
+    val no_lf = no_cr.split("\n")[0]
+    no_lf.split("\x00")[0]
+
+fn _split_header_pair(line: text) -> (text, text):
+    val colon_idx = line.index_of(":")
+    if colon_idx <= 0:
+        return ("", "")
+    (line[0:colon_idx].lower(), line[colon_idx + 1:].trim())
+
+fn _header_has_ctl(value: text) -> bool:
+    value.contains("\r") or value.contains("\n") or value.contains("\x00")
+
+fn _valid_header_line_name(line: text) -> bool:
+    val colon = line.index_of(":")
+    if colon <= 0:
+        return false
+    var i = 0
+    while i < colon:
+        val b = line.byte_at(i)
+        if b <= 32 or b >= 127:
+            return false
+        i = i + 1
+    true
+
 fn parse_request_line(request_line: text) -> (text, text):
-    var method = ""
-    var path = ""
-    var idx = 0
-    for part in request_line.split(" "):
-        if idx == 0:
-            method = part
-        elif idx == 1:
-            path = part
-            break
-        idx = idx + 1
+    if _header_has_ctl(request_line):
+        return ("", "")
+    val parts = request_line.split(" ")
+    if parts.len() != 3:
+        return ("", "")
+    val method = parts[0]
+    val path = parts[1]
+    val version = parts[2]
+    if method == "" or not path.starts_with("/") or not version.starts_with("HTTP/1."):
+        return ("", "")
     return (method, path)
 
 class LoginOnlyServer:
@@ -80,26 +106,37 @@ class LoginOnlyServer:
                         Ok(header_line):
                             if header_line.trim() == "":
                                 break
+                            if _header_has_ctl(header_line) or not _valid_header_line_name(header_line):
+                                val _ = stream.write_text(http_error(400, "Invalid header"))
+                                val _ = stream.close()
+                                return
                             header_count = header_count + 1
-                            header_bytes = header_bytes + text_to_bytes(header_line).len() + 1
+                            header_bytes = header_bytes + header_line.byte_len() + 1
                             if header_count > 128 or header_bytes > 32768:
                                 val _ = stream.write_text(http_error(431, "Headers too large"))
                                 val _ = stream.close()
                                 return
                             headers = "{headers}{header_line}\n"
-                            if header_line.lower().starts_with("transfer-encoding:"):
+                            val pair = _split_header_pair(header_line)
+                            val header_name = pair.0
+                            val header_val = pair.1
+                            if header_name == "transfer-encoding":
                                 val _ = stream.write_text(http_error(400, "Transfer-Encoding not supported"))
                                 val _ = stream.close()
                                 return
-                            if header_line.lower().starts_with("content-length:"):
-                                val parsed = try_parse_int(header_line[15:].trim())
+                            if header_name == "content-length":
+                                val parsed = try_parse_int(header_val)
                                 if length_seen or parsed.is_none():
                                     val _ = stream.write_text(http_error(400, "Invalid Content-Length"))
                                     val _ = stream.close()
                                     return
                                 length_seen = true
                                 content_length = parsed.unwrap()
-                                if content_length < 0 or content_length > 8192:
+                                if content_length < 0:
+                                    val _ = stream.write_text(http_error(400, "Invalid Content-Length"))
+                                    val _ = stream.close()
+                                    return
+                                if content_length > 8192:
                                     val _ = stream.write_text(http_error(413, "Body exceeds 8192 bytes"))
                                     val _ = stream.close()
                                     return
@@ -117,7 +154,7 @@ class LoginOnlyServer:
                             val _ = stream.write_text(http_error(400, "Incomplete or invalid UTF8 body"))
                             val _ = stream.close()
                             return
-                    if text_to_bytes(body).len() != content_length:
+                    if body.byte_len() != content_length:
                         val _ = stream.write_text(http_error(400, "Incomplete body"))
                         val _ = stream.close()
                         return
@@ -131,6 +168,8 @@ class LoginOnlyServer:
         if not dashboard_local_origin(headers, self.port as i64, method != "GET" and method != "HEAD"):
             return http_error(403, "Same-origin loopback request required")
         if clean_path == "/logout":
+            if method != "GET" and method != "POST":
+                return http_error(405, "Method Not Allowed")
             val host = dashboard_header(headers, "host") ?? ""
             val origin = dashboard_header(headers, "origin") ?? ""
             val referer = dashboard_header(headers, "referer") ?? ""
@@ -195,11 +234,13 @@ fn http_response_with_headers(status: i32, content_type: text, body: text, extra
         _: "Unknown"
 
     var response = "HTTP/1.1 {status} {status_text}\r\n"
-    response = "{response}Content-Type: {content_type}\r\n"
-    val body_bytes = text_to_bytes(body).len()
+    val safe_ct = _sanitize_header_value(content_type)
+    response = "{response}Content-Type: {safe_ct}\r\n"
+    val body_bytes = body.byte_len()
     response = "{response}Content-Length: {body_bytes}\r\n"
     for header in extra_headers:
-        response = "{response}{header}\r\n"
+        if not _header_has_ctl(header):
+            response = "{response}{header}\r\n"
     response = "{response}Connection: close\r\n"
     response = "{response}\r\n"
     response = "{response}{body}"
@@ -209,7 +250,8 @@ fn http_redirect(location: text) -> text:
     return http_redirect_with_headers(location, [])
 
 fn http_redirect_with_headers(location: text, extra_headers: [text]) -> text:
-    var headers = ["Location: {location}"]
+    val safe_loc = _sanitize_header_value(location)
+    var headers = ["Location: {safe_loc}"]
     for header in extra_headers:
         headers.push(header)
     return http_response_with_headers(302, "text/plain", "", headers)
@@ -221,10 +263,16 @@ fn _clean_path(path: text) -> text:
     # index_of returns a raw i64 (-1 when absent), never nil. Branch on `< 0`
     # for the no-query case; a `?? path.len()` coalesce truncated nothing on a
     # miss and wrongly kept the query string when "?" sat at index 3.
+    var cut = path.len()
     val qidx = path.index_of("?")
-    if qidx < 0:
+    if qidx >= 0 and qidx < cut:
+        cut = qidx
+    val hidx = path.index_of("#")
+    if hidx >= 0 and hidx < cut:
+        cut = hidx
+    if cut >= path.len():
         return path
-    path[0:qidx]
+    path[0:cut]
 
 fn main() -> i64:
     val server = LoginOnlyServer.new(38123)

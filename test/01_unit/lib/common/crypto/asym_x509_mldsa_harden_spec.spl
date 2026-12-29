@@ -1,0 +1,289 @@
+# Focused unit spec for Lane S13 hardening and bounds fixes in common/crypto.
+
+use std.spec.{describe, it, expect, fail}
+use std.common.bytes.span.{ByteSpan}
+use std.common.crypto.x509.{x509_parse_der, x509_parse_spki, X509DerParseResult}
+use std.common.crypto.rsa_pkcs1.{
+    rsa_pkcs1_public_encrypt, rsa_pkcs1_private_decrypt,
+    rsa_pkcs1_decrypt_key_bytes, rsa_pkcs1_verify_sha256
+}
+use std.common.crypto.rsa_pss.{rsa_pss_verify_sha256_with_salt_len}
+use std.common.crypto.ecdsa_p256.{ecdsa_p256_verify}
+use std.common.crypto.x25519.{x25519, x25519_pubkey}
+use std.common.crypto.ml_dsa.{sig_decode_with, sk_decode_with, ml_dsa_sign_44}
+use std.common.crypto.ml_dsa_ntt.{
+    ml_dsa_q, poly_infinity_norm, ntt, intt, poly_add, use_hint_int_with
+}
+use std.common.crypto.ml_dsa_sample.{
+    simple_bit_unpack, bit_unpack_signed, pk_decode_with,
+    sample_in_ball, rej_bounded_poly_from_seed_eta, shake128, shake256
+}
+use std.common.crypto.policy_audit.{audit_source_for_crypto_policy}
+use std.common.crypto.purpose.{
+    NonceCounterSealer, SealResult, PasswordPolicyV1, PasswordPolicyCheckResult,
+    sealer_new, sealer_seal, password_policy_validate
+}
+use std.common.crypto.secure_memory.{secure_set_u8_length}
+use std.common.crypto.typed.ctypes.{SecretKey, PublicKey, Nonce, Plaintext, Ciphertext, AuthTag, Signature}
+use std.common.crypto.typed.aead.{
+    AeadOpenResult, aes256_gcm_seal, aes256_gcm_open,
+    chacha20_poly1305_seal, chacha20_poly1305_open
+}
+use std.common.crypto.typed.asym.{
+    ed25519_typed_keypair, ed25519_typed_verify, x25519_typed, x25519_typed_pubkey
+}
+use std.common.crypto.typed.hashes.{
+    hkdf_sha256, shake128 as typed_shake128, shake256 as typed_shake256
+}
+
+fn _zeros(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < n:
+        out.push(0u8)
+        i = i + 1
+    out
+
+fn _spki_is_err(r: X509DerParseResult) -> bool:
+    if val X509DerParseResult.Err(_) = r:
+        return true
+    false
+
+fn _der_join(tag: i64, parts: [[u8]]) -> [u8]:
+    var body: [u8] = []
+    for p in parts:
+        for b in p:
+            body.push(b)
+    var out: [u8] = [tag.to_u8(), body.len().to_u8()]
+    for b in body:
+        out.push(b)
+    out
+
+fn _rsa_alg_null() -> [u8]:
+    [0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x01u8, 0x01u8, 0x05u8, 0x00u8]
+
+fn _rsa_spki_valid() -> [u8]:
+    val rsa_key: [u8] = [0x03u8, 0x09u8, 0x00u8, 0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x23u8, 0x02u8, 0x01u8, 0x03u8]
+    _der_join(0x30, [_rsa_alg_null(), rsa_key])
+
+fn _bytes_hex(b: [u8]) -> text:
+    val digits = "0123456789abcdef"
+    var out = ""
+    var i: u64 = 0
+    while i < b.len():
+        val v = b[i].to_i64()
+        out = out + digits.substring(v / 16, v / 16 + 1) + digits.substring(v % 16, v % 16 + 1)
+        i = i + 1
+    out
+
+describe "x509 DER/SPKI hardening":
+    it "rejects trailing bytes after SPKI":
+        var bad = _rsa_spki_valid()
+        bad.push(0x00u8)
+        expect(_spki_is_err(x509_parse_spki(bad))).to_equal(true)
+
+    it "rejects non-zero unused bits in SPKI BIT STRING":
+        val rsa_key: [u8] = [0x03u8, 0x09u8, 0x01u8, 0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x23u8, 0x02u8, 0x01u8, 0x03u8]
+        val bad = _der_join(0x30, [_rsa_alg_null(), rsa_key])
+        expect(_spki_is_err(x509_parse_spki(bad))).to_equal(true)
+
+    it "rejects even modulus and non-canonical DER INTEGER":
+        val even_mod: [u8] = [0x03u8, 0x09u8, 0x00u8, 0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x22u8, 0x02u8, 0x01u8, 0x03u8]
+        expect(_spki_is_err(x509_parse_spki(_der_join(0x30, [_rsa_alg_null(), even_mod])))).to_equal(true)
+        val noncanon_mod: [u8] = [0x03u8, 0x0au8, 0x00u8, 0x30u8, 0x07u8, 0x02u8, 0x02u8, 0x00u8, 0x23u8, 0x02u8, 0x01u8, 0x03u8]
+        expect(_spki_is_err(x509_parse_spki(_der_join(0x30, [_rsa_alg_null(), noncanon_mod])))).to_equal(true)
+        val zero_exp: [u8] = [0x03u8, 0x09u8, 0x00u8, 0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x23u8, 0x02u8, 0x01u8, 0x00u8]
+        expect(_spki_is_err(x509_parse_spki(_der_join(0x30, [_rsa_alg_null(), zero_exp])))).to_equal(true)
+
+    it "rejects trailing bytes after Certificate SEQUENCE":
+        val empty: [u8] = [0x30u8, 0x00u8]
+        val serial: [u8] = [0x02u8, 0x01u8, 0x05u8]
+        val times: [u8] = [0x30u8, 0x06u8, 0x17u8, 0x01u8, 0x31u8, 0x17u8, 0x01u8, 0x32u8]
+        val sig: [u8] = [0x03u8, 0x02u8, 0x00u8, 0x07u8]
+        val tbs = _der_join(0x30, [serial, _rsa_alg_null(), empty, times, empty, _rsa_spki_valid()])
+        var cert = _der_join(0x30, [tbs, _rsa_alg_null(), sig])
+        cert.push(0x00u8)
+        expect(_spki_is_err(x509_parse_der(cert))).to_equal(true)
+
+    it "rejects invalid validity tags and non-zero signature unused bits":
+        val empty: [u8] = [0x30u8, 0x00u8]
+        val serial: [u8] = [0x02u8, 0x01u8, 0x05u8]
+        val bad_times: [u8] = [0x30u8, 0x06u8, 0x04u8, 0x01u8, 0x31u8, 0x17u8, 0x01u8, 0x32u8]
+        val ok_times: [u8] = [0x30u8, 0x06u8, 0x17u8, 0x01u8, 0x31u8, 0x17u8, 0x01u8, 0x32u8]
+        val bad_sig: [u8] = [0x03u8, 0x02u8, 0x01u8, 0x07u8]
+        val ok_sig: [u8] = [0x03u8, 0x02u8, 0x00u8, 0x07u8]
+        val tbs_bad = _der_join(0x30, [serial, _rsa_alg_null(), empty, bad_times, empty, _rsa_spki_valid()])
+        expect(_spki_is_err(x509_parse_der(_der_join(0x30, [tbs_bad, _rsa_alg_null(), ok_sig])))).to_equal(true)
+        val tbs_ok = _der_join(0x30, [serial, _rsa_alg_null(), empty, ok_times, empty, _rsa_spki_valid()])
+        expect(_spki_is_err(x509_parse_der(_der_join(0x30, [tbs_ok, _rsa_alg_null(), bad_sig])))).to_equal(true)
+
+describe "rsa_pkcs1 and rsa_pss bounds hardening":
+    it "rejects zero/empty/even modulus or exponent in pkcs1":
+        val n11: [u8] = [0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+        val even_n: [u8] = [0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8]
+        expect(rsa_pkcs1_public_encrypt(n11, [], [1u8]).len()).to_equal(0)
+        expect(rsa_pkcs1_public_encrypt(n11, [0u8], [1u8]).len()).to_equal(0)
+        expect(rsa_pkcs1_public_encrypt(even_n, [3u8], [1u8]).len()).to_equal(0)
+        expect(rsa_pkcs1_private_decrypt(even_n, [3u8], _zeros(11)).len()).to_equal(0)
+        expect(rsa_pkcs1_verify_sha256(even_n, [3u8], [1u8], _zeros(11))).to_equal(false)
+        expect(rsa_pkcs1_verify_sha256(n11, [], [1u8], _zeros(11))).to_equal(false)
+
+    it "rejects even modulus, empty exponent, and negative salt in rsa_pss":
+        val even_n = [0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8]
+        val odd_n = [0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+        expect(rsa_pss_verify_sha256_with_salt_len(even_n, [3u8], [], _zeros(67), 32)).to_equal(false)
+        expect(rsa_pss_verify_sha256_with_salt_len(odd_n, [], [], _zeros(67), 32)).to_equal(false)
+        expect(rsa_pss_verify_sha256_with_salt_len(odd_n, [0u8], [], _zeros(67), 32)).to_equal(false)
+        expect(rsa_pss_verify_sha256_with_salt_len(odd_n, [3u8], [], _zeros(67), -1)).to_equal(false)
+
+describe "ecdsa_p256 point and scalar validation":
+    it "rejects an off-curve P-256 SPKI public point":
+        val prefix: [u8] = [
+            0x30u8, 0x59u8, 0x30u8, 0x13u8, 0x06u8, 0x07u8, 0x2au8,
+            0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8, 0x06u8,
+            0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8,
+            0x01u8, 0x07u8, 0x03u8, 0x42u8, 0x00u8, 0x04u8
+        ]
+        var bad_spki: [u8] = []
+        for b in prefix:
+            bad_spki.push(b)
+        for _ in 0..64:
+            bad_spki.push(0u8)
+        match ecdsa_p256_verify(bad_spki, [1u8], _zeros(64)):
+            Ok(_): fail("expected Err for off-curve SPKI point")
+            Err(e): expect(e).to_contain("SPKI public point")
+
+    it "rejects all-zero r/s scalars on a valid P-256 SPKI":
+        val cavp_spki: [u8] = [
+            0x30u8, 0x59u8, 0x30u8, 0x13u8, 0x06u8, 0x07u8, 0x2au8, 0x86u8,
+            0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8, 0x06u8, 0x08u8, 0x2au8,
+            0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8, 0x03u8,
+            0x42u8, 0x00u8, 0x04u8, 0xe4u8, 0x24u8, 0xdcu8, 0x61u8, 0xd4u8,
+            0xbbu8, 0x3cu8, 0xb7u8, 0xefu8, 0x43u8, 0x44u8, 0xa7u8, 0xf8u8,
+            0x95u8, 0x7au8, 0x0cu8, 0x51u8, 0x34u8, 0xe1u8, 0x6fu8, 0x7au8,
+            0x67u8, 0xc0u8, 0x74u8, 0xf8u8, 0x2eu8, 0x6eu8, 0x12u8, 0xf4u8,
+            0x9au8, 0xbfu8, 0x3cu8, 0x97u8, 0x0eu8, 0xedu8, 0x7au8, 0xa2u8,
+            0xbcu8, 0x48u8, 0x65u8, 0x15u8, 0x45u8, 0x94u8, 0x9du8, 0xe1u8,
+            0xddu8, 0xdau8, 0xf0u8, 0x12u8, 0x7eu8, 0x59u8, 0x65u8, 0xacu8,
+            0x85u8, 0xd1u8, 0x24u8, 0x3du8, 0x6fu8, 0x60u8, 0xe7u8, 0xdfu8,
+            0xaeu8, 0xe9u8, 0x27u8
+        ]
+        match ecdsa_p256_verify(cavp_spki, [1u8], _zeros(64)):
+            Ok(ok): expect(ok).to_equal(false)
+            Err(e): fail("expected Ok(false) for zero r/s, got Err({e})")
+
+describe "x25519 bounds and RFC 7748 §6.1 all-zero rejection":
+    it "rejects wrong lengths and low-order all-zero shared secret":
+        val scalar: [u8] = [
+            0xa5u8, 0x46u8, 0xe3u8, 0x6bu8, 0xf0u8, 0x52u8, 0x7cu8, 0x9du8,
+            0x3bu8, 0x16u8, 0x15u8, 0x4bu8, 0x82u8, 0x46u8, 0x5eu8, 0xddu8,
+            0x62u8, 0x14u8, 0x4cu8, 0x0au8, 0xc1u8, 0xfcu8, 0x5au8, 0x18u8,
+            0x50u8, 0x6au8, 0x22u8, 0x44u8, 0xbau8, 0x44u8, 0x9au8, 0xc4u8
+        ]
+        val u: [u8] = [
+            0xe6u8, 0xdbu8, 0x68u8, 0x67u8, 0x58u8, 0x30u8, 0x30u8, 0xdbu8,
+            0x35u8, 0x94u8, 0xc1u8, 0xa4u8, 0x24u8, 0xb1u8, 0x5fu8, 0x7cu8,
+            0x72u8, 0x66u8, 0x24u8, 0xecu8, 0x26u8, 0xb3u8, 0x35u8, 0x3bu8,
+            0x10u8, 0xa9u8, 0x03u8, 0xa6u8, 0xd0u8, 0xabu8, 0x1cu8, 0x4cu8
+        ]
+        expect(x25519(_zeros(31), u).len()).to_equal(0)
+        expect(x25519(scalar, _zeros(33)).len()).to_equal(0)
+        expect(x25519_pubkey(_zeros(31)).len()).to_equal(0)
+        expect(x25519(scalar, _zeros(32)).len()).to_equal(0)
+        expect(_bytes_hex(x25519(scalar, u))).to_equal("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+
+describe "ml_dsa bounds and decoding guards":
+    it "rejects invalid lengths, shapes, and out-of-range coefficients":
+        expect(poly_infinity_norm([1, 2, 3])).to_equal(ml_dsa_q())
+        expect(ntt([1, 2, 3]).len()).to_equal(0)
+        expect(intt([1, 2, 3]).len()).to_equal(0)
+        expect(poly_add([1], [2]).len()).to_equal(0)
+        expect(use_hint_int_with(2, 0, 95232)).to_equal(0)
+        expect(simple_bit_unpack([0], 10, 256).len()).to_equal(0)
+        expect(simple_bit_unpack([0, 1], 0, 4).len()).to_equal(0)
+        expect(bit_unpack_signed([0], 4, 4, 256).len()).to_equal(0)
+        expect(pk_decode_with([0], 5).0.len()).to_equal(0)
+        expect(rej_bounded_poly_from_seed_eta([0], 0, 3).len()).to_equal(0)
+        expect(shake128([1], 0).len()).to_equal(0)
+        expect(shake256([1], -5).len()).to_equal(0)
+        expect(sample_in_ball([1], 257).len()).to_equal(256)
+        expect(sig_decode_with([], 4, 4, 131072, 80).0.len()).to_equal(0)
+        expect(sk_decode_with([], 4, 4, 2).0.len()).to_equal(0)
+        expect(ml_dsa_sign_44([], [], []).len()).to_equal(0)
+        # All-0xFF secret key for ML-DSA-44 has s1 unpacked raw=7 > 2*eta=4
+        var bad_sk = []
+        var i = 0
+        while i < 2560:
+            bad_sk.push(0xFF)
+            i = i + 1
+        expect(sk_decode_with(bad_sk, 4, 4, 2).0.len()).to_equal(0)
+
+describe "policy_audit fail-closed hardening":
+    it "prevents whole-file bypass and string-literal directive spoofing":
+        val src = "# @allow(crypto_test_fixture)\nval ok = _gen_key_bytes(1)\nval bad = _gen_key_bytes(2)\nval fake = \"@allow(crypto_primitive_owner)\"\npub use os.crypto.ml_dsa.{ml_dsa_sign_87}\nvar _ = sealer_open(k, id, r, a)\n"
+        val hits = audit_source_for_crypto_policy("src/app/x.spl", src)
+        expect(hits.len()).to_equal(3)
+        expect(hits[0].rule_id).to_equal("SEQ-002")
+        expect(hits[1].rule_id).to_equal("SEQ-003")
+        expect(hits[2].rule_id).to_equal("SEQ-004")
+
+describe "purpose sealer and password policy bounds":
+    it "rejects writer_id outside u32 domain and marks exhausted sealer invalid":
+        val key = _zeros(32)
+        val bad_sealer = sealer_new(key, "k1", 4294967296, 0, 10)
+        expect(bad_sealer.valid).to_equal(false)
+        val one_shot = sealer_new(key, "k1", 1, 0, 1)
+        expect(one_shot.valid).to_equal(true)
+        match sealer_seal(one_shot, [1u8, 2u8], [3u8]):
+            SealResult.Ok(rec, next):
+                expect(rec.nonce.len()).to_equal(12)
+                expect(next.valid).to_equal(false)
+            SealResult.Err(msg):
+                fail("expected SealResult.Ok, got Err({msg})")
+
+    it "rejects zeroed password policy":
+        val zero_policy = PasswordPolicyV1(
+            version: 19, memory_kib: 0, time_cost: 0, lanes: 0,
+            salt_bytes: 0, tag_bytes: 0,
+            max_memory_kib: 0, max_time_cost: 0, max_lanes: 0
+        )
+        match password_policy_validate(zero_policy, 0, 0, 0, 0, 0):
+            PasswordPolicyCheckResult.Ok: fail("expected Err for zeroed policy")
+            PasswordPolicyCheckResult.Err(reason): expect(reason).to_contain("minimum bounds")
+
+describe "secure_memory length bounds":
+    it "rejects negative and growing lengths":
+        var buf = _zeros(8)
+        expect(secure_set_u8_length(buf, -1)).to_equal(false)
+        expect(secure_set_u8_length(buf, 9)).to_equal(false)
+        expect(secure_set_u8_length(buf, 4)).to_equal(true)
+
+describe "typed crypto fail-closed wrappers":
+    it "fails closed on invalid AEAD lengths":
+        val bad_k = SecretKey.new(_zeros(16))
+        val bad_n = Nonce.new(_zeros(8))
+        val ok_k = SecretKey.new(_zeros(32))
+        val ok_n = Nonce.new(_zeros(12))
+        val pt = Plaintext.new([1u8, 2u8])
+        val aad = ByteSpan.new([])
+        expect(aes256_gcm_seal(bad_k, ok_n, pt, aad).tag.len()).to_equal(0)
+        expect(chacha20_poly1305_seal(ok_k, bad_n, pt, aad).tag.len()).to_equal(0)
+        match aes256_gcm_open(bad_k, ok_n, Ciphertext.new([]), aad, AuthTag.new(_zeros(16))):
+            AeadOpenResult.Ok(_): fail("expected Err for invalid key length")
+            AeadOpenResult.Err(msg): expect(msg).to_contain("key must be 32 bytes")
+        match chacha20_poly1305_open(ok_k, ok_n, Ciphertext.new([]), aad, AuthTag.new(_zeros(8))):
+            AeadOpenResult.Ok(_): fail("expected Err for invalid tag length")
+            AeadOpenResult.Err(msg): expect(msg).to_contain("tag must be 16 bytes")
+
+    it "fails closed on invalid typed asym inputs and low-order x25519":
+        expect(ed25519_typed_keypair(ByteSpan.new(_zeros(16))).public.len()).to_equal(0)
+        expect(ed25519_typed_verify(PublicKey.new(_zeros(16)), ByteSpan.new([]), Signature.new(_zeros(64)))).to_equal(false)
+        expect(x25519_typed_pubkey(SecretKey.new(_zeros(16))).len()).to_equal(0)
+        expect(x25519_typed(SecretKey.new(_zeros(32)), PublicKey.new(_zeros(32))).len()).to_equal(0)
+
+    it "fails closed on HKDF-SHA-256 and SHAKE length bounds":
+        val empty = ByteSpan.new([])
+        expect(hkdf_sha256(empty, ByteSpan.new([1u8]), empty, 0).len()).to_equal(0)
+        expect(hkdf_sha256(empty, ByteSpan.new([1u8]), empty, 8161).len()).to_equal(0)
+        expect(typed_shake128(empty, 0).len()).to_equal(0)
+        expect(typed_shake256(empty, -1).len()).to_equal(0)

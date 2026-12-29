@@ -41,6 +41,16 @@ struct Ed25519KeyPair:
 # Ed25519 typed wrappers
 # =============================================================================
 
+fn _asym_is_all_zero(buf: [u8]) -> bool:
+    if buf.len() == 0:
+        return true
+    var acc: u8 = 0u8
+    var i: u64 = 0
+    while i < buf.len():
+        acc = acc | buf[i]
+        i = i + 1
+    acc == 0u8
+
 fn ed25519_typed_keypair(seed: ByteSpan) -> Ed25519KeyPair:
     """Derive an Ed25519 keypair from a 32-byte seed.
 
@@ -50,7 +60,11 @@ fn ed25519_typed_keypair(seed: ByteSpan) -> Ed25519KeyPair:
     Pure Simple implementation — runs under the seed interpreter.
     """
     val seed_bytes = seed.to_bytes()
+    if seed_bytes.len() != 32:
+        return Ed25519KeyPair(secret: SecretKey.new([]), public: PublicKey.new([]))
     val kp = ed25519_keypair_from_seed(seed_bytes)
+    if kp.0.len() != 32 or kp.1.len() != 32:
+        return Ed25519KeyPair(secret: SecretKey.new([]), public: PublicKey.new([]))
     val sk = SecretKey.new(kp.0)
     val pk = PublicKey.new(kp.1)
     Ed25519KeyPair(secret: sk, public: pk)
@@ -65,7 +79,11 @@ fn ed25519_typed_sign(sk: SecretKey, pk: PublicKey, msg: ByteSpan) -> Signature:
 
     Pure Simple implementation — runs under the seed interpreter.
     """
-    val sig_bytes = ed25519_sign(sk.bytes().to_bytes(), pk.bytes().to_bytes(), msg.to_bytes())
+    val sk_bytes = sk.bytes().to_bytes()
+    val pk_bytes = pk.bytes().to_bytes()
+    if sk_bytes.len() != 32 or pk_bytes.len() != 32:
+        return Signature.new([])
+    val sig_bytes = ed25519_sign(sk_bytes, pk_bytes, msg.to_bytes())
     Signature.new(sig_bytes)
 
 fn ed25519_typed_verify(pk: PublicKey, msg: ByteSpan, sig: Signature) -> bool:
@@ -78,7 +96,11 @@ fn ed25519_typed_verify(pk: PublicKey, msg: ByteSpan, sig: Signature) -> bool:
 
     Pure Simple implementation — runs under the seed interpreter.
     """
-    ed25519_verify(pk.bytes().to_bytes(), msg.to_bytes(), sig.bytes().to_bytes())
+    val pk_bytes = pk.bytes().to_bytes()
+    val sig_bytes = sig.bytes().to_bytes()
+    if pk_bytes.len() != 32 or sig_bytes.len() != 64:
+        return false
+    ed25519_verify(pk_bytes, msg.to_bytes(), sig_bytes)
 
 # =============================================================================
 # X25519 typed wrappers
@@ -91,11 +113,18 @@ fn x25519_typed(sk: SecretKey, peer_pk: PublicKey) -> SharedSecret:
 
     sk:      SecretKey wrapping the 32-byte scalar (private key).
     peer_pk: PublicKey wrapping the 32-byte peer u-coordinate (public key).
-    Returns: 32-byte SharedSecret.
+    Returns: 32-byte SharedSecret, or empty on invalid input length or
+    all-zero shared secret (RFC 7748 §6.1).
 
     Pure Simple implementation; no X25519 runtime extern is required.
     """
-    val secret_bytes = x25519(sk.bytes().to_bytes(), peer_pk.bytes().to_bytes())
+    val sk_bytes = sk.bytes().to_bytes()
+    val peer_bytes = peer_pk.bytes().to_bytes()
+    if sk_bytes.len() != 32 or peer_bytes.len() != 32:
+        return SharedSecret.new([])
+    val secret_bytes = x25519(sk_bytes, peer_bytes)
+    if secret_bytes.len() != 32 or _asym_is_all_zero(secret_bytes):
+        return SharedSecret.new([])
     SharedSecret.new(secret_bytes)
 
 fn x25519_typed_pubkey(sk: SecretKey) -> PublicKey:
@@ -106,7 +135,10 @@ fn x25519_typed_pubkey(sk: SecretKey) -> PublicKey:
 
     Pure Simple implementation; no X25519 runtime extern is required.
     """
-    val pub_bytes = x25519_pubkey(sk.bytes().to_bytes())
+    val sk_bytes = sk.bytes().to_bytes()
+    if sk_bytes.len() != 32:
+        return PublicKey.new([])
+    val pub_bytes = x25519_pubkey(sk_bytes)
     PublicKey.new(pub_bytes)
 
 # =============================================================================
@@ -126,7 +158,10 @@ fn ecdsa_p256_typed_sign(pkcs8_sk: SecretKey, msg: ByteSpan) -> Result<Signature
     RUNTIME-ONLY: requires rt_ecdsa_p256_sign extern.
     Hosted-only: requires system CSPRNG in the runtime.
     """
-    val sig_bytes = ecdsa_p256_sign(pkcs8_sk.bytes().to_bytes(), msg.to_bytes())?
+    val sk_bytes = pkcs8_sk.bytes().to_bytes()
+    if sk_bytes.len() == 0:
+        return Err("E-SFFI-010: empty ECDSA P-256 private key")
+    val sig_bytes = ecdsa_p256_sign(sk_bytes, msg.to_bytes())?
     Ok(Signature.new(sig_bytes))
 
 fn ecdsa_p256_typed_verify(pk: PublicKey, msg: ByteSpan, sig: Signature) -> Result<bool, text>:

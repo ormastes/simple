@@ -10,6 +10,33 @@ use std.nogc_sync_mut.tls.utilities.{byte_at, slice, i64_to_hex_byte, u16_be_hex
 # content_type(2) + version(4) + length(4)
 
 # =============================================================================
+# PRIVATE VALIDATION HELPERS
+# =============================================================================
+
+# RFC 5246 §6.2.3 max encrypted record length (16384 + 2048);
+# strictly covers TLS 1.3 max (16384 + 256 = 16640).
+val _TLS_MAX_RECORD_CIPHERTEXT_LENGTH = 18432
+
+fn _rec_is_valid_hex(s: text) -> bool:
+    val n = s.byte_len()
+    if (n % 2) != 0:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val c = s.byte_at(i).to_i64()
+        val ok = (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _rec_is_valid_byte(v: i64) -> bool:
+    v >= 0 and v <= 255
+
+fn _rec_is_valid_content_type(ct: i64) -> bool:
+    ct >= 20 and ct <= 23
+
+# =============================================================================
 # HEX-SAFE RECORD LAYER
 # =============================================================================
 
@@ -32,26 +59,30 @@ fn build_tls_record_hex(content_type: i64, version: i64, payload_hex: text) -> t
 # Parse a TLS record from hex-encoded raw data
 # Parameters:
 #   raw_hex: Raw hex-encoded data containing TLS record
-# Returns: (content_type, version, payload_hex) tuple or nil on parse error
-fn parse_tls_record_hex(raw_hex: text):
+# Returns: (content_type, version, payload_hex) tuple or None on parse error
+fn parse_tls_record_hex(raw_hex: text) -> (i64, i64, text)?:
     val TLS_RECORD_HEADER_BYTES = 5
+    if not _rec_is_valid_hex(raw_hex):
+        return None
     val byte_count = hex_len(raw_hex)
     if byte_count < TLS_RECORD_HEADER_BYTES:
-        nil
-    else:
-        val content_type = hex_byte_at(raw_hex, 0)
-        val version_hi = hex_byte_at(raw_hex, 1)
-        val version_lo = hex_byte_at(raw_hex, 2)
-        val version = (version_hi * 256) + version_lo
-        val length_hi = hex_byte_at(raw_hex, 3)
-        val length_lo = hex_byte_at(raw_hex, 4)
-        val length = (length_hi * 256) + length_lo
+        return None
+    val content_type = hex_byte_at(raw_hex, 0)
+    if not _rec_is_valid_content_type(content_type):
+        return None
+    val version_hi = hex_byte_at(raw_hex, 1)
+    val version_lo = hex_byte_at(raw_hex, 2)
+    val version = (version_hi * 256) + version_lo
+    val length_hi = hex_byte_at(raw_hex, 3)
+    val length_lo = hex_byte_at(raw_hex, 4)
+    val length = (length_hi * 256) + length_lo
 
-        if byte_count < (TLS_RECORD_HEADER_BYTES + length):
-            nil
-        else:
-            val payload_hex = hex_slice(raw_hex, TLS_RECORD_HEADER_BYTES, length)
-            (content_type, version, payload_hex)
+    if length > _TLS_MAX_RECORD_CIPHERTEXT_LENGTH:
+        return None
+    if byte_count - TLS_RECORD_HEADER_BYTES < length:
+        return None
+    val payload_hex = hex_slice(raw_hex, TLS_RECORD_HEADER_BYTES, length)
+    Some((content_type, version, payload_hex))
 
 # Build TLS alert as hex-encoded string
 # Parameters:
@@ -64,14 +95,15 @@ fn build_alert_hex(level: i64, description: i64) -> text:
 # Parse TLS alert from hex-encoded data
 # Parameters:
 #   hex_data: Hex-encoded alert payload
-# Returns: (level, description) tuple or nil
-fn parse_alert_hex(hex_data: text):
+# Returns: (level, description) tuple or None
+fn parse_alert_hex(hex_data: text) -> (i64, i64)?:
+    if not _rec_is_valid_hex(hex_data):
+        return None
     if hex_len(hex_data) < 2:
-        nil
-    else:
-        val level = hex_byte_at(hex_data, 0)
-        val description = hex_byte_at(hex_data, 1)
-        (level, description)
+        return None
+    val level = hex_byte_at(hex_data, 0)
+    val description = hex_byte_at(hex_data, 1)
+    Some((level, description))
 
 # Build a TLS record
 # Parameters:
@@ -95,21 +127,27 @@ fn parse_tls_record(raw_data: [i64]) -> (i64, i64, [i64])?:
     val TLS_RECORD_HEADER_SIZE = 5
     val data_len = raw_data.len()
     if data_len < TLS_RECORD_HEADER_SIZE:
-        nil
+        None
     else:
         val content_type = byte_at(raw_data, 0)
         val version_hi = byte_at(raw_data, 1)
         val version_lo = byte_at(raw_data, 2)
-        val version = (version_hi * 256) + version_lo
         val length_hi = byte_at(raw_data, 3)
         val length_lo = byte_at(raw_data, 4)
+        if not _rec_is_valid_byte(content_type) or not _rec_is_valid_byte(version_hi) or not _rec_is_valid_byte(version_lo) or not _rec_is_valid_byte(length_hi) or not _rec_is_valid_byte(length_lo):
+            return None
+        if not _rec_is_valid_content_type(content_type):
+            return None
+        val version = (version_hi * 256) + version_lo
         val length = (length_hi * 256) + length_lo
 
-        if data_len < (TLS_RECORD_HEADER_SIZE + length):
-            nil
+        if length > _TLS_MAX_RECORD_CIPHERTEXT_LENGTH:
+            None
+        elif data_len - TLS_RECORD_HEADER_SIZE < length:
+            None
         else:
             val payload = slice(raw_data, TLS_RECORD_HEADER_SIZE, TLS_RECORD_HEADER_SIZE + length)
-            (content_type, version, payload)
+            Some((content_type, version, payload))
 
 # Get human-readable name for content type
 # Parameters:
@@ -178,11 +216,13 @@ fn build_alert(level, description):
 # Returns: (level, description) tuple or nil
 fn parse_alert(data: [i64]) -> (i64, i64)?:
     if data.len() < 2:
-        nil
+        None
     else:
         val level = byte_at(data, 0)
         val description = byte_at(data, 1)
-        (level, description)
+        if not _rec_is_valid_byte(level) or not _rec_is_valid_byte(description):
+            return None
+        Some((level, description))
 
 # Get alert level name
 # Parameters:

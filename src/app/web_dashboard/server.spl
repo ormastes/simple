@@ -372,8 +372,10 @@ pub struct DashboardServer:
                 val active: DashboardAuthSession = session!
                 return self.route_http(method, path, body, active.session_id)
             return http_error(403, "Authenticated operator session required")
-        if clean_path == "/api/vllm/control":
-            if not dashboard_local_origin(headers, self.port, false):
+        if _is_vllm_control_path(clean_path):
+            val action = _vllm_param(path, body, "action")
+            val require_origin = method != "GET" or not _vllm_is_read_only_action(action)
+            if not dashboard_local_origin(headers, self.port, require_origin):
                 return http_error(403, "Local operator origin required")
         if not _dash_auth_enabled():
             return self.route_http(method, path, body, "local-dev")
@@ -448,10 +450,13 @@ pub struct DashboardServer:
             if method != "GET":
                 return http_error(401, "Method not supported")
             return http_response(200, "text/html", self.render_panel_fragment(_panel_name_from_path(clean_path)))
-        if path.starts_with("/api/vllm/control"):
-            if method != "GET":
-                return http_error(401, "Method not supported")
-            return http_response(200, "application/json", self._route_vllm_control(path))
+        if _is_vllm_control_path(clean_path):
+            if method != "GET" and method != "POST":
+                return http_error(405, "Method not supported")
+            val action = _vllm_param(path, body, "action")
+            if method == "GET" and not _vllm_is_read_only_action(action):
+                return http_error(405, "POST required for vLLM control mutations")
+            return http_response(200, "application/json", self._route_vllm_control(path, body, action))
         if path.starts_with("/api/tmux"):
             val reply = handle_tmux_api(method, path, body)
             return http_response(reply.0, reply.1, reply.2)
@@ -511,14 +516,13 @@ pub struct DashboardServer:
         parts.push("</section></main></body></html>")
         parts.join("")
 
-    fn _route_vllm_control(path: text) -> text:
-        val action = _query_value(path, "action")
-        val pid = _query_i64(path, "pid", -1)
-        val base_model = _query_value(path, "base_model")
-        val fallback_base_model = _query_value(path, "base-model")
-        val endpoint = _query_value(path, "endpoint")
-        val vllm_available = _query_bool_either(path, "vllm_available", "vllm-available", true)
-        val gpu_available = _query_bool_either(path, "gpu_available", "gpu-available", true)
+    fn _route_vllm_control(path: text, body: text, action: text) -> text:
+        val pid = _vllm_i64(path, body, "pid", -1)
+        val base_model = _vllm_param(path, body, "base_model")
+        val fallback_base_model = _vllm_param(path, body, "base-model")
+        val endpoint = _vllm_param(path, body, "endpoint")
+        val vllm_available = _vllm_bool_either(path, body, "vllm_available", "vllm-available", true)
+        val gpu_available = _vllm_bool_either(path, body, "gpu_available", "gpu-available", true)
         val selected_base_model = _selected_non_empty(base_model, fallback_base_model)
         val boundary_jsonl = llm_runtime_dashboard_live_boundary_jsonl(action, vllm_available, gpu_available)
         if _is_vllm_side_effect_action(action):
@@ -544,6 +548,46 @@ fn _path_query(path: text) -> text:
     if at < 0:
         return ""
     path[at + 1:]
+
+fn _is_vllm_control_path(path: text) -> bool:
+    path == "/api/vllm/control" or path.starts_with("/api/vllm/control/")
+
+fn _vllm_is_read_only_action(action: text) -> bool:
+    val normalized = action.trim().to_lower()
+    normalized == "" or normalized == "preflight"
+
+fn _vllm_body_value(body: text, key: text) -> text:
+    if body == "":
+        return ""
+    val marker = key + "="
+    for raw in body.split("&"):
+        if raw.starts_with(marker):
+            return raw.slice(marker.byte_len(), raw.byte_len())
+    ""
+
+fn _vllm_param(path: text, body: text, key: text) -> text:
+    val qv = _query_value(path, key)
+    if qv != "":
+        return qv
+    _vllm_body_value(body, key)
+
+fn _vllm_i64(path: text, body: text, key: text, fallback: i64) -> i64:
+    val value = _vllm_param(path, body, key)
+    if value.trim() == "":
+        return fallback
+    value.to_int() ?? fallback
+
+fn _vllm_bool(path: text, body: text, key: text, fallback: bool) -> bool:
+    val value = _vllm_param(path, body, key).trim().to_lower()
+    if value == "":
+        return fallback
+    value == "true" or value == "1" or value == "yes"
+
+fn _vllm_bool_either(path: text, body: text, first: text, second: text, fallback: bool) -> bool:
+    val first_value = _vllm_param(path, body, first)
+    if first_value.trim() != "":
+        return _vllm_bool(path, body, first, fallback)
+    _vllm_bool(path, body, second, fallback)
 
 fn _is_tasks_api_path(path: text) -> bool:
     path == "/api/tasks" or path.starts_with("/api/tasks/")

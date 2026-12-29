@@ -75,9 +75,20 @@ fn ech_server_config_disabled() -> EchServerConfig:
 # ECH Extension Parsing
 # ============================================================================
 
+fn _ech_range_valid(data: [i64], start: i64, count: i64) -> bool:
+    if start < 0 or count < 0 or start > data.len() or count > data.len() - start:
+        return false
+    var i: i64 = 0
+    while i < count:
+        val b = byte_at(data, start + i)
+        if b < 0 or b > 255:
+            return false
+        i = i + 1
+    true
+
 fn parse_ech_config_contents(data: [i64], offset: i64) -> (EchConfigContents, i64)?:
     val data_len = data.len()
-    if offset + 4 > data_len:
+    if not _ech_range_valid(data, offset, 4):
         return None
 
     val kem_id = (byte_at(data, offset) * 256) + byte_at(data, offset + 1)
@@ -85,40 +96,41 @@ fn parse_ech_config_contents(data: [i64], offset: i64) -> (EchConfigContents, i6
 
     val pk_len = (byte_at(data, pos) * 256) + byte_at(data, pos + 1)
     pos = pos + 2
-    if pos + pk_len > data_len:
+    if pk_len < 1 or not _ech_range_valid(data, pos, pk_len):
         return None
     val public_key = slice(data, pos, pos + pk_len)
     pos = pos + pk_len
 
-    if pos + 3 > data_len:
+    if not _ech_range_valid(data, pos, 3):
         return None
     val max_name_len = (byte_at(data, pos) * 256) + byte_at(data, pos + 1)
     pos = pos + 2
 
     val name_len = byte_at(data, pos)
     pos = pos + 1
-    if pos + name_len > data_len:
+    if name_len < 1 or not _ech_range_valid(data, pos, name_len):
         return None
-    var public_name = ""
+    var name_parts: [text] = []
     var ni = 0
     while ni < name_len:
         val ch = byte_at(data, pos + ni)
-        public_name = public_name + char_from_code(ch)
+        if ch == 0:
+            return None
+        name_parts.push(char_from_code(ch))
         ni = ni + 1
+    val public_name = name_parts.join("")
     pos = pos + name_len
 
-    if pos + 2 > data_len:
+    if not _ech_range_valid(data, pos, 2):
         return None
     val suites_len = (byte_at(data, pos) * 256) + byte_at(data, pos + 1)
     pos = pos + 2
-    if pos + suites_len > data_len:
+    if suites_len < 4 or (suites_len % 4) != 0 or not _ech_range_valid(data, pos, suites_len):
         return None
 
     var suites: [HpkeSymmetricCipherSuite] = []
     var si = 0
-    while si < suites_len:
-        if pos + si + 4 > data_len:
-            return None
+    while si + 4 <= suites_len:
         val kdf = (byte_at(data, pos + si) * 256) + byte_at(data, pos + si + 1)
         val aead = (byte_at(data, pos + si + 2) * 256) + byte_at(data, pos + si + 3)
         suites = suites.push(HpkeSymmetricCipherSuite(kdf_id: kdf, aead_id: aead))
@@ -135,32 +147,33 @@ fn parse_ech_config_contents(data: [i64], offset: i64) -> (EchConfigContents, i6
     Some((contents, pos))
 
 fn parse_ech_config(data: [i64], offset: i64) -> (EchConfig, i64)?:
-    val data_len = data.len()
-    if offset + 4 > data_len:
+    if not _ech_range_valid(data, offset, 4):
         return None
 
     val version = (byte_at(data, offset) * 256) + byte_at(data, offset + 1)
     val length = (byte_at(data, offset + 2) * 256) + byte_at(data, offset + 3)
-    if offset + 4 + length > data_len:
+    if length < 1 or not _ech_range_valid(data, offset + 4, length):
         return None
 
-    val contents_result = parse_ech_config_contents(data, offset + 4)
+    val body = slice(data, offset + 4, offset + 4 + length)
+    val contents_result = parse_ech_config_contents(body, 0)
     val contents_pair = match contents_result:
         Some(parsed):
             parsed
-        nil:
-            return nil
+        None:
+            return None
+    if contents_pair[1] != length:
+        return None
     val contents = contents_pair[0]
     val config = EchConfig(version: version, length: length, contents: contents)
     Some((config, offset + 4 + length))
 
 fn parse_ech_config_list(data: [i64]) -> EchConfigList?:
-    val data_len = data.len()
-    if data_len < 2:
+    if not _ech_range_valid(data, 0, 2):
         return None
 
     val total_len = (byte_at(data, 0) * 256) + byte_at(data, 1)
-    if 2 + total_len > data_len:
+    if total_len < 1 or not _ech_range_valid(data, 2, total_len):
         return None
 
     var configs: [EchConfig] = []
@@ -171,8 +184,10 @@ fn parse_ech_config_list(data: [i64]) -> EchConfigList?:
         val parsed = match result:
             Some(config_and_pos):
                 config_and_pos
-            nil:
-                return nil
+            None:
+                return None
+        if parsed[1] <= pos:
+            return None
         configs = configs.push(parsed[0])
         pos = parsed[1]
 
@@ -183,57 +198,74 @@ fn parse_ech_config_list(data: [i64]) -> EchConfigList?:
 # ============================================================================
 
 fn detect_ech_extension(extensions: [i64]) -> EchClientHelloPayload?:
-    val ext_len = extensions.len()
-    if ext_len < 4:
+    if not _ech_range_valid(extensions, 0, 2):
         return None
 
     val total = (byte_at(extensions, 0) * 256) + byte_at(extensions, 1)
+    if total != extensions.len() - 2:
+        return None
     var pos = 2
     val end = 2 + total
-    if end > ext_len:
-        return None
+    var found: EchClientHelloPayload? = None
 
-    while pos + 4 <= end:
+    while pos < end:
+        if end - pos < 4 or not _ech_range_valid(extensions, pos, 4):
+            return None
         val ext_type = (byte_at(extensions, pos) * 256) + byte_at(extensions, pos + 1)
         val ext_data_len = (byte_at(extensions, pos + 2) * 256) + byte_at(extensions, pos + 3)
         pos = pos + 4
-        if pos + ext_data_len > end:
+        if ext_data_len > end - pos:
             return None
 
         if ext_type == EXTENSION_TYPE_ENCRYPTED_CLIENT_HELLO:
-            if ext_data_len < 1:
+            if found.?:
+                return None
+            if ext_data_len < 1 or not _ech_range_valid(extensions, pos, ext_data_len):
                 return None
             val ech_type_byte = byte_at(extensions, pos)
-            val ech_type = if ech_type_byte == 0: EchClientHelloType.Outer else: EchClientHelloType.Inner
             if ech_type_byte == 1:
-                return Some(EchClientHelloPayload(
+                if ext_data_len != 1:
+                    return None
+                found = Some(EchClientHelloPayload(
                     ech_type: EchClientHelloType.Inner,
                     cipher_suite: HpkeSymmetricCipherSuite(kdf_id: 0, aead_id: 0),
                     config_id: 0,
                     enc: [],
                     payload: []
                 ))
-            if ext_data_len < 10:
+            elif ech_type_byte == 0:
+                # RFC 9460 §5: type(1) + kdf(2) + aead(2) + config_id(1) + enc_len(2) + enc + payload_len(2) + payload(>=1)
+                if ext_data_len < 11:
+                    return None
+                val kdf = (byte_at(extensions, pos + 1) * 256) + byte_at(extensions, pos + 2)
+                val aead = (byte_at(extensions, pos + 3) * 256) + byte_at(extensions, pos + 4)
+                val config_id = byte_at(extensions, pos + 5)
+                val enc_len = (byte_at(extensions, pos + 6) * 256) + byte_at(extensions, pos + 7)
+                if enc_len > ext_data_len - 10:
+                    return None
+                val enc = slice(extensions, pos + 8, pos + 8 + enc_len)
+                val payload_len_pos = pos + 8 + enc_len
+                val payload_len = (byte_at(extensions, payload_len_pos) * 256) + byte_at(extensions, payload_len_pos + 1)
+                if payload_len < 1:
+                    return None
+                if 10 + enc_len + payload_len != ext_data_len:
+                    return None
+                val payload_start = payload_len_pos + 2
+                val payload = slice(extensions, payload_start, payload_start + payload_len)
+                found = Some(EchClientHelloPayload(
+                    ech_type: EchClientHelloType.Outer,
+                    cipher_suite: HpkeSymmetricCipherSuite(kdf_id: kdf, aead_id: aead),
+                    config_id: config_id,
+                    enc: enc,
+                    payload: payload
+                ))
+            else:
                 return None
-            val kdf = (byte_at(extensions, pos + 1) * 256) + byte_at(extensions, pos + 2)
-            val aead = (byte_at(extensions, pos + 3) * 256) + byte_at(extensions, pos + 4)
-            val config_id = byte_at(extensions, pos + 5)
-            val enc_len = (byte_at(extensions, pos + 6) * 256) + byte_at(extensions, pos + 7)
-            if pos + 8 + enc_len > end:
-                return None
-            val enc = slice(extensions, pos + 8, pos + 8 + enc_len)
-            val payload_start = pos + 8 + enc_len
-            val payload = slice(extensions, payload_start, pos + ext_data_len)
-            return Some(EchClientHelloPayload(
-                ech_type: EchClientHelloType.Outer,
-                cipher_suite: HpkeSymmetricCipherSuite(kdf_id: kdf, aead_id: aead),
-                config_id: config_id,
-                enc: enc,
-                payload: payload
-            ))
 
         pos = pos + ext_data_len
-    nil
+    if pos != end:
+        return None
+    found
 
 # ============================================================================
 # ECH Server-Side Decision (Provider Boundary)
@@ -249,12 +281,10 @@ fn ech_server_decide(
     ech_payload: EchClientHelloPayload?,
     server_config: EchServerConfig
 ) -> EchDecision:
-    if ech_payload == nil:
-        return EchDecision.NotPresent
     val payload = match ech_payload:
         Some(p):
             p
-        nil:
+        None:
             return EchDecision.NotPresent
     if not server_config.enabled:
         return EchDecision.ProviderUnavailable
@@ -276,26 +306,25 @@ fn ech_build_retry_config_extension(server_config: EchServerConfig) -> [i64]:
 fn ech_grease_extension_data(random_bytes: [i64]) -> [i64]:
     if random_bytes.len() < 10:
         return []
-    var result: [i64] = [0]
-    result = result + [0x00, 0x01]
-    result = result + [0x00, 0x01]
-    result = result + [random_bytes[0]]
+    var result: [i64] = [0, 0x00, 0x01, 0x00, 0x01, random_bytes[0]]
     val enc_len = 32
-    result = result + [0x00, enc_len]
+    result.push(0x00)
+    result.push(enc_len)
     var i = 0
     while i < enc_len and i < random_bytes.len():
-        result = result.push(random_bytes[i])
+        result.push(random_bytes[i])
         i = i + 1
     while i < enc_len:
-        result = result.push(0)
+        result.push(0)
         i = i + 1
-    result = result + [0x00, 0x20]
+    result.push(0x00)
+    result.push(0x20)
     var j = 0
     while j < 32:
         if j < random_bytes.len():
-            result = result.push(random_bytes[j])
+            result.push(random_bytes[j])
         else:
-            result = result.push(0)
+            result.push(0)
         j = j + 1
     result
 

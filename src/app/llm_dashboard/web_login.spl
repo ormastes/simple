@@ -72,7 +72,7 @@ fn _auth_read_config() -> DashboardAuthConfig?:
     # Bounded 4KiB reread intentionally gives immediate revocation on the next
     # check. Native latency/RSS qualification must include this file access.
     val path = env_get("DASH_AUTH_FILE")
-    if path.len() < 1 or path.len() > 4096: return None
+    if path.byte_len() < 1 or path.byte_len() > 4096: return None
     val absolute = path.starts_with("/") or
         (path.byte_len() > 2 and path.substring(1, 2) == ":" and (path.substring(2, 3) == "/" or path.substring(2, 3) == "\\"))
     if not absolute: return None
@@ -167,7 +167,7 @@ fn _auth_token_hash(token: text) -> text:
     bytes_to_hex(digest)
 
 fn _auth_form(body: text) -> [text]:
-    if body.len() < 1 or body.len() > 8192: return []
+    if body.byte_len() < 1 or body.byte_len() > 8192: return []
     var username = ""
     var password = ""
     var user_seen = false
@@ -188,7 +188,7 @@ fn _auth_form(body: text) -> [text]:
             password = value!
         else: return []
     if not user_seen or not password_seen or not _auth_username_valid(username): return []
-    if password.len() < 1 or crypto_text_to_bytes(password).len() > 1024: return []
+    if password.byte_len() < 1 or crypto_text_to_bytes(password).len() > 1024: return []
     [username, password]
 
 fn auth_authenticate_form(body: text) -> (DashboardAuthSession?, text, text):
@@ -208,7 +208,8 @@ fn auth_authenticate_form(body: text) -> (DashboardAuthSession?, text, text):
     val derived = pbkdf2_sha256_bytes(crypto_text_to_bytes(form[1]), salt, config!.iterations, 32)
     if derived.len() != 32: return (None, "Authentication unavailable", "")
     val verified = constant_time_compare(bytes_to_hex(derived), config!.verifier)
-    if not verified or form[0] != config!.username: return (None, "Invalid credentials", form[0])
+    val user_ok = constant_time_compare(form[0], config!.username)
+    if not verified or not user_ok: return (None, "Invalid credentials", form[0])
     # Rotation/removal during derivation must not issue an old credential lease.
     val fresh = _auth_config()
     if fresh.is_none() or fresh!.identity != config!.identity: return (None, "Authentication unavailable", "")
@@ -226,24 +227,39 @@ fn auth_authenticate_form(body: text) -> (DashboardAuthSession?, text, text):
     val session = DashboardAuthSession.new(token!, fresh!.username)
     # Only a one-way digest enters the registry. Comparison is best effort;
     # no compiler/runtime constant-time guarantee is asserted.
+    if issued > 9223372036854775807 - fresh!.ttl_ms: return (None, "Authentication unavailable", "")
     _auth_leases.push(DashboardAuthLease(token_hash: token_hash, username: fresh!.username, expires_ms: issued + fresh!.ttl_ms))
     (Some(session), "", "")
 
+fn _auth_valid_header_name(name: text) -> bool:
+    val n = name.byte_len()
+    if n == 0: return false
+    var i = 0
+    while i < n:
+        val b = name.byte_at(i)
+        if b <= 32 or b >= 127: return false
+        i = i + 1
+    true
+
 fn auth_session_from_headers(headers: text) -> DashboardAuthSession?:
-    if headers.len() > 32768: return None
+    if headers.byte_len() > 32768: return None
     var token = ""
     var found = false
     for line in headers.replace("\r\n", "\n").split("\n"):
-        if line.starts_with(" ") or line.starts_with("\t"): return None
+        if line.starts_with(" ") or line.starts_with("\t") or line.contains("\r") or line.contains("\x00"): return None
         val colon = line.index_of(":")
-        if colon > 0 and line[0:colon].lower() == "cookie":
-            for cookie in line[colon + 1:].split(";"):
-                val part = cookie.trim()
-                val equals = part.index_of("=")
-                if equals > 0 and part[0:equals] == "llm_dashboard_session":
-                    if found: return None
-                    found = true
-                    token = part[equals + 1:]
+        if colon == 0: return None
+        if colon > 0:
+            val name = line[0:colon]
+            if not _auth_valid_header_name(name): return None
+            if name.lower() == "cookie":
+                for cookie in line[colon + 1:].split(";"):
+                    val part = cookie.trim()
+                    val equals = part.index_of("=")
+                    if equals > 0 and part[0:equals] == "llm_dashboard_session":
+                        if found: return None
+                        found = true
+                        token = part[equals + 1:]
     if not found: return None
     auth_session_lookup(token)
 

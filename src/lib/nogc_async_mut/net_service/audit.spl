@@ -9,6 +9,17 @@ use std.io_runtime.{file_exists}
 
 val AUDIT_FIELD_MAX_BYTES: i64 = 256
 val AUDIT_HEX: text = "0123456789ABCDEF"
+val AUDIT_MAX_I64: i64 = 9223372036854775807
+
+fn _audit_has_ctrl(value: text) -> bool:
+    var i = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i) & 255
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
 
 pub struct SvcAuditEvent:
     service: text
@@ -34,6 +45,8 @@ var _svc_audit_unconfirmed: i64 = 0
 pub fn svc_audit_open(path: text, fsync_each: bool) -> Result<(), text>:
     if path.trim() == "":
         return Err("audit path is empty")
+    if _audit_has_ctrl(path):
+        return Err("audit path contains control character")
     if file_exists(path):
         if audit_chain_verify(path) < 0:
             return Err("audit chain is damaged: {path}")
@@ -55,20 +68,26 @@ pub fn svc_audit_is_open() -> bool:
 # Percent-encodes every byte outside a small safe set: peer-controlled text
 # must not be able to forge a field, a JSON token or a line.
 pub fn svc_audit_escape(value: text) -> text:
-    var out = ""
+    var parts: [text] = []
     var i = 0
     val n = value.byte_len()
     val end = if n > AUDIT_FIELD_MAX_BYTES: AUDIT_FIELD_MAX_BYTES else: n
     while i < end:
-        val b = value.byte_at(i)
+        val b = value.byte_at(i) & 255
         val safe = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or
             b == 45 or b == 46 or b == 95 or b == 47 or b == 58 or b == 64
         if safe:
-            out = out + value.slice(i, i + 1)
+            parts.push(value.slice(i, i + 1))
         else:
-            out = out + "%" + AUDIT_HEX.slice(b / 16, b / 16 + 1) + AUDIT_HEX.slice(b % 16, b % 16 + 1)
+            val hi = b / 16
+            val lo = b % 16
+            parts.push("%")
+            parts.push(AUDIT_HEX.slice(hi, hi + 1))
+            parts.push(AUDIT_HEX.slice(lo, lo + 1))
         i = i + 1
-    if n > end: out + "..." else: out
+    if n > end:
+        parts.push("...")
+    parts.join("")
 
 pub fn svc_audit_line(event: SvcAuditEvent) -> text:
     "peer=" + svc_audit_escape(event.peer_addr) + " principal=" + svc_audit_escape(event.principal) +
@@ -97,7 +116,9 @@ pub fn svc_audit_waiting(event: SvcAuditEvent, now_ms: i64) -> Result<(), text>:
         return Err("audit chain is not open")
     val written = _svc_append_waiting(event, now_ms)
     match written:
-        case Ok(_): _svc_audit_unconfirmed = _svc_audit_unconfirmed + 1
+        case Ok(_):
+            if _svc_audit_unconfirmed < AUDIT_MAX_I64:
+                _svc_audit_unconfirmed = _svc_audit_unconfirmed + 1
         case Err(_): _svc_count_lost(1, now_ms)
     written
 
@@ -133,9 +154,14 @@ fn _svc_append_waiting(event: SvcAuditEvent, now_ms: i64) -> Result<(), text>:
     audit_chain_append_waiting(_svc_entry(event, now_ms), _svc_config())
 
 fn _svc_count_lost(count: i64, now_ms: i64):
+    if count <= 0:
+        return
     if _svc_audit_lost == 0:
         _svc_audit_lost_since_ms = now_ms
-    _svc_audit_lost = _svc_audit_lost + count
+    if _svc_audit_lost > AUDIT_MAX_I64 - count:
+        _svc_audit_lost = AUDIT_MAX_I64
+    else:
+        _svc_audit_lost = _svc_audit_lost + count
 
 fn _svc_config() -> AuditConfig:
     AuditConfig(enabled: true, log_file: _svc_audit_path, log_to_stdout: false,

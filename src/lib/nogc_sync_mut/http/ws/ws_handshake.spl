@@ -34,7 +34,7 @@ val WS_B64_ALPHABET: text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 fn _b64_encode_bytes(data: [u8]) -> text:
     """Standard base64 of a raw byte array."""
     val n = data.len()
-    var out = ""
+    var parts: [text] = []
     var i = 0
     loop:
         if i >= n:
@@ -54,18 +54,46 @@ fn _b64_encode_bytes(data: [u8]) -> text:
         val idx2 = ((b2 & 0x0f) << 2) | (b3 >> 6)
         val idx3 = b3 & 0x3f
 
-        out = out + WS_B64_ALPHABET.char_at(idx0)
-        out = out + WS_B64_ALPHABET.char_at(idx1)
+        parts.push(WS_B64_ALPHABET.char_at(idx0))
+        parts.push(WS_B64_ALPHABET.char_at(idx1))
         if has2:
-            out = out + WS_B64_ALPHABET.char_at(idx2)
+            parts.push(WS_B64_ALPHABET.char_at(idx2))
         else:
-            out = out + "="
+            parts.push("=")
         if has3:
-            out = out + WS_B64_ALPHABET.char_at(idx3)
+            parts.push(WS_B64_ALPHABET.char_at(idx3))
         else:
-            out = out + "="
+            parts.push("=")
         i = i + 3
-    return out
+    return parts.join("")
+
+fn _ws_strip_controls(s: text, strip_space: bool) -> text:
+    val n = s.byte_len()
+    var parts: [text] = []
+    var start = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b < 32 or b == 127 or (strip_space and b == 32):
+            if i > start:
+                parts.push(s.slice(start, i))
+            start = i + 1
+        i = i + 1
+    if start == 0:
+        return s
+    if start < n:
+        parts.push(s.slice(start, n))
+    parts.join("")
+
+fn _ws_has_control_or_crlf(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
 
 # ============================================================================
 # Accept-key derivation — RFC 6455 §4.2.2
@@ -94,14 +122,18 @@ pub fn ws_build_client_request(host: text, path: text, key: text) -> text:
     caller concern). Produces a CRLF-terminated request ending with a blank
     line.
     """
-    var req = "GET " + path + " HTTP/1.1\r\n"
-    req = req + "Host: " + host + "\r\n"
-    req = req + "Upgrade: websocket\r\n"
-    req = req + "Connection: Upgrade\r\n"
-    req = req + "Sec-WebSocket-Key: " + key + "\r\n"
-    req = req + "Sec-WebSocket-Version: 13\r\n"
-    req = req + "\r\n"
-    return req
+    val safe_host = _ws_strip_controls(host, true)
+    val safe_path = _ws_strip_controls(path, true)
+    val safe_key = _ws_strip_controls(key, true)
+    var parts: [text] = [
+        "GET ", safe_path, " HTTP/1.1\r\n",
+        "Host: ", safe_host, "\r\n",
+        "Upgrade: websocket\r\n",
+        "Connection: Upgrade\r\n",
+        "Sec-WebSocket-Key: ", safe_key, "\r\n",
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    ]
+    return parts.join("")
 
 # ============================================================================
 # Server 101 response — RFC 6455 §4.2.2
@@ -168,17 +200,63 @@ fn _contains(s: text, needle: text) -> bool:
 pub fn ws_validate_server_response(raw: text, key: text) -> bool:
     """Validate a server handshake response (RFC 6455 §4.1, client side).
 
-    Returns true iff the status line is exactly the 101 Switching Protocols
-    line AND the response carries the correct Sec-WebSocket-Accept derived
-    from `key`. The 101 token must appear in the status line, not merely in
-    the body, so we require the response to *start with* the status line.
+    Requires:
+      - CRLF-terminated header section ending with a blank line (\\r\\n\\r\\n)
+      - Exact status line `HTTP/1.1 101 Switching Protocols`
+      - No obs-fold or bare CR/LF/control bytes in header lines
+      - Exactly one `Sec-WebSocket-Accept` header matching derived accept key
+      - `Upgrade: websocket` and `Connection` containing `upgrade` token
     """
-    val status_line = "HTTP/1.1 101 Switching Protocols\r\n"
-    if not _starts_with(raw, status_line):
+    val head_end = raw.index_of("\r\n\r\n")
+    if head_end < 0:
         return false
-    val accept = ws_compute_accept_key(key)
-    val accept_header = "Sec-WebSocket-Accept: " + accept + "\r\n"
-    return _contains(raw, accept_header)
+    val head = raw.slice(0, head_end)
+    val lines = head.split("\r\n")
+    if lines.len() == 0:
+        return false
+    if lines[0] != "HTTP/1.1 101 Switching Protocols":
+        return false
+
+    val expected_accept = ws_compute_accept_key(key)
+    var accept_seen = false
+    var accept_ok = false
+    var upgrade_seen = false
+    var upgrade_ok = false
+    var conn_upgrade_ok = false
+
+    var i = 1
+    while i < lines.len():
+        val line = lines[i]
+        if line == "" or _ws_has_control_or_crlf(line):
+            return false
+        val first_b = line.byte_at(0).to_i64()
+        if first_b == 32 or first_b == 9:
+            return false
+        val colon = line.index_of(":")
+        if colon <= 0:
+            return false
+        val name = line.slice(0, colon)
+        if name != name.trim():
+            return false
+        val lname = name.lower()
+        val value = line.slice(colon + 1, line.byte_len()).trim()
+        if lname == "sec-websocket-accept":
+            if accept_seen:
+                return false
+            accept_seen = true
+            accept_ok = (value == expected_accept)
+        elif lname == "upgrade":
+            if upgrade_seen:
+                return false
+            upgrade_seen = true
+            upgrade_ok = (value.lower() == "websocket")
+        elif lname == "connection":
+            for part in value.split(","):
+                if part.trim().lower() == "upgrade":
+                    conn_upgrade_ok = true
+        i = i + 1
+
+    return accept_seen and accept_ok and upgrade_ok and conn_upgrade_ok
 
 export WS_HANDSHAKE_GUID
 export ws_compute_accept_key

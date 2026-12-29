@@ -1,0 +1,97 @@
+# Focused unit spec for Lane S14:
+# - /api/vllm/control POST + same-origin Origin enforcement on mutations
+# - /api/vllm/control prefix bypass closure (/api/vllm/controlfoo)
+# - /api/tasks security headers, cron range validation, owner CRLF rejection,
+#   and 404 on cancelling a missing task.
+
+use std.spec.*
+use std.io_runtime.{env_get, env_set_process, env_remove_process, getpid, time_now_unix_micros}
+use app.io.mod.{dir_remove_all}
+use app.web_dashboard.server.{DashboardServer}
+use app.web_dashboard.tasks_api.{handle_tasks_api_http}
+
+fn _restore_env(key: text, prev: text):
+    if prev == "":
+        val _ = env_remove_process(key)
+    else:
+        val _ = env_set_process(key, prev)
+
+fn _vllm_manifest() -> text:
+    "base_model=base-model\nendpoint=http://127.0.0.1:8000/v1\ndynamic_lora=disabled\n"
+
+describe "DashboardServer /api/vllm/control CSRF and method enforcement":
+    it "rejects GET mutations with 405 Method Not Allowed":
+        val server = DashboardServer.new_with_vllm_manifest(3300, "", "", "", _vllm_manifest())
+        val same_origin = "Host: 127.0.0.1:3300\nOrigin: http://127.0.0.1:3300"
+        for action in ["start", "poll", "probe", "stop", "restart"]:
+            val resp = server.dash_route_request("GET", "/api/vllm/control?action=" + action, "", same_origin)
+            expect(resp).to_start_with("HTTP/1.1 405 Method Not Allowed")
+            val direct = server.route_http("GET", "/api/vllm/control?action=" + action, "", "sid")
+            expect(direct).to_start_with("HTTP/1.1 405 Method Not Allowed")
+
+    it "requires Origin header on POST and on mutation actions even via GET":
+        val server = DashboardServer.new_with_vllm_manifest(3300, "", "", "", _vllm_manifest())
+        val no_origin = "Host: 127.0.0.1:3300"
+        val bad_origin = "Host: 127.0.0.1:3300\nOrigin: http://attacker.invalid"
+        expect(server.dash_route_request("POST", "/api/vllm/control?action=start&vllm_available=false&gpu_available=true", "", no_origin)).to_start_with("HTTP/1.1 403 Forbidden")
+        expect(server.dash_route_request("POST", "/api/vllm/control?action=start&vllm_available=false&gpu_available=true", "", bad_origin)).to_start_with("HTTP/1.1 403 Forbidden")
+        expect(server.dash_route_request("GET", "/api/vllm/control?action=start&vllm_available=false&gpu_available=true", "", no_origin)).to_start_with("HTTP/1.1 403 Forbidden")
+        expect(server.dash_route_request("POST", "/api/vllm/control?action=preflight", "", no_origin)).to_start_with("HTTP/1.1 403 Forbidden")
+
+    it "accepts same-origin POST mutations via query or form body and keeps GET preflight working":
+        val server = DashboardServer.new_with_vllm_manifest(3300, "", "", "", _vllm_manifest())
+        val same_origin = "Host: 127.0.0.1:3300\nOrigin: http://127.0.0.1:3300"
+        val preflight = server.dash_route_request("GET", "/api/vllm/control?action=preflight", "", "Host: 127.0.0.1:3300")
+        expect(preflight).to_start_with("HTTP/1.1 200 OK")
+        expect(preflight).to_contain("\"action\":\"preflight\"")
+
+        val post_query = server.dash_route_request("POST", "/api/vllm/control?action=start&vllm_available=false&gpu_available=true", "", same_origin)
+        expect(post_query).to_start_with("HTTP/1.1 200 OK")
+        expect(post_query).to_contain("\"reason\":\"missing_local_vllm\"")
+
+        val post_body = server.dash_route_request("POST", "/api/vllm/control", "action=start&vllm_available=false&gpu_available=true", same_origin)
+        expect(post_body).to_start_with("HTTP/1.1 200 OK")
+        expect(post_body).to_contain("\"reason\":\"missing_local_vllm\"")
+
+        val put_resp = server.dash_route_request("PUT", "/api/vllm/control?action=preflight", "", same_origin)
+        expect(put_resp).to_start_with("HTTP/1.1 405 Method Not Allowed")
+
+    it "does not match /api/vllm/controlfoo as the vLLM control route":
+        val server = DashboardServer.new_with_vllm_manifest(3300, "", "", "", _vllm_manifest())
+        val resp = server.route_http("GET", "/api/vllm/controlfoo?action=preflight", "", "sid")
+        expect(resp).to_contain("text/html")
+
+describe "tasks_api hardening":
+    it "emits nosniff and no-store headers on JSON responses":
+        val resp = handle_tasks_api_http("GET", "/api/tasks/create", "", "ops")
+        expect(resp).to_start_with("HTTP/1.1 405 Method Not Allowed")
+        expect(resp).to_contain("X-Content-Type-Options: nosniff")
+        expect(resp).to_contain("Cache-Control: no-store")
+
+    it "rejects operator usernames containing control characters":
+        expect(handle_tasks_api_http("POST", "/api/tasks/create", "{\"prompt\":\"hi\"}", "ops\nstate=active")).to_start_with("HTTP/1.1 403 Forbidden")
+        expect(handle_tasks_api_http("POST", "/api/tasks/create", "{\"prompt\":\"hi\"}", "ops\radmin")).to_start_with("HTTP/1.1 403 Forbidden")
+        expect(handle_tasks_api_http("POST", "/api/tasks/create", "{\"prompt\":\"hi\"}", "ops\0root")).to_start_with("HTTP/1.1 403 Forbidden")
+
+    it "enforces per-field cron numeric bounds":
+        for bad_cron in [
+            "60 9 * * *",
+            "0 24 * * *",
+            "0 9 0 * *",
+            "0 9 32 * *",
+            "0 9 * 13 *",
+            "0 9 * * 8",
+            "*/0 * * * *",
+            "0 25 * * *"
+        ]:
+            val body = "{\"kind\":\"schedule\",\"prompt\":\"check\",\"cron_expr\":\"" + bad_cron + "\"}"
+            expect(handle_tasks_api_http("POST", "/api/tasks/create", body, "ops")).to_start_with("HTTP/1.1 400 Bad Request")
+
+    it "returns 404 when cancelling a nonexistent task":
+        val prev_dir = env_get("DASH_TASKS_SCHED_DIR") ?? ""
+        val test_dir = "/tmp/s14_tasks_api_" + str(getpid()) + "_" + str(time_now_unix_micros())
+        val _ = env_set_process("DASH_TASKS_SCHED_DIR", test_dir)
+        val resp = handle_tasks_api_http("POST", "/api/tasks/cancel", "{\"task_id\":\"missing_task_1\"}", "ops")
+        expect(resp).to_start_with("HTTP/1.1 404 Not Found")
+        val _ = dir_remove_all(test_dir)
+        _restore_env("DASH_TASKS_SCHED_DIR", prev_dir)
