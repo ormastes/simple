@@ -303,6 +303,7 @@ static int rt_struct_type_resize(size_t next_cap) {
     const size_t max_entries = SIZE_MAX / sizeof(RtStructTypeEntry);
     if (next_cap == 0 || next_cap > max_entries) return 0;
     RtStructTypeEntry* fresh = (RtStructTypeEntry*)calloc(next_cap, sizeof(RtStructTypeEntry));
+    rt_huge_pages(fresh, next_cap * sizeof(RtStructTypeEntry));
     if (!fresh) return 0;
     RtStructTypeEntry* old = rt_struct_types;
     size_t old_cap = rt_struct_type_cap;

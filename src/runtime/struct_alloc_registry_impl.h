@@ -165,6 +165,7 @@ static int rt_struct_alloc_resize(size_t next_cap) {
             next_cap > rt_struct_alloc_max_cap_for_test) return 0;
     RtStructAllocation* fresh = (RtStructAllocation*)rt_observed_calloc_v1(
         next_cap, sizeof(RtStructAllocation));
+    rt_huge_pages(fresh, next_cap * sizeof(RtStructAllocation));
     if (!fresh) return 0;
     RtStructAllocation* old = rt_struct_allocs;
     size_t old_cap = rt_struct_alloc_cap;

@@ -49,6 +49,7 @@ const volatile int rt_alloc_observer_native_owner_v1 = 1;
 #include "runtime_memory_guard.h"
 #include "runtime_object_scope_private.h"
 #include "rt_ptrmap.h"
+#include "rt_pointer_hash_private.h"
 #include "runtime_bounds_panic_private.h"
 #include "runtime_env_owned.h"
 #include "runtime_startup_args.h"
@@ -2964,6 +2965,8 @@ static inline void rt_core_note_immortal_min_addr(uintptr_t p) {
  * dict scope-read view and for the fork selfchecks that hold it. */
 #define rt_core_immortal_registry_lock (rt_core_immortal_shards[0].lock)
 
+/* Scatters every object, unlike rt_pointer_hash: core_dict_scope_read_heap_v1
+ * gives up after RT_DICT_SCOPE_READ_PROBE_LIMIT_V1 probes, so runs must be short. */
 static inline uint64_t rt_core_immortal_hash64(uintptr_t p) {
     uint64_t x = (uint64_t)p;
     x ^= x >> 33;
@@ -3046,7 +3049,7 @@ static size_t core_immortal_max_cap(void) {
 
 static int rt_core_transient_raw_insert_raw(uintptr_t ptr, size_t bytes) {
     size_t mask = rt_core_transient_raw_alloc_cap - 1;
-    size_t i = rt_core_immortal_hash_ptr(ptr) & mask;
+    size_t i = rt_pointer_hash(ptr) & mask;
     size_t first_tomb = SIZE_MAX;
     for (;;) {
         uintptr_t entry = rt_core_transient_raw_allocs[i].ptr;
@@ -3121,7 +3124,7 @@ static int rt_core_transient_raw_register(void* ptr, size_t bytes) {
 static RtCoreTransientRawAlloc* rt_core_transient_raw_lookup(uintptr_t ptr) {
     if (!ptr || rt_core_transient_raw_alloc_cap == 0) return NULL;
     size_t mask = rt_core_transient_raw_alloc_cap - 1;
-    size_t i = rt_core_immortal_hash_ptr(ptr) & mask;
+    size_t i = rt_pointer_hash(ptr) & mask;
     for (;;) {
         uintptr_t entry = rt_core_transient_raw_allocs[i].ptr;
         if (entry == 0) return NULL;
@@ -3226,7 +3229,7 @@ static size_t rt_core_reclaim_transient_raw(void) {
 }
 
 #if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
-#define PERSISTENT_RAW_REGISTRY_HASH(ptr) rt_core_immortal_hash_ptr(ptr)
+#define PERSISTENT_RAW_REGISTRY_HASH(ptr) rt_pointer_hash(ptr)
 #include "persistent_raw_registry_impl.h"
 #endif
 
@@ -3748,6 +3751,7 @@ static int rt_core_immortal_registry_resize(RtCoreImmortalShard* s, size_t new_c
     if (new_cap > SIZE_MAX / sizeof(uintptr_t) - 1) return 0;
     /* block = {cap, slots[cap]}: lock-free readers get cap from slots[-1] */
     uintptr_t* block = (uintptr_t*)rt_observed_calloc_v1(new_cap + 1, sizeof(uintptr_t));
+    rt_huge_pages(block, (new_cap + 1) * sizeof(uintptr_t));
     if (!block) return 0;
     block[0] = (uintptr_t)new_cap;
     uintptr_t* fresh = block + 1;
@@ -12019,13 +12023,13 @@ int64_t rt_net_http_plain_local_probe(void) {
  * Memory Operations
  * ================================================================ */
 
-#define STRUCT_ALLOC_REGISTRY_HASH(ptr) rt_core_immortal_hash_ptr(ptr)
+#define STRUCT_ALLOC_REGISTRY_HASH(ptr) rt_pointer_hash(ptr)
 #if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
 #define STRUCT_ALLOC_REGISTRY_TEST_EXPORTS 1
 #endif
 #include "struct_alloc_registry_impl.h"
 
-#define STRUCT_TYPE_REGISTRY_HASH(ptr) rt_core_immortal_hash_ptr(ptr)
+#define STRUCT_TYPE_REGISTRY_HASH(ptr) rt_pointer_hash(ptr)
 #include "struct_type_registry_impl.h"
 
 static void rt_core_transient_raw_reclaim_batch(void** raws, size_t count) {
@@ -12903,6 +12907,7 @@ static SplArray* rt_core_array_new_fill(int64_t cap, uint8_t flags, int zero_ite
     a->cap = actual_cap;
     size_t elem_size = (flags & RT_CORE_ARRAY_FLAG_BYTES) ? sizeof(uint8_t) : sizeof(int64_t);
     a->data = zero_items ? rt_oom_calloc("array", (size_t)actual_cap, elem_size) : rt_oom_malloc("array", (size_t)actual_cap * elem_size);
+    rt_huge_pages(a->data, (size_t)actual_cap * elem_size);
     return rt_core_array_publish_owned_data(a);
 }
 
