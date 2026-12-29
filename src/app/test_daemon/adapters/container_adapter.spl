@@ -16,12 +16,68 @@ use app.test_daemon.{
     TRESP_COMPLETED, TRESP_FAILED
 }
 use app.test_daemon.session_adapter.{SessionAdapter, session_adapter_new}
-use app.test_daemon.types.{TestResult}
+use app.test_daemon.types.{TestResult, test_daemon_is_safe_test_path}
 
-use std.io_runtime.{time_now_unix_micros}
-use std.io_runtime.{hash_text}
-use std.io_runtime.{shell_exec}
-extern fn rt_shell_exit_code() -> i64
+use std.io_runtime.{time_now_unix_micros, hash_text, process_run}
+
+fn _is_safe_container_token(value: text) -> bool:
+    val n = value.byte_len()
+    if n == 0 or n > 128 or value.starts_with("-"):
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        val ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 45 or b == 46
+        if not ok:
+            return false
+        i = i + 1
+    not value.contains("..")
+
+fn _is_safe_container_image(value: text) -> bool:
+    val n = value.byte_len()
+    if n == 0 or n > 256 or value.starts_with("-"):
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b <= 32 or b == 127:
+            return false
+        i = i + 1
+    true
+
+fn _extract_container_image(target: text, default_image: text) -> text:
+    if target.contains(":"):
+        val parts = target.split(":")
+        var rest: [text] = []
+        var i = 1
+        while i < parts.len():
+            rest.push(parts[i])
+            i = i + 1
+        val joined = rest.join(":")
+        if joined != "":
+            return joined
+    default_image
+
+fn _container_create_args(name: text, resource_flags: text, image: text) -> [text]:
+    var args: [text] = ["create", "--name", name]
+    for flag in resource_flags.split(" "):
+        if flag != "":
+            args.push(flag)
+    args.push("-v")
+    args.push(".:/workspace")
+    args.push("-w")
+    args.push("/workspace")
+    args.push(image)
+    args.push("sleep")
+    args.push("infinity")
+    args
+
+fn _combine_output(stdout: text, stderr: text) -> text:
+    if stdout != "" and stderr != "":
+        return stdout + stderr
+    if stderr != "":
+        return stderr
+    stdout
 
 # ============================================================================
 # Container Adapter
@@ -38,11 +94,11 @@ fn detect_container_runtime() -> text:
     Detects which container runtime is available on the system.
     Prefers docker over podman. Returns "none" if neither is found.
     """
-    shell_exec("docker --version 2>/dev/null")
-    if rt_shell_exit_code() == 0:
+    val (_d_out, _d_err, d_code) = process_run("docker", ["--version"])
+    if d_code == 0:
         return "docker"
-    shell_exec("podman --version 2>/dev/null")
-    if rt_shell_exit_code() == 0:
+    val (_p_out, _p_err, p_code) = process_run("podman", ["--version"])
+    if p_code == 0:
         return "podman"
     "none"
 
@@ -103,43 +159,35 @@ impl ContainerAdapter:
 
         val image = desc.key.target
         val session_id = session_descriptor_instance_id(desc)
+        if not _is_safe_container_token(session_id):
+            return session_lease_from_descriptor(desc)
         val container_name = "simple_test_{session_id}"
 
         # Extract image from target (format: "runtime:image")
-        val actual_image = if image.contains(":"):
-            val parts = image.split(":")
-            # rejoin everything after the first colon (handles image:tag)
-            var img = ""
-            var i = 1
-            while i < parts.len():
-                if i > 1:
-                    img = "{img}:"
-                img = "{img}{parts[i]}"
-                i = i + 1
-            img
-        else:
-            self.default_image
+        val actual_image = _extract_container_image(image, self.default_image)
+        if not _is_safe_container_image(actual_image):
+            return session_lease_from_descriptor(desc)
 
         # Build create command with volume mount for project
-        val create_cmd = "{rt} create --name {container_name} {self.resource_flags} -v .:/workspace -w /workspace {actual_image} sleep infinity"
-        shell_exec(create_cmd)
-        val create_exit = rt_shell_exit_code()
+        val create_args = _container_create_args(container_name, self.resource_flags, actual_image)
+        val (_c_out, _c_err, create_exit) = process_run(rt, create_args)
 
         if create_exit != 0:
             # Container may already exist from a previous run — remove and retry
-            shell_exec("{rt} rm -f {container_name} 2>/dev/null")
-            shell_exec(create_cmd)
-            if rt_shell_exit_code() != 0:
+            val (_rm_out, _rm_err, _rm_code) = process_run(rt, ["rm", "-f", container_name])
+            val (_c2_out, _c2_err, create_exit2) = process_run(rt, create_args)
+            if create_exit2 != 0:
                 return session_lease_from_descriptor(desc)
 
         # Start the container
-        shell_exec("{rt} start {container_name}")
-        if rt_shell_exit_code() != 0:
-            shell_exec("{rt} rm -f {container_name} 2>/dev/null")
+        val (_st_out, _st_err, start_code) = process_run(rt, ["start", container_name])
+        if start_code != 0:
+            val (_rm2_out, _rm2_err, _rm2_code) = process_run(rt, ["rm", "-f", container_name])
             return session_lease_from_descriptor(desc)
 
         # Get container PID
-        val pid_output = shell_exec("{rt} inspect --format='{{{{.State.Pid}}}}' {container_name} 2>/dev/null").trim()
+        val (pid_raw, _pid_err, _pid_code) = process_run(rt, ["inspect", "--format={{.State.Pid}}", container_name])
+        val pid_output = pid_raw.trim()
         val pid = pid_output.to_int() ?? 0
 
         val now = time_now_unix_micros()
@@ -160,10 +208,10 @@ impl ContainerAdapter:
         Checks if the container is still running by inspecting its state.
         """
         val rt = self.runtime
-        if rt == "none":
+        if rt == "none" or not _is_safe_container_token(lease.session_id):
             return false
-        val output = shell_exec("{rt} inspect --format='{{{{.State.Running}}}}' {lease.session_id} 2>/dev/null").trim()
-        output == "true"
+        val (output_raw, _err, code) = process_run(rt, ["inspect", "--format={{.State.Running}}", lease.session_id])
+        code == 0 and output_raw.trim() == "true"
 
     me reset(lease: SessionLease, policy: i64) -> bool:
         """
@@ -172,42 +220,32 @@ impl ContainerAdapter:
         - RESET_RECREATE: remove and recreate from scratch
         """
         val rt = self.runtime
-        if rt == "none":
+        if rt == "none" or not _is_safe_container_token(lease.session_id):
             return false
 
         if policy == RESET_SOFT or policy == RESET_HARD:
             # Restart the running container
-            shell_exec("{rt} restart {lease.session_id}")
-            return rt_shell_exit_code() == 0
+            val (_out, _err, code) = process_run(rt, ["restart", lease.session_id])
+            return code == 0
 
         if policy == RESET_RECREATE:
-            # Full teardown and rebuild
-            shell_exec("{rt} rm -f {lease.session_id} 2>/dev/null")
-
             # Extract image from key target
-            val image = lease.key.target
-            val actual_image = if image.contains(":"):
-                val parts = image.split(":")
-                var img = ""
-                var i = 1
-                while i < parts.len():
-                    if i > 1:
-                        img = "{img}:"
-                    img = "{img}{parts[i]}"
-                    i = i + 1
-                img
-            else:
-                self.default_image
+            val actual_image = _extract_container_image(lease.key.target, self.default_image)
+            if not _is_safe_container_image(actual_image):
+                return false
+
+            # Full teardown and rebuild
+            val (_rm_out, _rm_err, _rm_code) = process_run(rt, ["rm", "-f", lease.session_id])
 
             # Recreate
-            val create_cmd = "{rt} create --name {lease.session_id} {self.resource_flags} -v .:/workspace -w /workspace {actual_image} sleep infinity"
-            shell_exec(create_cmd)
-            if rt_shell_exit_code() != 0:
+            val create_args = _container_create_args(lease.session_id, self.resource_flags, actual_image)
+            val (_c_out, _c_err, create_code) = process_run(rt, create_args)
+            if create_code != 0:
                 return false
 
             # Start
-            shell_exec("{rt} start {lease.session_id}")
-            return rt_shell_exit_code() == 0
+            val (_st_out, _st_err, start_code) = process_run(rt, ["start", lease.session_id])
+            return start_code == 0
 
         false
 
@@ -231,11 +269,26 @@ impl ContainerAdapter:
                 cached: false
             )
 
+        if not _is_safe_container_token(lease.session_id) or not test_daemon_is_safe_test_path(test_path):
+            return TestResult(
+                test_path: test_path,
+                status: TRESP_FAILED,
+                passed: 0,
+                failed: 1,
+                skipped: 0,
+                duration_ms: 0,
+                output: "invalid container session id or test path",
+                cached: false
+            )
+
         # Build the exec command with timeout
-        val timeout_sec = timeout_ms / 1000
-        val exec_cmd = "{rt} exec {lease.session_id} timeout {timeout_sec} bin/simple test {test_path} --no-session-daemon --sequential"
-        val output = shell_exec(exec_cmd)
-        val exit_code = rt_shell_exit_code()
+        val raw_timeout_sec = timeout_ms / 1000
+        val timeout_sec = if raw_timeout_sec > 0: raw_timeout_sec else: 1
+        val (stdout, stderr, exit_code) = process_run(rt, [
+            "exec", lease.session_id, "timeout", "{timeout_sec}",
+            "bin/simple", "test", test_path, "--no-session-daemon", "--sequential"
+        ])
+        val output = _combine_output(stdout, stderr)
         val end_time = time_now_unix_micros()
         val duration_ms = (end_time - start_time) / 1000
 
@@ -267,7 +320,7 @@ impl ContainerAdapter:
         Stops and removes the container forcefully.
         """
         val rt = self.runtime
-        if rt == "none":
+        if rt == "none" or not _is_safe_container_token(lease.session_id):
             return false
-        shell_exec("{rt} rm -f {lease.session_id} 2>/dev/null")
-        rt_shell_exit_code() == 0
+        val (_out, _err, code) = process_run(rt, ["rm", "-f", lease.session_id])
+        code == 0

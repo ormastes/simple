@@ -1,0 +1,130 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{read_file_text}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use std.editor.services.lsp_transport.{lsp_frame_message}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+
+use app.mcpgdb.debug_rules.{classify_command, evaluate_command_rule}
+use app.mcpgdb.debug_tools.{handle_debug_attach, handle_debug_connect_remote, handle_breakpoint_set, handle_memory_read}
+use app.mcpgdb.backend_common.{find_lsp_message_for_id, build_session_dir}
+use app.mcpgdb.state.{sanitize_state_segment}
+
+use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_request_v1, request_encode, validate_request}
+use app.debug_broker.registry.{registry_keyed_path}
+
+use app.spm.builtin_catalog.{builtin_catalog_find}
+use app.spm.cache.{get_cached}
+use app.spm.config.{default_config}
+use app.spm.installer.{install_single_verified}
+use app.spm.lockfile.{LockEntry, read_lockfile, write_lockfile}
+use app.spm.registry_client.{fetch_package_info, download_package, search_registry}
+use app.spm.resolver.{ResolvedPackage}
+use app.spm.service_installer.{render_freebsd_rc_script, service_status}
+
+describe "daemons broker mcpgdb spm hardening":
+    describe "mcpgdb":
+        it "blocks multi-line and gdb/lldb escape commands while preserving valid sequences":
+            expect(classify_command("gdb", "info registers")).to_equal("read_only")
+            expect(classify_command("gdb", "info registers\nshell id")).to_equal("shell_escape")
+            expect(classify_command("gdb", "!id")).to_equal("shell_escape")
+            expect(classify_command("gdb", "python import os")).to_equal("shell_escape")
+            expect(classify_command("gdb", "guile (display 1)")).to_equal("shell_escape")
+            expect(classify_command("lldb", "platform shell id")).to_equal("shell_escape")
+            expect(classify_command("gdb", "info registers\r\nshell id")).to_equal("shell_escape")
+            expect(evaluate_command_rule("gdb", "info registers\nshell id", true, true).allowed).to_equal(false)
+            expect(evaluate_command_rule("gdb", "file /bin/true\nrun", false, true).allowed).to_equal(true)
+
+        it "validates structured debug tool arguments":
+            val bad_pid = handle_debug_attach("1", "{\"params\":{\"arguments\":{\"pid\":\"123\\nshell id\"}}}")
+            expect(bad_pid).to_contain("invalid pid")
+            val bad_port = handle_debug_connect_remote("2", "{\"params\":{\"arguments\":{\"host\":\"localhost\",\"port\":\"99999\"}}}")
+            expect(bad_port).to_contain("invalid host or port")
+            val bad_bp = handle_breakpoint_set("3", "{\"params\":{\"arguments\":{\"file\":\"a.c\",\"line\":\"10x\"}}}")
+            expect(bad_bp).to_contain("invalid breakpoint arguments")
+            val bad_mem = handle_memory_read("4", "{\"params\":{\"arguments\":{\"address\":\"0x1000\",\"count\":\"16x\"}}}")
+            expect(bad_mem).to_contain("invalid count")
+
+        it "matches exact LSP response ids and avoids prefix collisions":
+            val msg10 = "{\"id\":10,\"result\":\"ten\"}"
+            val msg1 = "{\"id\":1,\"result\":\"one\"}"
+            val buf = lsp_frame_message(msg10) + lsp_frame_message(msg1)
+            expect(find_lsp_message_for_id(buf, "1")).to_equal(msg1)
+            expect(find_lsp_message_for_id(buf, "10")).to_equal(msg10)
+            expect(find_lsp_message_for_id(lsp_frame_message(msg10), "1")).to_equal("")
+
+        it "neutralizes unsafe session dirs and state segments":
+            expect(build_session_dir("../escape")).to_equal("/tmp/mcpgdb_invalid")
+            expect(build_session_dir("a/b")).to_equal("/tmp/mcpgdb_invalid")
+            expect(build_session_dir("dbg_1")).to_equal("/tmp/mcpgdb_dbg_1")
+            expect(sanitize_state_segment("..")).to_equal("workspace")
+            expect(sanitize_state_segment("a..b")).to_equal("workspace")
+
+        it "rejects duplicate Content-Length headers and avoids shell interpolation in helpers":
+            val helpers = read_file_text("src/app/mcpgdb/json_helpers.spl")
+            expect(helpers).to_contain("has_content_length")
+            val main_src = read_file_text("src/app/mcpgdb/main.spl")
+            expect(main_src).to_contain("js(message)")
+
+    describe "debug_broker":
+        it "rejects negative incarnation, cursor, and timeout values":
+            val wire = debug_wire_v1("r1", "host/d1", "control", "debug", "ping", "text", "")
+            val neg_inc = request_encode(broker_request_v1("r1", "ping", "host", "", -1, "", 0, 0, 0, wire))
+            val neg_cur = request_encode(broker_request_v1("r1", "ping", "host", "", 0, "", 0, -5, 0, wire))
+            val neg_to = request_encode(broker_request_v1("r1", "ping", "host", "", 0, "", 0, 0, -100, wire))
+            expect(validate_request(neg_inc).is_err()).to_equal(true)
+            expect(validate_request(neg_cur).is_err()).to_equal(true)
+            expect(validate_request(neg_to).is_err()).to_equal(true)
+
+        it "sanitizes keyed registry paths":
+            expect(registry_keyed_path("/tmp/current", "task/1:a")).to_equal("/tmp/current.task_1_a")
+
+    describe "spm":
+        it "rejects traversal and unsafe package names in cache, registry, and installer":
+            val cfg = default_config()
+            expect(get_cached("../evil", "1.0.0", cfg)).to_equal("")
+            expect(get_cached("pkg", "1.0/../../x", cfg)).to_equal("")
+            expect(fetch_package_info("../evil", cfg).is_err()).to_equal(true)
+            expect(fetch_package_info("-bad", cfg).is_err()).to_equal(true)
+            expect(fetch_package_info("a?b=c", cfg).is_err()).to_equal(true)
+            expect(download_package("pkg", "../1.0", cfg).is_err()).to_equal(true)
+            expect(search_registry("ok\nCRLF", cfg).len()).to_equal(0)
+            expect(install_single_verified(ResolvedPackage.create(".", "1.0.0"), cfg).is_err()).to_equal(true)
+            expect(install_single_verified(ResolvedPackage.create("-bad", "1.0.0"), cfg).is_err()).to_equal(true)
+            expect(install_single_verified(ResolvedPackage.create("good", "1.0\"0"), cfg).is_err()).to_equal(true)
+
+        it "validates service_status names and escapes FreeBSD rc values":
+            val root = secure_temp_dir("/tmp", "spm-harden-").unwrap()
+            expect(service_status(root, "../escape").is_none()).to_be(true)
+            val desc = builtin_catalog_find("cache-daemon").unwrap()
+            val rc = render_freebsd_rc_script(desc, "/bin/app\"$(id)`x`", "/var/lib/s")
+            expect(rc).to_contain("\\\"")
+            expect(rc).to_contain("\\$")
+            expect(rc).to_contain("\\`")
+            dir_remove_all(root)
+
+        it "round-trips lockfile entries with colons":
+            val root = secure_temp_dir("/tmp", "spm-lock-").unwrap()
+            val path = "{root}/spm-lock.sdn"
+            val entries = [
+                LockEntry(name: "alpha", version: "1.2.3", resolved: "https://example.com/a.spk", integrity: "sha256:abc123")
+            ]
+            write_lockfile(entries, path)
+            val read_back = read_lockfile(path)
+            expect(read_back.len()).to_equal(1)
+            expect(read_back[0].name).to_equal("alpha")
+            expect(read_back[0].resolved).to_equal("https://example.com/a.spk")
+            expect(read_back[0].integrity).to_equal("sha256:abc123")
+            dir_remove_all(root)
+
+    describe "test_daemon adapters":
+        it "eliminates raw shell_exec across owned adapters":
+            for path in [
+                "src/app/test_daemon/adapters/container_adapter.spl",
+                "src/app/test_daemon/adapters/qemu_adapter.spl",
+                "src/app/test_daemon/adapters/hardware_adapter.spl",
+                "src/app/test_daemon/adapters/gui_adapter.spl",
+                "src/app/test_daemon/adapters/service_adapter.spl"
+            ]:
+                val src = read_file_text(path)
+                expect(src.contains("shell_exec(")).to_equal(false)

@@ -27,10 +27,63 @@ fn lldb_binary() -> text:
 fn clangd_binary() -> text:
     find_binary("CLANGD_BINARY", ["clangd"])
 
-fn ps_is_alive(pid: text) -> bool:
-    if pid == "":
+val MCPGDB_MAX_OPEN_FILES: i64 = 256
+
+fn _is_valid_pid_text(pid: text) -> bool:
+    val n = pid.byte_len()
+    if n == 0 or n > 10:
         return false
-    val (_stdout, _stderr, code) = process_run(shell_bin(), ["-c", "ps -p " + shell_quote(pid) + " >/dev/null 2>&1"])
+    var i: i64 = 0
+    while i < n:
+        val b = pid.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    pid.to_int() ?? 0 > 0
+
+fn _is_safe_session_id(session_id: text) -> bool:
+    val n = session_id.byte_len()
+    if n == 0 or n > 128 or session_id == "." or session_id == ".." or session_id.contains(".."):
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = session_id.byte_at(i) as i64
+        val ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 45 or b == 46
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _contains_cr_or_nul_be(value: text) -> bool:
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b == 0 or b == 13:
+            return true
+        i = i + 1
+    false
+
+fn _body_matches_request_id(body: text, request_id: text) -> bool:
+    if request_id == "":
+        return false
+    val patterns = ["\"id\":" + request_id, "\"id\": " + request_id]
+    val blen = body.byte_len()
+    for pat in patterns:
+        val idx = body.index_of(pat)
+        if idx >= 0:
+            val after = idx + pat.byte_len()
+            if after >= blen:
+                return true
+            val b = body.byte_at(after) as i64
+            if b == 44 or b == 125 or b == 32 or b == 9 or b == 10 or b == 13:
+                return true
+    false
+
+fn ps_is_alive(pid: text) -> bool:
+    if not _is_valid_pid_text(pid):
+        return false
+    val (_stdout, _stderr, code) = process_run("ps", ["-p", pid])
     code == 0
 
 fn session_prompt(session_id: text) -> text:
@@ -88,8 +141,11 @@ fn create_debugger_process(session: DebugSession) -> (DebugSession, text):
     (updated, "")
 
 fn send_fifo_line(fifo_path: text, line: text) -> text:
-    val (stdout, stderr, code) =
-        process_run(shell_bin(), ["-c", "printf '%s\\n' " + shell_quote(line) + " > " + shell_quote(fifo_path)])
+    if fifo_path == "" or _contains_cr_or_nul_be(fifo_path) or _contains_cr_or_nul_be(line):
+        return "invalid fifo path or command"
+    val (stdout, stderr, code) = process_run(shell_bin(), [
+        "-c", "printf '%s\\n' \"$1\" > \"$2\"", "_", line, fifo_path
+    ])
     if code != 0:
         if stderr.trim() != "":
             return stderr.trim()
@@ -137,7 +193,8 @@ fn run_session_command(session: DebugSession, command: text, allow_timeout: bool
     result
 
 fn build_session_dir(session_id: text) -> text:
-    "/tmp/mcpgdb_" + session_id
+    val safe_id = if _is_safe_session_id(session_id): session_id else: "invalid"
+    "/tmp/mcpgdb_" + safe_id
 
 fn make_session(session_id: text, backend: text, workspace_root: text) -> DebugSession:
     val session_dir = build_session_dir(session_id)
@@ -160,19 +217,19 @@ fn make_session(session_id: text, backend: text, workspace_root: text) -> DebugS
     )
 
 fn kill_process_children(pid: text):
-    val (_s, _e, _c) = process_run(shell_bin(), ["-c",
-        "pkill -TERM -P " + shell_quote(pid) + " >/dev/null 2>&1 || true"])
+    if not _is_valid_pid_text(pid):
+        return
+    val (_s, _e, _c) = process_run("pkill", ["-TERM", "-P", pid])
     shell_sleep("0.10")
-    val (_s2, _e2, _c2) = process_run(shell_bin(), ["-c",
-        "pkill -9 -P " + shell_quote(pid) + " >/dev/null 2>&1 || true"])
+    val (_s2, _e2, _c2) = process_run("pkill", ["-9", "-P", pid])
 
 fn kill_pid_escalating(pid: text):
-    val (_s1, _e1, _c1) = process_run(shell_bin(), ["-c",
-        "kill " + shell_quote(pid) + " >/dev/null 2>&1 || true"])
+    if not _is_valid_pid_text(pid):
+        return
+    val (_s1, _e1, _c1) = process_run("kill", [pid])
     shell_sleep("0.30")
     if ps_is_alive(pid):
-        val (_s2, _e2, _c2) = process_run(shell_bin(), ["-c",
-            "kill -9 " + shell_quote(pid) + " >/dev/null 2>&1 || true"])
+        val (_s2, _e2, _c2) = process_run("kill", ["-9", pid])
         shell_sleep("0.10")
 
 fn stop_session_process(session: DebugSession):
@@ -204,6 +261,8 @@ fn clangd_uri(path: text) -> text:
     "file://" + cwd_path() + "/" + path
 
 fn start_clangd_workspace(root: text, compile_dir: text) -> text:
+    if _contains_cr_or_nul_be(root) or root.contains("..") or _contains_cr_or_nul_be(compile_dir) or compile_dir.contains(".."):
+        return "invalid clangd workspace path"
     val binary = clangd_binary()
     if binary == "":
         return "clangd binary not found"
@@ -270,9 +329,13 @@ fn stop_clangd_workspace():
     MCPGDB_OPEN_FILES = []
 
 fn send_clangd_message(body: text) -> text:
+    val path = MCPGDB_WORKSPACE.clangd_input_path
+    if path == "" or _contains_cr_or_nul_be(path):
+        return "invalid clangd input path"
     val framed = lsp_frame_message(body)
-    val (stdout, stderr, code) =
-        process_run(shell_bin(), ["-c", "printf '%s' " + shell_quote(framed) + " > " + shell_quote(MCPGDB_WORKSPACE.clangd_input_path)])
+    val (stdout, stderr, code) = process_run(shell_bin(), [
+        "-c", "printf '%s' \"$1\" > \"$2\"", "_", framed, path
+    ])
     if code != 0:
         if stderr.trim() != "":
             return stderr.trim()
@@ -300,7 +363,7 @@ pub fn find_lsp_message_for_id(buffer: text, request_id: text) -> text:
         val consumed = frame.1
         if consumed <= 0:
             return ""
-        if body.contains("\"id\":" + request_id) or body.contains("\"id\": " + request_id):
+        if _body_matches_request_id(body, request_id):
             return body
         rest = rest.slice(consumed, rest.byte_len())
     ""
@@ -325,7 +388,8 @@ fn ensure_file_opened(path: text):
         + "," + jp("params", params)
         + RB()
     val _err = send_clangd_message(body)
-    MCPGDB_OPEN_FILES.push(path)
+    if MCPGDB_OPEN_FILES.len() < MCPGDB_MAX_OPEN_FILES:
+        MCPGDB_OPEN_FILES.push(path)
 
 fn clangd_initialize(root: text) -> text:
     val request_id = next_clangd_request_id()

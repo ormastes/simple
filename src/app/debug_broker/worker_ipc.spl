@@ -190,6 +190,7 @@ pub fn ipc_worker_dir(root: text, id: QualifiedSessionId) -> text:
 # Worker startup interprets the backend modules; later ops only wait on a live worker.
 val LAUNCH_TIMEOUT_MS: i64 = 300000
 val OP_TIMEOUT_MS: i64 = 60000
+val MAX_CLOSED_SESSIONS: i64 = 256
 
 # One request/reply round trip, matched by token (a stale reply from a timed-out request is
 # dropped). Lost when the worker exits without answering or does not answer in time.
@@ -292,9 +293,13 @@ impl BrokerBackendV1 for IpcWorkerBackendV1:
             if not process_is_running(pid):
                 if file_exists(rep):
                     break
+                if file_exists("{wdir}/req"):
+                    file_delete("{wdir}/req")
                 return Err("worker process {pid} for {id.sid} exited before answering launch")
             if time_now_monotonic_ms() > deadline:
                 val _k = process_kill(pid)
+                if file_exists("{wdir}/req"):
+                    file_delete("{wdir}/req")
                 return Err("worker process {pid} for {id.sid} did not answer launch within {LAUNCH_TIMEOUT_MS} ms")
             thread_sleep(5)
         val f = worker_kv_decode(read_file_text(rep))
@@ -316,6 +321,16 @@ impl BrokerBackendV1 for IpcWorkerBackendV1:
             self.forget(id)
             match r:
                 case Ok(o):
+                    if self.closed_ids.len() >= MAX_CLOSED_SESSIONS:
+                        var keep_cids: [QualifiedSessionId] = []
+                        var keep_cobs: [SessionObservationV1] = []
+                        var ci = self.closed_ids.len() - MAX_CLOSED_SESSIONS + 1
+                        while ci < self.closed_ids.len():
+                            keep_cids.push(self.closed_ids[ci])
+                            keep_cobs.push(self.closed_obs[ci])
+                            ci = ci + 1
+                        self.closed_ids = keep_cids
+                        self.closed_obs = keep_cobs
                     self.closed_ids.push(id)
                     self.closed_obs.push(o)
                 case Err(_): ()
