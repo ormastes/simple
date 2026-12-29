@@ -2,19 +2,37 @@
 # Provides PRACTICE script execution, state polling, expression evaluation,
 # and message area access for TRACE32 automation.
 
-use std.nogc_async_mut.io.process_ops.{shell, ProcessResult}
+use std.io.{thread_sleep_ms}
 use app.debug.nogc_async_mut.remote.protocol.trace32.Trace32Client
+
+val T32_PRACTICE_MAX_TIMEOUT_MS: i64 = 600000
+
+fn _t32p_has_ctrl(value: text) -> bool:
+    value.contains("\0") or value.contains("\r") or value.contains("\n")
+
+fn _t32p_clamp_timeout(timeout_ms: i64) -> i64:
+    if timeout_ms < 0:
+        return 0
+    if timeout_ms > T32_PRACTICE_MAX_TIMEOUT_MS:
+        return T32_PRACTICE_MAX_TIMEOUT_MS
+    timeout_ms
 
 # Execute a PRACTICE/CMM script (fire-and-forget)
 fn t32_run_cmm(client: Trace32Client, script_path: text) -> Result<text, text>:
+    if _t32p_has_ctrl(script_path):
+        return Err("PRACTICE script path contains control characters")
     client.do_script(script_path)
 
 # Execute a PRACTICE/CMM script with arguments
 fn t32_run_cmm_with_args(client: Trace32Client, script_path: text, args: [text]) -> Result<text, text>:
-    var arg_str = ""
+    if _t32p_has_ctrl(script_path):
+        return Err("PRACTICE script path contains control characters")
+    var parts: [text] = ["DO", script_path]
     for a in args:
-        arg_str = "{arg_str} {a}"
-    client.run_command("DO {script_path}{arg_str}")
+        if _t32p_has_ctrl(a):
+            return Err("PRACTICE argument contains control characters")
+        parts.push(a)
+    client.run_command(parts.join(" "))
 
 # Poll PRACTICE execution state via PRACTICE.STATE()
 # Returns "running", "idle", "dialog", or other state strings
@@ -26,10 +44,11 @@ fn t32_poll_practice_state(client: Trace32Client) -> Result<text, text>:
 # Wait for PRACTICE script to finish by polling state in a loop
 # Returns Ok when script completes, Err on timeout
 fn t32_wait_practice_done(client: Trace32Client, timeout_ms: i64) -> Result<text, text>:
+    val limit_ms = _t32p_clamp_timeout(timeout_ms)
     var elapsed: i64 = 0
     val poll_interval_ms: i64 = 200
 
-    while elapsed < timeout_ms:
+    while elapsed < limit_ms:
         val state = t32_poll_practice_state(client)?
         val trimmed = state.trim()
         # PRACTICE.STATE() returns 0 when idle (not running)
@@ -39,11 +58,10 @@ fn t32_wait_practice_done(client: Trace32Client, timeout_ms: i64) -> Result<text
             return Ok("practice done after {elapsed}ms")
 
         # Sleep for poll interval
-        val sleep_sec = "0.{poll_interval_ms}"
-        shell("sleep {sleep_sec}")
+        thread_sleep_ms(poll_interval_ms)
         elapsed = elapsed + poll_interval_ms
 
-    Err("practice script timed out after {timeout_ms}ms")
+    Err("practice script timed out after {limit_ms}ms")
 
 # Execute a CMM script and wait for it to complete
 fn t32_run_cmm_and_wait(client: Trace32Client, script_path: text, timeout_ms: i64) -> Result<text, text>:
@@ -69,10 +87,11 @@ fn t32_get_message_line(client: Trace32Client) -> Result<text, text>:
 # Wait for a PRACTICE dialog to appear by polling PRACTICE.STATE().
 # Returns Ok when state becomes "dialog", Err if script ends or times out.
 fn t32_dialog_wait(client: Trace32Client, timeout_ms: i64) -> Result<text, text>:
+    val limit_ms = _t32p_clamp_timeout(timeout_ms)
     var elapsed: i64 = 0
     val poll_interval_ms: i64 = 200
 
-    while elapsed < timeout_ms:
+    while elapsed < limit_ms:
         val state = t32_poll_practice_state(client)?
         val trimmed = state.trim()
         if trimmed == "dialog":
@@ -82,30 +101,38 @@ fn t32_dialog_wait(client: Trace32Client, timeout_ms: i64) -> Result<text, text>
             trimmed == "stopped"):
             return Err("practice script ended without dialog after {elapsed}ms")
         # state is "running" — keep polling
-        val sleep_sec = "0.{poll_interval_ms}"
-        shell("sleep {sleep_sec}")
+        thread_sleep_ms(poll_interval_ms)
         elapsed = elapsed + poll_interval_ms
 
-    Err("dialog wait timed out after {timeout_ms}ms")
+    Err("dialog wait timed out after {limit_ms}ms")
 
 # Query whether a dialog item exists.
 fn t32_dialog_query_exist(client: Trace32Client, label: text) -> Result<text, text>:
+    if _t32p_has_ctrl(label):
+        return Err("dialog label contains control characters")
     client.run_command("EVAL DIALOG.EXIST({label})")?
     client.eval_string_with_fallback()
 
 # Query a dialog item's string value.
 fn t32_dialog_query_string(client: Trace32Client, label: text) -> Result<text, text>:
+    if _t32p_has_ctrl(label):
+        return Err("dialog label contains control characters")
     client.run_command("EVAL DIALOG.STRing({label})")?
     client.eval_string_with_fallback()
 
 # Query a dialog item's boolean value.
 fn t32_dialog_query_boolean(client: Trace32Client, label: text) -> Result<text, text>:
+    if _t32p_has_ctrl(label):
+        return Err("dialog label contains control characters")
     client.run_command("EVAL DIALOG.BOOLEAN({label})")?
     client.eval_string_with_fallback()
 
 # Set a dialog item's value.
 fn t32_dialog_set(client: Trace32Client, label: text, value: text) -> Result<text, text>:
-    client.run_command("DIALOG.Set {label} \"{value}\"")
+    if _t32p_has_ctrl(label) or _t32p_has_ctrl(value):
+        return Err("dialog argument contains control characters")
+    val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+    client.run_command("DIALOG.Set {label} \"{escaped}\"")
 
 # Collect values from multiple dialog items.
 # Returns a list of "label=value" strings.
