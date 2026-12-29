@@ -455,19 +455,22 @@ fn d3d12_sffi_alloc_rw_buffer(dev: i64, byte_len: i64) -> i64:
     _d3d12_call2(_D3D12_FP_ALLOC_RW_BUFFER, dev, byte_len)
 
 fn d3d12_sffi_upload_u32s(dev: i64, buf: i64, words: [u32]) -> bool:
-    if dev <= 0 or buf <= 0 or words.len() == 0 or _d3d12_is_interp_runtime():
+    if dev <= 0 or buf <= 0 or words.len() == 0 or words.len().to_i64() > 33554432 or _d3d12_is_interp_runtime():
         return false
-    val bytes = words.len().to_i64() * 4
+    val word_count = words.len().to_i64()
+    val bytes = word_count * 4
     val ptr = raw_alloc(bytes)
     if ptr == 0:
         return false
-    rt_write_u32s_to_raw(ptr, words)
+    if rt_write_u32s_to_raw(ptr, words) != word_count:
+        raw_free(ptr, bytes)
+        return false
     val ok = _d3d12_call4(_D3D12_FP_UPLOAD_BUFFER, dev, buf, ptr, bytes) > 0
     raw_free(ptr, bytes)
     ok
 
 fn d3d12_sffi_download_u32s(dev: i64, buf: i64, count: i64) -> [u32]:
-    if dev <= 0 or buf <= 0 or count <= 0 or _d3d12_is_interp_runtime():
+    if dev <= 0 or buf <= 0 or count <= 0 or count > 33554432 or _d3d12_is_interp_runtime():
         return []
     val bytes = count * 4
     val ptr = raw_alloc(bytes)
@@ -489,7 +492,7 @@ fn d3d12_sffi_free_buffer(buf: i64) -> bool:
     _d3d12_call1(_D3D12_FP_FREE_BUFFER, buf) > 0
 
 fn d3d12_sffi_compile_cs_bytes(dev: i64, code: [u8], entry: text) -> i64:
-    if dev <= 0 or code.len() == 0 or _d3d12_is_interp_runtime():
+    if dev <= 0 or code.len() == 0 or entry == "" or entry.contains("\0") or _d3d12_is_interp_runtime():
         return 0
     val (c_ptr, c_alloc) = _d3d12_alloc_bytes(code)
     val entry_bytes = unsafe(capabilities: [ffi]):
@@ -510,15 +513,18 @@ fn d3d12_sffi_destroy_cs(cs: i64) -> bool:
     _d3d12_call1(_D3D12_FP_DESTROY_CS, cs) > 0
 
 fn d3d12_sffi_dispatch_uav_cbv_u32(dev: i64, cs: i64, uav0_buf: i64, cbuf_words: [u32], gx: i64, gy: i64, gz: i64) -> bool:
-    if dev <= 0 or cs <= 0 or uav0_buf <= 0 or gx <= 0 or gy <= 0 or gz <= 0 or _d3d12_is_interp_runtime():
+    if dev <= 0 or cs <= 0 or uav0_buf <= 0 or gx <= 0 or gy <= 0 or gz <= 0 or cbuf_words.len().to_i64() > 33554432 or _d3d12_is_interp_runtime():
         return false
-    val cbuf_bytes = cbuf_words.len().to_i64() * 4
+    val word_count = cbuf_words.len().to_i64()
+    val cbuf_bytes = word_count * 4
     var c_ptr: i64 = 0
     if cbuf_bytes > 0:
         c_ptr = raw_alloc(cbuf_bytes)
         if c_ptr == 0:
             return false
-        rt_write_u32s_to_raw(c_ptr, cbuf_words)
+        if rt_write_u32s_to_raw(c_ptr, cbuf_words) != word_count:
+            raw_free(c_ptr, cbuf_bytes)
+            return false
     val ok = _d3d12_call8(_D3D12_FP_DISPATCH_UAV_CBV, dev, cs, uav0_buf, c_ptr, cbuf_bytes, gx, gy, gz) > 0
     if c_ptr != 0:
         raw_free(c_ptr, cbuf_bytes)

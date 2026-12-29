@@ -143,6 +143,7 @@ fn chromium_oracle_validate_library_probe(
     request: ChromiumOracleLoadRequest,
     probe: ChromiumOracleLibraryProbe) -> ChromiumOracleLoadResult:
     if not request.test_only or not request.library_path.starts_with("/") or
+       request.library_path.contains("\0") or
        request.manifest_sha256 == "" or request.expected_abi_version != 1 or
        request.max_request_bytes <= 0 or request.max_request_bytes > 1048576 or
        request.max_response_bytes <= 0 or request.max_response_bytes > 4194304 or
@@ -189,14 +190,12 @@ fn _chromium_oracle_json_text(value: text) -> text:
     "\"" + escape_json(value) + "\""
 
 fn _chromium_oracle_json_texts(values: [text]) -> text:
-    var encoded = "["
+    var parts: [text] = []
     var index: i64 = 0
     while index < values.len():
-        if index > 0:
-            encoded = encoded + ","
-        encoded = encoded + _chromium_oracle_json_text(values[index])
+        parts.push(_chromium_oracle_json_text(values[index]))
         index = index + 1
-    encoded + "]"
+    "[" + parts.join(",") + "]"
 
 fn chromium_oracle_fixture_json(fixture: ChromiumOraclePrimitiveFixture,
                                 run_id: text, environment_profile_id: text,
@@ -259,6 +258,7 @@ fn _chromium_oracle_prefix_text(bytes: [u8], length: i64) -> Result<text, text>:
 @unsafe(reason: "loads and admits the explicit test-only Chromium oracle provider", capabilities: [ffi, raw_ptr])
 fn chromium_oracle_load(request: ChromiumOracleLoadRequest) -> ChromiumOracleLoadResult:
     if not request.test_only or not request.library_path.starts_with("/") or
+       request.library_path.contains("\0") or
        request.manifest_sha256 == "" or request.expected_abi_version != 1 or
        request.max_request_bytes <= 0 or request.max_request_bytes > 1048576 or
        request.max_response_bytes <= 0 or request.max_response_bytes > 4194304 or
@@ -339,7 +339,7 @@ fn chromium_oracle_run(handle: ChromiumOracleHandle, request_json: text,
     if not _chromium_oracle_handle_live(handle):
         return ChromiumOracleCallResult(ok: false, status: "released-handle",
             response_json: "", response_bytes: 0, error: "released-handle")
-    if request_json == "" or request_json.len() > 1048576 or
+    if request_json == "" or
        max_response_bytes <= 0 or max_response_bytes > 4194304:
         return ChromiumOracleCallResult(ok: false, status: "invalid-request",
             response_json: "", response_bytes: 0, error: "request-or-capacity-rejected")
@@ -348,6 +348,9 @@ fn chromium_oracle_run(handle: ChromiumOracleHandle, request_json: text,
         return ChromiumOracleCallResult(ok: false, status: "symbol-missing",
             response_json: "", response_bytes: 0, error: "run-symbol-missing")
     val request_bytes = request_json.bytes()
+    if request_bytes.len() == 0 or request_bytes.len() > 1048576:
+        return ChromiumOracleCallResult(ok: false, status: "invalid-request",
+            response_json: "", response_bytes: 0, error: "request-or-capacity-rejected")
     val response_opt = rt_byte_array_new_len(max_response_bytes)
     val response_len_slot_opt = rt_byte_array_new_len(8)
     if response_opt == nil or response_len_slot_opt == nil:

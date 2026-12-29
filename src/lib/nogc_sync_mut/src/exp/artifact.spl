@@ -13,7 +13,9 @@ use std.db_atomic.{atomic_read, atomic_write, DbConfig}
 use std.io.{time_now_unix_micros}
 use types.{Count}
 
-use std.io_runtime.{file_exists}
+use std.io_runtime.{file_exists, file_read_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
 
 # ============================================================================
 # Artifact Entry
@@ -30,11 +32,14 @@ struct ArtifactEntry:
 impl ArtifactEntry:
     fn to_sdn_line() -> text:
         """Serialize to SDN line."""
-        var meta_parts: [text] = []
+        var fields: [text] = [
+            "hash={sdn_encode_canonical(SdnValue.String(self.blob_hash))}",
+            "kind={sdn_encode_canonical(SdnValue.String(self.kind))}",
+            "time={sdn_encode_canonical(SdnValue.String(self.timestamp))}"
+        ]
         for key in self.metadata.keys():
-            meta_parts.push("{key}=\"{self.metadata[key]}\"")
-        val meta_str = meta_parts.join(", ")
-        "  {self.name}: hash=\"{self.blob_hash}\", kind=\"{self.kind}\", time=\"{self.timestamp}\", {meta_str}"
+            fields.push("{key}={sdn_encode_canonical(SdnValue.String(self.metadata[key]))}")
+        "  {self.name}: {fields.join(\", \")}"
 
 # ============================================================================
 # Artifact Store
@@ -160,11 +165,14 @@ fn save_artifacts(run_id: text, entries: [ArtifactEntry]):
     val path = "{run_dir_path(run_id)}/artifacts.sdn"
     file_write(path, content)
 
-fn load_artifacts(run_id: text) -> [ArtifactEntry]:
-    """Load artifacts from run's artifacts.sdn (Phase 3.1 - TODO #214 ✅)."""
-    val path = "{run_dir_path(run_id)}/artifacts.sdn"
+fn load_artifacts_result(run_id: text) -> Result<[ArtifactEntry], text>:
+    """Load artifacts from run's artifacts.sdn, returning Err on parse failure."""
+    val dir = run_dir_path(run_id)
+    if dir == "":
+        return Err("invalid run_id: {run_id}")
+    val path = "{dir}/artifacts.sdn"
     if not file_exists(path):
-        return []
+        return Ok([])
 
     # Parse SDN artifacts file
     use std.sdn.{parse, SdnValue}
@@ -173,10 +181,16 @@ fn load_artifacts(run_id: text) -> [ArtifactEntry]:
     val parse_result = parse(content)
     match parse_result:
         Ok(sdn_value):
-            # Extract artifacts from SDN
-            extract_artifacts_from_sdn(sdn_value)
+            Ok(extract_artifacts_from_sdn(sdn_value))
         Err(err):
-            eprintln("[WARNING] Failed to parse artifacts SDN: {err}")
+            Err("Failed to parse artifacts SDN: {err}")
+
+fn load_artifacts(run_id: text) -> [ArtifactEntry]:
+    """Load artifacts from run's artifacts.sdn."""
+    match load_artifacts_result(run_id):
+        Ok(entries): entries
+        Err(err):
+            eprintln("[WARNING] {err}")
             []
 
 fn file_write(path: text, content: text):
@@ -195,13 +209,17 @@ fn file_write(path: text, content: text):
 
 pub fn gc_artifacts() -> Count:
     """Remove unreferenced blobs. Returns number of blobs deleted."""
-    # Collect all referenced hashes across all runs
+    # Collect all referenced hashes across all runs (fail closed on parse error).
     var referenced: Dict<text, bool> = {}
     val run_ids = list_run_ids()
     for run_id in run_ids:
-        val store = ArtifactStore.for_run(run_id)
-        for hash in store.referenced_hashes():
-            referenced[hash] = true
+        match load_artifacts_result(run_id):
+            Ok(entries):
+                for entry in entries:
+                    referenced[entry.blob_hash] = true
+            Err(err):
+                eprintln("[WARNING] Aborting gc_artifacts: {err}")
+                return Count(value: 0)
 
     # Delete unreferenced blobs
     var deleted = 0
