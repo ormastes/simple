@@ -1,0 +1,180 @@
+# One private network for a fixed list of containers on one host (rootless
+# Podman). Values, addresses and argv only; oci_runtime_v1 owns the effects.
+#
+# The network is an engine bridge created with --internal: no route to the
+# outside and no name service. Membership is the plan: the provider refuses a
+# container whose pod is not a listed peer, or that asks for another peer's
+# address. This is an engine network, not the endpoint-v1 broker of
+# container/network/endpoint_broker_v1.spl, whose data plane stays unqualified.
+#
+# A request selects it with
+#   network_policy = "private:<network id>:<address>"
+# so the address is part of the retained request digest.
+use std.common.contracts.container.runtime_v1.RuntimeCommandV1
+use std.nogc_async_mut.container.network.endpoint_identity_v1.{EndpointPrincipalV1,
+    endpoint_network_id_v1, endpoint_logical_address_text_v1}
+use std.nogc_async_mut.container.network.ipam_v1.EndpointIpamV1
+
+pub const LINUX_PRIVATE_NETWORK_MAX_PEERS_V1: i64 = 16
+const POLICY_PREFIX: text = "private:"
+const ENGINE_NAME_PREFIX: text = "simplenet-"
+
+pub struct LinuxPrivatePeerV1:
+    pod_uid: text
+    address: text
+
+pub struct LinuxPrivateNetworkV1:
+    network_id: text
+    base: text
+    prefix: i64
+    peers: [LinuxPrivatePeerV1]
+
+# Letters, digits, `-` and `_`, starting with a letter or digit: safe as an
+# engine object name, inside a label and inside the policy text.
+fn _network_id_valid(value: text) -> bool:
+    if value == "" or value.byte_len() > 48: return false
+    var first = true
+    for ch in value.chars():
+        val word = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9")
+        if not word and (first or (ch != "-" and ch != "_")): return false
+        first = false
+    true
+
+fn _private_range(base: text, prefix: i64) -> bool:
+    val parts = base.split(".")
+    if parts.len() != 4: return false
+    if parts[0] == "10": return prefix >= 8
+    if parts[0] == "192" and parts[1] == "168": return prefix >= 16
+    val second = parts[1].to_i64()
+    parts[0] == "172" and second >= 16 and second <= 31 and prefix >= 12
+
+# Gives each listed pod one address. The first address of the range is the
+# engine's bridge address and is never handed out.
+pub fn linux_private_network_plan_v1(network_id: text, base: text, prefix: i64,
+        pod_uids: [text]) -> Result<LinuxPrivateNetworkV1, text>:
+    if not _network_id_valid(network_id): return Err("private-network-id-invalid")
+    if not _private_range(base, prefix): return Err("private-network-range-not-private")
+    if pod_uids.len() < 1 or pod_uids.len() > LINUX_PRIVATE_NETWORK_MAX_PEERS_V1:
+        return Err("private-network-peer-count-invalid")
+    val scope = endpoint_network_id_v1("host", "private", network_id, 1)?
+    var ipam = EndpointIpamV1.create(scope, base, prefix)?
+    # "_" cannot be a pod below, so this owner is only the bridge.
+    val _bridge = ipam.allocate(EndpointPrincipalV1(network: scope, pod_uid: "_",
+        attempt: 1, provider_generation: 1, node_boot_id: "plan"))?
+    var peers: [LinuxPrivatePeerV1] = []
+    for pod in pod_uids:
+        if pod == "_": return Err("private-network-peer-invalid")
+        for known in peers:
+            if known.pod_uid == pod: return Err("private-network-peer-duplicate")
+        val address = ipam.allocate(EndpointPrincipalV1(network: scope, pod_uid: pod,
+            attempt: 1, provider_generation: 1, node_boot_id: "plan"))?
+        peers.push(LinuxPrivatePeerV1(pod_uid: pod, address: endpoint_logical_address_text_v1(address)))
+    Ok(LinuxPrivateNetworkV1(network_id: network_id, base: base, prefix: prefix, peers: peers))
+
+pub fn linux_private_network_engine_name_v1(network: LinuxPrivateNetworkV1) -> text:
+    ENGINE_NAME_PREFIX + network.network_id
+
+pub fn linux_private_network_subnet_v1(network: LinuxPrivateNetworkV1) -> text:
+    network.base + "/" + network.prefix.to_text()
+
+# A plan is a public value; the provider admits only one this module would
+# have produced itself.
+pub fn linux_private_network_error_v1(network: LinuxPrivateNetworkV1) -> text:
+    var pods: [text] = []
+    for peer in network.peers: pods.push(peer.pod_uid)
+    val planned = match linux_private_network_plan_v1(network.network_id, network.base, network.prefix, pods):
+        case Ok(value): value
+        case Err(reason): return reason
+    var index = 0
+    while index < planned.peers.len():
+        if planned.peers[index].address != network.peers[index].address:
+            return "private-network-address-mismatch"
+        index = index + 1
+    ""
+
+pub fn linux_private_network_address_v1(network: LinuxPrivateNetworkV1, pod_uid: text) -> text?:
+    for peer in network.peers:
+        if peer.pod_uid == pod_uid: return Some(peer.address)
+    None
+
+pub fn linux_private_network_policy_v1(network: LinuxPrivateNetworkV1, pod_uid: text) -> Result<text, text>:
+    match linux_private_network_address_v1(network, pod_uid):
+        case Some(address): Ok(POLICY_PREFIX + network.network_id + ":" + address)
+        case None: Err("private-network-peer-not-listed")
+
+pub fn linux_private_network_selected_v1(policy: text) -> bool:
+    policy.starts_with(POLICY_PREFIX)
+
+# "" when `policy` is exactly the policy of a listed pod on an opened network.
+pub fn linux_private_network_admission_error_v1(opened: [LinuxPrivateNetworkV1],
+        policy: text, pod_uid: text) -> text:
+    val parts = policy.split(":")
+    if parts.len() != 3 or parts[0] + ":" != POLICY_PREFIX: return "private-network-policy-invalid"
+    for network in opened:
+        if network.network_id == parts[1]:
+            return match linux_private_network_policy_v1(network, pod_uid):
+                case Err(reason): reason
+                case Ok(expected): if expected == policy: "" else: "private-network-address-not-assigned"
+    "private-network-not-open"
+
+# Container-create options for every supported network policy. Nothing else
+# reaches the engine, so `host`, `container:<id>` and `ns:<path>` cannot.
+pub fn linux_network_options_v1(policy: text) -> Result<[text], text>:
+    if policy == "none" or policy == "bridge": return Ok(["--network", policy])
+    val parts = policy.split(":")
+    if parts.len() != 3 or parts[0] + ":" != POLICY_PREFIX or not _network_id_valid(parts[1]):
+        return Err("network-policy-unsupported")
+    for ch in parts[2].chars():
+        if not ((ch >= "0" and ch <= "9") or ch == "."): return Err("network-policy-unsupported")
+    Ok(["--network", ENGINE_NAME_PREFIX + parts[1], "--ip", parts[2]])
+
+pub fn linux_private_network_create_command_v1(engine: text, network: LinuxPrivateNetworkV1,
+        node_boot_id: text, provider_generation: i64) -> RuntimeCommandV1:
+    RuntimeCommandV1(operation: "network-create", program: engine, args: ["network", "create",
+        "--driver", "bridge", "--internal", "--disable-dns",
+        "--subnet", linux_private_network_subnet_v1(network),
+        "--label", "io.simpleorch.network_id=" + network.network_id,
+        "--label", "io.simpleorch.node_boot_id=" + node_boot_id,
+        "--label", "io.simpleorch.provider_generation=" + provider_generation.to_text(),
+        linux_private_network_engine_name_v1(network)])
+
+pub fn linux_private_network_exists_command_v1(engine: text, network: LinuxPrivateNetworkV1) -> RuntimeCommandV1:
+    RuntimeCommandV1(operation: "network-exists", program: engine,
+        args: ["network", "exists", linux_private_network_engine_name_v1(network)])
+
+pub fn linux_private_network_inspect_command_v1(engine: text, network: LinuxPrivateNetworkV1) -> RuntimeCommandV1:
+    val format = "{{{{.Driver}}}}|{{{{.Internal}}}}|{{{{.DNSEnabled}}}}|" +
+        "{{{{range .Subnets}}}}{{{{.Subnet}}}};{{{{end}}}}|" +
+        "{{{{index .Labels \"io.simpleorch.network_id\"}}}}|" +
+        "{{{{index .Labels \"io.simpleorch.node_boot_id\"}}}}|" +
+        "{{{{index .Labels \"io.simpleorch.provider_generation\"}}}}"
+    RuntimeCommandV1(operation: "network-inspect", program: engine, args: ["network", "inspect",
+        "--format", format, linux_private_network_engine_name_v1(network)])
+
+# No --force: the engine then refuses while a container is still attached.
+pub fn linux_private_network_remove_command_v1(engine: text, network: LinuxPrivateNetworkV1) -> RuntimeCommandV1:
+    RuntimeCommandV1(operation: "network-remove", program: engine,
+        args: ["network", "rm", linux_private_network_engine_name_v1(network)])
+
+# "" when the engine reports exactly the planned network, owned by this
+# provider, with isolation in effect. An engine that dropped an option is refused.
+pub fn linux_private_network_observed_error_v1(network: LinuxPrivateNetworkV1, output: text,
+        node_boot_id: text, provider_generation: i64) -> text:
+    val fields = output.trim().split("|")
+    if fields.len() != 7: return "private-network-inspect-shape-invalid"
+    if fields[4] != network.network_id or fields[5] != node_boot_id or
+            fields[6] != provider_generation.to_text():
+        return "private-network-not-owned"
+    if fields[0] != "bridge": return "private-network-driver-mismatch"
+    if fields[1] != "true": return "private-network-not-internal"
+    if fields[2] != "false": return "private-network-dns-enabled"
+    if fields[3] != linux_private_network_subnet_v1(network) + ";": return "private-network-subnet-mismatch"
+    ""
+
+# Every network the container is attached to, with its address there.
+pub fn linux_private_network_attachment_command_v1(engine: text, native_id: text) -> RuntimeCommandV1:
+    RuntimeCommandV1(operation: "network-attachment", program: engine, args: ["inspect", "--format",
+        "{{{{range $name, $net := .NetworkSettings.Networks}}}}{{{{$name}}}}={{{{$net.IPAddress}}}};{{{{end}}}}",
+        native_id])
+
+export LinuxPrivatePeerV1, LinuxPrivateNetworkV1
