@@ -198,15 +198,33 @@ fn config_empty_field() -> ConfigFieldDescriptor:
 
 # Parse a decimal integer. Non-digit characters are ignored, matching the
 # editor's `_ec_parse_int`. Negative literals were never supported.
+# Saturates at i64 max instead of wrapping negative on oversized inputs.
 pub fn config_parse_int(s: text) -> i64:
-    var result = 0
+    var result: i64 = 0
     var i = 0
     while i < s.byte_len():
         val code = s.byte_at(i)
         if code >= 48 and code <= 57:
-            result = result * 10 + (code - 48)
+            val digit = code - 48
+            if result > (9223372036854775807 - digit) / 10:
+                return 9223372036854775807
+            result = result * 10 + digit
         i = i + 1
     result
+
+fn _config_int_overflows_i64(s: text) -> bool:
+    var result: i64 = 0
+    var i = 0
+    while i < s.byte_len():
+        val code = s.byte_at(i)
+        if code < 48 or code > 57:
+            return true
+        val digit = code - 48
+        if result > (9223372036854775807 - digit) / 10:
+            return true
+        result = result * 10 + digit
+        i = i + 1
+    false
 
 # Strict check: is every character a decimal digit, and is the text non-empty?
 fn config_is_int_text(s: text) -> bool:
@@ -259,13 +277,16 @@ fn config_bool_to_text(b: bool) -> text:
 fn config_int_to_text(n: i64) -> text:
     if n == 0:
         return "0"
+    val negative = n < 0
+    var remaining = if negative: 0 - n else: n
+    if negative and remaining < 0:
+        return "-9223372036854775808"
     var result = ""
-    var remaining = n
     while remaining > 0:
         val digit = remaining - (remaining / 10) * 10
         result = _cfg_digit_char(digit) + result
         remaining = remaining / 10
-    result
+    if negative: "-" + result else: result
 
 fn _cfg_digit_char(d: i64) -> text:
     if d == 0: return "0"
@@ -298,7 +319,7 @@ fn config_validate_value(desc: ConfigFieldDescriptor, raw: text) -> ConfigValida
             return config_invalid(code: "type_mismatch", message: desc.key + ": expected bool, got '" + raw + "'")
         return config_ok()
     if desc.value_type == "i64":
-        if not config_is_int_text(raw):
+        if not config_is_int_text(raw) or _config_int_overflows_i64(raw):
             return config_invalid(code: "type_mismatch", message: desc.key + ": expected i64, got '" + raw + "'")
         val n = config_parse_int(raw)
         if desc.has_min and n < desc.min_value:
