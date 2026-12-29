@@ -6,7 +6,7 @@
 use std.nogc_sync_mut.io.env_ops.{env_set, env_get}
 use lib.common.text.{is_empty}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
-use std.nogc_sync_mut.io.file_ops.{file_write, file_read, file_exists}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_read_regular_no_follow_bounded, file_exists}
 
 # Coverage extern declarations (same as coverage_simple.spl)
 extern fn rt_coverage_enabled() -> bool
@@ -412,10 +412,10 @@ fn print_coverage_summary(data: CoverageData):
 # =========================================================================
 
 fn generate_coverage_reports(data: CoverageData):
-    dir_create_all(".coverage")
+    dir_create_all("build/coverage")
 
     # 1. Raw SDN data
-    file_write("build/coverage/coverage.sdn", data.raw_sdn)
+    val _ = file_atomic_write("build/coverage/coverage.sdn", data.raw_sdn)
 
     # 2. Summary markdown
     var summary_parts: [text] = []
@@ -433,7 +433,7 @@ fn generate_coverage_reports(data: CoverageData):
     for fc in sorted:
         summary_parts.push("| {fc.path} | {fc.decisions_covered} | {fc.decisions_total} | {fc.decision_pct}% | {fc.conditions_covered} | {fc.conditions_total} | {fc.condition_pct}% |")
 
-    file_write("build/coverage/summary.md", summary_parts.join("\n") + "\n")
+    val _ = file_atomic_write("build/coverage/summary.md", summary_parts.join("\n") + "\n")
 
     # 3. Uncovered report (files with <100% coverage, sorted by gap)
     var uncov_parts: [text] = []
@@ -453,7 +453,7 @@ fn generate_coverage_reports(data: CoverageData):
         uncov_parts.push("| (none) | 100% | 0 | All covered! |")
 
     uncov_parts.push("\nTotal files with gaps: {uncov_count}")
-    file_write("build/coverage/uncovered.md", uncov_parts.join("\n") + "\n")
+    val _ = file_atomic_write("build/coverage/uncovered.md", uncov_parts.join("\n") + "\n")
 
     print "[Coverage] Reports written to .coverage/"
     print "  .coverage/coverage.sdn  (raw data)"
@@ -505,15 +505,17 @@ fn get_coverage_threshold() -> i64:
 # =========================================================================
 
 fn save_coverage_baseline(data: CoverageData):
-    dir_create_all(".coverage")
+    dir_create_all("build/coverage")
     val baseline = "{data.decision_pct}\n{data.condition_pct}\n{data.total_decisions}\n{data.total_decisions_covered}"
-    file_write("build/coverage/baseline.txt", baseline)
+    val _ = file_atomic_write("build/coverage/baseline.txt", baseline)
 
 fn load_coverage_baseline() -> i64:
     val baseline_path = "build/coverage/baseline.txt"
     if not file_exists(baseline_path):
         return -1
-    val content = file_read(baseline_path)
+    val content = match file_read_regular_no_follow_bounded(baseline_path, 4096):
+        case Ok(data): data
+        case Err(_): return -1
     if content == "":
         return -1
     val lines = content.split("\n")

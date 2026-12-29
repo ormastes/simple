@@ -4,7 +4,7 @@
 # keyed on the full analysis identity (path + source hash + rule/tool version),
 # so an unchanged spec under unchanged scorer rules is never re-analyzed.
 use std.crypto.sha256.{sha256_text}
-use std.nogc_sync_mut.io.file_ops.{file_read, file_write, file_exists}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_atomic_write, file_read_regular_no_follow_bounded, file_exists}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use std.nogc_sync_mut.env.{env_get_i64}
 use app.sspec_maintain.analyzer.{analyze_sspec_text}
@@ -39,16 +39,20 @@ fn sspec_score_gate_check(path: text) -> (i64, bool):
     val identity = sspec_score_gate_identity(path, source)
     val cache_path = _gate_cache_path(identity)
     if file_exists(cache_path):
-        val cached = ((file_read(cache_path) ?? "").split("\n")[0]).trim()
-        val parsed = cached.to_int() ?? -1
-        if parsed >= 0:
-            return (parsed, true)
+        val cache_raw = match file_read_regular_no_follow_bounded(cache_path, 4096):
+            case Ok(data): data
+            case Err(_): ""
+        if cache_raw != "":
+            val cached = (cache_raw.split("\n")[0]).trim()
+            val parsed = cached.to_int() ?? -1
+            if parsed >= 0:
+                return (parsed, true)
     val report = analyze_sspec_text(path, source)
     val score = report.score.effective_aggregate
     # Cache the real rule/tool versions alongside the score so a scorer bump
     # with an unchanged schema string is still detectable by inspection.
     dir_create_all(SSPEC_SCORE_GATE_CACHE_DIR)
-    file_write(cache_path, "{score}\n# rules {report.rule_version}; tool {report.tool_version}\n")
+    val _ = file_atomic_write(cache_path, "{score}\n# rules {report.rule_version}; tool {report.tool_version}\n")
     (score, false)
 
 # Check every spec file in `paths`; print one ERROR line per below-min spec.

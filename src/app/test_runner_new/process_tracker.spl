@@ -9,8 +9,25 @@
 # - Cleanup happens on shutdown (SIGTERM/SIGINT handlers)
 # - Heartbeat monitoring detects orphaned children
 
-use std.nogc_sync_mut.io.process_ops.{process_kill, process_is_running, shell_bool, shell_lines}
-use std.nogc_sync_mut.io.process_ops.{shell_output_default}
+use std.nogc_sync_mut.io.process_ops.{process_kill, process_is_running, process_run_bounded}
+
+val _CONTAINER_CMD_TIMEOUT_MS: i64 = 15000
+val _CONTAINER_CMD_MAX_BYTES: i64 = 65536
+
+fn _is_safe_container_id(container_id: text) -> bool:
+    val n = container_id.byte_len()
+    if n == 0 or n > 256:
+        return false
+    if container_id.byte_at(0) == 45:
+        return false
+    var i = 0
+    while i < n:
+        val b = container_id.byte_at(i)
+        val ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 46 or b == 45
+        if not ok:
+            return false
+        i = i + 1
+    true
 
 # ============================================================================
 # Module State - Active Tracking
@@ -150,14 +167,16 @@ fn tracker_stop_all_containers() -> i64:
     val runtime = if is_docker_available(): "docker" else: "podman"
 
     for container_id in _tracked_containers:
-        # Try graceful stop (10s timeout)
-        val stop_ok = shell_bool("{runtime} stop -t 10 {container_id}")
-        if stop_ok:
+        if not _is_safe_container_id(container_id):
+            continue
+        # Try graceful stop (10s timeout) using direct argv without shell interpolation
+        val (_stop_out, _stop_err, stop_code) = process_run_bounded(runtime, ["stop", "-t", "10", "--", container_id], _CONTAINER_CMD_TIMEOUT_MS, 4096)
+        if stop_code == 0:
             stopped = stopped + 1
         else:
             # Force remove if stop failed
-            val force_ok = shell_bool("{runtime} rm -f {container_id}")
-            if force_ok:
+            val (_rm_out, _rm_err, rm_code) = process_run_bounded(runtime, ["rm", "-f", "--", container_id], _CONTAINER_CMD_TIMEOUT_MS, 4096)
+            if rm_code == 0:
                 stopped = stopped + 1
 
     # Clear tracking list
@@ -171,7 +190,8 @@ fn tracker_stop_all_containers() -> i64:
 
 fn is_docker_available() -> bool:
     """Check if Docker runtime is available"""
-    shell_bool("docker --version")
+    val (_out, _err, code) = process_run_bounded("docker", ["--version"], 5000, 4096)
+    code == 0
 
 fn get_running_containers() -> [text]:
     """
@@ -183,9 +203,9 @@ fn get_running_containers() -> [text]:
     """
     val runtime = if is_docker_available(): "docker" else: "podman"
 
-    # Get container IDs: docker ps -q
-    val output = shell_output_default("{runtime} ps -q", "")
-    if output == "" or output == nil:
+    # Get container IDs via direct argv (no shell)
+    val (output, _err, code) = process_run_bounded(runtime, ["ps", "-q"], 10000, _CONTAINER_CMD_MAX_BYTES)
+    if code != 0 or output == "":
         return []
 
     # Split by newlines and filter empty
