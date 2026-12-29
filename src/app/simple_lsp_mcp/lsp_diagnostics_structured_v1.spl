@@ -4,8 +4,8 @@
 # lsp_command_metrics, and app.io.minimal_runtime_ops — never app.io.mod or
 # compiler.* modules.
 
-use .json_helpers.{Q, LB, RB, SB_L, SB_R, jp, js, jo1, jo2, jo3, escape_json, find_simple_binary, clean_command_output, strip_ansi, make_tool_result, make_tool_error, jsonrpc_result, _char_at, _char_len, _slice_text, _is_ws}
-use app.io.minimal_runtime_ops.{env_get, file_exists, file_read_text, is_interpreter_runtime, process_run_bounded, time_now_unix_micros}
+use .json_helpers.{Q, LB, RB, SB_L, SB_R, jp, js, jo1, jo2, jo3, escape_json, extract_field, find_simple_binary, clean_command_output, strip_ansi, make_tool_result, make_tool_error, jsonrpc_result, _char_at, _char_len, _slice_text, _is_ws}
+use app.io.minimal_runtime_ops.{env_get, file_exists, file_is_regular_no_follow, file_read_text, file_size, is_interpreter_runtime, process_run_bounded, time_now_unix_micros}
 use .lsp_command_metrics.{lsp_note_command_start}
 
 pub struct LspPerfCostPayloadV1:
@@ -132,10 +132,34 @@ fn _lsp_diag_timeout_ms() -> i64:
 fn _lsp_diag_capture_bytes() -> i64:
     1024 * 1024
 
+fn _lsp_diag_max_file_bytes() -> i64:
+    16 * 1024 * 1024
+
+fn _lsp_diag_is_safe_path(path: text) -> bool:
+    val n = path.byte_len()
+    if n == 0 or (path.byte_at(0) as i64) == 45:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = path.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
+
 fn _lsp_read_file_safe(path: text) -> text:
     if path == "" or not file_exists(path):
         return ""
-    file_read_text(path)
+    if not file_is_regular_no_follow(path):
+        return ""
+    val size = file_size(path)
+    val max_bytes = _lsp_diag_max_file_bytes()
+    if size < 0 or size > max_bytes:
+        return ""
+    val content = file_read_text(path)
+    if content.byte_len() > max_bytes:
+        return ""
+    content
 
 fn _lsp_is_interpreter_mode() -> bool:
     is_interpreter_runtime()
@@ -338,6 +362,8 @@ fn _parse_int_or_default(raw: text, fallback: i64) -> i64:
         val d = _digit_val_local(ch)
         if d < 0:
             return fallback
+        if result > 922337203685477580 or (result == 922337203685477580 and d > 7):
+            return fallback
         result = result * 10 + d
         seen = true
     if not seen:
@@ -399,110 +425,8 @@ pub fn lsp_json_rpc_result_v1(id: text, result: text) -> text:
 pub fn lsp_json_tool_error_v1(id: text, message: text) -> text:
     make_tool_error(id, message)
 
-# O(n) single-pass JSON field extractor (avoids O(n^2) repeated _char_at scans on large batches)
-fn extract_field(json: text, key: text) -> text:
-    val chars = _chars_of_text(json)
-    val search = _chars_of_text(Q() + key + Q())
-    val json_n = chars.len()
-    val search_n = search.len()
-    if search_n == 0 or json_n < search_n:
-        return ""
-    var start = -1
-    var offset = 0
-    while offset + search_n <= json_n:
-        var matched = true
-        var k = 0
-        while k < search_n:
-            if chars[offset + k] != search[k]:
-                matched = false
-                break
-            k = k + 1
-        if not matched:
-            offset = offset + 1
-            continue
-        var vs = offset + search_n
-        while vs < json_n and _is_ws(chars[vs]):
-            vs = vs + 1
-        if vs < json_n and chars[vs] == ":":
-            vs = vs + 1
-            while vs < json_n and _is_ws(chars[vs]):
-                vs = vs + 1
-            start = vs
-            break
-        offset = offset + search_n
-    if start < 0 or start >= json_n:
-        return ""
-    val first = chars[start]
-    if first == Q():
-        var i = start + 1
-        var escaped = false
-        while i < json_n:
-            val ch = chars[i]
-            if escaped:
-                escaped = false
-            elif ch == "\\":
-                escaped = true
-            elif ch == Q():
-                return _join_char_range(chars, start + 1, i)
-            i = i + 1
-        return ""
-    if first == LB():
-        var depth = 1
-        var i = start + 1
-        var in_str = false
-        var escaped = false
-        while i < json_n:
-            val ch = chars[i]
-            if in_str:
-                if escaped:
-                    escaped = false
-                elif ch == "\\":
-                    escaped = true
-                elif ch == Q():
-                    in_str = false
-            else:
-                if ch == Q():
-                    in_str = true
-                elif ch == LB():
-                    depth = depth + 1
-                elif ch == RB():
-                    depth = depth - 1
-                    if depth == 0:
-                        return _join_char_range(chars, start, i + 1)
-            i = i + 1
-        return ""
-    if first == SB_L():
-        var depth = 1
-        var i = start + 1
-        var in_str = false
-        var escaped = false
-        while i < json_n:
-            val ch = chars[i]
-            if in_str:
-                if escaped:
-                    escaped = false
-                elif ch == "\\":
-                    escaped = true
-                elif ch == Q():
-                    in_str = false
-            else:
-                if ch == Q():
-                    in_str = true
-                elif ch == SB_L():
-                    depth = depth + 1
-                elif ch == SB_R():
-                    depth = depth - 1
-                    if depth == 0:
-                        return _join_char_range(chars, start, i + 1)
-            i = i + 1
-        return ""
-    var end = start
-    while end < json_n:
-        val ch = chars[end]
-        if ch == "," or ch == RB() or ch == SB_R() or _is_ws(ch):
-            break
-        end = end + 1
-    _join_char_range(chars, start, end)
+# `extract_field` is imported directly from `.json_helpers` (byte-indexed,
+# zero per-char array allocation, and skips JSON string bodies).
 
 fn _split_top_level_json_objects_char(arr_json: text) -> [text]:
     var objs: [text] = []
@@ -1882,6 +1806,20 @@ pub fn lsp_collect_structured_diagnostics_v1(
                     "unknown or expired task_handle: " + task_handle,
                     [], [], []
                 )
+
+    if not _lsp_diag_is_safe_path(file):
+        val invalid_file_cov = LspDiagCoverageV1(
+            syntax_checked: false,
+            semantic_checked: false,
+            lint_checked: false,
+            source: "none",
+            reason: "invalid target file path"
+        )
+        return lsp_build_structured_diagnostics_envelope_v1(
+            file, "failed", "fail", invalid_file_cov,
+            "missing", policy_digest, "",
+            "invalid target file path", [], [], []
+        )
 
     val snapshot_hash = lsp_snapshot_hash_for_file_v1(file)
     val cached = lsp_read_admitted_batch_cache_v1(file, snapshot_hash, policy_digest, "", include_fixes)

@@ -93,10 +93,35 @@ impl<'a> Parser<'a> {
         // Expect the new alias name (PascalCase identifier)
         let name = self.expect_identifier()?;
 
-        self.expect(&TokenKind::Assign)?;
+        // Optional generic parameters: `alias StringMap<V> = Map<text, V>`
+        let generic_params = self.parse_generic_params_as_strings()?;
 
-        // Expect the target type name
-        let target = self.expect_identifier()?;
+        let assign_line = self.current.span.line;
+        self.expect(&TokenKind::Assign)?;
+        if self.check(&TokenKind::Newline)
+            || self.check(&TokenKind::Dedent)
+            || self.check(&TokenKind::Eof)
+            || self.current.span.line != assign_line
+        {
+            return Err(ParseError::unexpected_token(
+                "target type after '=' in alias declaration",
+                format!("{:?}", self.current.kind),
+                self.current.span,
+            ));
+        }
+
+        // Parse full target type (`Point`, `Set<i64>`, `Map<text, V>`, `std.collections.List`, etc.)
+        let parsed_target_type = self.parse_type()?;
+        let target = match &parsed_target_type {
+            Type::Simple(t) => t.clone(),
+            Type::Generic { name, .. } => name.clone(),
+            Type::Optional(inner) => match inner.as_ref() {
+                Type::Simple(t) => t.clone(),
+                Type::Generic { name, .. } => name.clone(),
+                _ => "Option".to_string(),
+            },
+            _ => String::new(),
+        };
 
         Ok(Node::ClassAlias(ClassAliasDef {
             span: Span::new(
@@ -106,7 +131,9 @@ impl<'a> Parser<'a> {
                 start_span.column,
             ),
             name,
+            generic_params,
             target,
+            target_type: Some(parsed_target_type),
             visibility: Visibility::Private,
             decorators,
             doc_comment: None,

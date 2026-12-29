@@ -158,10 +158,17 @@ there. `src/app/office/` here is a frozen copy.
   `platform/mobile/tauri`, descriptor `packages/simple-office/mobile.sdn`.
 - Release build: `spm app pack --release` runs the shell's `scripts/package.shs`
   (`src/app/package/mobile_cli.spl`, `_package_shell_project`).
+- Store accounts and publishing: the
+  [app-store-publish skill](../../../../.claude/skills/app-store-publish.md).
 - Update notice: `src/office/pocket/store_update.spl` links SPM's coordinator;
   `build-engine.shs` stages those four files from this repository, so a change
   to `src/app/spm/updates/{types,policy,state_store,coordinator}.spl` or
   `src/app/spm/durable_text.spl` must keep that build working.
+- DOCX/XLSX go through `src/lib/nogc_sync_mut/archive/zip.spl`. Its byte
+  writers need `mut out`: without it the interpreter returned an empty archive
+  while the compiled app worked (`zip_write_roundtrip_spec.spl`).
+- Tauri plugins keep the first Android activity; after a font-size change its
+  back event is lost, so `MainActivity.kt` handles back itself.
 
 ## Affected layers
 

@@ -168,16 +168,45 @@ fn lsp_query_owned_provider_probe_v1(
             reason: "owned_process_primitive_not_declared")
     LspQueryOwnedProviderV1(available: true, mode: execution_mode, reason: "")
 
+fn _lsp_text_has_control_byte(s: text) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _lsp_path_has_traversal_segment(path: text) -> bool:
+    val n = path.byte_len()
+    var seg_start: i64 = 0
+    var i: i64 = 0
+    while i <= n:
+        val at_sep = i == n or (path.byte_at(i) as i64) == 47 or (path.byte_at(i) as i64) == 92
+        if at_sep:
+            val seg_len = i - seg_start
+            if seg_len == 2 and (path.byte_at(seg_start) as i64) == 46 and (path.byte_at(seg_start + 1) as i64) == 46:
+                return true
+            seg_start = i + 1
+        i = i + 1
+    false
+
 # "" when the launch is admissible, otherwise the refusal reason.
 fn lsp_query_owned_launch_reason_v1(launch: LspQueryOwnedLaunchV1) -> text:
-    if launch.workspace_root == "":
+    if launch.workspace_root == "" or _lsp_text_has_control_byte(launch.workspace_root) or _lsp_path_has_traversal_segment(launch.workspace_root):
         return "invalid_workspace_root"
-    if launch.executable == "":
+    if launch.executable == "" or _lsp_text_has_control_byte(launch.executable):
         return "invalid_executable"
+    if _lsp_path_has_traversal_segment(launch.executable):
+        return "executable_path_traversal"
     # `workspace_root + "/"`, not the bare root: `/workspace-evil/bin/simple`
     # is not inside `/workspace`.
     if not launch.executable.starts_with(launch.workspace_root + "/"):
         return "executable_outside_workspace_root"
+    for arg in launch.args:
+        if _lsp_text_has_control_byte(arg):
+            return "invalid_launch_arg"
     if launch.timeout_ms <= 0:
         return "invalid_timeout"
     if launch.max_output_bytes <= 0:
@@ -277,7 +306,7 @@ fn lsp_query_owned_run_observations_v1(
     while index < total:
         val obs = observations[index]
         index = index + 1
-        elapsed = elapsed + launch.poll_wait_ms
+        elapsed = if launch.poll_wait_ms >= launch.timeout_ms - elapsed: launch.timeout_ms else: elapsed + launch.poll_wait_ms
         if obs.runtime_error != 0:
             val cancel_cnt = if obs.live or not obs.terminal: 1 else: 0
             return _run(LspQueryOwnedOutcomeV1.Failed,
@@ -369,7 +398,7 @@ fn lsp_query_owned_run_live_v1(
                 done = true
             Ok(polled) =>
                 polls = polls + 1
-                elapsed = elapsed + launch.poll_wait_ms
+                elapsed = if launch.poll_wait_ms >= launch.timeout_ms - elapsed: launch.timeout_ms else: elapsed + launch.poll_wait_ms
                 stdout_bytes = polled.stdout_seen
                 stderr_bytes = polled.stderr_seen
                 if polled.runtime_error != 0:

@@ -185,15 +185,22 @@ val SAT_AXIS_BIAS: f64 = 0.999
 fn _sign_3d(v: f64) -> f64:
     if v < 0.0: -1.0 else: 1.0
 
+fn _clamp_3d(v: f64, limit: f64) -> f64:
+    if v > limit: limit else: (if v < -limit: -limit else: v)
+
 # Half length of a box projected on the unit direction l.
 fn _box_radius_3d(rot: [f64], half: [f64], lx: f64, ly: f64, lz: f64) -> f64:
     math_abs(rot[0] * lx + rot[3] * ly + rot[6] * lz) * half[0] +
         math_abs(rot[1] * lx + rot[4] * ly + rot[7] * lz) * half[1] +
         math_abs(rot[2] * lx + rot[5] * ly + rot[8] * lz) * half[2]
 
+# A corner of a clipped face: position and id. Ids 0..3 are the corners of the
+# incident face; the clip plane p adds 4 + 2p where the outline leaves it and
+# 5 + 2p where the outline returns, so ids are distinct within one face.
+
 # Keeps the part of a convex polygon where dot(n, p) <= limit.
-fn _clip_polygon_3d(points: [(f64, f64, f64)], nx: f64, ny: f64, nz: f64, limit: f64) -> [(f64, f64, f64)]:
-    var kept: [(f64, f64, f64)] = []
+fn _clip_polygon_3d(points: [(f64, f64, f64, i64)], nx: f64, ny: f64, nz: f64, limit: f64, plane: i64) -> [(f64, f64, f64, i64)]:
+    var kept: [(f64, f64, f64, i64)] = []
     val count = points.len()
     var i = 0
     while i < count:
@@ -205,16 +212,15 @@ fn _clip_polygon_3d(points: [(f64, f64, f64)], nx: f64, ny: f64, nz: f64, limit:
             kept.push(p)
         if (dp < 0.0 and dq > 0.0) or (dp > 0.0 and dq < 0.0):
             val t = dp / (dp - dq)
-            kept.push((p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t, p.2 + (q.2 - p.2) * t))
+            val id = if dp < 0.0: 4 + 2 * plane else: 5 + 2 * plane
+            kept.push((p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t, p.2 + (q.2 - p.2) * t, id))
         i = i + 1
     kept
 
-# Contact point for a face axis, relative to the centre of the reference box.
-# `axis` is the reference face axis, n points from the reference box to the
-# other one and c is the other centre. The incident face is clipped to the
-# reference face and its corners are averaged with their depth as weight: a flat
-# contact gives the centre of the shared area, a tilted one moves to the deep side.
-fn _face_contact_point_3d(ref_rot: [f64], ref_half: [f64], axis: i64, inc_rot: [f64], inc_half: [f64], cx: f64, cy: f64, cz: f64, nx: f64, ny: f64, nz: f64) -> (f64, f64, f64):
+# Corners of the face of the incident box that opposes n, relative to the centre
+# of the reference box. n points from the reference box to the incident one and c
+# is the incident centre.
+fn _incident_face_3d(inc_rot: [f64], inc_half: [f64], cx: f64, cy: f64, cz: f64, nx: f64, ny: f64, nz: f64) -> [(f64, f64, f64, i64)]:
     var face = 0
     var facing = 0.0
     var k = 0
@@ -236,22 +242,34 @@ fn _face_contact_point_3d(ref_rot: [f64], ref_half: [f64], axis: i64, inc_rot: [
     val vx = inc_rot[v] * inc_half[v]
     val vy = inc_rot[3 + v] * inc_half[v]
     val vz = inc_rot[6 + v] * inc_half[v]
-    val corners: [(f64, f64, f64)] = [
-        (fx + ux + vx, fy + uy + vy, fz + uz + vz),
-        (fx - ux + vx, fy - uy + vy, fz - uz + vz),
-        (fx - ux - vx, fy - uy - vy, fz - uz - vz),
-        (fx + ux - vx, fy + uy - vy, fz + uz - vz)
+    [
+        (fx + ux + vx, fy + uy + vy, fz + uz + vz, 0),
+        (fx - ux + vx, fy - uy + vy, fz - uz + vz, 1),
+        (fx - ux - vx, fy - uy - vy, fz - uz - vz, 2),
+        (fx + ux - vx, fy + uy - vy, fz + uz - vz, 3)
     ]
+
+# Clips a face to the outline of the reference face `axis`.
+fn _clip_to_face_3d(corners: [(f64, f64, f64, i64)], ref_rot: [f64], ref_half: [f64], axis: i64) -> [(f64, f64, f64, i64)]:
     var area = corners
-    k = 1
+    var k = 1
     while k < 3:
         val s = (axis + k) % 3
         val sx = ref_rot[s]
         val sy = ref_rot[3 + s]
         val sz = ref_rot[6 + s]
-        area = _clip_polygon_3d(area, sx, sy, sz, ref_half[s])
-        area = _clip_polygon_3d(area, -sx, -sy, -sz, ref_half[s])
+        area = _clip_polygon_3d(area, sx, sy, sz, ref_half[s], 2 * k - 2)
+        area = _clip_polygon_3d(area, -sx, -sy, -sz, ref_half[s], 2 * k - 1)
         k = k + 1
+    area
+
+# Contact point for a face axis, relative to the centre of the reference box:
+# the corners of the clipped incident face, averaged with their depth as weight. A
+# flat contact gives the centre of the shared area, a tilted one moves to the deep
+# side.
+fn _face_contact_point_3d(ref_rot: [f64], ref_half: [f64], axis: i64, inc_rot: [f64], inc_half: [f64], cx: f64, cy: f64, cz: f64, nx: f64, ny: f64, nz: f64) -> (f64, f64, f64):
+    val corners = _incident_face_3d(inc_rot, inc_half, cx, cy, cz, nx, ny, nz)
+    val area = _clip_to_face_3d(corners, ref_rot, ref_half, axis)
     val clipped = _depth_weighted_point_3d(area, nx, ny, nz, ref_half[axis])
     if clipped.0 > 0.0:
         return (clipped.1, clipped.2, clipped.3)
@@ -261,7 +279,7 @@ fn _face_contact_point_3d(ref_rot: [f64], ref_half: [f64], axis: i64, inc_rot: [
     (whole.1, whole.2, whole.3)
 
 # (total weight, x, y, z) of the corners below the plane dot(n, p) = limit.
-fn _depth_weighted_point_3d(points: [(f64, f64, f64)], nx: f64, ny: f64, nz: f64, limit: f64) -> (f64, f64, f64, f64):
+fn _depth_weighted_point_3d(points: [(f64, f64, f64, i64)], nx: f64, ny: f64, nz: f64, limit: f64) -> (f64, f64, f64, f64):
     var total = 0.0
     var px = 0.0
     var py = 0.0
@@ -278,7 +296,9 @@ fn _depth_weighted_point_3d(points: [(f64, f64, f64)], nx: f64, ny: f64, nz: f64
     (total, px / total, py / total, pz / total)
 
 # Midpoint of the closest points of box a's edge along axis i and box b's edge
-# along axis j, relative to the centre of a. n points from a to b, d = b - a.
+# along axis j, relative to the centre of a. n points from a to b, d = b - a. The
+# axis of least overlap is only chosen within SAT_AXIS_BIAS, so nearly parallel
+# edges can cross beyond their ends; both points are kept on their edges.
 fn _edge_contact_point_3d(rot_a: [f64], half_a: [f64], i: i64, rot_b: [f64], half_b: [f64], j: i64, dx: f64, dy: f64, dz: f64, nx: f64, ny: f64, nz: f64) -> (f64, f64, f64):
     var pax = 0.0
     var pay = 0.0
@@ -312,36 +332,28 @@ fn _edge_contact_point_3d(rot_a: [f64], half_a: [f64], i: i64, rot_b: [f64], hal
     val d = ux * wx + uy * wy + uz * wz
     val e = vx * wx + vy * wy + vz * wz
     val den = 1.0 - b * b
-    var s = (b * e - d) / den
-    var t = (e - b * d) / den
-    val max_s = half_a[i]
-    if s < -max_s:
-        s = -max_s
-    elif s > max_s:
-        s = max_s
-    val max_t = half_b[j]
-    if t < -max_t:
-        t = -max_t
-    elif t > max_t:
-        t = max_t
+    # Each clamp moves the closest point on the other edge, so t and s follow in turn.
+    val free_s = _clamp_3d((b * e - d) / den, half_a[i])
+    val t = _clamp_3d(b * free_s + e, half_b[j])
+    val s = _clamp_3d(b * t - d, half_a[i])
     (
         (pax + ux * s + pbx + vx * t) * 0.5,
         (pay + uy * s + pby + vy * t) * 0.5,
         (paz + uz * s + pbz + vz * t) * 0.5
     )
 
-# Box-box contact for any rotation: separating axes in the order a faces,
-# b faces, edge pairs. The normal points a -> b.
-# Feature ids: a face k -> 2k+1 / 2k+2 (as collide_aabb_aabb_3d),
-# b face k -> 11+2k / 12+2k, edge pair (i, j) -> 20+i / 30+j.
-fn collide_obb_sat_3d(ax: f64, ay: f64, az: f64, ahx: f64, ahy: f64, ahz: f64, aqw: f64, aqx: f64, aqy: f64, aqz: f64, bx: f64, by: f64, bz: f64, bhx: f64, bhy: f64, bhz: f64, bqw: f64, bqx: f64, bqy: f64, bqz: f64) -> NarrowContact3D:
-    val rot_a = rotation_matrix_3d(aqw, aqx, aqy, aqz)
-    val rot_b = rotation_matrix_3d(bqw, bqx, bqy, bqz)
-    val half_a: [f64] = [ahx, ahy, ahz]
-    val half_b: [f64] = [bhx, bhy, bhz]
-    val dx = bx - ax
-    val dy = by - ay
-    val dz = bz - az
+# The axis of least overlap of two boxes. `index` counts the a faces (0..2), the
+# b faces (3..5) and the edge pairs (6..14); the unit normal n points a -> b.
+struct BoxAxis3D:
+    index: i64
+    depth: f64
+    nx: f64
+    ny: f64
+    nz: f64
+
+# Separating axes in the order a faces, b faces, edge pairs, with d = b - a.
+# None when an axis separates the boxes or they only touch.
+fn _box_axis_3d(rot_a: [f64], half_a: [f64], rot_b: [f64], half_b: [f64], dx: f64, dy: f64, dz: f64) -> BoxAxis3D?:
     var best = -1
     var depth = 0.0
     var nx = 0.0
@@ -378,7 +390,7 @@ fn collide_obb_sat_3d(ax: f64, ay: f64, az: f64, ahx: f64, ahy: f64, ahz: f64, a
         val dist = dx * lx + dy * ly + dz * lz
         val overlap = _box_radius_3d(rot_a, half_a, lx, ly, lz) + _box_radius_3d(rot_b, half_b, lx, ly, lz) - math_abs(dist)
         if not (overlap > 0.0):
-            return no_contact_3d()
+            return None
         val limit = if k < 3: depth else: depth * SAT_AXIS_BIAS
         if best < 0 or overlap < limit:
             val s = _sign_3d(dist)
@@ -389,6 +401,16 @@ fn collide_obb_sat_3d(ax: f64, ay: f64, az: f64, ahx: f64, ahy: f64, ahz: f64, a
             nz = lz * s
         k = k + 1
 
+    Some(BoxAxis3D(index: best, depth: depth, nx: nx, ny: ny, nz: nz))
+
+# One contact for the whole overlap. (ax, ay, az) is the centre of a and d = b - a.
+# Feature ids: a face k -> 2k+1 / 2k+2 (as collide_aabb_aabb_3d),
+# b face k -> 11+2k / 12+2k, edge pair (i, j) -> 20+i / 30+j.
+fn _axis_contact_3d(axis: BoxAxis3D, ax: f64, ay: f64, az: f64, rot_a: [f64], half_a: [f64], rot_b: [f64], half_b: [f64], dx: f64, dy: f64, dz: f64) -> NarrowContact3D:
+    val best = axis.index
+    val nx = axis.nx
+    val ny = axis.ny
+    val nz = axis.nz
     var point = (0.0, 0.0, 0.0)
     var feature_a = 0
     var feature_b = 0
@@ -410,10 +432,124 @@ fn collide_obb_sat_3d(ax: f64, ay: f64, az: f64, ahx: f64, ahy: f64, ahz: f64, a
     NarrowContact3D(
         point_x: ax + point.0, point_y: ay + point.1, point_z: az + point.2,
         normal_x: nx, normal_y: ny, normal_z: nz,
-        penetration: depth,
+        penetration: axis.depth,
         feature_id_a: feature_a, feature_id_b: feature_b,
         has_contact: true
     )
+
+# Box-box contact for any rotation, as one contact. The normal points a -> b.
+fn collide_obb_sat_3d(ax: f64, ay: f64, az: f64, ahx: f64, ahy: f64, ahz: f64, aqw: f64, aqx: f64, aqy: f64, aqz: f64, bx: f64, by: f64, bz: f64, bhx: f64, bhy: f64, bhz: f64, bqw: f64, bqx: f64, bqy: f64, bqz: f64) -> NarrowContact3D:
+    val rot_a = rotation_matrix_3d(aqw, aqx, aqy, aqz)
+    val rot_b = rotation_matrix_3d(bqw, bqx, bqy, bqz)
+    val half_a: [f64] = [ahx, ahy, ahz]
+    val half_b: [f64] = [bhx, bhy, bhz]
+    val dx = bx - ax
+    val dy = by - ay
+    val dz = bz - az
+    if val axis = _box_axis_3d(rot_a, half_a, rot_b, half_b, dx, dy, dz):
+        return _axis_contact_3d(axis, ax, ay, az, rot_a, half_a, rot_b, half_b, dx, dy, dz)
+    no_contact_3d()
+
+# Box-box contact points for any rotation: none when the boxes are apart, one for
+# crossed edges, up to four corners of the clipped incident face otherwise. Every
+# point has the depth of its own corner. The order follows the outline of the
+# incident face. Feature ids are those of _axis_contact_3d with 100 * corner id
+# added to b's, so each point can be recognised in the next step.
+fn collide_obb_obb_manifold_3d(ax: f64, ay: f64, az: f64, ahx: f64, ahy: f64, ahz: f64, aqw: f64, aqx: f64, aqy: f64, aqz: f64, bx: f64, by: f64, bz: f64, bhx: f64, bhy: f64, bhz: f64, bqw: f64, bqx: f64, bqy: f64, bqz: f64) -> [NarrowContact3D]:
+    val rot_a = rotation_matrix_3d(aqw, aqx, aqy, aqz)
+    val rot_b = rotation_matrix_3d(bqw, bqx, bqy, bqz)
+    val half_a: [f64] = [ahx, ahy, ahz]
+    val half_b: [f64] = [bhx, bhy, bhz]
+    val dx = bx - ax
+    val dy = by - ay
+    val dz = bz - az
+    var contacts: [NarrowContact3D] = []
+    if val axis = _box_axis_3d(rot_a, half_a, rot_b, half_b, dx, dy, dz):
+        val nx = axis.nx
+        val ny = axis.ny
+        val nz = axis.nz
+        val k = axis.index
+        if k < 3:
+            val face = _clip_to_face_3d(_incident_face_3d(rot_b, half_b, dx, dy, dz, nx, ny, nz), rot_a, half_a, k)
+            for p in _support_corners_3d(face, nx, ny, nz, half_a[k]):
+                contacts.push(NarrowContact3D(
+                    point_x: ax + p.0, point_y: ay + p.1, point_z: az + p.2,
+                    normal_x: nx, normal_y: ny, normal_z: nz,
+                    penetration: half_a[k] - (p.0 * nx + p.1 * ny + p.2 * nz),
+                    feature_id_a: 2 * k + 1, feature_id_b: 2 * k + 2 + 100 * p.3,
+                    has_contact: true
+                ))
+        elif k < 6:
+            val face = _clip_to_face_3d(_incident_face_3d(rot_a, half_a, -dx, -dy, -dz, -nx, -ny, -nz), rot_b, half_b, k - 3)
+            for p in _support_corners_3d(face, -nx, -ny, -nz, half_b[k - 3]):
+                contacts.push(NarrowContact3D(
+                    point_x: bx + p.0, point_y: by + p.1, point_z: bz + p.2,
+                    normal_x: nx, normal_y: ny, normal_z: nz,
+                    penetration: half_b[k - 3] + (p.0 * nx + p.1 * ny + p.2 * nz),
+                    feature_id_a: 2 * k + 5, feature_id_b: 2 * k + 6 + 100 * p.3,
+                    has_contact: true
+                ))
+        # Crossed edges, or a face that only grazes the reference outline.
+        if contacts.len() == 0:
+            contacts.push(_axis_contact_3d(axis, ax, ay, az, rot_a, half_a, rot_b, half_b, dx, dy, dz))
+    contacts
+
+# The corners below the plane dot(n, p) = limit, reduced to four: the deepest one,
+# the one farthest from it, and the outermost one on each side of the line between
+# them. Near ties go to the earlier corner.
+fn _support_corners_3d(face: [(f64, f64, f64, i64)], nx: f64, ny: f64, nz: f64, limit: f64) -> [(f64, f64, f64, i64)]:
+    var below: [(f64, f64, f64, i64)] = []
+    var first = 0
+    var deepest = 0.0
+    for p in face:
+        val depth = limit - (p.0 * nx + p.1 * ny + p.2 * nz)
+        if depth > 0.0:
+            if depth * SAT_AXIS_BIAS > deepest:
+                deepest = depth
+                first = below.len()
+            below.push(p)
+    if below.len() <= 4:
+        return below
+    val a = below[first]
+    var second = first
+    var farthest = 0.0
+    var i = 0
+    while i < below.len():
+        val ex = below[i].0 - a.0
+        val ey = below[i].1 - a.1
+        val ez = below[i].2 - a.2
+        val dist_sq = ex * ex + ey * ey + ez * ez
+        if dist_sq * SAT_AXIS_BIAS > farthest:
+            farthest = dist_sq
+            second = i
+        i = i + 1
+    val ux = below[second].0 - a.0
+    val uy = below[second].1 - a.1
+    val uz = below[second].2 - a.2
+    var left = first
+    var right = first
+    var left_area = 0.0
+    var right_area = 0.0
+    i = 0
+    while i < below.len():
+        val wx = below[i].0 - a.0
+        val wy = below[i].1 - a.1
+        val wz = below[i].2 - a.2
+        val area = nx * (uy * wz - uz * wy) + ny * (uz * wx - ux * wz) + nz * (ux * wy - uy * wx)
+        if area * SAT_AXIS_BIAS > left_area:
+            left_area = area
+            left = i
+        if 0.0 - area * SAT_AXIS_BIAS > right_area:
+            right_area = 0.0 - area
+            right = i
+        i = i + 1
+    var kept: [(f64, f64, f64, i64)] = []
+    i = 0
+    while i < below.len():
+        if i == first or i == second or i == left or i == right:
+            kept.push(below[i])
+        i = i + 1
+    kept
 
 # Box-box contact. Two unrotated boxes take the axis-aligned function, so their
 # results are unchanged in every field.
@@ -453,4 +589,4 @@ fn collide_sphere_obb_3d(sx: f64, sy: f64, sz: f64, sr: f64, bx: f64, by: f64, b
     )
 
 export collide_aabb_aabb_3d, collide_sphere_aabb_3d, collide_sphere_sphere, no_contact_3d, rotation_matrix_3d
-export collide_obb_obb_3d, collide_obb_sat_3d, collide_sphere_obb_3d
+export collide_obb_obb_3d, collide_obb_obb_manifold_3d, collide_obb_sat_3d, collide_sphere_obb_3d

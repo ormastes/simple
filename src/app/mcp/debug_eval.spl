@@ -229,25 +229,32 @@ fn eval_compare(left: String, op: String, right: String) -> String:
         return "b:false"
     "e:cannot compare " + eval_get_type(left) + " and " + eval_get_type(right)
 
+const _EVAL_MAX_DEPTH: i64 = 64
+
 fn eval_primary(tokens: [String], pos: Int, vars_list: [String]) -> EvalResult:
+    _eval_primary_depth(tokens, pos, vars_list, 0)
+
+fn _eval_primary_depth(tokens: [String], pos: Int, vars_list: [String], depth: i64) -> EvalResult:
+    if depth >= _EVAL_MAX_DEPTH:
+        return EvalResult(value: "e:expression nesting depth exceeded", new_pos: pos)
     val tok = eval_peek(tokens, pos)
     if tok == "":
         return EvalResult(value: "e:unexpected end of expression", new_pos: pos)
     if tok == "(":
-        val inner = eval_expr(tokens, pos + 1, vars_list)
+        val inner = _eval_expr_depth(tokens, pos + 1, vars_list, depth + 1)
         if inner.value.starts_with("e:"): return inner
         var np = inner.new_pos
         if eval_peek(tokens, np) == ")": np = np + 1
         return EvalResult(value: inner.value, new_pos: np)
     if tok == "-":
-        val operand = eval_primary(tokens, pos + 1, vars_list)
+        val operand = _eval_primary_depth(tokens, pos + 1, vars_list, depth + 1)
         if operand.value.starts_with("e:"): return operand
         if operand.value.starts_with("i:"):
             val nv = -(eval_get_value(operand.value).to_int() ?? 0)
             return EvalResult(value: "i:" + nv.to_string(), new_pos: operand.new_pos)
         return EvalResult(value: "e:cannot negate " + eval_get_type(operand.value), new_pos: operand.new_pos)
     if tok == "not":
-        val operand = eval_expr(tokens, pos + 1, vars_list)
+        val operand = _eval_expr_depth(tokens, pos + 1, vars_list, depth + 1)
         if operand.value.starts_with("e:"): return operand
         if operand.value == "b:true":
             return EvalResult(value: "b:false", new_pos: operand.new_pos)
@@ -271,14 +278,14 @@ fn eval_primary(tokens: [String], pos: Int, vars_list: [String]) -> EvalResult:
     # Built-in: type(expr)
     if tok == "type":
         if eval_peek(tokens, pos + 1) == "(":
-            val arg = eval_expr(tokens, pos + 2, vars_list)
+            val arg = _eval_expr_depth(tokens, pos + 2, vars_list, depth + 1)
             var np = arg.new_pos
             if eval_peek(tokens, np) == ")": np = np + 1
             return EvalResult(value: "s:" + eval_get_type(arg.value), new_pos: np)
     # Built-in: len(expr)
     if tok == "len":
         if eval_peek(tokens, pos + 1) == "(":
-            val arg = eval_expr(tokens, pos + 2, vars_list)
+            val arg = _eval_expr_depth(tokens, pos + 2, vars_list, depth + 1)
             var np = arg.new_pos
             if eval_peek(tokens, np) == ")": np = np + 1
             if arg.value.starts_with("s:"):
@@ -288,7 +295,7 @@ fn eval_primary(tokens: [String], pos: Int, vars_list: [String]) -> EvalResult:
     # Built-in: str(expr)
     if tok == "str":
         if eval_peek(tokens, pos + 1) == "(":
-            val arg = eval_expr(tokens, pos + 2, vars_list)
+            val arg = _eval_expr_depth(tokens, pos + 2, vars_list, depth + 1)
             var np = arg.new_pos
             if eval_peek(tokens, np) == ")": np = np + 1
             return EvalResult(value: "s:" + eval_get_value(arg.value), new_pos: np)
@@ -296,12 +303,15 @@ fn eval_primary(tokens: [String], pos: Int, vars_list: [String]) -> EvalResult:
     EvalResult(value: eval_lookup(tok, vars_list), new_pos: pos + 1)
 
 fn eval_mul(tokens: [String], pos: Int, vars_list: [String]) -> EvalResult:
-    var left = eval_primary(tokens, pos, vars_list)
+    _eval_mul_depth(tokens, pos, vars_list, 0)
+
+fn _eval_mul_depth(tokens: [String], pos: Int, vars_list: [String], depth: i64) -> EvalResult:
+    var left = _eval_primary_depth(tokens, pos, vars_list, depth)
     if left.value.starts_with("e:"): return left
     for _i in 0..50:
         val op = eval_peek(tokens, left.new_pos)
         if op == "*" or op == "/" or op == "%":
-            val right = eval_primary(tokens, left.new_pos + 1, vars_list)
+            val right = _eval_primary_depth(tokens, left.new_pos + 1, vars_list, depth)
             if right.value.starts_with("e:"): return right
             val rv = eval_arith(left.value, op, right.value)
             left = EvalResult(value: rv, new_pos: right.new_pos)
@@ -311,12 +321,15 @@ fn eval_mul(tokens: [String], pos: Int, vars_list: [String]) -> EvalResult:
     left
 
 fn eval_add(tokens: [String], pos: Int, vars_list: [String]) -> EvalResult:
-    var left = eval_mul(tokens, pos, vars_list)
+    _eval_add_depth(tokens, pos, vars_list, 0)
+
+fn _eval_add_depth(tokens: [String], pos: Int, vars_list: [String], depth: i64) -> EvalResult:
+    var left = _eval_mul_depth(tokens, pos, vars_list, depth)
     if left.value.starts_with("e:"): return left
     for _i in 0..50:
         val op = eval_peek(tokens, left.new_pos)
         if op == "+" or op == "-":
-            val right = eval_mul(tokens, left.new_pos + 1, vars_list)
+            val right = _eval_mul_depth(tokens, left.new_pos + 1, vars_list, depth)
             if right.value.starts_with("e:"): return right
             val rv = eval_arith(left.value, op, right.value)
             left = EvalResult(value: rv, new_pos: right.new_pos)
@@ -326,19 +339,24 @@ fn eval_add(tokens: [String], pos: Int, vars_list: [String]) -> EvalResult:
     left
 
 fn eval_expr(tokens: [String], pos: Int, vars_list: [String]) -> EvalResult:
-    var left = eval_add(tokens, pos, vars_list)
+    _eval_expr_depth(tokens, pos, vars_list, 0)
+
+fn _eval_expr_depth(tokens: [String], pos: Int, vars_list: [String], depth: i64) -> EvalResult:
+    if depth >= _EVAL_MAX_DEPTH:
+        return EvalResult(value: "e:expression nesting depth exceeded", new_pos: pos)
+    var left = _eval_add_depth(tokens, pos, vars_list, depth)
     if left.value.starts_with("e:"): return left
     val op = eval_peek(tokens, left.new_pos)
     if op == "==" or op == "!=" or op == "<" or op == ">":
-        val right = eval_add(tokens, left.new_pos + 1, vars_list)
+        val right = _eval_add_depth(tokens, left.new_pos + 1, vars_list, depth)
         if right.value.starts_with("e:"): return right
         return EvalResult(value: eval_compare(left.value, op, right.value), new_pos: right.new_pos)
     if op == "<=" or op == ">=":
-        val right = eval_add(tokens, left.new_pos + 1, vars_list)
+        val right = _eval_add_depth(tokens, left.new_pos + 1, vars_list, depth)
         if right.value.starts_with("e:"): return right
         return EvalResult(value: eval_compare(left.value, op, right.value), new_pos: right.new_pos)
     if op == "and":
-        val right = eval_expr(tokens, left.new_pos + 1, vars_list)
+        val right = _eval_expr_depth(tokens, left.new_pos + 1, vars_list, depth + 1)
         if right.value.starts_with("e:"): return right
         val lb = left.value == "b:true"
         val rb = right.value == "b:true"
@@ -348,7 +366,7 @@ fn eval_expr(tokens: [String], pos: Int, vars_list: [String]) -> EvalResult:
             bv = "b:true"
         return EvalResult(value: bv, new_pos: right.new_pos)
     if op == "or":
-        val right = eval_expr(tokens, left.new_pos + 1, vars_list)
+        val right = _eval_expr_depth(tokens, left.new_pos + 1, vars_list, depth + 1)
         if right.value.starts_with("e:"): return right
         val lb = left.value == "b:true"
         val rb = right.value == "b:true"

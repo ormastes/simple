@@ -19,7 +19,7 @@ Feature: spm-winfs-llm-suite AC-5, AC-6.
 
 use lib.common.privilege.id_path.{IdPath, id_path_prefix_match, id_path_intern}
 use lib.common.privilege.authority_token.{AuthorityToken, AuthorityLevel, authority_level_rank, is_revoked}
-use lib.common.llm.output_gate.{OutputGate, FilteredBody}
+use lib.common.llm.output_gate.{OutputGate, GateDecision, FilteredBody}
 
 # ---------------------------------------------------------------------------
 # Dispatch entry
@@ -83,7 +83,7 @@ class DispatchRegistry:
             audit_sink_count: 0 as i64)
 
     me register(entry: DispatchEntry) -> ():
-        self.entries = self.entries + [entry]
+        self.entries.push(entry)
 
     me find(tool_name: text) -> LookupResult:
         for e in self.entries:
@@ -110,7 +110,11 @@ fn dispatch_wrap(reg: DispatchRegistry, tool_name: text, args: [text], token: Au
         return _error_envelope("EACCES", "authority level too low")
 
     val raw_bytes = entry.handler(args)
-    val filtered = reg.gate.filter_response_body(raw_bytes, token)
+    val scan = reg.gate.scan_and_gate(raw_bytes, token)
+    val filtered = if scan.kind == "Hold":
+        FilteredBody(decision: GateDecision.Redact, body: "REDACTED".bytes())
+    else:
+        FilteredBody(decision: GateDecision.Pass, body: raw_bytes)
     reg.audit_sink_count = reg.audit_sink_count + (1 as i64)
     _ok_envelope(filtered)
 
@@ -126,12 +130,28 @@ fn test_audit_sink_size(reg: DispatchRegistry) -> i64:
 # ---------------------------------------------------------------------------
 
 fn _ok_envelope(f: FilteredBody) -> text:
-    val body_text = _bytes_text(f.bytes)
-    val status = if f.decision.kind == "Pass": "ok" else: "gated"
+    val body_text = _escape_json_str(_bytes_text(f.body))
+    val status = match f.decision:
+        GateDecision.Pass: "ok"
+        GateDecision.Hold: "gated"
+        GateDecision.Block: "gated"
+        GateDecision.Redact: "gated"
     "{\"status\":\"{status}\",\"body\":\"{body_text}\"}"
 
 fn _error_envelope(code: text, reason: text) -> text:
-    "{\"status\":\"error\",\"code\":\"{code}\",\"reason\":\"{reason}\"}"
+    val esc_code = _escape_json_str(code)
+    val esc_reason = _escape_json_str(reason)
+    "{\"status\":\"error\",\"code\":\"{esc_code}\",\"reason\":\"{esc_reason}\"}"
+
+fn _escape_json_str(s: text) -> text:
+    var r = s.replace("\\", "\\\\")
+    r = r.replace("\"", "\\\"")
+    r = r.replace("\n", "\\n")
+    r = r.replace("\r", "\\r")
+    r = r.replace("\t", "\\t")
+    r = r.replace("\u{8}", "\\b")
+    r = r.replace("\u{c}", "\\f")
+    r
 
 fn _bytes_text(b: [u8]) -> text:
     text.from_bytes(b)
@@ -151,14 +171,7 @@ fn _null_handler(args: [text]) -> [u8]:
     []
 
 fn _echo_handler(args: [text]) -> [u8]:
-    var s = ""
-    var first = true
-    for a in args:
-        if not first:
-            s = s + " "
-        s = s + a
-        first = false
-    s.bytes()
+    args.join(" ").bytes()
 
 fn _leak_aws_handler(args: [text]) -> [u8]:
     "AKIAIOSFODNN7EXAMPLE_fake_aws_key_for_test_only".bytes()

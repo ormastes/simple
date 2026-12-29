@@ -1481,23 +1481,25 @@ impl Lowerer {
                 return Ok(Self::finish_struct_init(TypeId::ANY, fields_hir, binding));
             }
 
+            let builtin_name = self.resolve_function_alias(name).unwrap_or(name.as_str()).to_string();
+
             // Handle special async/generator builtins
-            if let Some(result) = self.lower_async_builtin(name, args, ctx)? {
+            if let Some(result) = self.lower_async_builtin(&builtin_name, args, ctx)? {
                 return Ok(result);
             }
 
             // Handle I/O builtins
-            if let Some(result) = self.lower_io_builtin(name, args, ctx)? {
+            if let Some(result) = self.lower_io_builtin(&builtin_name, args, ctx)? {
                 return Ok(result);
             }
 
             // Handle math/conversion builtins
-            if let Some(result) = self.lower_utility_builtin(name, args, ctx)? {
+            if let Some(result) = self.lower_utility_builtin(&builtin_name, args, ctx)? {
                 return Ok(result);
             }
 
             // Handle the abort builtin
-            if let Some(result) = self.lower_abort_builtin(name, args, ctx)? {
+            if let Some(result) = self.lower_abort_builtin(&builtin_name, args, ctx)? {
                 return Ok(result);
             }
 
@@ -1518,7 +1520,7 @@ impl Lowerer {
             // `len(x)` is `x.len()`. Without this it reached the generic runtime
             // call, whose untyped result was read as a tagged value: `len("abc")`
             // became nil.
-            if name == "len"
+            if builtin_name == "len"
                 && args.len() == 1
                 && args[0].name.is_none()
                 && !has_user_binding

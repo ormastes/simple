@@ -477,6 +477,30 @@ fn current_ident_is_resource_decl() -> bool:
         return false
     is_ident_start_char(lex_source_char_at(pos))
 
+fn current_ident_is_alias_decl() -> bool:
+    var pos = lex_skip_inline_ws_after_token()
+    if pos < 0:
+        return false
+    val source_len = lex_source_len()
+    val ch = lex_source_char_at(pos)
+    if not is_ident_start_char(ch):
+        return false
+    # PascalCase identifier after `alias` (`alias Point2D = Point`, `alias Bad Old`)
+    # is always a class/type alias declaration (matches Rust parser heuristic).
+    if ch >= "A" and ch <= "Z":
+        return true
+    # Lowercase identifier after `alias`: only treat as an alias declaration when
+    # followed by `<...>` or `=` (never `alias and x`, `alias or y`, `alias in xs`).
+    while pos < source_len and is_ident_char(lex_source_char_at(pos)):
+        pos = pos + 1
+    while pos < source_len:
+        val ws = lex_source_char_at(pos)
+        if ws == " " or ws == "\t":
+            pos = pos + 1
+            continue
+        return ws == "=" or ws == "<"
+    false
+
 # `@sffi(...)` metadata pending for the NEXT `resource` declaration. Captured
 # by the module-body decorator arm; consumed and RESET by parse_resource_decl.
 # Keys are exactly the design doc §1 schema -- unknown keys are a parse error
@@ -1000,18 +1024,30 @@ fn parse_mod_decl_with_visibility(visibility: text) -> i64:
     finalize_decl_visibility(child, visibility)
 
 fn parse_type_alias_decl() -> i64:
+    val decl_start = lex_token_start_get()
+    val decl_line = par_line_get()
+    val decl_col = par_col_get()
     parser_advance()
     var ta_name: text = ""
     if par_kind_get() == 6:
         ta_name = par_text_get()
         parser_advance()
+    else:
+        parser_error("expected alias name")
     val ta_parameters = parse_type_params_with_trait_bounds()
     var ta_type_tag: i64 = 0
+    val assign_line = par_line_get()
     if parser_expect(TOK_ASSIGN):
-        ta_type_tag = parser_parse_type()
+        val rhs_kind = par_kind_get()
+        if rhs_kind == 180 or rhs_kind == 182 or rhs_kind == 190 or par_line_get() != assign_line:
+            parser_error("expected target type after '=' in alias declaration")
+            return -1
+        else:
+            ta_type_tag = parser_parse_type()
     var ta_d: i64 = -1
     if ta_name != "":
-        ta_d = decl_type_alias(ta_name, ta_type_tag, 0)
+        val ta_span = flat_span_new(lex_source_byte_offset(decl_start), lex_current_token_decl_end_byte(), decl_line, decl_col)
+        ta_d = decl_type_alias(ta_name, ta_type_tag, ta_span)
         decl_set_type_params(ta_d, ta_parameters.0)
         decl_set_type_param_constraints(ta_d, ta_parameters.1)
     # Preserve the existing recovery boundary for unsupported trailing
@@ -1104,7 +1140,7 @@ fn parse_module_decl_with_visibility(loop_index: i64, visibility: text) -> i64:
             decl_set_visibility_text(unit_decl_id, visibility)
             PARSER_VISIBLE_UNIT_DECL_ID_V1 = unit_decl_id
         return -1
-    if par_kind_get() == 35:
+    if par_kind_get() == 35 or (par_kind_get() == 6 and par_text_get() == "alias"):
         val ta_d = parse_type_alias_decl()
         if ta_d >= 0:
             return finalize_decl_visibility(ta_d, visibility)
@@ -1488,7 +1524,7 @@ fn parser_pending_asm_placement() -> text:
     for spelling in PENDING_DECL_ATTRS:
         val paren = spelling.index_of("(")
         val attr_name = if paren >= 0: spelling[0:paren] else: spelling
-        if attr_name == "naked" or attr_name == "section" or attr_name == "align" or attr_name == "global" or attr_name == "noreturn" or attr_name == "entry" or attr_name == "interrupt" or attr_name == "export" or attr_name == "inline" or attr_name == "simd" or attr_name == "requires_ready" or attr_name == "extern" or attr_name == "target" or attr_name == "must" or attr_name == "prefer" or attr_name == "error_not" or attr_name == "warn_not" or attr_name == "plugin_meta" or attr_name == "metadata" or attr_name == "layout" or attr_name == "sanitize" or attr_name == "no_sanitize" or attr_name == "sklee":
+        if attr_name == "naked" or attr_name == "section" or attr_name == "align" or attr_name == "global" or attr_name == "noreturn" or attr_name == "entry" or attr_name == "interrupt" or attr_name == "export" or attr_name == "inline" or attr_name == "simd" or attr_name == "requires_ready" or attr_name == "extern" or attr_name == "target" or attr_name == "must" or attr_name == "prefer" or attr_name == "error_not" or attr_name == "warn_not" or attr_name == "plugin_meta" or attr_name == "metadata" or attr_name == "layout" or attr_name == "sanitize" or attr_name == "no_sanitize" or attr_name == "sklee" or attr_name == "deprecated":
             # `extern(runtime,rt_x)` / `extern(name:rt_x)`: a body-less fn
             # carrying a runtime link target is an extern alias (todo 1138).
             out.push(spelling)
@@ -2764,11 +2800,12 @@ pub fn parse_module_body() -> ():
             # Skip module-level docstrings
             parser_advance()
             parser_skip_newlines_and_semicolons()
-        elif par_kind_get() == 35:
-            # Type aliases share declaration generic syntax, bounds/default
+        elif par_kind_get() == 35 or (par_kind_get() == 6 and par_text_get() == "alias" and current_ident_is_alias_decl()):
+            # Type and class aliases share declaration generic syntax, bounds/default
             # transport, and the existing semantic alias owner.
             val ta_d = parse_type_alias_decl()
             if ta_d >= 0:
+                decl_set_asm_placement(ta_d, parser_pending_asm_placement())
                 module_add_source_decl_v1(ta_d, visibility_observation_row)
             # A pending attribute stands on this declaration only: without the
             # reset an `@unsafe(...)` above a type alias was recorded by the

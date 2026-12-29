@@ -1215,7 +1215,9 @@ impl Lowerer {
             Node::Bitfield(bitfield_def) => bitfield_def.name == name,
             Node::Enum(enum_def) => enum_def.name == name,
             Node::Function(func_def) => func_def.name == name,
+            Node::FunctionAlias(func_alias) => func_alias.name == name,
             Node::TypeAlias(type_alias) => type_alias.name == name,
+            Node::ClassAlias(class_alias) => class_alias.name == name,
             Node::Trait(trait_def) => trait_def.name == name,
             Node::Static(static_stmt) => static_stmt.name == name,
             Node::Const(const_stmt) => const_stmt.name == name,
@@ -1234,6 +1236,7 @@ impl Lowerer {
             Node::Bitfield(bitfield_def) => bitfield_def.name == name,
             Node::Enum(enum_def) => enum_def.name == name,
             Node::TypeAlias(type_alias) => type_alias.name == name,
+            Node::ClassAlias(class_alias) => class_alias.name == name,
             Node::Trait(trait_def) => trait_def.name == name,
             _ => false,
         }
@@ -1242,6 +1245,7 @@ impl Lowerer {
     fn item_defines_callable_symbol(item: &Node, name: &str) -> bool {
         match item {
             Node::Function(func_def) => func_def.name == name,
+            Node::FunctionAlias(func_alias) => func_alias.name == name,
             Node::Extern(extern_fn) => extern_fn.name == name,
             Node::ExportUseStmt(export_use) => Self::import_target_exports_name(&export_use.target, name),
             Node::InternalExportDecl(decl) => decl.symbols.iter().any(|sym| sym == name),
@@ -1923,6 +1927,27 @@ impl Lowerer {
                 Node::TypeAlias(type_alias) => {
                     if self.should_import_symbol(&type_alias.name, target) {
                         self.register_type_alias(type_alias)?;
+                        imported_count += 1;
+                    }
+                }
+                Node::ClassAlias(class_alias) => {
+                    if self.should_import_symbol(&class_alias.name, target) {
+                        self.register_type_alias_mapping(class_alias.name.clone(), class_alias.target.clone());
+                        let alias_ty = class_alias
+                            .target_type
+                            .clone()
+                            .unwrap_or_else(|| simple_parser::ast::Type::Simple(class_alias.target.clone()));
+                        if let Ok(base_type) = self.resolve_type(&alias_ty) {
+                            if base_type != TypeId::ANY {
+                                self.module.types.register_alias(class_alias.name.clone(), base_type);
+                            }
+                        }
+                        imported_count += 1;
+                    }
+                }
+                Node::FunctionAlias(func_alias) => {
+                    if self.should_import_symbol(&func_alias.name, target) {
+                        self.register_function_alias(func_alias.name.clone(), func_alias.target.clone());
                         imported_count += 1;
                     }
                 }

@@ -1,6 +1,6 @@
 # The Simple interpreter does not bind `rt_cli_get_args` and `rt_exit`
 
-Status: verification_pending. Found 2026-12-25 on release `865e737ea64`.
+Status: CLOSED (fixed; verified 2026-12-29 on Stage-2 rc.86). Found 2026-12-25 on release `865e737ea64`.
 
 ## Observed
 

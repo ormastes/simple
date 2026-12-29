@@ -16,7 +16,7 @@ use std.common.math.{math_abs}
 use std.nogc_async_mut.engine.physics.config.{default_physics_config_3d}
 use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
 use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{
-    NarrowContact3D, collide_aabb_aabb_3d, collide_obb_obb_3d, collide_obb_sat_3d
+    NarrowContact3D, collide_aabb_aabb_3d, collide_obb_obb_3d, collide_obb_sat_3d, rotation_matrix_3d
 }
 
 val HALF_SQRT2: f64 = 0.7071067811865476
@@ -103,6 +103,38 @@ describe "oriented box-box contact":
         expect(side.feature_id_a).to_equal(5)
         expect(side.feature_id_b).to_equal(6)
 
+    it "keeps the point of nearly parallel edges on both boxes":
+        # @req REQ-SSPEC-LIB
+        step("Two boxes turned almost alike, whose edge lines cross beyond an edge's end")
+        val c = collide_obb_obb_3d(
+            0.0, 0.0, 0.0, 2.27172363797613, 1.24580903603947, 0.265517014562083,
+            -0.171047476679597, 0.278667110285227, 0.670034380155407, 0.705237773609539,
+            -1.20188050255936, -1.74999008133764, 1.36850168704571, 0.911619624698099, 2.11416827367231, 1.91700742412557,
+            -0.131194258065926, 0.26166764715148, 0.665438181182665, 0.749442321678004)
+        # control: this is an edge contact, about 0.41 deep
+        expect(c.feature_id_a).to_equal(20)
+        expect(c.feature_id_b).to_equal(30)
+        expect(c.penetration > 0.4 and c.penetration < 0.42).to_equal(true)
+        # oracle: the point lies in both boxes, give or take half the depth. The
+        # line crossing is 1.13 beyond the end of b's edge.
+        val r = rotation_matrix_3d(-0.131194258065926, 0.26166764715148, 0.665438181182665, 0.749442321678004)
+        val x = c.point_x + 1.20188050255936
+        val y = c.point_y + 1.74999008133764
+        val z = c.point_z - 1.36850168704571
+        val along = math_abs(r[0] * x + r[3] * y + r[6] * z)
+        print "point is {along} along b's edge"
+        expect(along < 0.911619624698099 + 0.21).to_equal(true)
+
+    it "reports no contact for a position that is not a number":
+        # @req REQ-SSPEC-LIB
+        step("Put the second cube at x = NaN")
+        val infinite = 1.0e308 * 10.0
+        val nan = infinite - infinite
+        val c = collide_obb_sat_3d(
+            0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 0.0, 0.0, 0.0,
+            nan, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 0.0, 0.0, 0.0)
+        expect(c.has_contact).to_equal(false)
+
 describe "axis-aligned parity":
     it "matches the axis-aligned function on a grid of unrotated boxes":
         # @req REQ-SSPEC-LIB
@@ -156,13 +188,17 @@ describe "PhysicsWorld3D rotated colliders":
         val _ = world.add_box_collider(node(2), 5.0, 0.5, 5.0)
         world.set_body_rotation_quat(node(1), C22, 0.0, 0.0, S22)
         world.detect_contacts()
-        # oracle: same geometry as above, normal from the cube down to the slab
-        expect(world.constraints.count).to_equal(1)
-        expect(world.constraints.body_a[0]).to_equal(0)
-        expect(world.constraints.body_b[0]).to_equal(1)
-        expect(near(world.constraints.normal_y[0], -1.0)).to_equal(true)
-        expect(near(world.constraints.penetration[0], 0.1)).to_equal(true)
-        expect(near(world.constraints.point_x[0], 3.0)).to_equal(true)
+        # oracle: same geometry as above, normal from the cube down to the slab; the
+        # slab holds both ends of the lowest edge, at z = 0.5 and z = -0.5
+        expect(world.constraints.count).to_equal(2)
+        for i in [0, 1]:
+            expect(world.constraints.body_a[i]).to_equal(0)
+            expect(world.constraints.body_b[i]).to_equal(1)
+            expect(near(world.constraints.normal_y[i], -1.0)).to_equal(true)
+            expect(near(world.constraints.penetration[i], 0.1)).to_equal(true)
+            expect(near(world.constraints.point_x[i], 3.0)).to_equal(true)
+            expect(near(math_abs(world.constraints.point_z[i]), 0.5)).to_equal(true)
+        expect(near(world.constraints.point_z[0] + world.constraints.point_z[1], 0.0)).to_equal(true)
 
     it "collides a sphere with the rotated faces of a beam":
         # @req REQ-SSPEC-LIB

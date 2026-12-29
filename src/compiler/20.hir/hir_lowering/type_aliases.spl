@@ -70,9 +70,17 @@ impl HirLowering:
             for parameter in alias.type_params:
                 arguments.push(HirType(kind: HirTypeKind.TypeParam(parameter.name, []), span: parameter.span))
             val saved_validation = self.exported_alias_validation_v1
+            val saved_bare_nominal = self.nominal_impl_header_owner
             self.exported_alias_validation_v1 = name
             self.validate_public_alias_parameters_v1(alias, id, arguments)
+            if alias.type_params.len() == 0:
+                match alias.type_.kind:
+                    case TypeKind.Named(_, bare_args):
+                        if bare_args.len() == 0:
+                            self.nominal_impl_header_owner = true
+                    case _: ()
             val expanded = HirType(kind: self.lower_named_symbol_kind(id, arguments, alias.span), span: alias.span)
+            self.nominal_impl_header_owner = saved_bare_nominal
             val reason = hir_exported_type_private_target_v1(self.symbols, expanded, 0)
             if reason != "":
                 self.error("public alias `" + name + "` exposes " + reason, alias.span)
@@ -201,6 +209,14 @@ impl HirLowering:
             return self.prescan_type_parameters[symbol_id.id].kind
         val position = self.type_alias_position(symbol_id)
         val is_alias = position >= 0
+        if is_alias and not self.suppress_alias_deprecation_warn:
+            if self.deprecated_symbol_ids.contains_key(symbol_id.id):
+                val alias_sym_name = self.symbols.symbols[symbol_id.id].name
+                val dep_msg = self.deprecated_symbol_ids[symbol_id.id]
+                if dep_msg != "":
+                    self.warning("use of deprecated alias `" + alias_sym_name + "`: " + dep_msg, span)
+                else:
+                    self.warning("use of deprecated alias `" + alias_sym_name + "`", span)
         if not is_alias and not self.nominal_type_templates.contains_key(symbol_id.id):
             return HirTypeKind.Named(symbol_id, arguments)
         if not is_alias and arguments.len() == 0 and self.nominal_impl_header_owner:
@@ -223,6 +239,36 @@ impl HirLowering:
                 self.error("cyclic {label} `{self.symbols.symbols[symbol_id.id].name}`", span)
                 return HirTypeKind.Error
         val declaration_label = if is_alias: "type alias" else: "type `{self.symbols.symbols[symbol_id.id].name}`"
+        # Bare type-constructor aliases such as `alias Optional = Option` or
+        # `alias MyBox = Box` declare 0 explicit parameters but alias a generic
+        # constructor; forward caller type arguments (`Optional<i64>`) directly
+        # to the bare named target inside a cycle-guarded frame.
+        if is_alias and parameters.len() == 0 and arguments.len() > 0:
+            val bare_target: Type = self.type_alias_targets[position]
+            match bare_target.kind:
+                case TypeKind.Named(bare_name, bare_args):
+                    if bare_args.len() == 0:
+                        val saved_names = self.type_alias_argument_names
+                        val saved_types = self.type_alias_argument_types
+                        val saved_owner = self.type_alias_current_owner
+                        val saved_scope = self.symbols.current_scope
+                        val saved_active = self.type_alias_active_ids
+                        self.type_alias_argument_names = []
+                        self.type_alias_argument_types = []
+                        self.type_alias_current_owner = owner
+                        self.symbols.current_scope = declaration_scope
+                        var active_frame: [i64] = []
+                        for active_id in saved_active:
+                            active_frame = active_frame.push(active_id)
+                        self.type_alias_active_ids = active_frame.push(symbol_id.id)
+                        val forwarded_kind = self.lower_named_kind(bare_name, arguments, span)
+                        self.type_alias_argument_names = saved_names
+                        self.type_alias_argument_types = saved_types
+                        self.type_alias_current_owner = saved_owner
+                        self.symbols.current_scope = saved_scope
+                        self.type_alias_active_ids = saved_active
+                        return forwarded_kind
+                case _: ()
         if arguments.len() > parameters.len():
             self.error("{declaration_label} expects {parameters.len()} type arguments, got {arguments.len()}", span)
             return HirTypeKind.Error

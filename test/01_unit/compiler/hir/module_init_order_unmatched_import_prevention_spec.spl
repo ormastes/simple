@@ -1,0 +1,126 @@
+# @cover src/compiler/20.hir/module_initialization_order.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Module initialization order: unmatched short-path imports without surfaces (prevention)
+
+Prevention spec for `interp_statement_order_without_surfaces_silent_2026-12-23`:
+When HIR is lowered without module surfaces (`HirLowering.with_filename`) and
+providers are supplied directly, `hir_module_initializations_in_order` must:
+1. Record `unmatched_import` on a provider module with top-level statements
+   whenever a short-path `use` (including `use a.b.item`, `use a.b.{item}`,
+   `use a.b`, `use a.b.*`, `use a.b as alias`) refers to it via compiler layer
+   candidates — never silently dropping its statements.
+2. Never falsely blame an unrelated loaded provider that only shares the final
+   leaf name segment.
+3. Leave `unmatched_import` empty for providers with no top-level statements,
+   and resolve exact or untiered stdlib imports cleanly with their statements.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.module_initialization_order.{ModuleInitialization, hir_module_initializations_in_order}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn lower_no_surfaces(name: text, content: text) -> HirModule:
+    val parsed = parse_full_frontend(content, "{name}.spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename("{name}.spl")
+    lowering.lower_parser_module_unstub(parsed, false)
+
+fn unmatched_for_provider(entry: HirModule, provider: HirModule) -> text:
+    for step_ in hir_module_initializations_in_order(entry, [provider]):
+        val step: ModuleInitialization = step_
+        if step.module.name == provider.name:
+            return step.unmatched_import
+    "<missing>"
+
+fn initializer_count_for_provider(entry: HirModule, provider: HirModule) -> i64:
+    for step_ in hir_module_initializations_in_order(entry, [provider]):
+        val step: ModuleInitialization = step_
+        if step.module.name == provider.name:
+            return step.initializers.len()
+    -1
+
+describe "module initialization order without surfaces: unmatched import resolution":
+    it "flags every short-path use form targeting compiler.frontend.core.steps instead of silently dropping statements":
+        val steps = lower_no_surfaces("compiler.frontend.core.steps", "fn one() -> i64: 1\none()\n")
+        val forms = [
+            "use compiler.core.steps",
+            "use compiler.core.steps.\{one\}",
+            "use compiler.core.steps.one",
+            "use compiler.core.steps.*",
+            "use compiler.core.steps as st"
+        ]
+        for use_line in forms:
+            val entry = lower_no_surfaces("app.entry", use_line + "\nfn main() -> i64: 1\n")
+            val blamed = unmatched_for_provider(entry, steps)
+            expect(blamed.starts_with("compiler.core.steps")).to_equal(true)
+
+    it "matches nested compiler layer candidates across shb, interpreter, and linker owners in item-import form":
+        val shb_mod = lower_no_surfaces("compiler.driver.shb.alpha", "fn init_a() -> i64: 1\ninit_a()\n")
+        val entry_shb = lower_no_surfaces("app.entry", "use compiler.shb.alpha.init_a\nfn main() -> i64: 1\n")
+        expect(unmatched_for_provider(entry_shb, shb_mod)).to_equal("compiler.shb.alpha.init_a")
+
+        val interp_mod = lower_no_surfaces("compiler.interp.interpreter.beta", "fn init_b() -> i64: 1\ninit_b()\n")
+        val entry_interp = lower_no_surfaces("app.entry", "use compiler.interpreter.beta.init_b\nfn main() -> i64: 1\n")
+        expect(unmatched_for_provider(entry_interp, interp_mod)).to_equal("compiler.interpreter.beta.init_b")
+
+        val linker_mod = lower_no_surfaces("compiler.backend.linker.gamma", "fn init_c() -> i64: 1\ninit_c()\n")
+        val entry_linker = lower_no_surfaces("app.entry", "use linker.gamma.init_c\nfn main() -> i64: 1\n")
+        expect(unmatched_for_provider(entry_linker, linker_mod)).to_equal("linker.gamma.init_c")
+
+    it "never falsely blames an unrelated module that shares only the final segment":
+        val steps = lower_no_surfaces("compiler.frontend.core.steps", "fn one() -> i64: 1\none()\n")
+        val unrelated_forms = [
+            "use vendor.other.steps",
+            "use vendor.other.steps.one",
+            "use vendor.other.steps.\{one\}",
+            "use app.tools.steps",
+            "use app.tools.steps.one"
+        ]
+        for use_line in unrelated_forms:
+            val entry = lower_no_surfaces("app.entry", use_line + "\nfn main() -> i64: 1\n")
+            expect(unmatched_for_provider(entry, steps)).to_equal("")
+
+    it "does not flag a provider that has only val bindings and no top-level statements":
+        val vals_only = lower_no_surfaces("compiler.frontend.core.steps", "val ANSWER = 42\nfn one() -> i64: ANSWER\n")
+        val entry = lower_no_surfaces("app.entry", "use compiler.core.steps.one\nfn main() -> i64: 1\n")
+        expect(unmatched_for_provider(entry, vals_only)).to_equal("")
+        expect(initializer_count_for_provider(entry, vals_only)).to_equal(1)
+
+    it "matches exact canonical and untiered stdlib imports cleanly with their statements":
+        val exact_steps = lower_no_surfaces("compiler.frontend.core.steps", "fn one() -> i64: 1\none()\n")
+        val exact_entry = lower_no_surfaces("app.entry", "use compiler.frontend.core.steps.one\nfn main() -> i64: 1\n")
+        expect(unmatched_for_provider(exact_entry, exact_steps)).to_equal("")
+        expect(initializer_count_for_provider(exact_entry, exact_steps)).to_equal(1)
+
+        val std_steps = lower_no_surfaces("std.nogc_sync_mut.steps", "fn one() -> i64: 1\none()\n")
+        val std_entry = lower_no_surfaces("app.entry", "use std.steps.one\nfn main() -> i64: 1\n")
+        expect(unmatched_for_provider(std_entry, std_steps)).to_equal("")
+        expect(initializer_count_for_provider(std_entry, std_steps)).to_equal(1)
+
+    it "errors in interpreter for unmatched short-path item import and does not error for unrelated leaf-name import":
+        val steps = lower_no_surfaces("compiler.frontend.core.steps", "fn one() -> i64: 1\none()\n")
+        val none: Dict<text, HirModule> = {}
+
+        val bad_entry = lower_no_surfaces("app.entry", "use compiler.core.steps.one\nfn main() -> i64: 1\n")
+        match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(bad_entry, none, {"app.entry": bad_entry, "compiler.frontend.core.steps": steps}):
+            case Ok(_):
+                expect("ran silently").to_equal("error naming unmatched import")
+            case Err(error):
+                expect(error.message).to_contain("compiler.frontend.core.steps")
+                expect(error.message).to_contain("compiler.core.steps.one")
+
+        val unrelated_entry = lower_no_surfaces("app.entry", "use vendor.other.steps.one\nfn main() -> i64: 7\n")
+        match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(unrelated_entry, none, {"app.entry": unrelated_entry, "compiler.frontend.core.steps": steps}):
+            case Ok(BackendResult.Value(Value.Int(v))):
+                expect(v).to_equal(7)
+            case Ok(_):
+                expect("other ok").to_equal("int 7")
+            case Err(error):
+                expect(error.message).to_equal("no error expected for unrelated module")

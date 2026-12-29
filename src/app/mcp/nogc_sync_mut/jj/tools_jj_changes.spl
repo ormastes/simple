@@ -4,7 +4,7 @@
 #        absorb, abandon, restore, rebase, revert, parallelize
 
 use app.mcp.nogc_sync_mut.jj.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, escape_json, make_tool_result, make_error_response, make_tool_schema_multi, make_tool_schema, make_no_param_tool, make_prop, make_prop_bool, make_prop_int, extract_nested_string, extract_arguments_dict, handle_jj_result}
-use app.mcp.nogc_sync_mut.jj.jj_runner.{JjResult, jj_run, jj_run_with_args, shell_quote}
+use app.mcp.nogc_sync_mut.jj.jj_runner.{JjResult, jj_run_with_args, is_safe_jj_arg, parse_jj_multi_args}
 
 # --- 1. jj_new ---
 
@@ -22,16 +22,22 @@ fn handle_jj_new(id: String, body: String, repo_path: String) -> String:
     val message = extract_nested_string(body, "arguments", "message")
     val insert_before = extract_nested_string(body, "arguments", "insert_before")
     val insert_after = extract_nested_string(body, "arguments", "insert_after")
-    var cmd = "new"
+    var args: [String] = ["new"]
     if insert_before == "true":
-        cmd = cmd + " --insert-before"
+        args.push("--insert-before")
     if insert_after == "true":
-        cmd = cmd + " --insert-after"
+        args.push("--insert-after")
     if message != "":
-        cmd = cmd + " -m " + shell_quote(message)
+        args.push("--message=" + message)
     if revisions != "":
-        cmd = cmd + " " + revisions
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        match parse_jj_multi_args(revisions):
+            case Ok(revs):
+                args.push("--")
+                for r in revs:
+                    args.push(r)
+            case Err(err):
+                return make_error_response(id, -32602, err)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 2. jj_describe ---
 
@@ -47,14 +53,17 @@ fn handle_jj_describe(id: String, body: String, repo_path: String) -> String:
     val revision = extract_nested_string(body, "arguments", "revision")
     val message = extract_nested_string(body, "arguments", "message")
     val stdin = extract_nested_string(body, "arguments", "stdin")
-    var cmd = "describe"
+    var args: [String] = ["describe"]
     if revision != "":
-        cmd = cmd + " -r " + revision
+        if not is_safe_jj_arg(revision):
+            return make_error_response(id, -32602, "Invalid parameter: revision")
+        args.push("-r")
+        args.push(revision)
     if message != "":
-        cmd = cmd + " -m " + shell_quote(message)
+        args.push("--message=" + message)
     if stdin == "true":
-        cmd = cmd + " --stdin"
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        args.push("--stdin")
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 3. jj_commit ---
 
@@ -63,10 +72,10 @@ fn schema_jj_commit() -> String:
 
 fn handle_jj_commit(id: String, body: String, repo_path: String) -> String:
     val message = extract_nested_string(body, "arguments", "message")
-    var cmd = "commit"
+    var args: [String] = ["commit"]
     if message != "":
-        cmd = cmd + " -m " + shell_quote(message)
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        args.push("--message=" + message)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 4. jj_squash ---
 
@@ -82,14 +91,20 @@ fn handle_jj_squash(id: String, body: String, repo_path: String) -> String:
     val revision = extract_nested_string(body, "arguments", "revision")
     val into_rev = extract_nested_string(body, "arguments", "into")
     val message = extract_nested_string(body, "arguments", "message")
-    var cmd = "squash"
+    var args: [String] = ["squash"]
     if revision != "":
-        cmd = cmd + " -r " + revision
+        if not is_safe_jj_arg(revision):
+            return make_error_response(id, -32602, "Invalid parameter: revision")
+        args.push("-r")
+        args.push(revision)
     if into_rev != "":
-        cmd = cmd + " --into " + into_rev
+        if not is_safe_jj_arg(into_rev):
+            return make_error_response(id, -32602, "Invalid parameter: into")
+        args.push("--into")
+        args.push(into_rev)
     if message != "":
-        cmd = cmd + " -m " + shell_quote(message)
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        args.push("--message=" + message)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 5. jj_split ---
 
@@ -103,12 +118,21 @@ fn schema_jj_split() -> String:
 fn handle_jj_split(id: String, body: String, repo_path: String) -> String:
     val revision = extract_nested_string(body, "arguments", "revision")
     val paths = extract_nested_string(body, "arguments", "paths")
-    var cmd = "split"
+    var args: [String] = ["split"]
     if revision != "":
-        cmd = cmd + " -r " + revision
+        if not is_safe_jj_arg(revision):
+            return make_error_response(id, -32602, "Invalid parameter: revision")
+        args.push("-r")
+        args.push(revision)
     if paths != "":
-        cmd = cmd + " " + paths
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        match parse_jj_multi_args(paths):
+            case Ok(path_list):
+                args.push("--")
+                for p in path_list:
+                    args.push(p)
+            case Err(err):
+                return make_error_response(id, -32602, err)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 6. jj_duplicate ---
 
@@ -117,10 +141,16 @@ fn schema_jj_duplicate() -> String:
 
 fn handle_jj_duplicate(id: String, body: String, repo_path: String) -> String:
     val revisions = extract_nested_string(body, "arguments", "revisions")
-    var cmd = "duplicate"
+    var args: [String] = ["duplicate"]
     if revisions != "":
-        cmd = cmd + " " + revisions
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        match parse_jj_multi_args(revisions):
+            case Ok(revs):
+                args.push("--")
+                for r in revs:
+                    args.push(r)
+            case Err(err):
+                return make_error_response(id, -32602, err)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 7. jj_edit ---
 
@@ -129,10 +159,13 @@ fn schema_jj_edit() -> String:
 
 fn handle_jj_edit(id: String, body: String, repo_path: String) -> String:
     val revision = extract_nested_string(body, "arguments", "revision")
-    var cmd = "edit"
+    var args: [String] = ["edit"]
     if revision != "":
-        cmd = cmd + " " + revision
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        if not is_safe_jj_arg(revision):
+            return make_error_response(id, -32602, "Invalid parameter: revision")
+        args.push("--")
+        args.push(revision)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 8. jj_diffedit ---
 
@@ -141,10 +174,13 @@ fn schema_jj_diffedit() -> String:
 
 fn handle_jj_diffedit(id: String, body: String, repo_path: String) -> String:
     val revision = extract_nested_string(body, "arguments", "revision")
-    var cmd = "diffedit"
+    var args: [String] = ["diffedit"]
     if revision != "":
-        cmd = cmd + " -r " + revision
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        if not is_safe_jj_arg(revision):
+            return make_error_response(id, -32602, "Invalid parameter: revision")
+        args.push("-r")
+        args.push(revision)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 9. jj_absorb ---
 
@@ -152,7 +188,7 @@ fn schema_jj_absorb() -> String:
     make_no_param_tool("jj_absorb", "Move changes from the working copy into relevant earlier commits", false, false, false)
 
 fn handle_jj_absorb(id: String, body: String, repo_path: String) -> String:
-    handle_jj_result(id, jj_run("absorb", repo_path))
+    handle_jj_result(id, jj_run_with_args(["absorb"], repo_path))
 
 # --- 10. jj_abandon ---
 
@@ -161,10 +197,16 @@ fn schema_jj_abandon() -> String:
 
 fn handle_jj_abandon(id: String, body: String, repo_path: String) -> String:
     val revisions = extract_nested_string(body, "arguments", "revisions")
-    var cmd = "abandon"
+    var args: [String] = ["abandon"]
     if revisions != "":
-        cmd = cmd + " " + revisions
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        match parse_jj_multi_args(revisions):
+            case Ok(revs):
+                args.push("--")
+                for r in revs:
+                    args.push(r)
+            case Err(err):
+                return make_error_response(id, -32602, err)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 11. jj_restore ---
 
@@ -180,14 +222,26 @@ fn handle_jj_restore(id: String, body: String, repo_path: String) -> String:
     val from = extract_nested_string(body, "arguments", "from")
     val to = extract_nested_string(body, "arguments", "to")
     val paths = extract_nested_string(body, "arguments", "paths")
-    var cmd = "restore"
+    var args: [String] = ["restore"]
     if from != "":
-        cmd = cmd + " --from " + from
+        if not is_safe_jj_arg(from):
+            return make_error_response(id, -32602, "Invalid parameter: from")
+        args.push("--from")
+        args.push(from)
     if to != "":
-        cmd = cmd + " --to " + to
+        if not is_safe_jj_arg(to):
+            return make_error_response(id, -32602, "Invalid parameter: to")
+        args.push("--to")
+        args.push(to)
     if paths != "":
-        cmd = cmd + " " + paths
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        match parse_jj_multi_args(paths):
+            case Ok(path_list):
+                args.push("--")
+                for p in path_list:
+                    args.push(p)
+            case Err(err):
+                return make_error_response(id, -32602, err)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 12. jj_rebase ---
 
@@ -205,16 +259,28 @@ fn handle_jj_rebase(id: String, body: String, repo_path: String) -> String:
     val destination = extract_nested_string(body, "arguments", "destination")
     val source = extract_nested_string(body, "arguments", "source")
     val branch = extract_nested_string(body, "arguments", "branch")
-    var cmd = "rebase"
+    var args: [String] = ["rebase"]
     if revisions != "":
-        cmd = cmd + " -r " + revisions
+        if not is_safe_jj_arg(revisions):
+            return make_error_response(id, -32602, "Invalid parameter: revisions")
+        args.push("-r")
+        args.push(revisions)
     if source != "":
-        cmd = cmd + " -s " + source
+        if not is_safe_jj_arg(source):
+            return make_error_response(id, -32602, "Invalid parameter: source")
+        args.push("-s")
+        args.push(source)
     if branch != "":
-        cmd = cmd + " -b " + branch
+        if not is_safe_jj_arg(branch):
+            return make_error_response(id, -32602, "Invalid parameter: branch")
+        args.push("-b")
+        args.push(branch)
     if destination != "":
-        cmd = cmd + " -d " + destination
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        if not is_safe_jj_arg(destination):
+            return make_error_response(id, -32602, "Invalid parameter: destination")
+        args.push("-d")
+        args.push(destination)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 13. jj_revert ---
 
@@ -223,10 +289,13 @@ fn schema_jj_revert() -> String:
 
 fn handle_jj_revert(id: String, body: String, repo_path: String) -> String:
     val revisions = extract_nested_string(body, "arguments", "revisions")
-    var cmd = "revert"
+    var args: [String] = ["revert"]
     if revisions != "":
-        cmd = cmd + " -r " + revisions
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        if not is_safe_jj_arg(revisions):
+            return make_error_response(id, -32602, "Invalid parameter: revisions")
+        args.push("-r")
+        args.push(revisions)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 
 # --- 14. jj_parallelize ---
 
@@ -235,8 +304,14 @@ fn schema_jj_parallelize() -> String:
 
 fn handle_jj_parallelize(id: String, body: String, repo_path: String) -> String:
     val revisions = extract_nested_string(body, "arguments", "revisions")
-    var cmd = "parallelize"
+    var args: [String] = ["parallelize"]
     if revisions != "":
-        cmd = cmd + " " + revisions
-    handle_jj_result(id, jj_run(cmd, repo_path))
+        match parse_jj_multi_args(revisions):
+            case Ok(revs):
+                args.push("--")
+                for r in revs:
+                    args.push(r)
+            case Err(err):
+                return make_error_response(id, -32602, err)
+    handle_jj_result(id, jj_run_with_args(args, repo_path))
 

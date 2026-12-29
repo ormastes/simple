@@ -1,0 +1,179 @@
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Statement-position if/elif/else with heterogeneous branch types (prevention)
+
+Prevention spec for `statement_if_branches_with_text_and_bool_refused_2026-12-26`:
+Verifies that statement-position `if` / `elif` / `else` chains whose branches
+end in heterogeneous types (`text`, `bool`, `i64`, `f64`, `i64?`, `[i64]`, unit)
+are accepted without `E-TYPE-BOOL-TEXT` or branch-join mismatches across
+Advisory and Deny typecheck severities and native LLVM execution, while
+expression-position `if` / `elif` / `else` (bound, returned, or function-result
+tail) still enforces branch type agreement.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+
+val PRELUDE: text =
+    "fn ret_text() -> text:\n" +
+    "    \"ok\"\n" +
+    "fn ret_bool() -> bool:\n" +
+    "    false\n" +
+    "fn ret_int() -> i64:\n" +
+    "    42\n" +
+    "fn ret_float() -> f64:\n" +
+    "    3.5\n" +
+    "struct Pair:\n" +
+    "    a: i64\n" +
+    "    b: i64\n" +
+    "fn ret_pair() -> Pair:\n" +
+    "    Pair(a: 1, b: 2)\n" +
+    "fn ret_list() -> [i64]:\n" +
+    "    [1, 2]\n" +
+    "fn ret_unit():\n" +
+    "    val _x = 1\n\n"
+
+fn typecheck_errors(body: text, severity: TypecheckPassSeverity) -> text:
+    val module = parse_full_frontend(PRELUDE + body, "stmt_if_prev.spl", "stmt_if_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("stmt_if_prev.spl")
+    val hir = lowering.lower_module(module)
+    expect(lowering.errors.len()).to_equal(0)
+    collect_module_typecheck_receipt_v1("stmt_if_prev", hir, severity).errors.join("\n")
+
+val NATIVE_STMT_IF_SOURCE: text =
+    "var g_trace: text = \"\"\n" +
+    "fn take(tag: text) -> text:\n" +
+    "    g_trace = g_trace + tag + \":\"\n" +
+    "    tag\n" +
+    "fn flag(tag: text) -> bool:\n" +
+    "    g_trace = g_trace + tag + \":\"\n" +
+    "    false\n" +
+    "fn count(tag: text) -> i64:\n" +
+    "    g_trace = g_trace + tag + \":\"\n" +
+    "    7\n" +
+    "fn noop(tag: text):\n" +
+    "    g_trace = g_trace + tag + \":\"\n" +
+    "fn dispatch(k: i64):\n" +
+    "    if k == 0:\n" +
+    "        take(\"T\")\n" +
+    "    elif k == 1:\n" +
+    "        flag(\"B\")\n" +
+    "    elif k == 2:\n" +
+    "        count(\"I\")\n" +
+    "    else:\n" +
+    "        noop(\"U\")\n" +
+    "fn main() -> i64:\n" +
+    "    dispatch(0)\n" +
+    "    dispatch(1)\n" +
+    "    dispatch(2)\n" +
+    "    dispatch(3)\n" +
+    "    print(g_trace)\n" +
+    "    0\n"
+
+describe "statement-position if/elif/else with heterogeneous branch types":
+    it "accepts text, bool, i64, and unit branches in one statement if/elif/else chain":
+        val body =
+            "fn f(k: i64) -> i64:\n" +
+            "    if k == 0:\n" +
+            "        ret_text()\n" +
+            "    elif k == 1:\n" +
+            "        ret_bool()\n" +
+            "    elif k == 2:\n" +
+            "        ret_int()\n" +
+            "    else:\n" +
+            "        ret_unit()\n" +
+            "    k\n"
+        expect(typecheck_errors(body, TypecheckPassSeverity.Advisory)).to_equal("")
+        expect(typecheck_errors(body, TypecheckPassSeverity.Deny)).to_equal("")
+
+    it "accepts if/elif without else ending in text, bool, and i64":
+        val body =
+            "fn f(k: i64) -> i64:\n" +
+            "    if k == 0:\n" +
+            "        ret_text()\n" +
+            "    elif k == 1:\n" +
+            "        ret_bool()\n" +
+            "    elif k == 2:\n" +
+            "        ret_int()\n" +
+            "    k\n"
+        expect(typecheck_errors(body, TypecheckPassSeverity.Advisory)).to_equal("")
+        expect(typecheck_errors(body, TypecheckPassSeverity.Deny)).to_equal("")
+
+    it "accepts f64, struct, [i64], text, bool, and unit across a statement elif chain":
+        val body =
+            "fn f(k: i64) -> bool:\n" +
+            "    if k == 0:\n" +
+            "        ret_float()\n" +
+            "    elif k == 1:\n" +
+            "        ret_pair()\n" +
+            "    elif k == 2:\n" +
+            "        ret_list()\n" +
+            "    elif k == 3:\n" +
+            "        ret_text()\n" +
+            "    elif k == 4:\n" +
+            "        ret_bool()\n" +
+            "    else:\n" +
+            "        ret_unit()\n" +
+            "    true\n"
+        expect(typecheck_errors(body, TypecheckPassSeverity.Advisory)).to_equal("")
+        expect(typecheck_errors(body, TypecheckPassSeverity.Deny)).to_equal("")
+
+    it "accepts nested heterogeneous if/elif/else statements inside loops and void function tails":
+        val body =
+            "fn f(k: i64):\n" +
+            "    for i in 0..3:\n" +
+            "        if i == 0:\n" +
+            "            ret_text()\n" +
+            "        elif i == 1:\n" +
+            "            ret_bool()\n" +
+            "        else:\n" +
+            "            ret_int()\n" +
+            "    if k == 0:\n" +
+            "        ret_text()\n" +
+            "    elif k == 1:\n" +
+            "        ret_bool()\n" +
+            "    elif k == 2:\n" +
+            "        ret_int()\n" +
+            "    else:\n" +
+            "        ret_unit()\n"
+        expect(typecheck_errors(body, TypecheckPassSeverity.Advisory)).to_equal("")
+        expect(typecheck_errors(body, TypecheckPassSeverity.Deny)).to_equal("")
+
+    it "still refuses heterogeneous text vs bool in expression position (binding, return, result tail)":
+        val bound =
+            "fn f(k: i64) -> i64:\n" +
+            "    val x = if k == 0:\n" +
+            "        ret_text()\n" +
+            "    elif k == 1:\n" +
+            "        ret_bool()\n" +
+            "    else:\n" +
+            "        ret_text()\n" +
+            "    k\n"
+        val ret_expr =
+            "fn f(c: bool) -> text:\n" +
+            "    return if c: ret_text() else: ret_bool()\n"
+        val tail_expr =
+            "fn f(c: bool) -> text:\n" +
+            "    if c:\n" +
+            "        ret_text()\n" +
+            "    else:\n" +
+            "        ret_bool()\n"
+        expect(typecheck_errors(bound, TypecheckPassSeverity.Advisory)).to_contain("E-TYPE-BOOL-TEXT")
+        expect(typecheck_errors(ret_expr, TypecheckPassSeverity.Advisory)).to_contain("E-TYPE-BOOL-TEXT")
+        expect(typecheck_errors(tail_expr, TypecheckPassSeverity.Advisory)).to_contain("E-TYPE-BOOL-TEXT")
+
+    if host_os() != "linux":
+        skip("compiles and runs heterogeneous statement if/elif/else natively", "the link line uses Linux linker flags")
+    else:
+        it "compiles and runs heterogeneous statement if/elif/else natively":
+            expect(native_program_output(NATIVE_STMT_IF_SOURCE, "statement_if_heterogeneous_branches_prev")).to_equal("T:B:I:U:\n")

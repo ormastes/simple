@@ -555,7 +555,7 @@ fn u8_array_rejected_in_annotated_let_and_assignment() {
 #[test]
 fn primitive_array_invariance_rejects_all_element_crossings() {
     let bad = [
-        ("i64 into u8", "fn f(a: [i64]) -> i64:\n    val w: [u8] = a\n    0\n", "[u8]", "[i64]"),
+        ("i64 into u16", "fn f(a: [i64]) -> i64:\n    val w: [u16] = a\n    0\n", "[u16]", "[i64]"),
         ("u8 into i64", "fn f(b: [u8]) -> i64:\n    val w: [i64] = b\n    0\n", "[i64]", "[u8]"),
         ("i32 into u32", "fn f(a: [i32]) -> i64:\n    val w: [u32] = a\n    0\n", "[u32]", "[i32]"),
         ("u32 into i32", "fn f(a: [u32]) -> i64:\n    val w: [i32] = a\n    0\n", "[i32]", "[u32]"),
@@ -574,7 +574,7 @@ fn primitive_array_invariance_rejects_all_element_crossings() {
         ("return i64 into f64", "fn f(a: [i64]) -> [f64]:\n    return a\n", "[f64]", "[i64]"),
         ("field i32 into u32", "struct S:\n    xs: [u32]\n\nfn f(a: [i32]) -> S:\n    S(xs: a)\n", "[u32]", "[i32]"),
         ("nested i32 into u32", "fn f(a: [i32]) -> i64:\n    val rows: [[u32]] = [a]\n    0\n", "[u32]", "[i32]"),
-        ("push i64 into u8 rows", "fn f(a: [i64]) -> i64:\n    var rows: [[u8]] = []\n    rows.push(a)\n    0\n", "[u8]", "[i64]"),
+        ("push i64 into u32 rows", "fn f(a: [i64]) -> i64:\n    var rows: [[u32]] = []\n    rows.push(a)\n    0\n", "[u32]", "[i64]"),
         ("optional i32 into u32", "fn f(a: [i32]?) -> i64:\n    val w: [u32]? = a\n    0\n", "[u32]", "[i32]"),
     ];
     let good = [
@@ -586,6 +586,8 @@ fn primitive_array_invariance_rejects_all_element_crossings() {
         ("untyped list param", "fn take(xs: list) -> i64:\n    0\n\nfn f(a: [i32]) -> i64:\n    take(a)\n"),
         ("widening single element", "fn f(b: u8) -> i64:\n    var xs: [i64] = []\n    xs.push(b)\n    0\n"),
         ("explicit map", "fn f(a: [i32]) -> i64:\n    val w: [u32] = a.map(\\x: x as u32)\n    0\n"),
+        ("seed text.bytes into u8", "fn take(b: [u8]) -> i64:\n    0\n\nfn f(s: text) -> i64:\n    take(s.bytes())\n"),
+        ("seed text.bytes local into u8", "fn f(s: text) -> [u8]:\n    val b = s.bytes()\n    b\n"),
     ];
     let mut wrong = Vec::new();
     for (label, src, want_ty, found_ty) in bad {

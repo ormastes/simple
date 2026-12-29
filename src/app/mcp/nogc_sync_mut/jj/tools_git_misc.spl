@@ -2,8 +2,8 @@
 #
 # Tools: reset, clean, stash, revert, bisect, config, worktree, set_working_dir
 
-use app.mcp.nogc_sync_mut.jj.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, escape_json, make_tool_result, make_error_response, make_tool_schema_multi, make_tool_schema, make_no_param_tool, make_prop, make_prop_bool, make_prop_int, extract_nested_string, extract_arguments_dict}
-use app.mcp.nogc_sync_mut.jj.jj_runner.{JjResult, jj_run, jj_run_with_args, shell_quote}
+use app.mcp.nogc_sync_mut.jj.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, escape_json, make_tool_result, make_error_response, make_tool_schema_multi, make_tool_schema, make_no_param_tool, make_prop, make_prop_bool, make_prop_int, extract_nested_string, extract_arguments_dict, truncate_output}
+use app.mcp.nogc_sync_mut.jj.jj_runner.{JjResult, jj_run_with_args, is_safe_jj_arg}
 use app.mcp.nogc_sync_mut.jj.warning.{git_compat_warning, git_compat_warning_no_equiv, show_warnings, handle_git_result_simple}
 use common.text.{NL}
 
@@ -22,23 +22,26 @@ pub fn schema_git_reset() -> String:
     make_tool_schema_multi("git_reset", "[Git compat] Reset changes (translates to jj restore/abandon)", props, "[]", false, true, false)
 
 pub fn handle_git_reset(id: String, body: String, repo_path: String) -> String:
-    val args = extract_arguments_dict(body)
-    val mode = args.get("mode") ?? "mixed"
-    val revision = args.get("revision") ?? ""
+    val mode_raw = extract_nested_string(body, "arguments", "mode")
+    val mode = if mode_raw == "": "mixed" else: mode_raw
+    val revision = extract_nested_string(body, "arguments", "revision")
     val warning = git_compat_warning("git_reset", "jj restore/abandon", "jj_restore")
     if mode == "hard":
         # hard reset -> jj restore (discard all changes)
-        var cmd = "restore"
+        var args: [String] = ["restore"]
         if revision != "":
-            cmd = cmd + " --from " + shell_quote(revision)
-        val result = jj_run(cmd, repo_path)
+            if not is_safe_jj_arg(revision):
+                return make_error_response(id, -32602, "Invalid parameter: revision")
+            args.push("--from")
+            args.push(revision)
+        val result = jj_run_with_args(args, repo_path)
         if result.success:
             var msg = warning
             msg = msg + "Note: 'git reset --hard' translates to 'jj restore' which discards working copy changes.{NL}"
             msg = msg + result.stdout
-            make_tool_result(id, msg)
+            make_tool_result(id, truncate_output(msg))
         else:
-            make_error_response(id, -32603, result.stderr)
+            make_error_response(id, -32603, truncate_output(result.stderr))
     else:
         # soft/mixed - explain the jj model
         var parts = []
@@ -100,7 +103,9 @@ pub fn handle_git_revert(id: String, body: String, repo_path: String) -> String:
     val revision = extract_nested_string(body, "arguments", "revision")
     if revision == "":
         return make_error_response(id, -32602, "Missing required parameter: revision")
-    handle_git_result_simple(id, jj_run("revert -r " + shell_quote(revision), repo_path), "git_revert", "jj revert", "jj_revert")
+    if not is_safe_jj_arg(revision):
+        return make_error_response(id, -32602, "Invalid parameter: revision")
+    handle_git_result_simple(id, jj_run_with_args(["revert", "-r", revision], repo_path), "git_revert", "jj revert", "jj_revert")
 
 # =============================================================================
 # Tool 24: git_bisect -> manual workflow explanation
@@ -144,33 +149,37 @@ pub fn schema_git_config() -> String:
     make_tool_schema_multi("git_config", "[Git compat] Manage configuration (translates to jj config)", props, "[]", false, false, true)
 
 pub fn handle_git_config(id: String, body: String, repo_path: String) -> String:
-    val args = extract_arguments_dict(body)
-    val action = args.get("action") ?? "list"
-    val name = args.get("name") ?? ""
-    val value = args.get("value") ?? ""
+    val action_raw = extract_nested_string(body, "arguments", "action")
+    val action = if action_raw == "": "list" else: action_raw
+    val name = extract_nested_string(body, "arguments", "name")
+    val value = extract_nested_string(body, "arguments", "value")
     val warning = git_compat_warning("git_config", "jj config", "jj_config")
     if action == "list":
-        val result = jj_run("config list", repo_path)
+        val result = jj_run_with_args(["config", "list"], repo_path)
         if result.success:
-            make_tool_result(id, warning + result.stdout)
+            make_tool_result(id, truncate_output(warning + result.stdout))
         else:
-            make_error_response(id, -32603, result.stderr)
+            make_error_response(id, -32603, truncate_output(result.stderr))
     elif action == "get":
         if name == "":
             return make_error_response(id, -32602, "Missing required parameter: name (for get)")
-        val result = jj_run("config get " + shell_quote(name), repo_path)
+        if not is_safe_jj_arg(name):
+            return make_error_response(id, -32602, "Invalid parameter: name")
+        val result = jj_run_with_args(["config", "get", "--", name], repo_path)
         if result.success:
-            make_tool_result(id, warning + result.stdout)
+            make_tool_result(id, truncate_output(warning + result.stdout))
         else:
-            make_error_response(id, -32603, result.stderr)
+            make_error_response(id, -32603, truncate_output(result.stderr))
     elif action == "set":
         if name == "" or value == "":
             return make_error_response(id, -32602, "Missing required parameters: name, value (for set)")
-        val result = jj_run("config set --user " + shell_quote(name) + " " + shell_quote(value), repo_path)
+        if not is_safe_jj_arg(name):
+            return make_error_response(id, -32602, "Invalid parameter: name")
+        val result = jj_run_with_args(["config", "set", "--user", "--", name, value], repo_path)
         if result.success:
-            make_tool_result(id, warning + result.stdout)
+            make_tool_result(id, truncate_output(warning + result.stdout))
         else:
-            make_error_response(id, -32603, result.stderr)
+            make_error_response(id, -32603, truncate_output(result.stderr))
     else:
         make_error_response(id, -32602, "Unknown action: " + action + ". Use: get, set, list")
 
@@ -191,36 +200,45 @@ pub fn schema_git_worktree() -> String:
     make_tool_schema_multi("git_worktree", "[Git compat] Manage worktrees (translates to jj workspace)", props, "[]", false, false, false)
 
 pub fn handle_git_worktree(id: String, body: String, repo_path: String) -> String:
-    val args = extract_arguments_dict(body)
-    val action = args.get("action") ?? "list"
-    val path = args.get("path") ?? ""
-    val name = args.get("name") ?? ""
+    val action_raw = extract_nested_string(body, "arguments", "action")
+    val action = if action_raw == "": "list" else: action_raw
+    val path = extract_nested_string(body, "arguments", "path")
+    val name = extract_nested_string(body, "arguments", "name")
     val warning = git_compat_warning("git_worktree", "jj workspace", "jj_workspace")
     if action == "list":
-        val result = jj_run("workspace list", repo_path)
+        val result = jj_run_with_args(["workspace", "list"], repo_path)
         if result.success:
-            make_tool_result(id, warning + result.stdout)
+            make_tool_result(id, truncate_output(warning + result.stdout))
         else:
-            make_error_response(id, -32603, result.stderr)
+            make_error_response(id, -32603, truncate_output(result.stderr))
     elif action == "add":
         if path == "":
             return make_error_response(id, -32602, "Missing required parameter: path (for add)")
-        var cmd = "workspace add " + shell_quote(path)
+        if not is_safe_jj_arg(path):
+            return make_error_response(id, -32602, "Invalid parameter: path")
+        var args: [String] = ["workspace", "add"]
         if name != "":
-            cmd = cmd + " --name " + shell_quote(name)
-        val result = jj_run(cmd, repo_path)
+            if not is_safe_jj_arg(name):
+                return make_error_response(id, -32602, "Invalid parameter: name")
+            args.push("--name")
+            args.push(name)
+        args.push("--")
+        args.push(path)
+        val result = jj_run_with_args(args, repo_path)
         if result.success:
-            make_tool_result(id, warning + result.stdout)
+            make_tool_result(id, truncate_output(warning + result.stdout))
         else:
-            make_error_response(id, -32603, result.stderr)
+            make_error_response(id, -32603, truncate_output(result.stderr))
     elif action == "forget":
         if name == "":
             return make_error_response(id, -32602, "Missing required parameter: name (for forget)")
-        val result = jj_run("workspace forget " + shell_quote(name), repo_path)
+        if not is_safe_jj_arg(name):
+            return make_error_response(id, -32602, "Invalid parameter: name")
+        val result = jj_run_with_args(["workspace", "forget", "--", name], repo_path)
         if result.success:
-            make_tool_result(id, warning + result.stdout)
+            make_tool_result(id, truncate_output(warning + result.stdout))
         else:
-            make_error_response(id, -32603, result.stderr)
+            make_error_response(id, -32603, truncate_output(result.stderr))
     else:
         make_error_response(id, -32602, "Unknown action: " + action + ". Use: add, list, forget")
 
@@ -235,6 +253,8 @@ pub fn handle_git_set_working_dir(id: String, body: String, repo_path: String) -
     val path = extract_nested_string(body, "arguments", "path")
     if path == "":
         return make_error_response(id, -32602, "Missing required parameter: path")
+    if not is_safe_jj_arg(path) or path.contains("\n") or path.contains("\r") or path.contains("\"") or path.contains("\\n") or path.contains("\\r") or path.contains("\\\""):
+        return make_error_response(id, -32602, "Invalid parameter: path")
     # Return success with the path - main.spl will detect and update state
     make_tool_result(id, "SET_REPO_PATH:" + path)
 

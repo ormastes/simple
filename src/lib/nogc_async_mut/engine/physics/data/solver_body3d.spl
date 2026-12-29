@@ -35,11 +35,15 @@ class SolverBodyStore3D:
     torque_y: [f64]
     torque_z: [f64]
     inv_mass: [f64]
-    # Diagonal inverse inertia in the body's own axes. World-space response goes
-    # through world_inv_inertia_mul.
+    # Symmetric inverse inertia in the body's own axes; the products xy, xz and yz
+    # are zero for a single centred shape. World-space response goes through
+    # world_inv_inertia_mul.
     inv_inertia_x: [f64]
     inv_inertia_y: [f64]
     inv_inertia_z: [f64]
+    inv_inertia_xy: [f64]
+    inv_inertia_xz: [f64]
+    inv_inertia_yz: [f64]
     linear_damping: [f64]
     angular_damping: [f64]
     gravity_scale: [f64]
@@ -60,6 +64,7 @@ impl SolverBodyStore3D:
             torque_x: [], torque_y: [], torque_z: [],
             inv_mass: [],
             inv_inertia_x: [], inv_inertia_y: [], inv_inertia_z: [],
+            inv_inertia_xy: [], inv_inertia_xz: [], inv_inertia_yz: [],
             linear_damping: [], angular_damping: [],
             gravity_scale: [],
             body_type: [],
@@ -102,6 +107,9 @@ impl SolverBodyStore3D:
         self.inv_inertia_x.push(ii)
         self.inv_inertia_y.push(ii)
         self.inv_inertia_z.push(ii)
+        self.inv_inertia_xy.push(0.0)
+        self.inv_inertia_xz.push(0.0)
+        self.inv_inertia_yz.push(0.0)
         self.linear_damping.push(0.01)
         self.angular_damping.push(0.01)
         self.gravity_scale.push(1.0)
@@ -142,6 +150,9 @@ impl SolverBodyStore3D:
         self.inv_inertia_x.push(0.0)
         self.inv_inertia_y.push(0.0)
         self.inv_inertia_z.push(0.0)
+        self.inv_inertia_xy.push(0.0)
+        self.inv_inertia_xz.push(0.0)
+        self.inv_inertia_yz.push(0.0)
         self.linear_damping.push(0.0)
         self.angular_damping.push(0.0)
         self.gravity_scale.push(0.0)
@@ -164,6 +175,18 @@ impl SolverBodyStore3D:
             self.inv_inertia_x[idx] = k / sx
             self.inv_inertia_y[idx] = k / sy
             self.inv_inertia_z[idx] = k / sz
+            self.inv_inertia_xy[idx] = 0.0
+            self.inv_inertia_xz[idx] = 0.0
+            self.inv_inertia_yz[idx] = 0.0
+
+    # Sets the inverse inertia in body axes from [xx, yy, zz, xy, xz, yz].
+    me set_inverse_inertia(idx: i64, inverse: [f64]):
+        self.inv_inertia_x[idx] = inverse[0]
+        self.inv_inertia_y[idx] = inverse[1]
+        self.inv_inertia_z[idx] = inverse[2]
+        self.inv_inertia_xy[idx] = inverse[3]
+        self.inv_inertia_xz[idx] = inverse[4]
+        self.inv_inertia_yz[idx] = inverse[5]
 
     # World-space inverse inertia times (x, y, z): R * D * transpose(R) * v.
     # A sphere-like or unrotated body skips the rotation, which is then exact.
@@ -171,15 +194,22 @@ impl SolverBodyStore3D:
         val ix = self.inv_inertia_x[idx]
         val iy = self.inv_inertia_y[idx]
         val iz = self.inv_inertia_z[idx]
+        val ixy = self.inv_inertia_xy[idx]
+        val ixz = self.inv_inertia_xz[idx]
+        val iyz = self.inv_inertia_yz[idx]
+        val coupled = ixy != 0.0 or ixz != 0.0 or iyz != 0.0
         val qx = self.rot_x[idx]
         val qy = self.rot_y[idx]
         val qz = self.rot_z[idx]
-        if (ix == iy and iy == iz) or (qx == 0.0 and qy == 0.0 and qz == 0.0):
+        if not coupled and ((ix == iy and iy == iz) or (qx == 0.0 and qy == 0.0 and qz == 0.0)):
             return [ix * x, iy * y, iz * z]
         val r = rotation_matrix_3d(self.rot_w[idx], qx, qy, qz)
-        val lx = (r[0] * x + r[3] * y + r[6] * z) * ix
-        val ly = (r[1] * x + r[4] * y + r[7] * z) * iy
-        val lz = (r[2] * x + r[5] * y + r[8] * z) * iz
+        val bx = r[0] * x + r[3] * y + r[6] * z
+        val by = r[1] * x + r[4] * y + r[7] * z
+        val bz = r[2] * x + r[5] * y + r[8] * z
+        val lx = bx * ix + by * ixy + bz * ixz
+        val ly = by * iy + bx * ixy + bz * iyz
+        val lz = bz * iz + bx * ixz + by * iyz
         [
             r[0] * lx + r[1] * ly + r[2] * lz,
             r[3] * lx + r[4] * ly + r[5] * lz,
