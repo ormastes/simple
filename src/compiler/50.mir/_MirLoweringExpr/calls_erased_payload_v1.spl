@@ -725,12 +725,14 @@ impl MirLowering:
             return false
         if val slot = declared_slot:
             if self.erased_type_param_name_v1(slot) == "":
-                match slot.kind:
+                val eff_slot = self.unwrap_unit_hir_type_v1(slot)
+                match eff_slot.kind:
                     case HirTypeKind.Int(bits, signed): return bits != 64 or signed
                     case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any: ()
                     case _: return false
         if val local_hir = self.find_local_hir_type(local.id):
-            match local_hir.kind:
+            val eff_local = self.unwrap_unit_hir_type_v1(local_hir)
+            match eff_local.kind:
                 case HirTypeKind.Int(bits, signed): return bits != 64 or signed
                 case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any: return false
                 case HirTypeKind.Named(_, _) | HirTypeKind.Optional(_) | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Result(_, _) | HirTypeKind.Str:
@@ -751,25 +753,29 @@ impl MirLowering:
                     case _: ()
                 if call_sym.id >= 0:
                     if val ret_hir = self.resolved_call_hir_return_type(call_sym):
-                        match ret_hir.kind:
+                        val eff_ret = self.unwrap_unit_hir_type_v1(ret_hir)
+                        match eff_ret.kind:
                             case HirTypeKind.Int(bits, signed): return bits != 64 or signed
                             case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any: return false
                             case _: ()
             case HirExprKind.Field(base, field_name, _):
                 if val field_hir = self.declared_field_hir_type(base, field_name):
-                    match field_hir.kind:
+                    val eff_field = self.unwrap_unit_hir_type_v1(field_hir)
+                    match eff_field.kind:
                         case HirTypeKind.Int(bits, signed): return bits != 64 or signed
                         case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any: return false
                         case _: ()
             case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
                 if val var_hir = self.symbol_expr_type(sym.id, source_expr):
-                    match var_hir.kind:
+                    val eff_var = self.unwrap_unit_hir_type_v1(var_hir)
+                    match eff_var.kind:
                         case HirTypeKind.Int(bits, signed): return bits != 64 or signed
                         case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any: return false
                         case _: ()
             case _: ()
         if val expr_ty = self.enum_match_expr_type(source_expr):
-            match expr_ty.kind:
+            val eff_expr = self.unwrap_unit_hir_type_v1(expr_ty)
+            match eff_expr.kind:
                 case HirTypeKind.Int(bits, signed): return bits != 64 or signed
                 case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any: return false
                 case HirTypeKind.Named(_, _) | HirTypeKind.Optional(_) | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Result(_, _) | HirTypeKind.Str:
@@ -796,6 +802,61 @@ impl MirLowering:
 
     me decode_enum_tuple_payload_slot_v1(raw: LocalId, expected: HirType) -> LocalId:
         val target = self.lower_type(expected)
+        val unit_layout = self.unit_interp_layout_for_type_v1(expected)
+        if unit_layout != "":
+            val under = self.unwrap_unit_hir_type_v1(expected)
+            match under.kind:
+                case HirTypeKind.Int(bits, signed):
+                    if bits == 64 and not signed:
+                        return self.decode_declared_enum_payload_slot(raw, expected)
+                    val unwrapped = self.unwrap_unit_runtime_word_v1(raw)
+                    val decoded = self.decode_runtime_value(unwrapped, target)
+                    self.struct_value_syms[decoded.id] = unit_layout
+                    self.remember_local_hir_type(decoded.id, expected, 0, 0)
+                    return decoded
+                case HirTypeKind.Float(_) | HirTypeKind.Char:
+                    val unwrapped = self.unwrap_unit_runtime_word_v1(raw)
+                    val decoded = self.decode_runtime_value(unwrapped, target)
+                    self.struct_value_syms[decoded.id] = unit_layout
+                    self.remember_local_hir_type(decoded.id, expected, 0, 0)
+                    return decoded
+                case HirTypeKind.Bool:
+                    val unwrapped = self.unwrap_unit_runtime_word_v1(raw)
+                    val decoded = self.enum_payload_value(unwrapped, MirType.bool())
+                    self.struct_value_syms[decoded.id] = unit_layout
+                    self.remember_local_hir_type(decoded.id, expected, 0, 0)
+                    return decoded
+                case HirTypeKind.Str:
+                    val unwrapped = self.unwrap_unit_runtime_word_v1(raw)
+                    val decoded = self.option_text_value(unwrapped, self.bootstrap_text_type())
+                    self.struct_value_syms[decoded.id] = unit_layout
+                    self.remember_local_hir_type(decoded.id, expected, 0, 0)
+                    return decoded
+                case HirTypeKind.Array(arr_elem, _) | HirTypeKind.Slice(arr_elem):
+                    val unwrapped = self.unwrap_unit_runtime_word_v1(raw)
+                    self.runtime_array_locals[unwrapped.id] = true
+                    self.mark_runtime_value_local(unwrapped.id)
+                    self.note_enum_array_element_metadata_v1(unwrapped.id, arr_elem)
+                    self.struct_value_syms[unwrapped.id] = unit_layout
+                    self.remember_local_hir_type(unwrapped.id, expected, 0, 0)
+                    return unwrapped
+                case HirTypeKind.Dict(_, dict_v):
+                    val unwrapped = self.unwrap_unit_runtime_word_v1(raw)
+                    self.runtime_dict_locals[unwrapped.id] = true
+                    self.mark_runtime_value_local(unwrapped.id)
+                    self.runtime_elem_value_type[unwrapped.id] = self.lower_type(dict_v)
+                    self.struct_value_syms[unwrapped.id] = unit_layout
+                    self.remember_local_hir_type(unwrapped.id, expected, 0, 0)
+                    return unwrapped
+                case HirTypeKind.Optional(_):
+                    val unwrapped = self.unwrap_unit_runtime_word_v1(raw)
+                    self.option_value_locals[unwrapped.id] = true
+                    self.mark_runtime_value_local(unwrapped.id)
+                    self.struct_value_syms[unwrapped.id] = unit_layout
+                    self.remember_local_hir_type(unwrapped.id, expected, 0, 0)
+                    return unwrapped
+                case _:
+                    return self.decode_declared_enum_payload_slot(raw, expected)
         match expected.kind:
             case HirTypeKind.Int(bits, signed):
                 if bits == 64 and not signed:

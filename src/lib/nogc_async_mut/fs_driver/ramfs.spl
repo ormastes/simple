@@ -88,6 +88,11 @@ struct RamFsDriver:
     next_fd:  u64
     mounted:  bool
 
+val RAMFS_MAX_FILE_BYTES: i64 = 1073741824
+
+fn _ramfs_path_valid(raw: text) -> bool:
+    not raw.contains("\0")
+
 impl RamFsDriver:
     static fn new() -> RamFsDriver:
         """Create driver with empty root directory at inode 1."""
@@ -279,12 +284,14 @@ impl FsDriver for RamFsDriver:
         # Report a 1 GiB virtual capacity.
         val total: u64 = 1073741824
         val free_bytes = if used < total: total - used else: 0
+        val inode_count = self.inodes.len() as u64
+        val files_free = if inode_count < 65536u64: 65536u64 - inode_count else: 0u64
         Ok(FsStatfs(
             total_bytes: total,
             free_bytes:  free_bytes,
             avail_bytes: free_bytes,
             files_total: 65536,
-            files_free:  65536 - self.inodes.len() as u64,
+            files_free:  files_free,
             block_size:  4096
         ))
 
@@ -299,6 +306,8 @@ impl FsDriver for RamFsDriver:
         if not self.mounted:
             return Err(FsError.InvalidArg)
         val raw = path.raw
+        if not _ramfs_path_valid(raw):
+            return Err(FsError.InvalidArg)
         val ino_i64 = self.resolve_path(raw)
         val want_create = (flags.bits & 64) != 0
         val want_excl   = (flags.bits & 128) != 0
@@ -325,6 +334,11 @@ impl FsDriver for RamFsDriver:
             self.inodes.push(InodeEntry(id: new_ino, inode: new_inode))
             val ok = self.add_dir_entry(par_i64 as u64, basename, new_ino)
             if not ok:
+                var kept: [InodeEntry] = []
+                for ie in self.inodes:
+                    if ie.id != new_ino:
+                        kept.push(ie)
+                self.inodes = kept
                 return Err(FsError.InvalidArg)
             val fd_id = self.alloc_fd()
             self.fd_table.push(FdEntry(fd_id: fd_id, ino_id: new_ino, path: raw, flags: flags.bits, is_dir: false))
@@ -366,6 +380,8 @@ impl FsDriver for RamFsDriver:
         Ok(())
 
     me fn read(handle: FileHandle, offset: i64, buf: [u8]) -> Result<i64, FsError>:
+        if offset < 0:
+            return Err(FsError.InvalidArg)
         val fd_idx = self.find_fd_idx(handle.id)
         if fd_idx < 0:
             return Err(FsError.InvalidArg)
@@ -389,6 +405,10 @@ impl FsDriver for RamFsDriver:
                 Err(FsError.InvalidArg)
 
     me fn write(handle: FileHandle, offset: i64, buf: [u8]) -> Result<i64, FsError>:
+        if offset < 0:
+            return Err(FsError.InvalidArg)
+        if offset > RAMFS_MAX_FILE_BYTES or buf.len() as i64 > RAMFS_MAX_FILE_BYTES - offset:
+            return Err(FsError.TooLarge)
         val fd_idx = self.find_fd_idx(handle.id)
         if fd_idx < 0:
             return Err(FsError.InvalidArg)
@@ -497,6 +517,10 @@ impl FsDriver for RamFsDriver:
             case _: Err(FsError.InvalidArg)
 
     me fn truncate(path: Path, length: i64) -> Result<(), FsError>:
+        if length < 0:
+            return Err(FsError.InvalidArg)
+        if length > RAMFS_MAX_FILE_BYTES:
+            return Err(FsError.TooLarge)
         val ino_i64 = self.resolve_path(path.raw)
         if ino_i64 < 0:
             return Err(FsError.NotFound)
@@ -526,6 +550,10 @@ impl FsDriver for RamFsDriver:
                 Err(FsError.InvalidArg)
 
     me fn ftruncate(handle: FileHandle, length: i64) -> Result<(), FsError>:
+        if length < 0:
+            return Err(FsError.InvalidArg)
+        if length > RAMFS_MAX_FILE_BYTES:
+            return Err(FsError.TooLarge)
         val fd_idx = self.find_fd_idx(handle.id)
         if fd_idx < 0:
             return Err(FsError.InvalidArg)
@@ -586,6 +614,8 @@ impl FsDriver for RamFsDriver:
 
     me fn mkdir(path: Path, mode: u32) -> Result<(), FsError>:
         val raw = path.raw
+        if not _ramfs_path_valid(raw):
+            return Err(FsError.InvalidArg)
         val existing = self.resolve_path(raw)
         if existing >= 0:
             return Err(FsError.AlreadyExists)
@@ -661,8 +691,15 @@ impl FsDriver for RamFsDriver:
     me fn rename(old: Path, new: Path) -> Result<(), FsError>:
         val old_raw = old.raw
         val new_raw = new.raw
+        if not _ramfs_path_valid(old_raw) or not _ramfs_path_valid(new_raw):
+            return Err(FsError.InvalidArg)
         val ino_i64 = self.resolve_path(old_raw)
         if ino_i64 < 0:
+            return Err(FsError.NotFound)
+        if old_raw == new_raw:
+            return Ok(())
+        val (new_par_i64, new_base) = self.parent_and_base(new_raw)
+        if new_par_i64 < 0:
             return Err(FsError.NotFound)
         val ino_id = ino_i64 as u64
         # Remove old dir entry.
@@ -672,18 +709,15 @@ impl FsDriver for RamFsDriver:
         # Remove existing target if any.
         val existing_new = self.resolve_path(new_raw)
         if existing_new >= 0:
-            val (new_par_i64_del, new_base_del) = self.parent_and_base(new_raw)
-            if new_par_i64_del >= 0:
-                self.remove_dir_entry(new_par_i64_del as u64, new_base_del)
+            self.remove_dir_entry(new_par_i64 as u64, new_base)
         # Add new dir entry.
-        val (new_par_i64, new_base) = self.parent_and_base(new_raw)
-        if new_par_i64 < 0:
-            return Err(FsError.NotFound)
         self.add_dir_entry(new_par_i64 as u64, new_base, ino_id)
         Ok(())
 
     me fn symlink(target: Path, link: Path) -> Result<(), FsError>:
         val link_raw = link.raw
+        if not _ramfs_path_valid(link_raw):
+            return Err(FsError.InvalidArg)
         val existing = self.resolve_path(link_raw)
         if existing >= 0:
             return Err(FsError.AlreadyExists)
@@ -719,6 +753,8 @@ impl FsDriver for RamFsDriver:
     me fn link(target: Path, link: Path) -> Result<(), FsError>:
         val target_raw = target.raw
         val link_raw = link.raw
+        if not _ramfs_path_valid(target_raw) or not _ramfs_path_valid(link_raw):
+            return Err(FsError.InvalidArg)
         val ino_i64 = self.resolve_path(target_raw)
         if ino_i64 < 0:
             return Err(FsError.NotFound)

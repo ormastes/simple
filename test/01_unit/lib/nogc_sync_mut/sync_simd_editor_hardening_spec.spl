@@ -1,0 +1,289 @@
+# Focused hardening unit tests for src/lib/nogc_sync_mut/{simd,trace,editor,terminal,play}/**
+
+use std.spec.*
+use std.nogc_sync_mut.simd.mask.{Mask}
+use std.nogc_sync_mut.simd.vlen.{VLen}
+use std.nogc_sync_mut.simd.fixed.{FixedVec, fixedvec_splat, fixedvec_shl_i8, fixedvec_shr_logical_i8, fixedvec_shr_logical_i64}
+use std.nogc_sync_mut.simd.scalable.{ScalableVec, scalablevec_from_array}
+use std.nogc_sync_mut.simd.variant_manifest.{VariantManifest, ManifestParser, VariantSelector}
+use std.nogc_sync_mut.simd.host_cpu_config.{TierClamp, TierFallbackChain}
+use std.nogc_sync_mut.simd.loader_variant_probe.{ProbeSequence}
+use std.nogc_sync_mut.simd.fixed_vec.{FixedVec as LegacyFixedVec}
+
+use std.nogc_sync_mut.trace.service_diag_bundle_v1.{
+    ServiceResourceSnapshotV1,
+    redact_service_diagnostic_text_v1,
+    build_service_diag_bundle_v1
+}
+use std.nogc_sync_mut.trace.xray_data_profiling_v1.{xray_export_sprof_data_lines_v1}
+use std.nogc_sync_mut.trace.spy_evidence_writer_v1.{spy_eval_paired_perf_gate_v1, SpyPerfGateStatusV1}
+use std.nogc_sync_mut.trace.spy_sklee_dynloader_v1.{sklee_verify_dynload_zero_leak_soak_v1}
+use std.nogc_sync_mut.trace.xray_win_flag_leaf_v1.{xray_win_calibrate_tick_hz_v1}
+use std.nogc_sync_mut.trace.xray_native_module_v1.{XrayProcMappingV1, xray_mapping_containing_v1}
+
+use std.nogc_sync_mut.editor.selection.{NodeId, SelectionState}
+use std.nogc_sync_mut.editor.typed_event_bus.{EditorEvent, EventQueue}
+use std.nogc_sync_mut.editor.panel.{PanelLayout}
+use std.nogc_sync_mut.editor.viewport.{Viewport, ViewportCamera}
+use std.nogc_sync_mut.editor.viewport3d.{Viewport3D}
+use std.nogc_sync_mut.editor.gizmo3d.{snap_value}
+use std.nogc_sync_mut.editor.engine_bridge.{EngineBridge, EditorEngineController, default_engine_config_2d}
+use std.nogc_sync_mut.editor.mode.{SceneEditorMode}
+use std.nogc_sync_mut.editor.panels.hierarchy.{HierarchyEntry}
+use std.nogc_sync_mut.editor.panels.inspector.{ComponentSection, PropertyField, PropertyType}
+use std.nogc_sync_mut.editor.panels.asset_browser.{AssetBrowserPanel, AssetEntry, AssetType}
+use std.nogc_sync_mut.editor.panels.audio_mixer.{AudioMixerPanel, MixerChannel}
+use std.nogc_sync_mut.editor.html_templates.{
+    render_hierarchy_html, render_inspector_html,
+    render_asset_browser_html, render_audio_mixer_html
+}
+
+use std.nogc_sync_mut.terminal.types.{make_ssh_config, make_ssh_pubkey_config, make_t32_swd_config}
+use std.nogc_sync_mut.terminal.ssh_terminal.{openssh_execute_args, openssh_upload_args}
+use std.nogc_sync_mut.terminal.t32_swd_terminal.{t32_swd_resolve_channel, T32_SWD_DEFAULT_CHANNEL}
+use std.nogc_sync_mut.terminal.credential.config_parser.{config_update_entry_field_atomic}
+use std.nogc_sync_mut.terminal.credential.provider.{
+    CredentialProviderKind, HostCredentialProviderConfig, host_credential_store_key_hex
+}
+
+use std.nogc_sync_mut.play.cdp.client.{cdp_parse_ws_url, cdp_parse_frame}
+use std.nogc_sync_mut.play.launcher.{probe_browser_ws, launcher_launch, LaunchOptions}
+use std.nogc_sync_mut.play.trace.{trace_init, trace_read_cdp}
+use std.nogc_sync_mut.play.sdl2_backend.{Sdl2Client}
+use std.nogc_sync_mut.play.wm.mod.{wm_screenshot_until, wm_press}
+
+describe "S93b1 simd hardening":
+    it "clamps Mask lane counts and guards negative lane_active":
+        val z = Mask<FixedVec<i32>>.all_zeros_n(200)
+        expect(z.lane_count).to_equal(64)
+        expect(z.lane_active(-1)).to_equal(false)
+        expect(z.lane_active(64)).to_equal(false)
+        val o = Mask<FixedVec<i32>>.all_ones_n(4)
+        expect(o.to_bits()).to_equal(15u64)
+        val neg = Mask<FixedVec<i32>>.from_bits_n(0xFFu64, -3)
+        expect(neg.lane_count).to_equal(0)
+        expect(neg.to_bits()).to_equal(0u64)
+
+    it "guards VLen division by zero and non-divisible lane counts":
+        val v = VLen.from_bits(129)
+        expect(v.is_power_of_two_lanes(0)).to_equal(false)
+        expect(v.is_power_of_two_lanes(-32)).to_equal(false)
+        expect(v.is_power_of_two_lanes(32)).to_equal(false)
+        expect(VLen.sve(2).is_power_of_two_lanes(32)).to_equal(true)
+
+    it "validates shift counts >= element width in FixedVec helpers":
+        val v8 = fixedvec_splat(15 as i8, 4)
+        expect(fixedvec_shl_i8(v8, 8).lane(0)).to_equal(0 as i8)
+        expect(fixedvec_shr_logical_i8(v8, 8).lane(0)).to_equal(0 as i8)
+        val v64 = fixedvec_splat(-1 as i64, 2)
+        expect(fixedvec_shr_logical_i64(v64, 64).lane(0)).to_equal(0 as i64)
+
+    it "rejects invalid lane counts in ScalableVec.try_to_fixed":
+        val sv3 = scalablevec_from_array([1, 2, 3])
+        expect(sv3.try_to_fixed(3)).to_be_nil()
+        val sv4 = scalablevec_from_array([1, 2, 3, 4])
+        expect(sv4.try_to_fixed(4).is_some()).to_equal(true)
+
+    it "strictly validates ManifestParser entries and empty VariantSelector":
+        expect(ManifestParser.parse_entry("linux:avx2").platform).to_equal("PARSE_ERROR")
+        expect(ManifestParser.parse_entry("linux:avx2:a.so:notnum:true").platform).to_equal("PARSE_ERROR")
+        expect(ManifestParser.parse_entry("linux:avx2:../a.so:10:true").platform).to_equal("PARSE_ERROR")
+        expect(ManifestParser.parse_entry("linux:avx2:a.so:10:yes").platform).to_equal("PARSE_ERROR")
+        expect(ManifestParser.parse_entry("linux:avx2:a.so:10:true:extra").platform).to_equal("PARSE_ERROR")
+        val ok = ManifestParser.parse_entry("linux:avx2:lib_avx2.so:1024:true")
+        expect(ok.platform).to_equal("linux")
+        expect(ok.size_bytes).to_equal(1024)
+        expect(ok.is_default).to_equal(true)
+        val empty = VariantManifest.create("pkg", "1.0")
+        val sel = VariantSelector.select("linux", "default", empty)
+        expect(sel.selected_tier).to_equal("")
+        expect(sel.is_exact_match()).to_equal(false)
+
+    it "clamps unknown CPU tiers to scalar and guards ProbeSequence indices":
+        val clamped = TierClamp.clamp("bogus", "avx2")
+        expect(clamped.effective).to_equal("scalar")
+        val chain = TierFallbackChain.for_x86("avx2")
+        expect(chain.tier_at(-1)).to_equal("scalar")
+        val ps = ProbeSequence.for_x86("libfoo", "avx2")
+        expect(ps.mark_slot_found(-1).first_found()).to_equal("")
+        expect(ps.mark_slot_found(99).first_found()).to_equal("")
+
+    it "bounds LegacyFixedVec splat":
+        val lf = LegacyFixedVec.splat(2.0, 4)
+        expect(lf.lanes()).to_equal(4)
+        expect(lf.get(0)).to_equal(2.0)
+
+describe "S93b1 trace hardening":
+    it "redacts URL userinfo after non-ASCII text without unit-mix misalignment":
+        val out = redact_service_diagnostic_text_v1("café https://alice:s3cret@example.com/path")
+        expect(out).to_contain("[REDACTED]@example.com/path")
+        expect(out.contains("s3cret")).to_equal(false)
+
+    it "rejects delimiter and control bytes in sprof export headers":
+        val r1 = xray_export_sprof_data_lines_v1("mod;bad", "work", [])
+        expect(r1.is_err()).to_equal(true)
+        val r2 = xray_export_sprof_data_lines_v1("mod", "work\nline2", [])
+        expect(r2.is_err()).to_equal(true)
+
+    it "rejects negative candidate text bytes in paired perf gate":
+        var base: [i64] = []
+        var cand: [i64] = []
+        var i = 0
+        while i < 30:
+            base.push(100)
+            cand.push(100)
+            i = i + 1
+        val v = spy_eval_paired_perf_gate_v1(base, cand, 1000, -1, 100)
+        expect(v.status).to_equal(SpyPerfGateStatusV1.Inconclusive)
+
+    it "caps sklee soak iterations and tick calibration window":
+        expect(sklee_verify_dynload_zero_leak_soak_v1(10001)).to_equal(false)
+        expect(xray_win_calibrate_tick_hz_v1(0)).to_equal(0)
+        expect(xray_win_calibrate_tick_hz_v1(-100)).to_equal(0)
+
+    it "guards xray mapping containment against negative length and overflow":
+        val m = XrayProcMappingV1(start: 4096, end: 8192, readable: true, writable: false, executable: false, offset: 0, path: "a")
+        expect(xray_mapping_containing_v1([m], 4096, -1)).to_be_nil()
+        expect(xray_mapping_containing_v1([m], 4096, 9223372036854775800)).to_be_nil()
+        expect(xray_mapping_containing_v1([m], 4096, 4096).is_some()).to_equal(true)
+
+describe "S93b1 editor hardening":
+    it "escapes HTML/attribute values and clamps depth and volume in templates":
+        val h_entries = [HierarchyEntry(
+            node_id: NodeId(id: 1),
+            name: "<script>alert(1)</script>",
+            depth: -5,
+            expanded: true,
+            has_children: false,
+            selected: false
+        )]
+        val h_html = render_hierarchy_html(h_entries)
+        expect(h_html.contains("<script>")).to_equal(false)
+        expect(h_html).to_contain("&lt;script&gt;")
+        expect(h_html).to_contain("padding-left:0px")
+
+        val assets = [AssetEntry.file("a\"b", "x\"><img src=x>", AssetType.TextureAsset, 10)]
+        val a_html = render_asset_browser_html(assets, "dir<x>")
+        expect(a_html.contains("<img")).to_equal(false)
+        expect(a_html).to_contain("&lt;x&gt;")
+
+        val nan = 0.0 / 0.0
+        val ch = [MixerChannel(
+            group_name: "sfx", display_name: "<b>SFX</b>",
+            volume: nan, muted: false, solo: false, level_left: 5.0, level_right: -1.0, depth: 0
+        )]
+        val m_html = render_audio_mixer_html(ch, nan)
+        expect(m_html.contains("<b>")).to_equal(false)
+        expect(m_html.contains("NaN")).to_equal(false)
+        expect(m_html.contains("height:100")).to_equal(true)
+        expect(m_html.contains("height:0")).to_equal(true)
+
+    it "guards EngineBridge against non-positive step, negative dt, and spiral-of-death":
+        val cfg = default_engine_config_2d(0, -10)
+        expect(cfg.viewport_width).to_equal(1)
+        expect(cfg.viewport_height).to_equal(1)
+        var bridge = EngineBridge.new(cfg)
+        expect(bridge.tick(-1000)).to_equal(0)
+        expect(bridge.tick(9000000000000)).to_equal(8)
+        bridge.fixed_step_ns = 0
+        expect(bridge.tick(100000000)).to_equal(0)
+
+        var ctrl = EditorEngineController.new_2d(800, 600)
+        ctrl.set_mode(SceneEditorMode.Edit2D)
+        val before = ctrl.bridge.current_frame()
+        ctrl.step_frame()
+        expect(ctrl.bridge.current_frame()).to_equal(before + 1)
+
+    it "blocks path traversal and strips trailing slashes in AssetBrowserPanel":
+        var browser = AssetBrowserPanel.new("assets/textures/")
+        browser.navigate_up()
+        expect(browser.current_path).to_equal("assets")
+        browser.set_entries([AssetEntry.directory("evil", "../etc")])
+        browser.select_entry(0)
+        browser.open_selected()
+        expect(browser.current_path).to_equal("assets")
+
+    it "returns None for missing mixer channel and ignores NaN viewport/snap values":
+        val mixer = AudioMixerPanel.new()
+        expect(mixer.get_channel("missing")).to_be_nil()
+        val nan = 0.0 / 0.0
+        var cam = ViewportCamera.new_2d()
+        cam.zoom_by(nan)
+        expect(cam.zoom).to_equal(1.0)
+        val vp3 = Viewport3D.new(nan, 0.0)
+        expect(vp3.aspect_ratio()).to_equal(1.0)
+        expect(snap_value(1.5, nan)).to_equal(1.5)
+        val layout = PanelLayout.default_layout(200.0, 100.0)
+        expect(layout.panels[2].rect.width()).to_equal(0.0)
+
+    it "caps EventQueue size and ignores null NodeId":
+        var q = EventQueue.new()
+        var i = 0
+        while i < 4200:
+            q.push(EditorEvent.ModeChanged(mode_name: "2D"))
+            i = i + 1
+        expect(q.count()).to_equal(4096)
+        var sel = SelectionState.empty()
+        sel.add_to_selection(NodeId.null())
+        expect(sel.is_empty()).to_equal(true)
+
+describe "S93b1 terminal hardening":
+    it "rejects option injection and NUL bytes in openssh args":
+        val bad_host = make_ssh_config("h", "-oProxyCommand=bad", 22, "user", "agent", "")
+        expect(openssh_execute_args(bad_host, "true").is_err()).to_equal(true)
+        val bad_key = make_ssh_pubkey_config("k", "example.com", 22, "user", "-i/tmp/x")
+        expect(openssh_execute_args(bad_key, "true").is_err()).to_equal(true)
+        val good = make_ssh_config("g", "example.com", 22, "user", "agent", "")
+        expect(openssh_execute_args(good, "echo\0bad").is_err()).to_equal(true)
+        expect(openssh_upload_args(good, "evil:path", "/tmp/x").is_err()).to_equal(true)
+        expect(openssh_upload_args(good, "C:\\build\\app.exe", "/tmp/app.exe").is_ok()).to_equal(true)
+
+    it "validates T32 SWD channel names and SDN field updates":
+        val bad_ch = make_t32_swd_config("t", "localhost", 20000, "TERM.A\nSYStem.Down")
+        expect(t32_swd_resolve_channel(bad_ch)).to_equal(T32_SWD_DEFAULT_CHANNEL)
+        expect(config_update_entry_field_atomic("/tmp/none.sdn", "terminals", "a", "k", "v\ninjected: 1", "")).to_equal(false)
+        expect(config_update_entry_field_atomic("/tmp/none.sdn", "terminals", "a", "bad:key", "v", "")).to_equal(false)
+
+    it "rejects 64-byte non-hex credential keys":
+        val cfg = HostCredentialProviderConfig(
+            kind: CredentialProviderKind.ProtectedKeyFile,
+            service_name: "svc",
+            account_name: "acct",
+            key_file_path: "/tmp/unused_s93b1.key"
+        )
+        val not_hex = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        val res = host_credential_store_key_hex(cfg, not_hex)
+        expect(res.is_err()).to_equal(true)
+
+describe "S93b1 play hardening":
+    it "validates CDP ws URLs and rejects 64-bit frame length smuggling":
+        val bad1 = cdp_parse_ws_url("ws://127.0.0.1:9222/foo\r\nInjected: 1")
+        expect(bad1.0).to_equal("")
+        val bad2 = cdp_parse_ws_url("ws://127.0.0.1:99999/devtools")
+        expect(bad2.0).to_equal("")
+        val ipv6 = cdp_parse_ws_url("ws://[::1]:9222/devtools/browser")
+        expect(ipv6.0).to_equal("[::1]")
+        expect(ipv6.1).to_equal(9222)
+        val huge_frame = [0x81, 127, 0, 0, 0, 1, 0, 0, 0, 10]
+        expect(cdp_parse_frame(huge_frame).parsed).to_equal(false)
+
+    it "rejects non-loopback probe URLs and invalid debug ports":
+        expect(probe_browser_ws("ws://evil.example:9222/devtools")).to_equal("")
+        expect(probe_browser_ws("ws://127.0.0.1:99999/devtools")).to_equal("")
+        val bad_opts = LaunchOptions(
+            executable_path: "/bin/true",
+            args: [],
+            env: [],
+            cwd: "",
+            xvfb: false,
+            remote_debugging_port: 70000,
+            timeout_ms: 1000
+        )
+        expect(launcher_launch(bad_opts).is_err()).to_equal(true)
+
+    it "rejects path traversal in trace session_id and invalid SDL2/WM inputs":
+        expect(trace_init("../escape")).to_equal("")
+        expect(trace_read_cdp("../escape")).to_equal("")
+        expect(Sdl2Client.connect("file:///etc/passwd").is_err()).to_equal(true)
+        expect(wm_screenshot_until("bad\npath.png", 0).is_err()).to_equal(true)
+        expect(wm_press("Return\n").is_err()).to_equal(true)

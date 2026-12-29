@@ -78,3 +78,43 @@ fn if_branch_defer_stays_in_its_branch() {
     assert_eq!(calls_in_f(src, "a"), 1);
     assert_eq!(calls_in_f(src, "b"), 1);
 }
+
+/// A `?` inside a deferred block must pop the currently-running defer before
+/// lowering it so the exit path never re-enters the same defer (which caused a
+/// stack overflow), while still emitting earlier defers once.
+#[test]
+fn question_mark_in_defer_does_not_overflow_and_runs_earlier_defer_once() {
+    let src = "fn bad(i: i64) -> Result<i64, text>:\n    if i == 1:\n        return Err(\"e\")\n    Ok(i)\n\nfn f(i: i64) -> Result<i64, text>:\n    defer a()\n    defer:\n        b()\n        val z = bad(i)?\n    Ok(5)\n";
+    // `b` runs only once (the defer is never re-entered on `?` exit).
+    assert_eq!(calls_in_f(src, "b"), 1);
+    // `a` runs on the `?` early-return edge and on the normal fallthrough edge.
+    assert_eq!(calls_in_f(src, "a"), 2);
+}
+
+/// An unconditional `return` inside a deferred block emits earlier defers on
+/// its return edge and must NOT emit them a second time into the unreachable
+/// fallthrough block.
+#[test]
+fn unconditional_return_in_defer_emits_earlier_defer_once() {
+    let src = "fn f() -> i64:\n    defer a()\n    defer:\n        b()\n        return 42\n    0\n";
+    assert_eq!(calls_in_f(src, "b"), 1);
+    assert_eq!(calls_in_f(src, "a"), 1);
+}
+
+/// Conditional early return restores the outer defer stack so fallthrough code
+/// still runs all enclosing defers.
+#[test]
+fn conditional_early_return_preserves_outer_defers_on_fallthrough() {
+    let src = "fn f(c: bool) -> i64:\n    defer a()\n    defer b()\n    if c:\n        return 1\n    2\n";
+    assert_eq!(calls_in_f(src, "a"), 2);
+    assert_eq!(calls_in_f(src, "b"), 2);
+}
+
+/// A nested `defer` registered inside a deferred block runs before earlier
+/// outer defers on both the `?` exit edge and normal fallthrough.
+#[test]
+fn nested_defer_inside_defer_runs_before_earlier_outer_defer() {
+    let src = "fn bad(i: i64) -> Result<i64, text>:\n    if i == 1:\n        return Err(\"e\")\n    Ok(i)\n\nfn f(i: i64) -> Result<i64, text>:\n    defer a()\n    defer:\n        defer b()\n        val z = bad(i)?\n    Ok(5)\n";
+    assert_eq!(calls_in_f(src, "b"), 2);
+    assert_eq!(calls_in_f(src, "a"), 2);
+}

@@ -29,7 +29,7 @@ val _MARK_MASK: i64 = 0x3FFFF
 val _COLOUR_MASK: i64 = 0x1FFFFFF
 
 fn style_pack(fg: i64, bg: i64, attrs: i64) -> i64:
-    fg | (bg << 25) | (attrs << 50)
+    (fg & _COLOUR_MASK) | ((bg & _COLOUR_MASK) << 25) | ((attrs & 255) << 50)
 
 fn style_fg(style: i64) -> i64:
     style & _COLOUR_MASK
@@ -57,7 +57,7 @@ fn glyph_columns(cp: i64) -> i64:
 
 # The third and later marks on one character are dropped.
 fn glyph_with_mark(glyph: i64, mark: i64) -> i64:
-    if glyph == CELL_CONTINUATION or mark > _MARK_MASK:
+    if glyph <= CELL_CONTINUATION or mark <= 0 or mark > _MARK_MASK:
         return glyph
     if (glyph >> 21) == 0:
         return glyph | (mark << 21)
@@ -66,24 +66,28 @@ fn glyph_with_mark(glyph: i64, mark: i64) -> i64:
     glyph
 
 fn _push_utf8(mut out: [u8], cp: i64):
-    if cp < 0x80:
-        out.push(cp.to_u8())
-    elif cp < 0x800:
-        out.push((0xC0 | (cp >> 6)).to_u8())
-        out.push((0x80 | (cp & 63)).to_u8())
-    elif cp < 0x10000:
-        out.push((0xE0 | (cp >> 12)).to_u8())
-        out.push((0x80 | ((cp >> 6) & 63)).to_u8())
-        out.push((0x80 | (cp & 63)).to_u8())
+    val code = if cp < 0 or cp > 0x10FFFF: CELL_REPLACEMENT else: cp
+    if code < 0x80:
+        out.push(code.to_u8())
+    elif code < 0x800:
+        out.push((0xC0 | (code >> 6)).to_u8())
+        out.push((0x80 | (code & 63)).to_u8())
+    elif code < 0x10000:
+        out.push((0xE0 | (code >> 12)).to_u8())
+        out.push((0x80 | ((code >> 6) & 63)).to_u8())
+        out.push((0x80 | (code & 63)).to_u8())
     else:
-        out.push((0xF0 | (cp >> 18)).to_u8())
-        out.push((0x80 | ((cp >> 12) & 63)).to_u8())
-        out.push((0x80 | ((cp >> 6) & 63)).to_u8())
-        out.push((0x80 | (cp & 63)).to_u8())
+        out.push((0xF0 | (code >> 18)).to_u8())
+        out.push((0x80 | ((code >> 12) & 63)).to_u8())
+        out.push((0x80 | ((code >> 6) & 63)).to_u8())
+        out.push((0x80 | (code & 63)).to_u8())
 
 # Append the UTF-8 form of a cell; nothing for the right half of a wide one.
 fn glyph_push_utf8(mut out: [u8], glyph: i64):
     if glyph == CELL_CONTINUATION:
+        return
+    if glyph < 0:
+        _push_utf8(out, CELL_REPLACEMENT)
         return
     _push_utf8(out, glyph & _BASE_MASK)
     if (glyph >> 21) != 0:

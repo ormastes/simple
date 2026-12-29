@@ -9,8 +9,9 @@
 use std.spec.step
 
 use std.spipe.*
-use std.common.encoding.sfnt.{OtFont, OtTable}
-use std.common.encoding.sfnt_cmap.{parse_cmap_format4, sfnt_cmap_glyph_id}
+use std.common.encoding.sfnt.{OtFont, OtTable, parse_offset_table}
+use std.common.encoding.sfnt_cmap.{parse_cmap_format4, sfnt_cmap_glyph_id, cmap_lookup, _cmap4_find}
+use std.nogc_sync_mut.io_runtime.{file_read, file_read_bytes}
 
 
 describe "sfnt cmap glyph lookup":
@@ -61,3 +62,47 @@ describe "sfnt cmap glyph lookup":
         val font = OtFont(blob: blob, tables: [OtTable(tag: 1668112752, offset: 0, length: 28)])
 
         expect(parse_cmap_format4(font)).to_equal(None)
+
+    it "finds in the font bytes what the parsed table gives":
+        # @req REQ-SSPEC-LIB
+        step("finds in the font bytes what the parsed table gives")
+        for path in ["assets/fonts/google-fonts/ofl/bungee/Bungee-Regular.ttf",
+            "assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf",
+            "assets/fonts/google-fonts/ofl/caveat/Caveat[wght].ttf"]:
+            val font = parse_offset_table(file_read_bytes(path)).unwrap()
+            val table = parse_cmap_format4(font).unwrap()
+            var differ = 0
+            var found = 0
+            var cp = 0
+            while cp < 65600:
+                val want = cmap_lookup(table, cp as u32)
+                if _cmap4_find(font, cp as u32) != want: differ = differ + 1
+                if want != 0u32: found = found + 1
+                cp = cp + (if cp < 1200: 1 else: 37)
+            expect(differ).to_equal(0)
+            expect(found > 100).to_equal(true)
+
+    it "reads glyph ids through a range offset and stops at the table's end":
+        # @req REQ-SSPEC-LIB
+        step("reads glyph ids through a range offset and stops at the table's end")
+        # one segment 65..67 over two glyph ids, delta 1, then the end segment
+        val blob: [u8] = [
+            0, 0, 0, 1, 0, 3, 0, 1, 0, 0, 0, 12,
+            0, 4, 0, 36, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0,
+            0, 67, 255, 255, 0, 0, 0, 65, 255, 255,
+            0, 1, 0, 1, 0, 4, 0, 0, 0, 7, 0, 0
+        ]
+        val font = OtFont(blob: blob, tables: [OtTable(tag: 1668112752, offset: 0, length: 48)])
+        val table = parse_cmap_format4(font).unwrap()
+        expect(sfnt_cmap_glyph_id(font, 65)).to_equal(8)
+        for cp in [0, 64, 65, 66, 67, 68, 65535]:
+            expect(_cmap4_find(font, cp as u32)).to_equal(cmap_lookup(table, cp as u32))
+        expect(_cmap4_find(font, 67)).to_equal(0)
+
+    it "does not rebuild the whole table for one character":
+        # @req REQ-SSPEC-LIB
+        step("does not rebuild the whole table for one character")
+        val source = file_read("src/lib/common/encoding/sfnt_cmap.spl")
+        val lookup = source.substring(source.index_of("fn sfnt_cmap_glyph_id("), source.len())
+        expect(lookup).to_contain("_cmap4_find(font, codepoint)")
+        expect(lookup.contains("parse_cmap_format4(")).to_equal(false)

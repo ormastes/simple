@@ -7,10 +7,22 @@ use nogc_async_mut.platform.{
     is_absolute, home_dir, temp_dir
 }
 use nogc_async_mut.io.env_ops.{env_get}
-use std.io.{file_exists, is_dir, shell, dir_create, file_write, file_read_text}
+use std.io.{file_exists, is_dir, dir_create, file_write, file_read_text}
 # std.io re-exports `file_copy` without a sibling that defines it (file_ops
 # only imports it), so the JIT cannot select a definition through the facade.
-use std.io_runtime.{file_copy}
+use std.io_runtime.{file_copy, dir_create_all, file_delete}
+
+fn _fs_path_safe(path: text) -> bool:
+    if path == "":
+        return false
+    val plen = path.byte_len()
+    var i = 0
+    while i < plen:
+        val b = path.byte_at(i)
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
 
 # ===========================================================================
 # Path Class
@@ -56,12 +68,12 @@ impl Path:
 
         # Remove trailing separator from base
         var base = self.path
-        if base.ends_with(sep):
+        if base.ends_with(sep) and base.byte_len() >= sep.byte_len():
             base = base.substring(0, base.byte_len() - sep.byte_len())
 
         # Remove leading separator from other
         var component = other
-        if component.starts_with(sep):
+        if component.starts_with(sep) and component.byte_len() >= sep.byte_len():
             component = component.substring(sep.byte_len())
 
         Path(path: "{base}{sep}{component}")
@@ -112,7 +124,7 @@ impl Path:
         val name = self.file_name()
         val last_dot = name.rfind(".")
 
-        if last_dot < 0 or last_dot == name.byte_len() - 1:
+        if name.byte_len() == 0 or last_dot < 0 or last_dot == name.byte_len() - 1:
             return ""
 
         name.substring(last_dot + 1)
@@ -148,6 +160,8 @@ impl Path:
         # Same path → current directory
         if self.path == base.path:
             return Some(Path(path: "."))
+        if base.path == "":
+            return None
         # Ensure base ends with separator for clean prefix stripping
         var base_str = base.path
         if not base_str.ends_with(sep):
@@ -157,7 +171,7 @@ impl Path:
             if relative == "":
                 return Some(Path(path: "."))
             return Some(Path(path: relative))
-        nil
+        None
 
     # With new file name
     fn with_file_name(name: text) -> Path:
@@ -242,21 +256,18 @@ impl Directory:
 
     # Create directory
     fn create() -> bool:
+        val path_str = self.path.to_string()
+        if not _fs_path_safe(path_str):
+            return false
         use std.io.{dir_create}
-        dir_create(self.path.to_string(), false)
+        dir_create(path_str, false)
 
     # Create directory and all parents
     fn create_all() -> bool:
-        use std.nogc_async_mut.io.process_ops.{shell}
-
         val path_str = self.path.to_string()
-
-        if is_windows():
-            val result = shell("mkdir \"{path_str}\"")
-            result.exit_code == 0
-        else:
-            val result = shell("mkdir -p \"{path_str}\" 2>/dev/null")
-            result.exit_code == 0
+        if not _fs_path_safe(path_str):
+            return false
+        dir_create_all(path_str)
 
     # List directory contents
     fn list() -> [text]:
@@ -306,23 +317,24 @@ impl File:
 
     # Write entire file
     fn write(content: text) -> bool:
+        val path_str = self.path.to_string()
+        if not _fs_path_safe(path_str):
+            return false
         use std.io.{file_write}
-        file_write(self.path.to_string(), content)
+        file_write(path_str, content)
 
     # Copy file
     fn copy_to(dest: Path) -> bool:
+        val src_str = self.path.to_string()
+        val dest_str = dest.to_string()
+        if not _fs_path_safe(src_str) or not _fs_path_safe(dest_str):
+            return false
         use std.io.{file_copy}
-        file_copy(self.path.to_string(), dest.to_string())
+        file_copy(src_str, dest_str)
 
     # Delete file
     fn delete() -> bool:
-        use std.nogc_async_mut.io.process_ops.{shell}
-
         val path_str = self.path.to_string()
-
-        if is_windows():
-            val result = shell("del /f \"{path_str}\"")
-            result.exit_code == 0
-        else:
-            val result = shell("rm -f \"{path_str}\" 2>/dev/null")
-            result.exit_code == 0
+        if not _fs_path_safe(path_str):
+            return false
+        file_delete(path_str)

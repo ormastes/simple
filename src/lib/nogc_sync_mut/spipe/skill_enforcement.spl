@@ -112,7 +112,12 @@ pub fn spipe_acknowledge_child_bind(a: ChildAssignmentV2, provider_child_id: tex
 
 fn _is_raw_file_tool(tool_name: text) -> bool:
     val t = tool_name.to_lower().trim()
-    t == "read" or t == "grep" or t == "bash" or t == "edit" or t == "write" or t == "read_file" or t == "search" or t == "cat"
+    t == "read" or t == "grep" or t == "bash" or t == "edit" or t == "write" or
+        t == "read_file" or t == "write_file" or t == "edit_file" or t == "view_file" or
+        t == "search" or t == "cat" or t == "shell" or t == "sh" or t == "exec" or
+        t == "run_command" or t == "patch" or t == "apply_patch" or t == "multi_edit" or
+        t == "rg" or t == "find" or t == "ls" or t == "head" or t == "tail" or
+        t == "open" or t == "terminal"
 
 fn _find_matching_rule_id(registry: FileRoleRegistry, role: text, intent: text) -> text:
     for r in registry.skill_rules:
@@ -120,21 +125,25 @@ fn _find_matching_rule_id(registry: FileRoleRegistry, role: text, intent: text) 
             return r.rule_id
     ""
 
-pub fn spipe_evaluate_file_access(
+fn _decision_rank(decision: text) -> i64:
+    if decision == "block_conflict":
+        return 4
+    if decision == "deny":
+        return 3
+    if decision == "hint":
+        return 2
+    if decision == "allow":
+        return 1
+    3
+
+fn _evaluate_single_file_access(
     registry: FileRoleRegistry,
+    target_file: text,
     event: HookEventV2,
     assignment: ChildAssignmentV2?,
     enforce_mode: text,
     header_probe: text
 ) -> HookDecisionV2:
-    val target_file = if event.files.len() > 0: event.files[0] else: ""
-    if target_file == "":
-        return HookDecisionV2(
-            decision: "allow", access_mode: enforce_mode, file_role: "none", matched_rule: "",
-            policy_digest: registry.policy_digest, required_skill: "", required_operation: "",
-            replacement_command: "", reason: "no_target_file", diagnostic_only: true
-        )
-
     # Role-aware routing runs BEFORE any line-count or window check.
     val desc = spipe_resolve_file_role(registry, target_file, header_probe, event.alias_target)
     if desc.role == "invalid_path":
@@ -155,7 +164,8 @@ pub fn spipe_evaluate_file_access(
         )
 
     val rule_id = _find_matching_rule_id(registry, desc.role, "")
-    val effective_mode = if enforce_mode != "": enforce_mode else: desc.access_mode
+    val raw_mode = if enforce_mode != "": enforce_mode else: desc.access_mode
+    val effective_mode = raw_mode.to_lower().trim()
 
     # Protected stores require an acknowledged child assignment when accessed by a child.
     if desc.protected_store and event.child_id != "":
@@ -170,13 +180,16 @@ pub fn spipe_evaluate_file_access(
                     diagnostic_only: false
                 )
             case Some(a):
-                if (not a.bound_acknowledged) or a.child_id != event.child_id or a.generation != event.generation:
+                if (not a.bound_acknowledged) or a.child_id != event.child_id or a.generation != event.generation or
+                        (a.run_id != "" and event.run_id != "" and a.run_id != event.run_id) or
+                        (a.parent_id != "" and event.parent_id != "" and a.parent_id != event.parent_id) or
+                        (a.policy_digest != "" and desc.policy_digest != "" and a.policy_digest != desc.policy_digest):
                     return HookDecisionV2(
                         decision: "deny", access_mode: effective_mode, file_role: desc.role,
                         matched_rule: rule_id, policy_digest: desc.policy_digest,
                         required_skill: desc.skill, required_operation: desc.required_operation,
                         replacement_command: desc.replacement_command,
-                        reason: "unbound_child: child/generation bind mismatch",
+                        reason: "unbound_child: child/generation/scope bind mismatch",
                         diagnostic_only: false
                     )
 
@@ -199,6 +212,15 @@ pub fn spipe_evaluate_file_access(
                 reason: "guided_route: prefer " + desc.replacement_command,
                 diagnostic_only: true
             )
+        elif effective_mode != "observe_only":
+            return HookDecisionV2(
+                decision: "deny", access_mode: "managed", file_role: desc.role,
+                matched_rule: rule_id, policy_digest: desc.policy_digest,
+                required_skill: desc.skill, required_operation: desc.required_operation,
+                replacement_command: desc.replacement_command,
+                reason: "unknown_enforce_mode_for_protected_store: " + effective_mode,
+                diagnostic_only: false
+            )
 
     if _is_raw_file_tool(event.tool_name) and desc.skill != "" and effective_mode == "hook_guided":
         return HookDecisionV2(
@@ -218,6 +240,29 @@ pub fn spipe_evaluate_file_access(
         reason: desc.explain, diagnostic_only: effective_mode == "observe_only"
     )
 
+pub fn spipe_evaluate_file_access(
+    registry: FileRoleRegistry,
+    event: HookEventV2,
+    assignment: ChildAssignmentV2?,
+    enforce_mode: text,
+    header_probe: text
+) -> HookDecisionV2:
+    if event.files.len() == 0 or (event.files.len() == 1 and event.files[0] == ""):
+        return HookDecisionV2(
+            decision: "allow", access_mode: enforce_mode, file_role: "none", matched_rule: "",
+            policy_digest: registry.policy_digest, required_skill: "", required_operation: "",
+            replacement_command: "", reason: "no_target_file", diagnostic_only: true
+        )
+
+    var best = _evaluate_single_file_access(registry, event.files[0], event, assignment, enforce_mode, header_probe)
+    var i = 1
+    while i < event.files.len():
+        val cand = _evaluate_single_file_access(registry, event.files[i], event, assignment, enforce_mode, header_probe)
+        if _decision_rank(cand.decision) > _decision_rank(best.decision):
+            best = cand
+        i = i + 1
+    best
+
 pub fn spipe_evaluate_diagnostic_grant(
     grant: DiagnosticAccessGrant,
     path: text,
@@ -228,7 +273,16 @@ pub fn spipe_evaluate_diagnostic_grant(
     generation: i64,
     attempt: i64
 ) -> SkillOperationReceiptV2:
-    val valid = grant.path == path and grant.snapshot == snapshot and now_ms <= grant.expires_at_ms and grant.reason != ""
+    val valid = grant.grant_id != "" and
+        grant.snapshot != "" and
+        grant.path == path and
+        grant.snapshot == snapshot and
+        grant.expires_at_ms >= grant.issued_at_ms and
+        now_ms >= grant.issued_at_ms and
+        now_ms <= grant.expires_at_ms and
+        grant.start_line >= 1 and
+        grant.end_line >= grant.start_line and
+        grant.reason.trim() != ""
     val status = if valid: "diagnostic_access" else: "denied"
     SkillOperationReceiptV2(
         receipt_id: "diag-" + grant.grant_id,

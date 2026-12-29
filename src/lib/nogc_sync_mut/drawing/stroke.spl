@@ -49,19 +49,35 @@ class StrokeSession:
         val to_size = self.brush.effective_size(to.pressure)
         val size = if from_size < to_size: from_size else: to_size
         val distance = size * self.brush.spacing
-        if distance < MIN_STAMP_DISTANCE: MIN_STAMP_DISTANCE else: distance
+        if not (distance >= MIN_STAMP_DISTANCE): MIN_STAMP_DISTANCE else: distance
 
     me cover_all(layer: DrawingLayer) -> DrawingLayer:
         """Cover every pixel once at the brush opacity, as a fill does."""
         val opacity = self.brush.opacity
+        if not (opacity > 0.0):
+            return layer
         val alpha = if opacity >= 1.0: 255 else: (opacity * 255.0).to_i64()
-        var covered: [i64] = []
-        if alpha > 0:
-            var index = 0
-            while index < layer.pixels.len():
-                covered.push(index * 256 + alpha)
-                index = index + 1
-        self._cover(layer, covered)
+        if alpha <= 0:
+            return layer
+        val width = self.original.width.to_i64()
+        if width <= 0:
+            return layer
+        var pixels = layer.pixels
+        val limit = if pixels.len() < self.original.pixels.len(): pixels.len() else: self.original.pixels.len()
+        var index = 0
+        while index < limit:
+            val selected = self.selection.coverage_at((index % width).to_i32(), (index / width).to_i32())
+            if selected > 0:
+                var previous = 0
+                if self.coverage.contains_key(index):
+                    previous = self.coverage[index]
+                else:
+                    self.touched.push(index)
+                if alpha > previous:
+                    self.coverage[index] = alpha
+                    pixels[index] = self._painted(self.original.pixels[index], alpha * selected)
+            index = index + 1
+        layer.with_pixels(pixels)
 
     me _stamp_all(layer: DrawingLayer, points: [StampPoint]) -> DrawingLayer:
         var covered: [i64] = []
@@ -73,20 +89,25 @@ class StrokeSession:
     me _cover(layer: DrawingLayer, covered: [i64]) -> DrawingLayer:
         """Apply packed `index * 256 + coverage` values to the selected pixels."""
         val width = self.original.width.to_i64()
+        if width <= 0:
+            return layer
         var pixels = layer.pixels
+        val limit = if pixels.len() < self.original.pixels.len(): pixels.len() else: self.original.pixels.len()
         for packed in covered:
             val index = packed / 256
             val alpha = packed % 256
-            val selected = self.selection.coverage_at((index % width).to_i32(), (index / width).to_i32())
-            if selected > 0:
-                var previous = 0
-                if self.coverage.contains_key(index):
-                    previous = self.coverage[index]
-                else:
-                    self.touched.push(index)
-                if alpha > previous:
-                    self.coverage[index] = alpha
-                    pixels[index] = self._painted(self.original.pixels[index], alpha * selected)
+            if index >= 0 and index < limit and alpha > 0:
+                val safe_alpha = if alpha > 255: 255 else: alpha
+                val selected = self.selection.coverage_at((index % width).to_i32(), (index / width).to_i32())
+                if selected > 0:
+                    var previous = 0
+                    if self.coverage.contains_key(index):
+                        previous = self.coverage[index]
+                    else:
+                        self.touched.push(index)
+                    if safe_alpha > previous:
+                        self.coverage[index] = safe_alpha
+                        pixels[index] = self._painted(self.original.pixels[index], safe_alpha * selected)
         layer.with_pixels(pixels)
 
     fn _stamp(point: StampPoint) -> [i64]:

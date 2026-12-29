@@ -73,6 +73,8 @@ struct McdcFileSummary:
     mcdc_percent: f64
 
 fn _ma_bit(index: i64) -> i64:
+    if index < 0 or index >= 62:
+        return 0
     var b = 1
     var k = 0
     while k < index:
@@ -83,21 +85,26 @@ fn _ma_bit(index: i64) -> i64:
 fn _ma_has(bits: i64, index: i64) -> bool:
     (bits & _ma_bit(index)) != 0
 
-# Value of subtree `n` under one vector: 1 true, 0 false, -1 not evaluated.
-pub fn mcdc_node_value(nodes: [McdcTreeNode], n: i64, values: i64, evaluated: i64) -> i64:
+fn _ma_node_value_bounded(nodes: [McdcTreeNode], n: i64, values: i64, evaluated: i64, depth: i64) -> i64:
+    if n < 0 or n >= nodes.len() or depth > nodes.len():
+        return -1
     val nd = nodes[n]
     if nd.kind == MNODE_LEAF:
         if not _ma_has(evaluated, nd.cond): return -1
         return if _ma_has(values, nd.cond): 1 else: 0
     if nd.kind == MNODE_NOT:
-        val c = mcdc_node_value(nodes, nd.left, values, evaluated)
+        val c = _ma_node_value_bounded(nodes, nd.left, values, evaluated, depth + 1)
         if c < 0: return -1
         return 1 - c
-    val l = mcdc_node_value(nodes, nd.left, values, evaluated)
+    val l = _ma_node_value_bounded(nodes, nd.left, values, evaluated, depth + 1)
     if l < 0: return -1
     if nd.kind == MNODE_AND and l == 0: return 0
     if nd.kind == MNODE_OR and l == 1: return 1
-    mcdc_node_value(nodes, nd.right, values, evaluated)
+    _ma_node_value_bounded(nodes, nd.right, values, evaluated, depth + 1)
+
+# Value of subtree `n` under one vector: 1 true, 0 false, -1 not evaluated.
+pub fn mcdc_node_value(nodes: [McdcTreeNode], n: i64, values: i64, evaluated: i64) -> i64:
+    _ma_node_value_bounded(nodes, n, values, evaluated, 0)
 
 fn _ma_parent(nodes: [McdcTreeNode], n: i64) -> i64:
     var i = 0
@@ -130,7 +137,8 @@ pub fn mcdc_pair_kind(info: McdcDecisionInfo, cond: i64, a: McdcEvalRecord, b: M
     var child = _ma_leaf_node(info.nodes, cond)
     if child < 0: return MCDC_PAIR_NONE
     var p = _ma_parent(info.nodes, child)
-    while p >= 0:
+    var steps = 0
+    while p >= 0 and steps <= info.nodes.len():
         val nd = info.nodes[p]
         if nd.kind == MNODE_AND or nd.kind == MNODE_OR:
             val sib = if nd.left == child: nd.right else: nd.left
@@ -139,6 +147,7 @@ pub fn mcdc_pair_kind(info: McdcDecisionInfo, cond: i64, a: McdcEvalRecord, b: M
             if va >= 0 and vb >= 0 and va != vb: return MCDC_PAIR_NONE
         child = p
         p = _ma_parent(info.nodes, p)
+        steps = steps + 1
     MCDC_PAIR_MASKING
 
 fn _ma_find_pair(info: McdcDecisionInfo, cond: i64, evs: [McdcEvalRecord]) -> McdcPair:

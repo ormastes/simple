@@ -1,0 +1,277 @@
+"""
+Unit specification for nogc_sync_mut security, bounds, and runtime hardening.
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.workspace_policy.contracts.{
+    WORKSPACE_POLICY_SCHEMA_V1, WorkspaceOperation, WorkspacePolicy, PolicyDecision
+}
+use std.nogc_sync_mut.workspace_policy.evaluator.{
+    evaluate_workspace_path, parse_root_manifest_entries, parse_child_manifest_links
+}
+use std.nogc_sync_mut.container_session.podman_session_v1.{
+    PodmanMountV1, PodmanSessionSpecV1, podman_session_path_valid_v1, podman_session_run_argv_v1
+}
+use std.nogc_sync_mut.container_session.macos_seatbelt_session_v1.{
+    MacosSeatbeltSessionSpecV1, macos_seatbelt_validate_v1, macos_seatbelt_run_argv_v1
+}
+use std.nogc_sync_mut.trust.script_signature.{
+    script_signature_verify, script_signature_verify_file
+}
+use std.nogc_sync_mut.sbom.sbom_generator.{join_root_path, sha256_hex_of_file}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.service.audit_log.{audit_log_new, audit_append}
+use std.nogc_sync_mut.service.lease_manager.{LeaseManager}
+use std.nogc_sync_mut.service.lifecycle.{PidFileState, acquire_pid_file, release_pid_file}
+use std.nogc_sync_mut.privilege.store_fs.{save_sdn, load_sdn}
+use lib.common.privilege.store.{PrivilegeStore}
+use std.nogc_sync_mut.failsafe.ratelimit.{TokenBucket}
+use std.nogc_sync_mut.failsafe.circuit.{CircuitBreaker, CircuitBreakerConfig, CircuitState}
+use std.nogc_sync_mut.failsafe.panic.{safe_div}
+use std.nogc_sync_mut.failsafe.resource_monitor.{ResourceType, ResourceUsage}
+use std.nogc_sync_mut.failsafe.timeout.{TimeoutConfig, TimeoutManager}
+use std.nogc_sync_mut.hooks.mod.{create_registry}
+use std.nogc_sync_mut.hooks.detectors.todo.{clean_value as todo_clean_value, parse_i64_safe as todo_parse_i64_safe}
+use std.nogc_sync_mut.cache.create.{cache_lru_new, cache_ttl_new}
+use std.nogc_sync_mut.cache.set.{cache_ttl_put}
+use std.nogc_sync_mut.cache.get.{cache_lru_get, cache_ttl_get}
+use std.nogc_sync_mut.process.supervisor_runner_v1.{SupervisedCommandSpecV1, supervisor_run_command_v1}
+use std.common.process.supervisor_v1.{
+    SupervisorFaultKindV1, SupervisorMicrosV1, SupervisorOutputRequirementV1,
+    SupervisorPolicyV1, SupervisorTerminalWinnerV1
+}
+use std.io_runtime.{file_read, file_write, file_exists, dir_remove_all, getpid, time_now_unix_micros}
+
+fn _policy() -> WorkspacePolicy:
+    WorkspacePolicy(
+        schema: WORKSPACE_POLICY_SCHEMA_V1,
+        policy_digest: "test",
+        allowed_roots: ["FILE.md", "src", "build"],
+        allowed_root_children: [],
+        manifest_dirs: ["src"],
+        manifest_entries: ["src/app", "src/FILE.md"],
+        mutable_subtrees: ["build"],
+        lock_exempt_roots: ["build"],
+        spipe_scopes: [".spipe"],
+    )
+
+fn _is_wrg000(d: PolicyDecision) -> bool:
+    match d:
+        case PolicyDecision.Deny(code, _): code == "WRG000"
+        case _: false
+
+fn _sbpl_base() -> MacosSeatbeltSessionSpecV1:
+    MacosSeatbeltSessionSpecV1(
+        name: "cs-test-1",
+        owner: "cs-test",
+        image: "macos-seatbelt",
+        command: ["/bin/echo", "ok"],
+        workdir: "/private/tmp/wt",
+        repo_root: "/private/tmp/repo",
+        worktree_path: "/private/tmp/wt",
+        attempt_dir: "/private/tmp/att",
+        home_dir: "/Users/test",
+        mounts: [],
+        network: "none",
+        env: ["FOO=bar"],
+        instance: "inst-1"
+    )
+
+fn _sup_policy() -> SupervisorPolicyV1:
+    SupervisorPolicyV1(
+        launch_budget_us: SupervisorMicrosV1(value: 1000000),
+        queue_budget_us: SupervisorMicrosV1(value: 1000000),
+        execution_budget_us: SupervisorMicrosV1(value: 1000000),
+        shutdown_reap_budget_us: SupervisorMicrosV1(value: 1000000),
+        stall_budget_us: SupervisorMicrosV1(value: 1000000),
+        output_requirement: SupervisorOutputRequirementV1.Optional
+    )
+
+describe "workspace_policy evaluator hardening":
+    it "blocks traversal through exempt prefixes, trailing .., drive letters, and control bytes":
+        val p = _policy()
+        expect(_is_wrg000(evaluate_workspace_path(p, WorkspaceOperation.Read, ".git/../secret"))).to_equal(true)
+        expect(_is_wrg000(evaluate_workspace_path(p, WorkspaceOperation.Read, "build/../secret"))).to_equal(true)
+        expect(_is_wrg000(evaluate_workspace_path(p, WorkspaceOperation.Read, ".."))).to_equal(true)
+        expect(_is_wrg000(evaluate_workspace_path(p, WorkspaceOperation.Read, "src/.."))).to_equal(true)
+        expect(_is_wrg000(evaluate_workspace_path(p, WorkspaceOperation.Read, "././../secret"))).to_equal(true)
+        expect(_is_wrg000(evaluate_workspace_path(p, WorkspaceOperation.Read, "C:/Windows/win.ini"))).to_equal(true)
+        expect(_is_wrg000(evaluate_workspace_path(p, WorkspaceOperation.Read, "src/bad\u{0}name"))).to_equal(true)
+        expect(_is_wrg000(evaluate_workspace_path(p, WorkspaceOperation.Read, "src/bad\nname"))).to_equal(true)
+
+    it "rejects colon and control characters in manifest entries":
+        val bad_root = "## Root Files\n| File/Directory | Desc |\n|---|---|\n| `C:foo` | bad |\n"
+        expect(parse_root_manifest_entries(bad_root).is_err()).to_equal(true)
+        val bad_child = "## Child Manifests\n| Path | Enforces |\n|---|---|\n| `C:/etc/FILE.md` | bad |\n"
+        expect(parse_child_manifest_links(bad_child, "").is_err()).to_equal(true)
+
+describe "container session validation hardening":
+    it "rejects traversal and oversized paths in podman sessions and preserves argv order":
+        expect(podman_session_path_valid_v1("/work/../etc")).to_equal(false)
+        expect(podman_session_path_valid_v1("/work/..")).to_equal(false)
+        expect(podman_session_path_valid_v1("/work/ok")).to_equal(true)
+        val spec = PodmanSessionSpecV1(
+            name: "s1",
+            owner: "o1",
+            image: "busybox:1.36",
+            command: ["/bin/echo", "hi"],
+            workdir: "/work",
+            mounts: [PodmanMountV1(source: "/a", target: "/b", read_only: true)],
+            devices: ["/dev/null"],
+            network: "none",
+            tty: false,
+            keep_id: false,
+            env: ["K=V"],
+            timeout_seconds: 5,
+            instance: "i1"
+        )
+        val argv = podman_session_run_argv_v1(spec).unwrap()
+        expect(argv[argv.len() - 2]).to_equal("/bin/echo")
+        expect(argv[argv.len() - 1]).to_equal("hi")
+
+    it "rejects invalid env flags, home dir traversal, and root write mounts in seatbelt sessions":
+        var spec = _sbpl_base()
+        spec.env = ["-u=PATH"]
+        expect(macos_seatbelt_validate_v1(spec)).to_equal("macos-seatbelt-env-invalid")
+
+        spec = _sbpl_base()
+        spec.home_dir = "/Users/../etc"
+        expect(macos_seatbelt_validate_v1(spec)).to_equal("macos-seatbelt-home-invalid")
+
+        spec = _sbpl_base()
+        spec.attempt_dir = "/"
+        expect(macos_seatbelt_validate_v1(spec)).to_equal("macos-seatbelt-attempt-dir-invalid")
+
+        spec = _sbpl_base()
+        spec.mounts = [PodmanMountV1(source: "/", target: "/mnt", read_only: false)]
+        expect(macos_seatbelt_validate_v1(spec)).to_equal("macos-seatbelt-mount-invalid")
+
+        val valid_argv = macos_seatbelt_run_argv_v1("/private/tmp/att/p.sb", _sbpl_base()).unwrap()
+        expect(valid_argv[valid_argv.len() - 3]).to_equal("--")
+
+describe "script_signature and sbom hardening":
+    it "rejects duplicate fields in signature/public root and control bytes in file paths":
+        val dup_sig = "alg=wots-merkle-sha256-w16-h8\nalg=wots-merkle-sha256-w16-h8\nkey_id=k1\nleaf=0\nsig=aa\nauth=bb\n"
+        val pub_ok = "alg=wots-merkle-sha256-w16-h8\nkey_id=k1\nroot=00\npub_seed=00\n"
+        val r = script_signature_verify([], dup_sig, pub_ok)
+        expect(r.valid).to_equal(false)
+        expect(r.reason).to_equal("duplicate field in signature")
+
+        val bad_path = script_signature_verify_file("bad\u{0}path", "test/fixtures/trust/selftest_key.pub")
+        expect(bad_path.valid).to_equal(false)
+        expect(bad_path.reason).to_equal("script path invalid")
+
+    it "rejects path traversal and drive prefixes in sbom join_root_path":
+        expect(join_root_path("/repo", "../../etc/passwd")).to_equal("")
+        expect(join_root_path("/repo", "/etc/passwd")).to_equal("")
+        expect(join_root_path("/repo", "C:/Windows/win.ini")).to_equal("")
+        expect(join_root_path("/repo", "src\\a.spl")).to_equal("")
+        expect(join_root_path("/repo", "src/a.spl")).to_equal("/repo/src/a.spl")
+        expect(sha256_hex_of_file("/repo", "../../etc/passwd")).to_equal(sha256_text(""))
+
+describe "service, privilege, and supervisor hardening":
+    it "escapes control characters and appends atomically in audit_log":
+        val dir = "build/tmp_syncsec_audit_{getpid()}_{time_now_unix_micros()}"
+        val path = "{dir}/audit.log"
+        val log = audit_log_new(path)
+        expect(audit_append(log, "EV\nFAKE", "a\tb\rc\nEND")).to_equal(true)
+        expect(audit_append(log, "SECOND", "ok")).to_equal(true)
+        val content = file_read(path)
+        val lines = content.trim().split("\n")
+        expect(lines.len()).to_equal(2)
+        expect(lines[0]).to_contain("EV\\nFAKE")
+        expect(lines[0]).to_contain("a\\tb\\rc\\nEND")
+        expect(audit_append(audit_log_new("bad\u{0}log"), "EV", "d")).to_equal(false)
+        val _rm = dir_remove_all(dir)
+
+    it "rejects invalid lease params and saturates large TTL without overflow":
+        val mgr = LeaseManager.create()
+        val pid = getpid()
+        expect(mgr.acquire_exclusive(0, 1000).ok).to_equal(false)
+        expect(mgr.acquire_exclusive(pid, 0).ok).to_equal(false)
+        expect(mgr.acquire_shared(pid, -5).ok).to_equal(false)
+        val huge = mgr.acquire_exclusive(pid, 9223372036854775807)
+        expect(huge.ok).to_equal(true)
+        expect(mgr.leases[0].expires_at_us).to_equal(9223372036854775807)
+        expect(mgr.release(huge.lease_id)).to_equal(true)
+
+    it "does not delete a replacement owner pid file in release_pid_file":
+        val dir = "build/tmp_syncsec_pid_{getpid()}_{time_now_unix_micros()}"
+        val path = "{dir}/d.pid"
+        val st = acquire_pid_file(path)
+        expect(st.acquired).to_equal(true)
+        expect(file_write(path, "{getpid() + 1}\nother")).to_equal(true)
+        release_pid_file(st)
+        expect(file_exists(path)).to_equal(true)
+        expect(acquire_pid_file("bad\u{0}.pid").acquired).to_equal(false)
+        val _rm = dir_remove_all(dir)
+
+    it "rejects invalid paths in privilege store_fs":
+        expect(save_sdn(PrivilegeStore.new(), "").ok).to_equal(false)
+        expect(save_sdn(PrivilegeStore.new(), "bad\u{0}.sdn").ok).to_equal(false)
+        expect(load_sdn("").ok).to_equal(false)
+        expect(load_sdn("bad\n.sdn").ok).to_equal(false)
+
+    it "fails closed on empty or NUL command specs in supervisor_run_command_v1":
+        val spec = SupervisedCommandSpecV1(
+            program: "",
+            args: [],
+            policy: _sup_policy(),
+            build_id: "b1",
+            component: "c1",
+            rule: "r1"
+        )
+        val res = supervisor_run_command_v1(spec, None)
+        expect(res.outcome.winner == SupervisorTerminalWinnerV1.Fault).to_equal(true)
+        expect(res.outcome.fault == SupervisorFaultKindV1.UnexpectedDeath).to_equal(true)
+        expect(res.outcome.cleanup.note).to_equal("invalid_command_spec")
+
+describe "failsafe, hooks, and cache bounds hardening":
+    it "prevents negative token minting in TokenBucket":
+        val b = TokenBucket.new(5.0, 1.0)
+        expect(b.try_consume(-10.0)).to_equal(false)
+        expect(b.available()).to_equal(5.0)
+        expect(b.try_consume(2.0)).to_equal(true)
+        expect(b.available()).to_equal(3.0)
+
+    it "resets half-open success count when CircuitBreaker transitions open and half-open":
+        val cb = CircuitBreaker.new("t", CircuitBreakerConfig(1, 2, 2))
+        cb.force_open()
+        expect(cb.allow_request()).to_equal(true)
+        cb.record_success()
+        cb.record_failure()
+        expect(cb.state == CircuitState.Open).to_equal(true)
+        expect(cb.allow_request()).to_equal(true)
+        cb.record_success()
+        expect(cb.state == CircuitState.HalfOpen).to_equal(true)
+
+    it "guards safe_div overflow, ResourceUsage negative limits, and TimeoutManager bounds":
+        val i64_min: i64 = -9223372036854775807 - 1
+        expect(safe_div(i64_min, -1).is_err()).to_equal(true)
+        val bad_usage = ResourceUsage.new(ResourceType.Memory, -5, -10)
+        expect(bad_usage.usage_percent()).to_equal(0.0)
+        expect(bad_usage.available()).to_equal(0)
+        val neg_cur = ResourceUsage.new(ResourceType.Memory, -5, 10)
+        expect(neg_cur.available()).to_equal(10)
+        val tm = TimeoutManager.new(TimeoutConfig(100, 500))
+        expect(tm.start_timeout_ms("a", -5).timeout_ms).to_equal(0)
+        expect(tm.start_timeout_ms("b", 9999).timeout_ms).to_equal(500)
+
+    it "guards empty sort_hooks, single-quote clean_value, and todo parse_i64_safe overflow":
+        val reg = create_registry()
+        expect(reg.sort_hooks().len()).to_equal(0)
+        expect(reg.get_hook("missing").is_none()).to_equal(true)
+        expect(todo_clean_value("\"")).to_equal("\"")
+        expect(todo_clean_value("\"ok\"")).to_equal("ok")
+        expect(todo_parse_i64_safe("99999999999999999999")).to_equal(0)
+        expect(todo_parse_i64_safe("42")).to_equal(42)
+
+    it "saturates huge TTL in cache_ttl_put and checks keys bounds in cache_lru_get":
+        val ttl = cache_ttl_new(2, 9223372036854775807)
+        cache_ttl_put(ttl, "k", "v")
+        expect(cache_ttl_get(ttl, "k")).to_equal("v")
+        var lru = cache_lru_new(2)
+        lru[r"keys"] = []
+        lru[r"values"] = ["orphan"]
+        lru[r"key_index"] = {r"k": 0}
+        expect(cache_lru_get(lru, "k").?).to_equal(false)

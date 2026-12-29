@@ -118,12 +118,26 @@ fn discount_effective(store: EnterpriseStore, tenant_id: text, code: text) -> Di
 # Pure compute — deterministic, float-free (see rounding + clamp rules)
 # =============================================================================
 
+val PRICING_I64_MAX: i64 = 9223372036854775807
+
 # pricing_percent_discount applies value_bp basis points to base_cents with
 # round-half-up on the minor unit. Non-positive base or rate yields 0.
+# Splits base_cents into quotient/remainder mod 10000 to avoid intermediate
+# overflow in base_cents * value_bp.
 fn pricing_percent_discount(base_cents: i64, value_bp: i64) -> i64:
     if base_cents <= 0 or value_bp <= 0:
         return 0
-    (base_cents * value_bp + 5000) / 10000
+    val q = base_cents / 10000
+    val r = base_cents % 10000
+    if value_bp > (PRICING_I64_MAX - 5000) / 10000:
+        return 0
+    if q > 0 and q > PRICING_I64_MAX / value_bp:
+        return 0
+    val whole = q * value_bp
+    val frac = (r * value_bp + 5000) / 10000
+    if frac > PRICING_I64_MAX - whole:
+        return 0
+    whole + frac
 
 # pricing_apply_rule computes the final price for a base amount under a rule,
 # clamping the result at 0 (a discount never makes a price negative). An

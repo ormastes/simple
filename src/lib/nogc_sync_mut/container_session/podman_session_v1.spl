@@ -74,13 +74,17 @@ fn _podman_plain_v1(value: text) -> bool:
         if value.byte_at(index) < 32 or value.byte_at(index) == 127: return false
     true
 
-# Absolute, and free of the characters `--volume` treats as separators.
+# Absolute, bounded, free of traversal and `--volume` separators.
 pub fn podman_session_path_valid_v1(path: text) -> bool:
-    _podman_plain_v1(path) and path.starts_with("/") and not path.contains(":") and not path.contains(",")
+    if path.byte_len() > 4096: return false
+    if not _podman_plain_v1(path) or not path.starts_with("/"): return false
+    if path.contains(":") or path.contains(","): return false
+    if path.contains("/../") or path.ends_with("/.."): return false
+    true
 
 # Absolute device path under /dev/ with no traversal or `--volume` separators.
 fn _podman_device_valid_v1(path: text) -> bool:
-    podman_session_path_valid_v1(path) and path.starts_with("/dev/") and not path.contains("..") and path.byte_len() > 5
+    podman_session_path_valid_v1(path) and path.starts_with("/dev/") and not path.contains("..") and not path.ends_with("/") and path.byte_len() > 5
 
 fn _podman_env_valid_v1(entry: text) -> bool:
     val cut = entry.index_of("=")
@@ -126,25 +130,46 @@ pub fn podman_session_run_argv_v1(spec: PodmanSessionSpecV1) -> Result<[text], t
         "--label", PODMAN_SESSION_OWNER_LABEL_V1 + "=" + spec.owner,
         "--label", PODMAN_SESSION_NAME_LABEL_V1 + "=" + spec.name]
     if spec.instance != "":
-        argv = argv + ["--label", PODMAN_SESSION_INSTANCE_LABEL_V1 + "=" + spec.instance]
+        argv.push("--label")
+        argv.push(PODMAN_SESSION_INSTANCE_LABEL_V1 + "=" + spec.instance)
     # An attached tty otherwise reserves ctrl-p,ctrl-q as a detach sequence:
     # it swallows the workload's own Ctrl-P and, when typed, leaves a running
     # container behind a dead client. The empty value disables it.
-    if spec.tty: argv = argv + ["--interactive", "--tty", "--detach-keys="]
-    if spec.network != "private": argv = argv + ["--network", spec.network]
-    if spec.keep_id: argv = argv + ["--userns", "keep-id"]
-    if spec.timeout_seconds > 0: argv = argv + ["--timeout", spec.timeout_seconds.to_text()]
+    if spec.tty:
+        argv.push("--interactive")
+        argv.push("--tty")
+        argv.push("--detach-keys=")
+    if spec.network != "private":
+        argv.push("--network")
+        argv.push(spec.network)
+    if spec.keep_id:
+        argv.push("--userns")
+        argv.push("keep-id")
+    if spec.timeout_seconds > 0:
+        argv.push("--timeout")
+        argv.push(spec.timeout_seconds.to_text())
     for mount in spec.mounts:
-        argv = argv + ["--volume", mount.source + ":" + mount.target + ":" + (if mount.read_only: "ro" else: "rw")]
+        argv.push("--volume")
+        argv.push(mount.source + ":" + mount.target + ":" + (if mount.read_only: "ro" else: "rw"))
     for device in spec.devices:
-        argv = argv + ["--device", device]
-    if spec.workdir != "": argv = argv + ["--workdir", spec.workdir]
-    for entry in spec.env: argv = argv + ["--env", entry]
+        argv.push("--device")
+        argv.push(device)
+    if spec.workdir != "":
+        argv.push("--workdir")
+        argv.push(spec.workdir)
+    for entry in spec.env:
+        argv.push("--env")
+        argv.push(entry)
     # Arguments after IMAGE override CMD only. Clear ENTRYPOINT explicitly so
     # an image launcher cannot intercept the caller's executable. Keep the
     # executable in argv, rather than --entrypoint's JSON-parsed value, so all
     # command elements retain their original bytes and boundaries.
-    Ok(argv + ["--entrypoint", "", spec.image] + spec.command)
+    argv.push("--entrypoint")
+    argv.push("")
+    argv.push(spec.image)
+    for word in spec.command:
+        argv.push(word)
+    Ok(argv)
 
 # Force-remove by exact name. `--ignore` makes an already-absent container a
 # success; `--time 0` skips the stop grace period; `--volumes` drops anonymous

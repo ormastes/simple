@@ -323,3 +323,19 @@ across 38 primitives, and Simple matches the C reference byte for byte.
 - Return a large pixel array directly, not inside a tuple: unpacking the tuple
   copies it element by element (440 ms at 4K).
 - Plan: `doc/03_plan/ui/gpu_offload/metal_2d_web_render_fix_plan_2026-12-22.md`.
+
+## One picture on the host and on SimpleOS (2026-12-29)
+
+- `backend_emu.spl` has the 2D shapes. The baremetal and VirtIO-GPU backends call
+  it; do not write a second circle, line or rounded rectangle in a backend. Check:
+  `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_baremetal_software_parity_spec.spl`.
+- A solid colour blends with `blend_solid`, a picture with `blend`. They differ by
+  one level in some pixels, and the C code of SimpleOS has both.
+- A window that opens or gets another size keeps the rules of its sheet
+  (`style/kept_sheet.spl`): the rules depend on the size only through the
+  `@media` blocks that apply. On SimpleOS this took opening a program from about
+  400 ms to about 70 ms.
+- Do not bind a struct with pixels to a name in a hot path: that copies them. Use
+  the index in the call.
+- Hosted code reaches windows, the renderer pipe and HTTP jobs through
+  `std.nogc_sync_mut.sosix.window_winit` and `std.nogc_sync_mut.sosix.browser`.

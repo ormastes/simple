@@ -25,8 +25,10 @@ pub fn dsp_abs(x: f64) -> f64:
     if x < 0.0: -x else: x
 
 pub fn dsp_sqrt(x: f64) -> f64:
-    if x <= 0.0:
+    if not (x > 0.0):
         return 0.0
+    if x > 1.0e308:
+        return x
     var g = if x > 1.0: x * 0.5 else: 1.0
     var i: i64 = 0
     while i < 24:
@@ -36,6 +38,8 @@ pub fn dsp_sqrt(x: f64) -> f64:
 
 pub fn dsp_sin(x: f64) -> f64:
     """Accurate pure-Simple sine via range reduction to [-pi/2, pi/2] + 15th-order Taylor."""
+    if x != x or dsp_abs(x) > 1.0e15:
+        return 0.0
     var a = x
     # Reduce modulo 2*pi into [-pi, pi]
     val k = ((a / DSP_TWO_PI) + (if a >= 0.0: 0.5 else: -0.5)) as i64
@@ -154,6 +158,8 @@ pub fn real_fft(samples: [f64]) -> Result<[ComplexF64], CodecError>:
 
 pub fn mdct_sine_window(n2: i64) -> [f64]:
     """Princen-Bradley compliant sine window of length 2*N: w[n] = sin(pi*(n+0.5)/(2*N))."""
+    if n2 <= 0 or n2 > 65536:
+        return []
     var w: [f64] = [0.0; n2]
     val denom = n2 as f64
     var i: i64 = 0
@@ -228,9 +234,14 @@ pub fn resample_windowed_sinc(
     if in_n == 0:
         return Ok([])
 
+    val max_out: i64 = 16777216
+    if in_n > 9223372036854775807 / out_rate:
+        return Err(CodecError.ResourceLimitExceeded("resampler output size overflow"))
     val out_n = (in_n * out_rate) / in_rate
     if out_n <= 0:
         return Ok([])
+    if out_n > max_out:
+        return Err(CodecError.ResourceLimitExceeded("resampler output length {out_n} exceeds cap {max_out}"))
 
     val ratio = (in_rate as f64) / (out_rate as f64)
     val cutoff = if out_rate < in_rate: (out_rate as f64) / (in_rate as f64) else: 1.0
@@ -277,10 +288,14 @@ pub class BiquadFilter:
 
 impl BiquadFilter:
     pub static fn lowpass(sample_rate: f64, cutoff_hz: f64, q: f64) -> BiquadFilter:
-        val w0 = DSP_TWO_PI * cutoff_hz / sample_rate
+        val sr = if sample_rate > 0.0 and sample_rate < 1.0e308: sample_rate else: 48000.0
+        val qv = if q > 0.0 and q < 1.0e6: q else: 0.7071067811865476
+        val fc_max = sr * 0.499
+        val fc = if cutoff_hz > 0.0 and cutoff_hz < fc_max: cutoff_hz else: sr * 0.25
+        val w0 = DSP_TWO_PI * fc / sr
         val cos_w0 = dsp_cos(w0)
         val sin_w0 = dsp_sin(w0)
-        val alpha = sin_w0 / (2.0 * q)
+        val alpha = sin_w0 / (2.0 * qv)
         val a0 = 1.0 + alpha
         BiquadFilter(
             b0: ((1.0 - cos_w0) * 0.5) / a0,
@@ -293,10 +308,14 @@ impl BiquadFilter:
         )
 
     pub static fn highpass(sample_rate: f64, cutoff_hz: f64, q: f64) -> BiquadFilter:
-        val w0 = DSP_TWO_PI * cutoff_hz / sample_rate
+        val sr = if sample_rate > 0.0 and sample_rate < 1.0e308: sample_rate else: 48000.0
+        val qv = if q > 0.0 and q < 1.0e6: q else: 0.7071067811865476
+        val fc_max = sr * 0.499
+        val fc = if cutoff_hz > 0.0 and cutoff_hz < fc_max: cutoff_hz else: sr * 0.25
+        val w0 = DSP_TWO_PI * fc / sr
         val cos_w0 = dsp_cos(w0)
         val sin_w0 = dsp_sin(w0)
-        val alpha = sin_w0 / (2.0 * q)
+        val alpha = sin_w0 / (2.0 * qv)
         val a0 = 1.0 + alpha
         BiquadFilter(
             b0: ((1.0 + cos_w0) * 0.5) / a0,
@@ -321,7 +340,7 @@ impl BiquadFilter:
 pub fn matrix_mix_frame(in_channels: [f64], out_ch_count: i64, matrix: [f64]) -> Result<[f64], CodecError>:
     """Mix one multi-channel audio frame via row-major matrix[out_ch * in_ch_count + in_ch]."""
     val in_ch = in_channels.len()
-    if out_ch_count <= 0 or matrix.len() != out_ch_count * in_ch:
+    if in_ch <= 0 or out_ch_count <= 0 or matrix.len() % in_ch != 0 or matrix.len() / in_ch != out_ch_count:
         return Err(CodecError.InvalidHeader("matrix_mix_frame shape mismatch"))
     var out: [f64] = [0.0; out_ch_count]
     var o: i64 = 0
@@ -337,19 +356,26 @@ pub fn matrix_mix_frame(in_channels: [f64], out_ch_count: i64, matrix: [f64]) ->
 
 pub fn soft_peak_limiter(samples: [f64], ceiling: f64) -> [f64]:
     """Bounded smooth peak limiter ensuring |out[i]| <= ceiling for all samples."""
-    val c = if ceiling <= 0.0: 1.0 else: ceiling
+    val c = if ceiling > 0.0 and ceiling < 1.0e308: ceiling else: 1.0
     var out: [f64] = [0.0; samples.len()]
     var i: i64 = 0
     while i < samples.len():
         val x = samples[i]
-        val ax = dsp_abs(x)
-        if ax <= c * 0.5:
-            out[i] = x
+        if x != x:
+            out[i] = 0.0
+        elif x > 1.0e308:
+            out[i] = c
+        elif x < -1.0e308:
+            out[i] = -c
         else:
-            # Smooth rational knee approaching +/- c asymptotically
-            val excess = ax - c * 0.5
-            val half = c * 0.5
-            val shaped = half + (half * excess) / (half + excess)
-            out[i] = if x >= 0.0: shaped else: -shaped
+            val ax = dsp_abs(x)
+            if ax <= c * 0.5:
+                out[i] = x
+            else:
+                # Smooth rational knee approaching +/- c asymptotically
+                val excess = ax - c * 0.5
+                val half = c * 0.5
+                val shaped = half + (half * excess) / (half + excess)
+                out[i] = if x >= 0.0: shaped else: -shaped
         i = i + 1
     out

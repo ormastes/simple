@@ -19,6 +19,27 @@ pool.release(client)
 use std.io.types.{IoError, IoErrorKind}
 use std.nogc_sync_mut.redis.client.{RedisClient}
 
+val REDIS_POOL_MAX_SIZE: i64 = 256
+
+fn _clamp_pool_size(max_size: i64) -> i64:
+    if max_size < 0:
+        return 0
+    if max_size > REDIS_POOL_MAX_SIZE:
+        return REDIS_POOL_MAX_SIZE
+    max_size
+
+fn _valid_redis_host(host: text) -> bool:
+    val hlen = host.byte_len()
+    if hlen == 0 or hlen > 255:
+        return false
+    var i = 0
+    while i < hlen:
+        val b = host.byte_at(i)
+        if b <= 32 or b >= 127:
+            return false
+        i = i + 1
+    true
+
 # ============================================================================
 # RedisPool
 # ============================================================================
@@ -46,7 +67,7 @@ class RedisPool:
         Returns:
             Empty RedisPool ready for use
         """
-        RedisPool(host: host, port: port, max_size: max_size, connections: [], password: None)
+        RedisPool(host: host, port: port, max_size: _clamp_pool_size(max_size), connections: [], password: None)
 
     static fn with_auth(host: text, port: i64, max_size: i64, password: text) -> RedisPool:
         """Create a pool that authenticates new connections.
@@ -60,7 +81,7 @@ class RedisPool:
         Returns:
             RedisPool that authenticates on connect
         """
-        RedisPool(host: host, port: port, max_size: max_size, connections: [], password: Some(password))
+        RedisPool(host: host, port: port, max_size: _clamp_pool_size(max_size), connections: [], password: Some(password))
 
 impl RedisPool:
     me get() -> Result<RedisClient, IoError>:
@@ -97,10 +118,13 @@ impl RedisPool:
         """
         var client = self.get()?
         val result = client.ping()
-        self.release(client)
         match result:
-            Ok(_): Ok(())
-            Err(e): Err(e)
+            Ok(_):
+                self.release(client)
+                Ok(())
+            Err(e):
+                client.close()
+                Err(e)
 
     me size() -> i64:
         """Number of idle connections currently in the pool."""
@@ -117,6 +141,10 @@ impl RedisPool:
 
     fn create_connection() -> Result<RedisClient, IoError>:
         """Create a new authenticated connection."""
+        if not _valid_redis_host(self.host):
+            return Err(IoError(kind: IoErrorKind.Other, message: "invalid redis host", source: None))
+        if self.port <= 0 or self.port > 65535:
+            return Err(IoError(kind: IoErrorKind.Other, message: "invalid redis port", source: None))
         var client = RedisClient.connect(self.host, self.port)?
         if val Some(pw) = self.password:
             client.auth(pw)?

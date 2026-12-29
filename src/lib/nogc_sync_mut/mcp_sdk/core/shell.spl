@@ -10,16 +10,14 @@ use std.io_runtime.{process_run}
 
 # Find a binary by checking an env var first, then a list of fallback paths
 fn find_binary(env_var: text, fallback_paths: [text]) -> text:
-    val env_val = env_get(env_var) ?? ""
-    if env_val != "":
+    val env_val = (env_get(env_var) ?? "").trim()
+    if env_val != "" and not env_val.contains("\0") and not env_val.contains("\n") and not env_val.contains("\r"):
         return env_val
     var i = 0
     while i < fallback_paths.len():
         if file_exists(fallback_paths[i]):
             return fallback_paths[i]
         i = i + 1
-    if fallback_paths.len() > 0:
-        return fallback_paths[fallback_paths.len() - 1]
     ""
 
 # Find the Simple compiler binary (checks SIMPLE_BINARY env var, then standard paths)
@@ -41,19 +39,48 @@ fn find_simple_binary() -> text:
         "bin/release/linux-x86_64/simple"
     ])
 
-# Strip ANSI escape codes from a string
+# Strip ANSI escape codes (CSI, OSC, and two-byte ESC sequences) from a string
 fn strip_ansi(s: text) -> text:
     var parts: [text] = []
-    var in_escape = false
-    for ch in s:
-        if in_escape:
-            if ch == "m":
-                in_escape = false
-            continue
-        if ch == "\033" or ch == "\x1b":
-            in_escape = true
-            continue
-        parts.push(ch)
+    val slen = s.byte_len()
+    var i = 0
+    # 0 = normal, 1 = saw ESC, 2 = CSI, 3 = OSC, 4 = OSC saw ESC
+    var state = 0
+    var run_start = 0
+    while i < slen:
+        val b = s.byte_at(i)
+        if state == 0:
+            if b == 27:
+                if i > run_start:
+                    parts.push(s.substring(run_start, i))
+                state = 1
+        elif state == 1:
+            if b == 91:
+                state = 2
+            elif b == 93:
+                state = 3
+            else:
+                state = 0
+                run_start = i + 1
+        elif state == 2:
+            if b >= 64 and b <= 126:
+                state = 0
+                run_start = i + 1
+        elif state == 3:
+            if b == 7:
+                state = 0
+                run_start = i + 1
+            elif b == 27:
+                state = 4
+        elif state == 4:
+            if b == 92:
+                state = 0
+                run_start = i + 1
+            elif b != 27:
+                state = 3
+        i = i + 1
+    if state == 0 and run_start < slen:
+        parts.push(s.substring(run_start, slen))
     parts.join("")
 
 # Remove [DEBUG] lines from command output

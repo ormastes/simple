@@ -7,7 +7,7 @@
 use std.io_runtime.{env_get}
 use std.io_runtime.{dir_exists}
 use std.io_runtime.{file_exists}
-use std.io_runtime.{process_run}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 # SELF-RECURSION FIX (2026-09-03): importing `is_windows` into a file that also
 # DEFINES `is_windows` makes the AOT lowering bind the alias to the LOCAL
 # definition -- a silent infinite self-call (stack overflow), which is what
@@ -19,11 +19,11 @@ use std.io_runtime.{process_run}
 use std.nogc_sync_mut.env.platform.{detect_os as platform_detect_os}
 
 fn is_linux() -> bool:
-    val uname = process_run("uname", ["-s"])
+    val uname = process_run_bounded("uname", ["-s"], 3000, 4096)
     uname.0.trim() == "Linux"
 
 fn is_macos() -> bool:
-    val uname = process_run("uname", ["-s"])
+    val uname = process_run_bounded("uname", ["-s"], 3000, 4096)
     uname.0.trim() == "Darwin"
 
 # FAIL-OPEN FIX (2026-09-02): this read ONLY `OS` and returned false when it was
@@ -34,9 +34,16 @@ fn is_macos() -> bool:
 fn is_windows() -> bool:
     platform_detect_os() == "windows"
 
+fn _valid_font_dir(font_dir: text) -> bool:
+    if font_dir == "" or font_dir.starts_with("-"):
+        return false
+    if font_dir.contains(" ") or font_dir.contains("\t") or font_dir.contains("\r") or font_dir.contains("\n") or font_dir.contains("\0"):
+        return false
+    true
+
 fn display_is_set() -> bool:
     val d = env_get("DISPLAY")
-    if d == "" or d == nil: false else: true
+    if d == None or d == "": false else: true
 
 fn needs_xvfb() -> bool:
     """True iff we're on Linux without an existing DISPLAY."""
@@ -45,7 +52,7 @@ fn needs_xvfb() -> bool:
     true
 
 fn xvfb_run_available() -> bool:
-    val check = process_run("which", ["xvfb-run"])
+    val check = process_run_bounded("which", ["xvfb-run"], 3000, 4096)
     check.2 == 0 and check.0.trim() != ""
 
 fn wrap_cmd(cmd: text, args: [text]) -> (text, [text]):
@@ -57,9 +64,10 @@ fn wrap_cmd(cmd: text, args: [text]) -> (text, [text]):
         return (cmd, args)
     var wrapped: [text] = ["-a"]
     # Check for font path (matches t32_setup_xvfb_args)
-    val font_dir = env_get("T32_FONT_DIR")
-    if font_dir != "" and font_dir != nil:
-        if dir_exists(font_dir) and file_exists(font_dir + "/fonts.dir"):
+    val font_dir_opt = env_get("T32_FONT_DIR")
+    if font_dir_opt != None:
+        val font_dir = font_dir_opt ?? ""
+        if _valid_font_dir(font_dir) and dir_exists(font_dir) and file_exists(font_dir + "/fonts.dir"):
             wrapped.push("-s")
             wrapped.push("-fp " + font_dir)
     wrapped.push(cmd)

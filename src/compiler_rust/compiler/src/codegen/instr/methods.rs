@@ -503,7 +503,12 @@ pub(crate) fn compile_builtin_method<M: Module>(
             return Ok(());
         } else if method == "sqrt" {
             // Integer sqrt: convert to f64, compute sqrt, return as f64
-            let f64_val = builder.ins().fcvt_from_sint(types::F64, receiver_val);
+            let f64_val = super::core::int_to_float(
+                builder,
+                receiver_val,
+                types::F64,
+                super::core::vreg_is_signed(ctx, receiver),
+            );
             let result_val = builder.ins().sqrt(f64_val);
             if let Some(d) = dest {
                 ctx.vreg_values.insert(*d, result_val);
@@ -572,7 +577,7 @@ pub(crate) fn compile_builtin_method<M: Module>(
                     builder.ins().fpromote(types::F64, arg_val)
                 } else if arg_ty != types::F64 {
                     // Integer arg (e.g. `f.max(5)`): convert to float.
-                    builder.ins().fcvt_from_sint(types::F64, arg_val)
+                    super::core::int_to_float(builder, arg_val, types::F64, super::core::vreg_is_signed(ctx, args[0]))
                 } else {
                     arg_val
                 };

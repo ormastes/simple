@@ -42,7 +42,7 @@ impl McdcProbeRegistry:
         var reader_pins: [AtomicI64] = []
         var index = 0
         while index < capacity:
-            owner_ids.push(0); states.push(0); aspects.push(nil)
+            owner_ids.push(0); states.push(0); aspects.push(None)
             reader_pins.push(atomic_i64_new(0))
             index = index + 1
         McdcProbeRegistry(
@@ -112,7 +112,9 @@ impl McdcProbeRegistry:
 
     fn reader_pin_release_at(slot: i64):
         if slot < 0 or slot >= self.capacity: return
-        self.reader_pins[slot].fetch_sub(1, MemoryOrdering.Release)
+        val prior = self.reader_pins[slot].fetch_sub(1, MemoryOrdering.Release)
+        if prior <= 0:
+            self.reader_pins[slot].fetch_add(1, MemoryOrdering.Release)
 
     me install(aspect: McdcDynamicAspect) -> bool:
         val owner_id = aspect.owner_id
@@ -136,6 +138,12 @@ impl McdcProbeRegistry:
             slot = slot + 1
             if slot >= self.capacity: slot = 0
             probes = probes + 1
+        if first_tombstone >= 0 and self.count < self.owner_limit:
+            self.owner_ids[first_tombstone] = owner_id
+            self.states[first_tombstone] = 1
+            self.aspects[first_tombstone] = Some(aspect)
+            self.count = self.count + 1
+            return true
         false
 
     me remove(owner_id: i64) -> bool:
@@ -145,12 +153,18 @@ impl McdcProbeRegistry:
             if self.states[slot] == 0: return false
             if self.states[slot] == 1 and self.owner_ids[slot] == owner_id:
                 self.states[slot] = 2
-                self.aspects[slot] = nil
+                self.aspects[slot] = None
                 self.count = self.count - 1
                 return true
             slot = slot + 1
             if slot >= self.capacity: slot = 0
             probes = probes + 1
+        if first_tombstone >= 0 and self.count < self.owner_limit:
+            self.owner_ids[first_tombstone] = owner_id
+            self.states[first_tombstone] = 1
+            self.aspects[first_tombstone] = Some(aspect)
+            self.count = self.count + 1
+            return true
         false
 
     fn find(owner_id: i64) -> McdcDynamicAspect?:
@@ -163,4 +177,4 @@ impl McdcProbeRegistry:
             slot = slot + 1
             if slot >= self.capacity: slot = 0
             probes = probes + 1
-        nil
+        None

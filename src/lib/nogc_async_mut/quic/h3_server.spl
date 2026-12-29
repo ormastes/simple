@@ -60,6 +60,9 @@ class _H3ServerLive:
     h3_streams: Dict<i64, H3Stream>
     settings_validated: bool
 
+val H3_MAX_LIVE_SERVERS: i64 = 64
+val H3_MAX_STREAMS_PER_SERVER: i64 = 100
+
 var _H3_LIVE: Dict<i64, _H3ServerLive> = {}
 var _NEXT_H3_HANDLE: i64 = 1
 
@@ -93,7 +96,9 @@ fn _h3_flush_handle(mut live: _H3ServerLive, handle: i64):
 pub fn h3_server_new(bind_addr: text, port: i64, config: QuicConfig) -> H3Server:
     if not quic_provider_is_usable(quic_provider_check()):
         return _h3_closed_server(bind_addr, port)
-    if bind_addr.len() == 0 or port <= 0 or port > 65535:
+    if _H3_LIVE.len() >= H3_MAX_LIVE_SERVERS:
+        return _h3_closed_server(bind_addr, port)
+    if bind_addr.len() == 0 or port <= 0 or port > 65535 or config.max_idle_timeout < 0:
         return _h3_closed_server(bind_addr, port)
     if config.cert_chain.len() == 0 or config.private_key_der_or_seed.len() == 0 or config.now_unix_seconds <= 0:
         return _h3_closed_server(bind_addr, port)
@@ -195,9 +200,12 @@ pub fn h3_server_process(server: H3Server) -> (H3Server, [H3ServerEvent]):
                                     case Err(_):
                                         quic_handle_close(handle)
                                         live.socket.close()
-                                        _H3_LIVE[server.udp_fd] = live
+                                        _H3_LIVE.remove(server.udp_fd)
                                         return (_h3_closed_server(server.bind_addr, server.port), [])
                     else:
+                        if not live.h3_streams.contains(item.stream_id) and live.h3_streams.len() >= H3_MAX_STREAMS_PER_SERVER:
+                            ai = ai + 1
+                            continue
                         var hs = if live.h3_streams.contains(item.stream_id):
                             live.h3_streams[item.stream_id]
                         else:
@@ -225,11 +233,17 @@ pub fn h3_server_process(server: H3Server) -> (H3Server, [H3ServerEvent]):
                                     events.push(H3ServerEvent.Data(H3DataEvent { stream_id: item.stream_id, data: body_txt }))
                         live.h3_streams[item.stream_id] = hs
                     if item.closed:
+                        if live.h3_streams.contains(item.stream_id):
+                            live.h3_streams.remove(item.stream_id)
                         events.push(H3ServerEvent.Finished(H3FinishedEvent { stream_id: item.stream_id }))
                     ai = ai + 1
         case _:
             pass
-    _H3_LIVE[server.udp_fd] = live
+    if closed:
+        live.socket.close()
+        _H3_LIVE.remove(server.udp_fd)
+    else:
+        _H3_LIVE[server.udp_fd] = live
     val qc = QuicConnection { handle: handle, is_server: true, established: est, closed: closed }
     val next_state = if closed: H3ServerState.Closed else: (if est: H3ServerState.Connected else: H3ServerState.Listening)
     (H3Server { quic: qc, udp_fd: server.udp_fd, state: next_state, bind_addr: server.bind_addr, port: server.port }, events)
@@ -261,5 +275,5 @@ pub fn h3_server_close(server: H3Server) -> H3Server:
         var live = _H3_LIVE[server.udp_fd]
         quic_handle_close(server.quic.handle)
         live.socket.close()
-        _H3_LIVE[server.udp_fd] = live
+        _H3_LIVE.remove(server.udp_fd)
     _h3_closed_server(server.bind_addr, server.port)

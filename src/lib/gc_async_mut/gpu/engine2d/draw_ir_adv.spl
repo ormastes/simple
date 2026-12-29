@@ -1733,7 +1733,8 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
                     if thick_ins[3] > max_ins: max_ins = thick_ins[3]
                     val sr = bg.radius - max_ins
                     if sr > 0:
-                        eng.draw_rounded_rect(bg.x + thick_ins[3], bg.y + thick_ins[0], sw, sh, sr, command.color)
+                        # The circular corner of the border, not the superellipse of draw_rounded_rect.
+                        eng = engine2d_draw_ir_render_aa_rrect_fill(eng, bg.x + thick_ins[3], bg.y + thick_ins[0], sw, sh, sr, command.color)
                     else:
                         eng.draw_rect_filled(bg.x + thick_ins[3], bg.y + thick_ins[0], sw, sh, command.color)
             else:
@@ -1796,6 +1797,11 @@ fn _engine2d_draw_ir_valid_resolved_image(image: Engine2dResolvedDrawIrImage) ->
     image.width > 0 and image.height > 0 and (
         image.device_layer.is_some() or
         image.pixels.len() == image.width.to_i64() * image.height.to_i64())
+
+# The targets that read an image's pixels during the call and keep none.
+fn _engine2d_draw_ir_cpu_target(backend_name: text) -> bool:
+    (backend_name == "baremetal" or backend_name == "software" or
+        backend_name == "cpu" or backend_name == "cpu_simd")
 
 fn _engine2d_draw_ir_image_is_opaque(image: Engine2dResolvedDrawIrImage) -> bool:
     image.opaque
@@ -4208,7 +4214,22 @@ class _Engine2dDrawIrLoopState:
             active_clip
         val clipped = _engine2d_draw_ir_image_damage(
             x, y, command, shown, offset_x, offset_y)
-        if clipped.valid and command.width > 0 and command.height > 0 and image.width > 0 and image.height > 0:
+        val blended = alpha_blend_req and not _engine2d_draw_ir_image_is_opaque(image)
+        val cpu_target = _engine2d_draw_ir_cpu_target(self.engine.backend_name())
+        if (clipped.valid and cpu_target and not blended and
+            command.width == image.width and command.height == image.height):
+            # A CPU target copies rows out of the image, so its clip does the
+            # crop: no second picture, no division per pixel. A GPU target
+            # would upload the whole image; it gets the crop below.
+            self.engine.set_clip(clipped.x, clipped.y, clipped.width, clipped.height)
+            self.engine.draw_image(x, y, image.width, image.height, image.pixels)
+            if active_clip.present:
+                self.engine.set_clip(
+                    active_clip.x, active_clip.y,
+                    active_clip.width, active_clip.height)
+            else:
+                self.engine.clear_clip()
+        elif clipped.valid and command.width > 0 and command.height > 0 and image.width > 0 and image.height > 0:
             val destination_x = clipped.x - x
             val destination_y = clipped.y - y
             # Preallocate the exact crop size: the previous per-pixel push() built the
@@ -4244,7 +4265,7 @@ class _Engine2dDrawIrLoopState:
                             source_y * image.width + source_x])
                     col += 1
                 row += 1
-            if alpha_blend_req and not _engine2d_draw_ir_image_is_opaque(image):
+            if blended:
                 self.engine.draw_image_blend(
                     clipped.x, clipped.y, clipped.width,
                     clipped.height, cropped)
@@ -4252,14 +4273,13 @@ class _Engine2dDrawIrLoopState:
                 self.engine.draw_image(
                     clipped.x, clipped.y, clipped.width,
                     clipped.height, cropped)
-            val target = self.engine.backend_name()
-            if target == "baremetal" or target == "software":
+            if cpu_target:
                 # The crop is a fresh array that only this method holds,
                 # and the CPU targets have read it by now.
                 unsafe(capabilities: [ffi]):
                     heap_release_sole_u32_array(cropped)
         elif not clipped.handled:
-            if alpha_blend_req and not _engine2d_draw_ir_image_is_opaque(image):
+            if blended:
                 if command.width == image.width and command.height == image.height:
                     self.engine.draw_image_blend(x, y, image.width, image.height, image.pixels)
                 else:

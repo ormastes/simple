@@ -5,6 +5,7 @@
 #           spm_decode_request, spm_decode_response.
 
 use std.common.privilege.authority_token.{AuthorityToken}
+use std.common.text_bytes.{bytes_to_text, text_to_bytes}
 
 # An RPC request sent to the SPM service.
 struct SpmRequest:
@@ -31,9 +32,12 @@ fn rpc_kind_priv_check() -> text:    "priv_check"
 fn rpc_kind_win_register() -> text:  "win_register"
 fn rpc_kind_win_destroy() -> text:   "win_destroy"
 
+fn _sanitize_header_line(value: text) -> text:
+    value.replace("\r", " ").replace("\n", " ")
+
 # Serialize an SpmRequest to bytes for transport.
 fn spm_encode_request(req: SpmRequest) -> [u8]:
-    val header = req.kind + "\n"
+    val header = _sanitize_header_line(req.kind) + "\n"
     val header_bytes = header.bytes()
     var out: [u8] = []
     for b in header_bytes:
@@ -44,7 +48,7 @@ fn spm_encode_request(req: SpmRequest) -> [u8]:
 
 # Serialize an SpmResponse to bytes for transport.
 fn spm_encode_response(resp: SpmResponse) -> [u8]:
-    val status = if resp.ok: "ok\n" else: "err " + resp.error + "\n"
+    val status = if resp.ok: "ok\n" else: "err " + _sanitize_header_line(resp.error) + "\n"
     val header_bytes = status.bytes()
     var out: [u8] = []
     for b in header_bytes:
@@ -55,23 +59,23 @@ fn spm_encode_response(resp: SpmResponse) -> [u8]:
 
 # Deserialize bytes into an SpmRequest (kind from first line, rest is body).
 fn spm_decode_request(data: [u8]) -> SpmRequest:
-    val text_data = data.to_text()
+    val text_data = bytes_to_text(data)
     val nl = text_data.index_of("\n")
     if nl < 0:
         return SpmRequest(kind: text_data.trim(), body: [], token_hint: AuthorityToken.public())
     val kind = text_data.slice(0, nl)
     val body_text = text_data.slice(nl + 1, text_data.byte_len())
-    SpmRequest(kind: kind, body: body_text.bytes(), token_hint: AuthorityToken.public())
+    SpmRequest(kind: kind, body: text_to_bytes(body_text), token_hint: AuthorityToken.public())
 
 # Deserialize bytes into an SpmResponse.
 fn spm_decode_response(data: [u8]) -> SpmResponse:
-    val text_data = data.to_text()
+    val text_data = bytes_to_text(data)
     val nl = text_data.index_of("\n")
     if nl < 0:
         return SpmResponse.denied("malformed response")
     val status_line = text_data.slice(0, nl)
     val body_text = text_data.slice(nl + 1, text_data.byte_len())
     if status_line == "ok":
-        return SpmResponse.ok_with(body_text.bytes())
+        return SpmResponse.ok_with(text_to_bytes(body_text))
     val reason = if status_line.starts_with("err "): status_line.slice(4, status_line.byte_len()) else: status_line
     SpmResponse.denied(reason)

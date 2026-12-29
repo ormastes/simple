@@ -1665,6 +1665,7 @@ fn parse_selector_part(part: text) -> ParsedSel:
     var pseudo_codes: [i32] = []
     var pseudo_root_attrs: [text] = []
     var pseudo_opts: [[text]] = []
+    var pseudo_opt_sels: [[ParsedSel]] = []
     var pseudo_nth_kind: [i32] = []
     var pseudo_nth_a: [i32] = []
     var pseudo_nth_b: [i32] = []
@@ -1754,6 +1755,7 @@ fn parse_selector_part(part: text) -> ParsedSel:
             pseudo_codes.push(code)
             pseudo_root_attrs.push(root_attr)
             pseudo_opts.push(opts)
+            pseudo_opt_sels.push(if code == PSEUDO_NOT or code == PSEUDO_ANY: _parse_plain_options(opts) else: [])
             pseudo_nth_kind.push(nth_kind)
             pseudo_nth_a.push(nth_a)
             pseudo_nth_b.push(nth_b)
@@ -1763,8 +1765,27 @@ fn parse_selector_part(part: text) -> ParsedSel:
         attr_tests: attr_tests, pseudo_codes: pseudo_codes,
         pseudo_root_attrs: pseudo_root_attrs, pseudo_opts: pseudo_opts,
         pseudo_nth_kind: pseudo_nth_kind, pseudo_nth_a: pseudo_nth_a,
-        pseudo_nth_b: pseudo_nth_b, src: part
+        pseudo_nth_b: pseudo_nth_b, src: part, pseudo_opt_sels: pseudo_opt_sels
     )
+
+# `:is(.a, .b[c])` as parsed compounds, or [] when one option has a pseudo-class or
+# -element: those depend on the phase and stay with `simple_match`.
+fn _parse_plain_options(opts: [text]) -> [ParsedSel]:
+    var out: [ParsedSel] = []
+    for opt in opts:  # cpu-lane-loop-ok: the <=16 options of ONE list, at parse time
+        if opt.contains(":") or _option_needs_ctx(opt):
+            return []
+        out.push(parse_selector_part(opt))
+    out
+
+fn _any_plain_option_matches(options: [ParsedSel], nd: HNode) -> bool:
+    var j = 0
+    val count = options.len()
+    while j < count:  # cpu-lane-loop-ok: the <=16 options of ONE list for ONE node
+        if simple_match_parsed_node(options[j], nd):
+            return true
+        j = j + 1
+    false
 
 fn parse_selector_group(parts: [text]) -> [ParsedSel]:
     var out: [ParsedSel] = []
@@ -1880,7 +1901,8 @@ fn _pseudo_ctx_matches_parsed(
             ):
                 return false
         elif code == PSEUDO_NOT or code == PSEUDO_ANY:
-            if not _list_ctx_matches(code == PSEUDO_NOT, p.pseudo_opts[pi], nodes, ctx, idx):
+            # A list of plain options was decided by simple_match_parsed_node.
+            if p.pseudo_opt_sels[pi].len() == 0 and not _list_ctx_matches(code == PSEUDO_NOT, p.pseudo_opts[pi], nodes, ctx, idx):
                 return false
         elif code == PSEUDO_HAS:
             val opts = p.pseudo_opts[pi]
@@ -1926,7 +1948,10 @@ pub fn simple_match_parsed_node(p: ParsedSel, nd: HNode) -> bool:
     val pseudo_count = p.pseudo_codes.len()
     while pi < pseudo_count:
         val code = p.pseudo_codes[pi]
-        if code == PSEUDO_NOT:
+        if (code == PSEUDO_NOT or code == PSEUDO_ANY) and p.pseudo_opt_sels[pi].len() > 0:
+            if _any_plain_option_matches(p.pseudo_opt_sels[pi], nd) == (code == PSEUDO_NOT):
+                return false
+        elif code == PSEUDO_NOT:
             val opts = p.pseudo_opts[pi]
             var j = 0
             val opt_count = opts.len()

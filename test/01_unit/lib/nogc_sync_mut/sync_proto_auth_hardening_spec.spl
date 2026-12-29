@@ -1,0 +1,280 @@
+# Focused unit tests for S92a2 hardening across nogc_sync_mut protocol/auth/web_ui modules.
+
+use std.spec.{describe, it, expect}
+
+use std.nogc_sync_mut.oauth.types.{create_oauth_config, create_access_token}
+use std.nogc_sync_mut.oauth.authorize.{
+    verify_state_with_expiry, verify_code_challenge, build_auth_url_with_params
+}
+use std.nogc_sync_mut.oauth.utilities.{random_int, random_text, parse_query_params, get_param_value, digit_to_char}
+use std.nogc_sync_mut.oauth.validate.{
+    get_token_expiry, validate_redirect_uri, is_secure_url, parse_introspection_response, is_token_active
+}
+use std.nogc_sync_mut.oidc.discovery.{OidcConfig}
+use std.nogc_sync_mut.oidc.id_token.{IdTokenClaims, IdTokenValidator}
+use std.nogc_sync_mut.mqtt.packet.{
+    mqtt_encode_remaining_length, mqtt_decode_remaining_length,
+    mqtt_decode_string, mqtt_decode_binary,
+    mqtt_decode_variable_byte_int,
+    mqtt_create_fixed_header, mqtt_parse_fixed_header,
+    mqtt_set_qos_in_flags, mqtt_get_qos_from_flags,
+    mqtt_has_dup_flag, mqtt_has_retain_flag
+}
+use std.nogc_sync_mut.mqtt.connect.{mqtt_create_connect_packet, mqtt_connect_set_will, mqtt_connect_get_will_qos}
+use std.nogc_sync_mut.mqtt.types.{mqtt_packet_flags, CONNECT_FLAG_WILL_QOS_1, CONNECT_FLAG_WILL_QOS_2, CONNECT_FLAG_WILL_RETAIN}
+use std.nogc_sync_mut.mqtt.utilities.{mqtt_topic_is_valid, mqtt_topic_filter_is_valid, mqtt_topic_matches_filter}
+use std.nogc_sync_mut.kafka.serialization.{
+    encode_varint_unsigned, decode_varint_unsigned,
+    encode_varint_signed, decode_varint_signed,
+    int32_to_bytes, int64_to_bytes,
+    bytes_to_int32, bytes_to_int64,
+    deserialize_string
+}
+use std.nogc_sync_mut.kafka.utilities.{is_valid_topic_name, is_valid_group_id}
+use std.nogc_sync_mut.stomp.frame.{parse_stomp_frame, parse_stomp_header_line, build_stomp_frame, validate_frame}
+use std.nogc_sync_mut.stomp.message.{encode_stomp_header_value, decode_stomp_header_value}
+use std.nogc_sync_mut.stomp.connection.{negotiate_heartbeat}
+use std.nogc_sync_mut.stomp.utilities.{count_frames, split_frames}
+use std.nogc_sync_mut.ipsec.parse.{parse_esp_packet, parse_ike_message}
+use std.nogc_sync_mut.ipsec.types.{AhHeader}
+use std.common.net.anti_replay.{SecurityParameterIndex}
+use std.nogc_sync_mut.dtls.parse.{parse_dtls_handshake_fragment}
+use std.nogc_sync_mut.bgp.parse.{bgp_header_parse, bgp_parse_prefixes, bgp_update_parse}
+use std.nogc_sync_mut.bgp.build.{bgp_attr_build}
+use std.nogc_sync_mut.bgp.types.{BgpPathAttribute}
+use std.nogc_sync_mut.web_ui.plugin.{FsPlugin}
+use std.nogc_sync_mut.web_ui.bridge.{pack_rgba, RenderBridge}
+use std.nogc_sync_mut.web_ui.dom_backend.{EngineDomBackend}
+use std.common.web_ui.dom_contract.{DomBackend}
+use std.common.web.event.{EventBackend, WebEventType}
+use common.web_ui.logging.{Logger, LogLevel}
+
+fn _noop_event(ev):
+    pass_dn
+
+describe "OAuth and OIDC hardening":
+    it "encodes extra query parameter keys and rejects empty PKCE inputs":
+        val cfg = create_oauth_config("cid", "sec", "https://app.example/cb", "https://idp.example/auth", "https://idp.example/tok")
+        val url = build_auth_url_with_params(cfg, ["openid"], "st", [("a&b=c", "x y")])
+        expect(url).to_contain("&a%26b%3Dc=x%20y")
+        expect(verify_code_challenge("", "abc")).to_equal(false)
+        expect(verify_code_challenge("verifier", "")).to_equal(false)
+
+    it "rejects non-numeric state timestamps even with huge max age":
+        expect(verify_state_with_expiry("later_xyz", "later_xyz", 999999999999)).to_equal(false)
+        expect(verify_state_with_expiry("0_xyz", "0_xyz", 999999999999)).to_equal(false)
+
+    it "guards random_int overflow, strips query fragments, and bounds digit_to_char":
+        expect(random_int(-10, 9223372036854775807).is_err()).to_equal(true)
+        expect(random_text(4, "").is_err()).to_equal(true)
+        val params = parse_query_params("https://app.example/cb?code=abc&state=xyz#frag")
+        expect(get_param_value(params, "state")).to_equal("xyz")
+        expect(digit_to_char(-1)).to_equal("")
+        expect(digit_to_char(10)).to_equal("")
+        expect(digit_to_char(7)).to_equal("7")
+
+    it "validates redirect URIs, secure URLs, saturating expiry, and single-pass introspection":
+        expect(validate_redirect_uri("", ["", "https://app/cb"])).to_equal(false)
+        expect(validate_redirect_uri("https://app/cb\r\nX: 1", ["https://app/cb\r\nX: 1"])).to_equal(false)
+        expect(validate_redirect_uri("https://app/cb", ["https://app/cb"])).to_equal(true)
+        expect(is_secure_url("https://")).to_equal(false)
+        expect(is_secure_url("https:///path")).to_equal(false)
+        expect(is_secure_url("https://example.com/a b")).to_equal(false)
+        expect(is_secure_url("https://example.com/cb")).to_equal(true)
+        val tok = create_access_token("t", "Bearer", 9223372036854775800, "", "read", 1000)
+        expect(get_token_expiry(tok)).to_equal(9223372036854775807)
+        val resp = parse_introspection_response("{\"active\":true,\"scope\":\"read\",\"client_id\":\"c1\",\"exp\":1900000000}")
+        expect(is_token_active(resp)).to_equal(true)
+        expect(resp.1).to_equal("read")
+        expect(resp.2).to_equal("c1")
+        expect(resp.5).to_equal(1900000000)
+
+    it "rejects control bytes in OIDC discovery and validates claims safely":
+        expect(OidcConfig.from_json("{\"issuer\":\"https://idp\\r\\n\",\"jwks_uri\":\"https://idp/k\"}").is_err()).to_equal(true)
+        expect(OidcConfig.from_json("{\"issuer\":\"https://idp\",\"jwks_uri\":\"https://idp/k\\n\"}").is_err()).to_equal(true)
+        val valid = OidcConfig.from_json("{\"issuer\":\"https://idp\",\"jwks_uri\":\"https://idp/k\",\"scopes_supported\":[\"openid\"]}")
+        expect(valid.is_ok()).to_equal(true)
+        val bad_skew = IdTokenValidator(expected_issuer: "idp", expected_audience: "me", trusted_audiences: [], clock_skew_seconds: -5)
+        val c = IdTokenClaims(issuer: "idp", subject: "alice", audience: "me", expiry: 9223372036854775807, issued_at: 1000, nonce: "", email: "", name: "")
+        expect(bad_skew.validate_claims(c).is_err()).to_equal(true)
+        val ok_val = IdTokenValidator.new("idp", "me")
+        expect(ok_val.validate_claims(c).is_ok()).to_equal(true)
+        val no_sub = IdTokenClaims(issuer: "idp", subject: "", audience: "me", expiry: 9999999999, issued_at: 1000, nonce: "", email: "", name: "")
+        expect(ok_val.validate_claims(no_sub).is_err()).to_equal(true)
+
+describe "MQTT hardening":
+    it "rejects out-of-range remaining length and malformed varints":
+        expect(mqtt_encode_remaining_length(-1).len()).to_equal(0)
+        expect(mqtt_encode_remaining_length(268435456).len()).to_equal(0)
+        expect(mqtt_decode_remaining_length([128, 128, 128, 128]).is_none()).to_equal(true)
+        expect(mqtt_decode_remaining_length([-1]).is_none()).to_equal(true)
+        expect(mqtt_decode_remaining_length([256]).is_none()).to_equal(true)
+        val vb = mqtt_decode_variable_byte_int([0, 0, 128, 1], 2)
+        expect(vb.is_some()).to_equal(true)
+        expect(vb.unwrap().0).to_equal(128)
+        expect(vb.unwrap().1).to_equal(2)
+
+    it "rejects negative length bytes in string and binary decoders":
+        expect(mqtt_decode_string([-1, 0, 65], 0).is_none()).to_equal(true)
+        expect(mqtt_decode_binary([0, -1, 1], 0).is_none()).to_equal(true)
+        expect(mqtt_decode_string([0, 5, 65, 66], 0).is_none()).to_equal(true)
+
+    it "masks fixed headers, clamps QoS, and clears stale will flags":
+        val hdr = mqtt_create_fixed_header(19, 31)
+        val parsed = mqtt_parse_fixed_header(hdr)
+        expect(parsed.0).to_equal(3)
+        expect(parsed.1).to_equal(15)
+        val flags = mqtt_set_qos_in_flags(9, 5)
+        expect(mqtt_has_dup_flag(flags)).to_equal(true)
+        expect(mqtt_has_retain_flag(flags)).to_equal(true)
+        expect(mqtt_get_qos_from_flags(flags)).to_equal(0)
+        val c1 = mqtt_connect_set_will(mqtt_create_connect_packet("id", true, 30, 4), "t", "m", 2, true)
+        val c2 = mqtt_connect_set_will(c1, "t2", "m2", 0, false)
+        expect(mqtt_connect_get_will_qos(c2) ?? -1).to_equal(0)
+
+    it "enforces MQTT topic wildcard and dollar-prefix rules":
+        expect(mqtt_topic_is_valid("a/café")).to_equal(true)
+        expect(mqtt_topic_filter_is_valid("a/+/b/#")).to_equal(true)
+        expect(mqtt_topic_filter_is_valid("a/b#/c")).to_equal(false)
+        expect(mqtt_topic_filter_is_valid("a/b+")).to_equal(false)
+        expect(mqtt_topic_matches_filter("$SYS/broker/load", "#")).to_equal(false)
+        expect(mqtt_topic_matches_filter("$SYS/broker/load", "+/broker/load")).to_equal(false)
+        expect(mqtt_topic_matches_filter("$SYS/broker/load", "$SYS/+/load")).to_equal(true)
+
+describe "Kafka hardening":
+    it "guards varint and signed integer serialization bounds":
+        expect(encode_varint_unsigned(-5).len()).to_equal(0)
+        expect(decode_varint_unsigned([128, 128, 128, 128, 128, 128, 128, 128, 128, 2])).to_equal(0)
+        expect(decode_varint_unsigned([-1])).to_equal(0)
+        expect(encode_varint_signed(4611686018427387904).len()).to_equal(0)
+        expect(decode_varint_signed(encode_varint_signed(-12345))).to_equal(-12345)
+        val neg32 = int32_to_bytes(-1)
+        expect(neg32).to_equal([255, 255, 255, 255])
+        val neg64 = int64_to_bytes(-1)
+        expect(neg64).to_equal([255, 255, 255, 255, 255, 255, 255, 255])
+        expect(bytes_to_int32([0, 0, -1, 0])).to_equal(0)
+        expect(bytes_to_int64([0, 0, 0, 0, 0, 0, 256, 0])).to_equal(0)
+        expect(deserialize_string([0, 0, 0, 2, -1, 65], 0)).to_equal("")
+
+    it "validates Kafka topic names and group IDs over UTF-8 bytes":
+        expect(is_valid_topic_name("orders.v1_2-test")).to_equal(true)
+        expect(is_valid_topic_name("café")).to_equal(false)
+        expect(is_valid_topic_name("..")).to_equal(false)
+        expect(is_valid_group_id("grp-1")).to_equal(true)
+        expect(is_valid_group_id("grp\0x")).to_equal(false)
+
+describe "STOMP hardening":
+    it "handles UTF-8 escaping, CRLF headers, command sanitization, and heartbeat clamping":
+        val enc = encode_stomp_header_value("café:a\rb\nc\\d")
+        expect(enc).to_equal("café\\ca\\rb\\nc\\\\d")
+        expect(decode_stomp_header_value(enc)).to_equal("café:a\rb\nc\\d")
+        val hdr = parse_stomp_header_line("msg:café\r")
+        expect(hdr.0).to_equal("msg")
+        expect(hdr.1).to_equal("café")
+        val built = build_stomp_frame("SEND\r\nEVIL:1", [("destination", "/q")], "ok")
+        expect(built.starts_with("SENDEVIL:1\n")).to_equal(true)
+        expect(parse_stomp_frame("\n\n\0").is_none()).to_equal(true)
+        expect(validate_frame(("SEND\nX", [], ""))).to_equal(false)
+        val hb = negotiate_heartbeat((-500, 1000), (2000, -100))
+        expect(hb.0).to_equal(0)
+        expect(hb.1).to_equal(2000)
+        expect(count_frames("café\0a\0partial")).to_equal(2)
+        val frames = split_frames("café\0\0a\0partial")
+        expect(frames.len()).to_equal(2)
+        expect(frames[0]).to_equal("café")
+        expect(frames[1]).to_equal("a")
+
+describe "IPsec, DTLS, and BGP hardening":
+    it "guards IPsec ESP icv_len overflow, IKE header length, and AH word calc":
+        val esp_pkt: [u8] = [0, 0, 0, 1, 0, 0, 0, 2, 0, 0]
+        expect(parse_esp_packet(esp_pkt, 18446744073709551615).is_err()).to_equal(true)
+        var ike_bad: [u8] = []
+        var i = 0
+        while i < 28:
+            ike_bad.push(0)
+            i = i + 1
+        expect(parse_ike_message(ike_bad).is_err()).to_equal(true)
+        var big_icv: [u8] = []
+        var j = 0
+        while j < 256:
+            big_icv.push(0)
+            j = j + 1
+        val ah = AhHeader.new(6, SecurityParameterIndex.new(1), 1, big_icv)
+        expect(ah.payload_length).to_equal(65)
+
+    it "rejects DTLS handshake fragments exceeding declared message length":
+        # msg_type=1, length=10, message_seq=0, frag_offset=8, frag_len=4, body=[1,2,3,4]
+        val bad_hs: [u8] = [1, 0, 0, 10, 0, 0, 0, 0, 8, 0, 0, 4, 1, 2, 3, 4]
+        expect(parse_dtls_handshake_fragment(bad_hs).is_err()).to_equal(true)
+
+    it "validates BGP header length, IPv4 prefix length, update bounds, and extended attrs":
+        var hdr: [u8] = []
+        var i = 0
+        while i < 16:
+            hdr.push(0xFF)
+            i = i + 1
+        # length = 10 (< 19), msg_type = 4
+        hdr.push(0)
+        hdr.push(10)
+        hdr.push(4)
+        expect(bgp_header_parse(hdr).is_err()).to_equal(true)
+        # prefix_len = 33 (> 32)
+        val bad_pfx: [u8] = [33, 1, 2, 3, 4, 5]
+        expect(bgp_parse_prefixes(bad_pfx, 0, 6).is_err()).to_equal(true)
+        expect(bgp_parse_prefixes(bad_pfx, 4, 2).is_err()).to_equal(true)
+        # wd_len=0, pa_len=2, attribute claims len=5 extending past pa_end
+        val bad_upd: [u8] = [0, 0, 0, 2, 0x40, 1, 5, 0, 0, 0, 0, 0]
+        expect(bgp_update_parse(bad_upd, 0).is_err()).to_equal(true)
+        var long_val: [u8] = []
+        var k = 0
+        while k < 300:
+            long_val.push(1)
+            k = k + 1
+        val attr_bytes = bgp_attr_build(BgpPathAttribute(flags: 0x40, type_code: 2, value: long_val))
+        expect((attr_bytes[0] & 0x10) != 0).to_equal(true)
+        expect(attr_bytes.len()).to_equal(304)
+
+describe "Web UI hardening":
+    it "blocks path traversal, sibling prefixes, and NUL bytes in FsPlugin":
+        val fs = FsPlugin.create(["/safe/dir"])
+        expect(fs.is_path_allowed("/safe/dir/file.txt")).to_equal(true)
+        expect(fs.is_path_allowed("/safe/dir")).to_equal(true)
+        expect(fs.is_path_allowed("/safe/dir_secret/file.txt")).to_equal(false)
+        expect(fs.is_path_allowed("/safe/dir/../other/file.txt")).to_equal(false)
+        expect(fs.is_path_allowed("/safe/dir\\..\\other")).to_equal(false)
+        expect(fs.is_path_allowed("/safe/dir/ok\0")).to_equal(false)
+        expect(fs.is_path_allowed("")).to_equal(false)
+
+    it "guards RenderBridge pixel packing, dimensions, and fill_rect bounds":
+        expect(pack_rgba(256, 0, 0, 255)).to_equal(255)
+        val logger = Logger.new(LogLevel.Error)
+        var neg_bridge = RenderBridge.create(-10, -10, logger)
+        expect(neg_bridge.packed_pixels.len()).to_equal(0)
+        var huge_bridge = RenderBridge.create(100000, 100000, logger)
+        expect(huge_bridge.packed_pixels.len()).to_equal(0)
+        var small_bridge = RenderBridge.create(4, 4, logger)
+        small_bridge.fill_rect(-2, -2, 1000000000, 1000000000, 42)
+        expect(small_bridge.packed_pixels[0]).to_equal(42)
+
+    it "uses whole-token class matching, style injection guards, and scoped off() in EngineDomBackend":
+        val logger = Logger.new(LogLevel.Error)
+        var dom = EngineDomBackend.create(logger)
+        val el = dom.create_element("div")
+        dom.add_class(el, "btn-primary")
+        expect(dom.has_class(el, "btn")).to_equal(false)
+        expect(dom.has_class(el, "btn-primary")).to_equal(true)
+        dom.add_class(el, "btn")
+        dom.remove_class(el, "btn")
+        expect(dom.has_class(el, "btn")).to_equal(false)
+        expect(dom.has_class(el, "btn-primary")).to_equal(true)
+        dom.set_style(el, "color;bad", "red")
+        expect(dom.get_style(el, "color")).to_equal("")
+        dom.set_style(el, "color", "red\nbackground: url(x)")
+        expect(dom.get_style(el, "color")).to_equal("")
+        dom.set_style(el, "color", "blue")
+        expect(dom.get_style(el, "color")).to_equal("color: blue")
+        dom.append_child_id(el.element_id, el.element_id)
+        dom.on(el, WebEventType.Click, _noop_event)
+        dom.on(el, WebEventType.Input, _noop_event)
+        dom.off(el, WebEventType.Click)
+        expect(dom.listeners.len()).to_equal(1)

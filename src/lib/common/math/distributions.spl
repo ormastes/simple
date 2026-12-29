@@ -53,8 +53,21 @@ fn _nan() -> f64:
 # --- Interpreter-safe low-level primitives (not special-function kernels;
 # see module docstring for why these stay local instead of importing) ---
 
+fn _is_finite_dist(x: f64) -> bool:
+    x == x and x > -1.7976931348623157e+308 and x < 1.7976931348623157e+308
+
+fn _pos_inf_dist() -> f64:
+    var big = 1.0e308
+    big * 10.0
+
 fn _exp_f64(x: f64) -> f64:
     """e^x via argument halving + Taylor series, squared back up."""
+    if x != x:
+        return x
+    if x > 709.782712893384:
+        return _pos_inf_dist()
+    if x < -745.1332191019412:
+        return 0.0
     var v = x
     var squarings = 0
     while v > 0.5 or v < -0.5:
@@ -74,6 +87,12 @@ fn _exp_f64(x: f64) -> f64:
 
 fn _ln_f64(x: f64) -> f64:
     """Natural log via binary normalization + atanh series. x must be > 0."""
+    if x != x or x < 0.0:
+        return _nan()
+    if x == 0.0:
+        return 0.0 - _pos_inf_dist()
+    if not _is_finite_dist(x):
+        return _pos_inf_dist()
     var m = x
     var e = 0
     while m >= 2.0:
@@ -94,34 +113,60 @@ fn _ln_f64(x: f64) -> f64:
     e.to_f64() * _LN2 + 2.0 * sum
 
 fn _sqrt_f64(x: f64) -> f64:
-    """Square root via Newton's method. Assumes x >= 0."""
-    if x == 0.0:
-        return 0.0
-    var g = x
+    """Square root via range-reduced Newton's method."""
+    if x != x or x < 0.0:
+        return _nan()
+    if x == 0.0 or not _is_finite_dist(x):
+        return x
+    var m = x
+    var e = 0
+    while m >= 4.0:
+        m = m / 4.0
+        e = e + 1
+    while m < 0.25:
+        m = m * 4.0
+        e = e - 1
+    var g = 0.5 * (m + 1.0)
     var i = 0
-    while i < 40:
-        g = 0.5 * (g + (x / g))
+    while i < 12:
+        g = 0.5 * (g + (m / g))
         i = i + 1
+    while e > 0:
+        g = g * 2.0
+        e = e - 1
+    while e < 0:
+        g = g / 2.0
+        e = e + 1
     g
 
 fn _ipow_f64(base: f64, n: i64) -> f64:
-    """base^n for integer n (any sign, base may be 0 — 0^0 = 1.0). Distinct
-    from special.spl's `powf` (which is base^exp for real exp via ln/exp and
-    returns 0.0 for base <= 0.0 regardless of exp) because the pmf callers
-    here need the integer-exponent identity 0^0 = 1, e.g. poisson_pmf(0, 0)."""
+    """base^n for integer n (any sign, base may be 0 — 0^0 = 1.0)."""
     if n == 0:
         return 1.0
-    var result = 1.0
     var neg = false
     var e = n
+    var extra = 1.0
     if e < 0:
+        if base == 0.0:
+            return _pos_inf_dist()
         neg = true
-        e = 0 - e
-    var i: i64 = 0
-    while i < e:
-        result = result * base
-        i = i + 1
+        if e == -9223372036854775807 - 1:
+            e = 9223372036854775807
+            extra = base
+        else:
+            e = 0 - e
+    var result = 1.0
+    var cur = base
+    while e > 0:
+        if (e & 1) == 1:
+            result = result * cur
+        e = e >> 1
+        if e > 0:
+            cur = cur * cur
     if neg:
+        result = result * extra
+        if result == 0.0:
+            return _pos_inf_dist()
         return 1.0 / result
     result
 
@@ -150,7 +195,7 @@ pub fn norm_inv(p: f64, mean: f64, sd: f64) -> f64:
     """Inverse normal CDF via Acklam's rational approximation (not a
     gamma/beta/erf kernel — no equivalent in special.spl). Domain: sd > 0,
     0 < p < 1, else NaN."""
-    if sd <= 0.0 or p <= 0.0 or p >= 1.0:
+    if not (sd > 0.0) or not (p > 0.0 and p < 1.0):
         return _nan()
     mean + sd * _norm_inv_std(p)
 
@@ -186,7 +231,7 @@ fn _norm_inv_std(p: f64) -> f64:
 
 pub fn t_cdf(x: f64, df: f64) -> f64:
     """Student-t left-tail CDF. Domain: df >= 1, else NaN."""
-    if df < 1.0:
+    if not (df >= 1.0):
         return _nan()
     val ib = incomplete_beta(df / 2.0, 0.5, df / (df + x * x))
     if x >= 0.0: 1.0 - 0.5 * ib else: 0.5 * ib
@@ -194,19 +239,21 @@ pub fn t_cdf(x: f64, df: f64) -> f64:
 pub fn t_cdf_2t(x: f64, df: f64) -> f64:
     """Two-tailed Student-t area P(|T|>x) (the `tails` helper the inline
     T.DIST.2T/TDIST cases use). Domain: df >= 1, x >= 0, else NaN."""
-    if df < 1.0 or x < 0.0:
+    if not (df >= 1.0) or not (x >= 0.0):
         return _nan()
     incomplete_beta(df / 2.0, 0.5, df / (df + x * x))
 
 pub fn t_inv(p: f64, df: f64) -> f64:
     """Inverse Student-t left-tail CDF. Domain: df >= 1, 0 < p < 1, else NaN."""
-    if df < 1.0 or p <= 0.0 or p >= 1.0:
+    if not (df >= 1.0) or not (p > 0.0 and p < 1.0):
         return _nan()
     if p == 0.5:
         return 0.0
     val q = if p > 0.5: 1.0 - p else: p
     val alpha = 2.0 * q
     val w = incomplete_beta_inv(df / 2.0, 0.5, alpha)
+    if w <= 0.0:
+        return if p > 0.5: _pos_inf_dist() else: 0.0 - _pos_inf_dist()
     val tm = _sqrt_f64(df * (1.0 - w) / w)
     if p > 0.5: tm else: 0.0 - tm
 
@@ -214,13 +261,13 @@ pub fn t_inv(p: f64, df: f64) -> f64:
 
 pub fn chisq_cdf(x: f64, df: f64) -> f64:
     """Chi-squared left-tail CDF. Domain: df >= 1, x >= 0, else NaN."""
-    if df < 1.0 or x < 0.0:
+    if not (df >= 1.0) or not (x >= 0.0):
         return _nan()
     incomplete_gamma_p(df / 2.0, x / 2.0)
 
 pub fn chisq_inv(p: f64, df: f64) -> f64:
     """Inverse chi-squared left-tail CDF. Domain: df >= 1, 0 < p < 1, else NaN."""
-    if df < 1.0 or p <= 0.0 or p >= 1.0:
+    if not (df >= 1.0) or not (p > 0.0 and p < 1.0):
         return _nan()
     2.0 * incomplete_gamma_p_inv(df / 2.0, p)
 
@@ -234,28 +281,33 @@ pub fn chisq_inv(p: f64, df: f64) -> f64:
 
 pub fn f_cdf(x: f64, d1: f64, d2: f64) -> f64:
     """Snedecor F left-tail CDF. Domain: d1 >= 1, d2 >= 1, x >= 0, else NaN."""
-    if d1 < 1.0 or d2 < 1.0 or x < 0.0:
+    if not (d1 >= 1.0) or not (d2 >= 1.0) or not (x >= 0.0):
         return _nan()
-    incomplete_beta(d1 / 2.0, d2 / 2.0, d1 * x / (d1 * x + d2))
+    val num = d1 * x
+    if not _is_finite_dist(num):
+        return 1.0
+    incomplete_beta(d1 / 2.0, d2 / 2.0, num / (num + d2))
 
 pub fn f_inv(p: f64, d1: f64, d2: f64) -> f64:
     """Inverse Snedecor F left-tail CDF. Domain: d1 >= 1, d2 >= 1, 0 < p < 1, else NaN."""
-    if d1 < 1.0 or d2 < 1.0 or p <= 0.0 or p >= 1.0:
+    if not (d1 >= 1.0) or not (d2 >= 1.0) or not (p > 0.0 and p < 1.0):
         return _nan()
     val y = incomplete_beta_inv(d1 / 2.0, d2 / 2.0, p)
+    if y >= 1.0:
+        return _pos_inf_dist()
     y * d2 / (d1 * (1.0 - y))
 
 # --- Beta ---
 
 pub fn beta_cdf(x: f64, a: f64, b: f64) -> f64:
     """Beta CDF on [0,1] (standard beta, no lo/hi rescale). Domain: a>0, b>0, else NaN."""
-    if a <= 0.0 or b <= 0.0:
+    if not (a > 0.0) or not (b > 0.0):
         return _nan()
     incomplete_beta(a, b, x)
 
 pub fn beta_inv(p: f64, a: f64, b: f64) -> f64:
     """Inverse beta CDF on [0,1]. Domain: a>0, b>0, 0<p<1, else NaN."""
-    if a <= 0.0 or b <= 0.0 or p <= 0.0 or p >= 1.0:
+    if not (a > 0.0) or not (b > 0.0) or not (p > 0.0 and p < 1.0):
         return _nan()
     incomplete_beta_inv(a, b, p)
 
@@ -263,13 +315,13 @@ pub fn beta_inv(p: f64, a: f64, b: f64) -> f64:
 
 pub fn gamma_cdf(x: f64, shape: f64, scale: f64) -> f64:
     """Gamma CDF (shape/scale parameterization). Domain: shape>0, scale>0, x>=0, else NaN."""
-    if shape <= 0.0 or scale <= 0.0 or x < 0.0:
+    if not (shape > 0.0) or not (scale > 0.0) or not (x >= 0.0):
         return _nan()
     incomplete_gamma_p(shape, x / scale)
 
 pub fn gamma_inv(p: f64, shape: f64, scale: f64) -> f64:
     """Inverse gamma CDF. Domain: shape>0, scale>0, 0<p<1, else NaN."""
-    if shape <= 0.0 or scale <= 0.0 or p <= 0.0 or p >= 1.0:
+    if not (shape > 0.0) or not (scale > 0.0) or not (p > 0.0 and p < 1.0):
         return _nan()
     scale * incomplete_gamma_p_inv(shape, p)
 
@@ -350,7 +402,7 @@ pub fn negbinom_pmf(f: i64, s: i64, p: f64) -> f64:
     """Negative binomial pmf P(F=f) for s successes with per-trial
     probability p, via special.spl's combin() for C(f+s-1, f).
     Domain: f>=0, s>=1, 0<=p<=1, f+s-1<=170, else NaN."""
-    if f < 0 or s < 1 or p < 0.0 or p > 1.0 or f + s - 1 > 170:
+    if f < 0 or s < 1 or not (p >= 0.0 and p <= 1.0) or f > 170 or s > 171 or f > 171 - s:
         return _nan()
     combin(f + s - 1, f) * _ipow_f64(p, s) * _ipow_f64(1.0 - p, f)
 

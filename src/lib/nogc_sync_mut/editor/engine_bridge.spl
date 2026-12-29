@@ -24,19 +24,24 @@ struct EngineConfig:
     viewport_height: i32
     headless: bool
 
+val ENGINE_MAX_STEPS_PER_TICK: i32 = 8
+
+fn _clamp_viewport_dim(dim: i32) -> i32:
+    if dim < 1: 1 else: dim
+
 fn default_engine_config_2d(width: i32, height: i32) -> EngineConfig:
     EngineConfig(
         engine_type: EngineType.Engine2DType,
-        viewport_width: width,
-        viewport_height: height,
+        viewport_width: _clamp_viewport_dim(width),
+        viewport_height: _clamp_viewport_dim(height),
         headless: false
     )
 
 fn default_engine_config_3d(width: i32, height: i32) -> EngineConfig:
     EngineConfig(
         engine_type: EngineType.Engine3DType,
-        viewport_width: width,
-        viewport_height: height,
+        viewport_width: _clamp_viewport_dim(width),
+        viewport_height: _clamp_viewport_dim(height),
         headless: false
     )
 
@@ -66,19 +71,35 @@ impl EngineBridge:
     me tick(wall_dt_ns: i64) -> i32:
         """Accumulate time and return number of fixed steps to execute.
 
-        Same accumulator pattern as game2d/loop/driver.spl:
-        add wall delta, count how many fixed steps fit, subtract consumed.
+        Guards against non-positive fixed steps, negative/overflowing deltas,
+        and unbounded spiral-of-death loops.
         """
-        if self.paused:
+        if self.paused or self.fixed_step_ns <= 0:
+            return 0
+        if wall_dt_ns <= 0:
             return 0
 
-        self.accumulated_time_ns = self.accumulated_time_ns + wall_dt_ns
+        val max_backlog = if self.fixed_step_ns > (9223372036854775807 / (ENGINE_MAX_STEPS_PER_TICK as i64)):
+            9223372036854775807
+        else:
+            self.fixed_step_ns * (ENGINE_MAX_STEPS_PER_TICK as i64)
+
+        val clamped_dt = if wall_dt_ns > max_backlog: max_backlog else: wall_dt_ns
+        if self.accumulated_time_ns < 0:
+            self.accumulated_time_ns = 0
+        if self.accumulated_time_ns > max_backlog - clamped_dt:
+            self.accumulated_time_ns = max_backlog
+        else:
+            self.accumulated_time_ns = self.accumulated_time_ns + clamped_dt
 
         var steps = 0
-        while self.accumulated_time_ns >= self.fixed_step_ns:
+        while self.accumulated_time_ns >= self.fixed_step_ns and steps < ENGINE_MAX_STEPS_PER_TICK:
             self.accumulated_time_ns = self.accumulated_time_ns - self.fixed_step_ns
             steps = steps + 1
             self.frame_count = self.frame_count + 1
+
+        if self.accumulated_time_ns >= self.fixed_step_ns:
+            self.accumulated_time_ns = self.fixed_step_ns - 1
 
         steps
 
@@ -96,8 +117,8 @@ impl EngineBridge:
     me resize(width: i32, height: i32):
         self.config = EngineConfig(
             engine_type: self.config.engine_type,
-            viewport_width: width,
-            viewport_height: height,
+            viewport_width: _clamp_viewport_dim(width),
+            viewport_height: _clamp_viewport_dim(height),
             headless: self.config.headless
         )
 
@@ -155,8 +176,10 @@ impl EditorEngineController:
 
     me step_frame():
         """Advance exactly one fixed step (for frame-by-frame debugging)."""
-        self.bridge.accumulated_time_ns = self.bridge.accumulated_time_ns + self.bridge.fixed_step_ns
-        var discard = self.bridge.tick(0)
+        if self.bridge.fixed_step_ns <= 0:
+            return
+        self.bridge.frame_count = self.bridge.frame_count + 1
+        self.bridge.accumulated_time_ns = 0
 
     me toggle_physics_debug():
         self.physics_debug = not self.physics_debug

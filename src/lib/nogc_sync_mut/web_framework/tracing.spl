@@ -316,7 +316,7 @@ class TraceSpan:
 
     me set_attribute(key: text, value: text):
         """Add or overwrite a key-value attribute."""
-        self.attributes = self.attributes + [(key, value)]
+        self.attributes.push((key, value))
 
     me set_status(status: text):
         """Set span status (unset, ok, error)."""
@@ -349,26 +349,29 @@ class TraceSpan:
 
         var attrs_parts: [text] = []
         for attr in self.attributes:
-            val k = attr.0
-            val v = attr.1
-            attrs_parts = attrs_parts + ["{\"key\":\"{k}\",\"value\":{\"stringValue\":\"{v}\"}" + "}"]
+            val k = _trace_json_escape(attr.0)
+            val v = _trace_json_escape(attr.1)
+            attrs_parts.push("{\"key\":\"{k}\",\"value\":{\"stringValue\":\"{v}\"}" + "}")
 
-        val attrs_json = "[" + join_texts(attrs_parts, ",") + "]"
+        val attrs_json = "[" + attrs_parts.join(",") + "]"
         val dur = self.duration_ms()
+        val safe_name = _trace_json_escape(self.name)
+        val safe_status = _trace_json_escape(self.status)
 
-        var json = "{"
-        json = json + "\"traceId\":\"{tid}\""
-        json = json + ",\"spanId\":\"{sid}\""
+        var json_parts: [text] = []
+        json_parts.push("{")
+        json_parts.push("\"traceId\":\"{tid}\"")
+        json_parts.push(",\"spanId\":\"{sid}\"")
         if parent_str.len() > 0:
-            json = json + ",\"parentSpanId\":\"{parent_str}\""
-        json = json + ",\"name\":\"{self.name}\""
-        json = json + ",\"startTimeUnixMs\":{self.start_time}"
-        json = json + ",\"endTimeUnixMs\":{self.end_time}"
-        json = json + ",\"durationMs\":{dur}"
-        json = json + ",\"status\":\"{self.status}\""
-        json = json + ",\"attributes\":{attrs_json}"
-        json = json + "}"
-        json
+            json_parts.push(",\"parentSpanId\":\"{parent_str}\"")
+        json_parts.push(",\"name\":\"{safe_name}\"")
+        json_parts.push(",\"startTimeUnixMs\":{self.start_time}")
+        json_parts.push(",\"endTimeUnixMs\":{self.end_time}")
+        json_parts.push(",\"durationMs\":{dur}")
+        json_parts.push(",\"status\":\"{safe_status}\"")
+        json_parts.push(",\"attributes\":{attrs_json}")
+        json_parts.push("}")
+        json_parts.join("")
 
     fn to_otlp_span_json() -> text:
         """Serialize to a single OTLP JSON span object (nanosecond timestamps)."""
@@ -383,33 +386,35 @@ class TraceSpan:
 
         var attrs_parts: [text] = []
         for attr in self.attributes:
-            val k = attr.0
-            val v = attr.1
-            attrs_parts = attrs_parts + ["{\"key\":\"{k}\",\"value\":{\"stringValue\":\"{v}\"}" + "}"]
+            val k = _trace_json_escape(attr.0)
+            val v = _trace_json_escape(attr.1)
+            attrs_parts.push("{\"key\":\"{k}\",\"value\":{\"stringValue\":\"{v}\"}" + "}")
 
-        val attrs_json = "[" + join_texts(attrs_parts, ",") + "]"
+        val attrs_json = "[" + attrs_parts.join(",") + "]"
         val kind_int = span_kind_to_otlp_int(self.kind)
         val status_int = span_status_to_otlp_int(self.status)
+        val safe_name = _trace_json_escape(self.name)
         # OTLP JSON encodes fixed64 fields (uint64 nanosecond timestamps) as
         # quoted decimal strings, not numbers.
         val start_ns = self.start_time * 1000000
         val end_ns = self.end_time * 1000000
 
-        var json = "{"
-        json = json + "\"traceId\":\"{tid}\""
-        json = json + ",\"spanId\":\"{sid}\""
+        var json_parts: [text] = []
+        json_parts.push("{")
+        json_parts.push("\"traceId\":\"{tid}\"")
+        json_parts.push(",\"spanId\":\"{sid}\"")
         if parent_str.len() > 0:
-            json = json + ",\"parentSpanId\":\"{parent_str}\""
-        json = json + ",\"name\":\"{self.name}\""
-        json = json + ",\"kind\":{kind_int}"
-        json = json + ",\"startTimeUnixNano\":\"{start_ns}\""
-        json = json + ",\"endTimeUnixNano\":\"{end_ns}\""
-        json = json + ",\"attributes\":{attrs_json}"
-        json = json + ",\"status\":{"
-        json = json + "\"code\":{status_int}"
-        json = json + "}"
-        json = json + "}"
-        json
+            json_parts.push(",\"parentSpanId\":\"{parent_str}\"")
+        json_parts.push(",\"name\":\"{safe_name}\"")
+        json_parts.push(",\"kind\":{kind_int}")
+        json_parts.push(",\"startTimeUnixNano\":\"{start_ns}\"")
+        json_parts.push(",\"endTimeUnixNano\":\"{end_ns}\"")
+        json_parts.push(",\"attributes\":{attrs_json}")
+        json_parts.push(",\"status\":{")
+        json_parts.push("\"code\":{status_int}")
+        json_parts.push("}")
+        json_parts.push("}")
+        json_parts.join("")
 
 # ============================================================================
 # OTLP Enum Mapping Helpers
@@ -449,16 +454,18 @@ class TraceExporter:
 
     me add_span(span: TraceSpan):
         """Buffer a completed span. Drops oldest if over max_buffer."""
+        if self.max_buffer <= 0:
+            return
         if self.spans.len() >= self.max_buffer:
             self.spans = self.spans[1:]
-        self.spans = self.spans + [span]
+        self.spans.push(span)
 
     fn export_json() -> text:
         """Export all buffered spans as a JSON array."""
         var parts: [text] = []
         for span in self.spans:
-            parts = parts + [span.to_json()]
-        "[" + join_texts(parts, ",") + "]"
+            parts.push(span.to_json())
+        "[" + parts.join(",") + "]"
 
     fn export_otlp_json() -> text:
         """Export all buffered spans as an OTLP/JSON `resourceSpans` document.
@@ -470,43 +477,39 @@ class TraceExporter:
         """
         var span_parts: [text] = []
         for span in self.spans:
-            span_parts = span_parts + [span.to_otlp_span_json()]
-        val spans_json = "[" + join_texts(span_parts, ",") + "]"
+            span_parts.push(span.to_otlp_span_json())
+        val spans_json = "[" + span_parts.join(",") + "]"
 
-        val svc = self.service_name
-        # Each fragment below carries at most one literal `{`/`}` (or a
-        # single isolated `{var}` interpolation) — never two brace-pairs in
-        # one string literal, since nested `{...}` inside a string is
-        # parsed as interpolation and would try to evaluate the JSON
-        # content between them as a Simple expression.
-        var doc = "{"
-        doc = doc + "\"resourceSpans\":["
-        doc = doc + "{"
-        doc = doc + "\"resource\":"
-        doc = doc + "{"
-        doc = doc + "\"attributes\":["
-        doc = doc + "{"
-        doc = doc + "\"key\":\"service.name\""
-        doc = doc + ",\"value\":"
-        doc = doc + "{"
-        doc = doc + "\"stringValue\":\"{svc}\""
-        doc = doc + "}"
-        doc = doc + "}"
-        doc = doc + "]"
-        doc = doc + "}"
-        doc = doc + ",\"scopeSpans\":["
-        doc = doc + "{"
-        doc = doc + "\"scope\":"
-        doc = doc + "{"
-        doc = doc + "\"name\":\"simple.web_framework.tracing\""
-        doc = doc + "}"
-        doc = doc + ",\"spans\":{spans_json}"
-        doc = doc + "}"
-        doc = doc + "]"
-        doc = doc + "}"
-        doc = doc + "]"
-        doc = doc + "}"
-        doc
+        val svc = _trace_json_escape(self.service_name)
+        var doc_parts: [text] = []
+        doc_parts.push("{")
+        doc_parts.push("\"resourceSpans\":[")
+        doc_parts.push("{")
+        doc_parts.push("\"resource\":")
+        doc_parts.push("{")
+        doc_parts.push("\"attributes\":[")
+        doc_parts.push("{")
+        doc_parts.push("\"key\":\"service.name\"")
+        doc_parts.push(",\"value\":")
+        doc_parts.push("{")
+        doc_parts.push("\"stringValue\":\"{svc}\"")
+        doc_parts.push("}")
+        doc_parts.push("}")
+        doc_parts.push("]")
+        doc_parts.push("}")
+        doc_parts.push(",\"scopeSpans\":[")
+        doc_parts.push("{")
+        doc_parts.push("\"scope\":")
+        doc_parts.push("{")
+        doc_parts.push("\"name\":\"simple.web_framework.tracing\"")
+        doc_parts.push("}")
+        doc_parts.push(",\"spans\":{spans_json}")
+        doc_parts.push("}")
+        doc_parts.push("]")
+        doc_parts.push("}")
+        doc_parts.push("]")
+        doc_parts.push("}")
+        doc_parts.join("")
 
     me flush():
         """Clear all buffered spans."""
@@ -542,13 +545,28 @@ fn tracing_middleware(ctx: TraceContext, request: HttpRequestData) -> (TraceCont
 # Text Helpers
 # ============================================================================
 
+fn _trace_json_escape(raw: text) -> text:
+    """Escape a string value for safe embedding in a JSON double-quoted string."""
+    val hex = "0123456789abcdef"
+    var out: [text] = []
+    for ch in raw.chars():
+        if ch == "\\":
+            out.push("\\\\")
+        elif ch == "\"":
+            out.push("\\\"")
+        elif ch == "\n":
+            out.push("\\n")
+        elif ch == "\r":
+            out.push("\\r")
+        elif ch == "\t":
+            out.push("\\t")
+        elif ch.byte_len() == 1 and (ch.byte_at(0) as i64) < 32:
+            val b = ch.byte_at(0) as i64
+            out.push("\\u00" + hex.substring(b / 16, (b / 16) + 1) + hex.substring(b % 16, (b % 16) + 1))
+        else:
+            out.push(ch)
+    out.join("")
+
 fn join_texts(parts: [text], sep: text) -> text:
     """Join a list of text values with a separator."""
-    var result = ""
-    var i = 0
-    for part in parts:
-        if i > 0:
-            result = result + sep
-        result = result + part
-        i = i + 1
-    result
+    parts.join(sep)

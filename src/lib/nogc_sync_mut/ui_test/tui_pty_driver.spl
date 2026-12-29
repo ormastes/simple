@@ -28,16 +28,23 @@ fn _quote(s: text) -> text:
 # reason: terminal geometry (rows, cols) are plain cell counts; no std size type exists
 @allow(primitive_api)
 pub fn tui_spawn(program: text, argv: [text], env: [text], rows: i64, cols: i64) -> Result<TuiSession, text>:
-    var line = ""
+    if program == "" or program.contains("\0"):
+        return Err("invalid program")
+    if rows <= 0 or cols <= 0:
+        return Err("terminal dimensions must be positive")
+    var parts: [text] = []
     if env.len() > 0:
-        line = "env "
+        parts.push("env")
         for e in env:
-            if not e.contains("=") or e.starts_with("="):
+            if e.contains("\0") or not e.contains("=") or e.starts_with("="):
                 return Err("env entry must be K=V: " + e)
-            line = line + _quote(e) + " "
-    line = line + _quote(program)
+            parts.push(_quote(e))
+    parts.push(_quote(program))
     for a in argv:
-        line = line + " " + _quote(a)
+        if a.contains("\0"):
+            return Err("invalid argument containing NUL byte")
+        parts.push(_quote(a))
+    val line = parts.join(" ")
     val session = smux_create_session("tui-driver")
     val windows = smux_list_windows(session.id)
     if windows.len() == 0: return _fail(session.id, "no window")
@@ -85,7 +92,9 @@ pub fn tui_screen(s: TuiSession) -> [text]:
 # reason: deadline is a plain millisecond count and the result a found flag; std.common.types Millis exists but existing callers pass plain i64 milliseconds
 @allow(primitive_api)
 pub fn tui_wait_for(s: TuiSession, needle: text, deadline_ms: i64) -> bool:
-    val deadline = sosix_time_now_monotonic_ms() + deadline_ms
+    val safe_ms = if deadline_ms < 0: 0 else: deadline_ms
+    val now = sosix_time_now_monotonic_ms()
+    val deadline = if safe_ms > 9223372036854775807 - now: 9223372036854775807 else: now + safe_ms
     while true:
         for row in tui_screen(s):
             if row.contains(needle): return true
@@ -127,7 +136,9 @@ pub fn tui_screen_has(s: TuiSession, needle: text) -> bool:
 # reason: deadline is a plain millisecond count and the result a gone flag; std.common.types Millis exists but existing callers pass plain i64 milliseconds
 @allow(primitive_api)
 pub fn tui_wait_gone(s: TuiSession, needle: text, deadline_ms: i64) -> bool:
-    val deadline = sosix_time_now_monotonic_ms() + deadline_ms
+    val safe_ms = if deadline_ms < 0: 0 else: deadline_ms
+    val now = sosix_time_now_monotonic_ms()
+    val deadline = if safe_ms > 9223372036854775807 - now: 9223372036854775807 else: now + safe_ms
     while true:
         if not tui_screen_has(s, needle): return true
         if sosix_time_now_monotonic_ms() >= deadline: return false
@@ -143,7 +154,9 @@ pub fn tui_chord(s: TuiSession, leader: text, chord: text) -> Result<text, text>
 # reason: col and row are plain 1-based terminal cell coordinates; no std position type exists
 @allow(primitive_api)
 pub fn tui_click_bytes(col: i64, row: i64) -> text:
-    val at = col.to_text() + ";" + row.to_text()
+    val safe_col = if col < 1: 1 else: col
+    val safe_row = if row < 1: 1 else: row
+    val at = safe_col.to_text() + ";" + safe_row.to_text()
     return "\x1b[<0;" + at + "M\x1b[<0;" + at + "m"
 
 # reason: col and row are plain 1-based terminal cell coordinates; no std position type exists

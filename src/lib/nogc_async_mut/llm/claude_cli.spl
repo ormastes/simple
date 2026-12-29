@@ -37,6 +37,16 @@ struct CliStreamEvent:
     input_tokens: i64
     output_tokens: i64
 
+const MAX_CLAUDE_STREAM_EVENTS: i64 = 10000
+
+fn _invalid_cli_path(path: text) -> bool:
+    if path.trim() == "":
+        return true
+    for b in path.bytes():
+        if b == 0 or b == 10 or b == 13:
+            return true
+    false
+
 # ============================================================================
 # Pure Function: build_claude_args
 # ============================================================================
@@ -44,40 +54,49 @@ struct CliStreamEvent:
 fn build_claude_args(prompt: text, model: text, output_format: text, system_prompt: text, session_id: text, max_turns: i64, max_tokens: i64, json_schema: text, tools: [text], extra_args: [text], verbose: bool) -> [text]:
     var args: [text] = []
     # Prompt (required for one-shot)
-    args = args + ["-p", prompt]
+    args.push("-p")
+    args.push(prompt)
     # Output format
+    args.push("--output-format")
     if output_format != "":
-        args = args + ["--output-format", output_format]
+        args.push(output_format)
     else:
-        args = args + ["--output-format", "json"]
+        args.push("json")
     # Model
     if model != "":
-        args = args + ["--model", model]
+        args.push("--model")
+        args.push(model)
     # System prompt
     if system_prompt != "":
-        args = args + ["--system-prompt", system_prompt]
+        args.push("--system-prompt")
+        args.push(system_prompt)
     # Session resume
     if session_id != "":
-        args = args + ["--resume", session_id]
+        args.push("--resume")
+        args.push(session_id)
     # Max turns
     if max_turns > 0:
-        args = args + ["--max-turns", max_turns.to_text()]
+        args.push("--max-turns")
+        args.push(max_turns.to_text())
     # Max tokens (via extra args since claude CLI uses --max-tokens for some versions)
     if max_tokens > 0:
-        args = args + ["--max-tokens", max_tokens.to_text()]
+        args.push("--max-tokens")
+        args.push(max_tokens.to_text())
     # JSON schema
     if json_schema != "":
-        args = args + ["--json-schema", json_schema]
+        args.push("--json-schema")
+        args.push(json_schema)
     # Tools
     for tool in tools:
-        args = args + ["--allowedTools", tool]
+        args.push("--allowedTools")
+        args.push(tool)
     # Verbose
     if verbose:
-        args = args + ["--verbose"]
+        args.push("--verbose")
     # Extra args (appended at end)
     for arg in extra_args:
         if arg != "":
-            args = args + [arg]
+            args.push(arg)
     args
 
 # Simplified builder using module config defaults
@@ -206,6 +225,18 @@ fn parse_claude_stream_line(line: text) -> CliStreamEvent:
 # ============================================================================
 
 fn claude_cli_send(cli_path: text, prompt: text, model: text, system_prompt: text, session_id: text, max_turns: i64, max_tokens: i64, json_schema: text, tools: [text], extra_args: [text]) -> CliResponse:
+    if _invalid_cli_path(cli_path):
+        return CliResponse(
+            content: "",
+            model: "",
+            session_id: "",
+            stop_reason: "error",
+            input_tokens: 0,
+            output_tokens: 0,
+            error: "invalid cli_path",
+            is_error: true,
+            raw: ""
+        )
     val args = build_claude_args(
         prompt: prompt,
         model: model,
@@ -242,6 +273,16 @@ fn claude_cli_send(cli_path: text, prompt: text, model: text, system_prompt: tex
 
 # Stream execution: returns list of parsed NDJSON events
 fn claude_cli_stream(cli_path: text, prompt: text, model: text, system_prompt: text, session_id: text, max_turns: i64) -> [CliStreamEvent]:
+    if _invalid_cli_path(cli_path):
+        return [CliStreamEvent(
+            event_type: "error",
+            content: "invalid cli_path",
+            session_id: "",
+            model: "",
+            stop_reason: "error",
+            input_tokens: 0,
+            output_tokens: 0
+        )]
     val args = build_claude_args(
         prompt: prompt,
         model: model,
@@ -260,7 +301,7 @@ fn claude_cli_stream(cli_path: text, prompt: text, model: text, system_prompt: t
     val exit_code = result.2
     var events: [CliStreamEvent] = []
     if exit_code != 0:
-        events = events + [CliStreamEvent(
+        events.push(CliStreamEvent(
             event_type: "error",
             content: "claude CLI exited with code " + exit_code.to_text(),
             session_id: "",
@@ -268,11 +309,13 @@ fn claude_cli_stream(cli_path: text, prompt: text, model: text, system_prompt: t
             stop_reason: "error",
             input_tokens: 0,
             output_tokens: 0
-        )]
+        ))
         return events
     val lines = stdout.split("\n")
     for line in lines:
+        if events.len() >= MAX_CLAUDE_STREAM_EVENTS:
+            break
         if line.trim() != "":
             val evt = parse_claude_stream_line(line)
-            events = events + [evt]
+            events.push(evt)
     events

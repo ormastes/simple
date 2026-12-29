@@ -17,7 +17,18 @@ use std.nogc_sync_mut.io.file_ops.{
 }
 use std.nogc_sync_mut.sffi.file_bytes.{file_atomic_write_bytes_tagged_native}
 
+fn _spk_valid_path(path: text) -> bool:
+    if path == "":
+        return false
+    for i in 0..path.byte_len():
+        val b = path.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return false
+    true
+
 pub fn inspect_spk_file(path: text, limits: SpkLimits) -> Result<SpkInspection, text>:
+    if not _spk_valid_path(path):
+        return Err("Invalid SPK file path")
     val bytes = file_read_regular_no_follow_bounded_bytes(path, limits.max_file_bytes)?
     inspect_spk_bytes(bytes, limits)
 
@@ -27,8 +38,14 @@ pub fn read_spk_resource_from_file(
     resource_path: text,
     limits: SpkLimits
 ) -> Result<[u8], text>:
+    if not _spk_valid_path(path):
+        return Err("Invalid SPK file path")
     for entry in inspection.resource_index:
         if entry.path == resource_path:
+            if entry.data_offset < 0 or entry.stored_len < 0 or entry.stored_len > limits.max_file_bytes:
+                return Err("Invalid SPK resource range: {resource_path}")
+            if entry.uncompressed_size < 0 or entry.uncompressed_size > limits.max_resources_expanded_bytes:
+                return Err("Invalid SPK resource expanded size: {resource_path}")
             val raw = match external_file_read_bytes_at(path, entry.data_offset, entry.stored_len):
                 case Ok(b): b
                 case Err(_): return Err("Failed positional read for SPK resource: {resource_path}")
@@ -44,8 +61,10 @@ pub fn read_spk_resource_from_file(
     Err("SPK resource not found: {resource_path}")
 
 pub fn spk_chmod_executable(path: text) -> Result<bool, text>:
+    if not _spk_valid_path(path):
+        return Err("Invalid file path for chmod 0755: {path}")
     val base = path_basename(path)
-    if base == "":
+    if base == "" or base == "." or base == "..":
         return Err("Invalid file path for chmod 0755: {path}")
     val raw_parent = path_dirname(path)
     val parent = if raw_parent == "": "." else: raw_parent
@@ -54,6 +73,8 @@ pub fn spk_chmod_executable(path: text) -> Result<bool, text>:
         case Err(msg): Err("Failed setting executable permissions on {path}: {msg}")
 
 pub fn write_spk_file_with_mode(path: text, bytes: [u8], executable: bool) -> Result<i64, text>:
+    if not _spk_valid_path(path):
+        return Err("Invalid SPK output path")
     if not file_atomic_write_bytes_tagged_native(path, bytes):
         return Err("Failed atomic SPK write to {path}")
     if executable:

@@ -13,16 +13,74 @@ val _DIM: text = "\u{001b}[2m"
 val _BOLD: text = "\u{001b}[1m"
 val _RESET: text = "\u{001b}[0m"
 
+fn _sanitize_output(s: text) -> text:
+    val n = s.byte_len()
+    var parts: [text] = []
+    var span_start = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 27:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            if i + 1 < n and s.byte_at(i + 1) == 91:
+                var j = i + 2
+                while j < n:
+                    val c = s.byte_at(j)
+                    j = j + 1
+                    if c >= 64 and c <= 126:
+                        break
+                i = j
+                span_start = i
+                continue
+            elif i + 1 < n and s.byte_at(i + 1) == 93:
+                var j = i + 2
+                while j < n:
+                    val c = s.byte_at(j)
+                    if c == 7:
+                        j = j + 1
+                        break
+                    if c == 27 and j + 1 < n and s.byte_at(j + 1) == 92:
+                        j = j + 2
+                        break
+                    j = j + 1
+                i = j
+                span_start = i
+                continue
+            i = if i + 1 < n: i + 2 else: i + 1
+            span_start = i
+            continue
+        if (b < 32 and b != 9) or b == 127:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            i = i + 1
+            span_start = i
+            continue
+        if b == 194 and i + 1 < n and s.byte_at(i + 1) >= 128 and s.byte_at(i + 1) <= 159:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            i = i + 2
+            span_start = i
+            continue
+        i = i + 1
+    if span_start < n:
+        parts.push(s.slice(span_start, n))
+    parts.join("")
+
 fn format_summary(passed: i64, failed: i64, warnings: i64, errors: i64, duration_ms: i64) -> text:
     var parts: [text] = []
-    if passed > 0:
-        parts.push("{_GREEN}{passed} passed{_RESET}")
-    if failed > 0:
-        parts.push("{_RED}{failed} failed{_RESET}")
-    if warnings > 0:
-        parts.push("{_YELLOW}{warnings} warnings{_RESET}")
-    if errors > 0:
-        parts.push("{_RED}{errors} errors{_RESET}")
+    val p = if passed < 0: 0 else: passed
+    val f = if failed < 0: 0 else: failed
+    val w = if warnings < 0: 0 else: warnings
+    val e = if errors < 0: 0 else: errors
+    if p > 0:
+        parts.push("{_GREEN}{p} passed{_RESET}")
+    if f > 0:
+        parts.push("{_RED}{f} failed{_RESET}")
+    if w > 0:
+        parts.push("{_YELLOW}{w} warnings{_RESET}")
+    if e > 0:
+        parts.push("{_RED}{e} errors{_RESET}")
     if parts.len() == 0:
         parts.push("0 passed")
     val counts = parts.join(", ")
@@ -30,15 +88,16 @@ fn format_summary(passed: i64, failed: i64, warnings: i64, errors: i64, duration
     "{counts} in {dur}"
 
 fn format_duration(ms: i64) -> text:
-    if ms < 1000:
-        return "{ms}ms"
-    if ms < 60000:
-        val secs = ms / 1000
-        val centis = (ms % 1000) / 10
+    val safe_ms = if ms < 0: 0 else: ms
+    if safe_ms < 1000:
+        return "{safe_ms}ms"
+    if safe_ms < 60000:
+        val secs = safe_ms / 1000
+        val centis = (safe_ms % 1000) / 10
         val centis_s = _pad2(centis)
         return "{secs}.{centis_s}s"
     # Minutes and seconds
-    val total_secs = ms / 1000
+    val total_secs = safe_ms / 1000
     val mins = total_secs / 60
     val remaining_secs = total_secs % 60
     if remaining_secs == 0:
@@ -47,23 +106,30 @@ fn format_duration(ms: i64) -> text:
 
 fn print_error_now(msg: text):
     var stderr = Stderr()
-    stderr.write_text("{_RED}{_BOLD}error:{_RESET} {_RED}{msg}{_RESET}\n")
+    val safe_msg = _sanitize_output(msg)
+    stderr.write_text("{_RED}{_BOLD}error:{_RESET} {_RED}{safe_msg}{_RESET}\n")
 
 fn print_warning_now(msg: text, strict: bool):
     if not strict:
         return
     var stderr = Stderr()
-    stderr.write_text("{_YELLOW}{_BOLD}warning:{_RESET} {_YELLOW}{msg}{_RESET}\n")
+    val safe_msg = _sanitize_output(msg)
+    stderr.write_text("{_YELLOW}{_BOLD}warning:{_RESET} {_YELLOW}{safe_msg}{_RESET}\n")
 
 fn print_log_hint(command: text):
+    val safe_cmd = _sanitize_output(command)
+    if safe_cmd == "" or safe_cmd == "." or safe_cmd == ".." or safe_cmd.contains("/") or safe_cmd.contains("\\"):
+        return
     var stdout = Stdout()
-    stdout.write_text("{_DIM}Full log: build/log/{command}/latest.log{_RESET}\n")
+    stdout.write_text("{_DIM}Full log: build/log/{safe_cmd}/latest.log{_RESET}\n")
 
 # ============================================================================
 # Internal Helpers
 # ============================================================================
 
 fn _pad2(n: i64) -> text:
+    if n < 0:
+        return "00"
     if n < 10:
         "0{n}"
     else:

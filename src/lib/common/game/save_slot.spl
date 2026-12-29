@@ -1,6 +1,6 @@
 # std.game.save_slot — Versioned SaveState Codec, Revision Ordering & Authored ID Migration
 
-use std.common.sdn.parser.{parse_with_spans}
+use std.common.sdn.parser.{parse_untrusted}
 use std.common.sdn.value.{SdnValue}
 use std.common.game.ids.{SceneAssetId, ObjectId}
 use std.common.game.units.{Revision, Points}
@@ -35,7 +35,7 @@ enum LoadOutcome:
     Loaded(SaveState)
 
 fn _sdn_str(s: text) -> text:
-    val escaped = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    val escaped = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
     "\"{escaped}\""
 
 fn encode_save_state_sdn(state: SaveState) -> text:
@@ -57,12 +57,12 @@ fn encode_save_state_sdn(state: SaveState) -> text:
     lines.join("\n") + "\n"
 
 fn decode_save_state_sdn(slot_path: text, source: text) -> Result<SaveState, SaveError>:
-    val parsed_res = parse_with_spans(source)
+    val parsed_res = parse_untrusted(source)
     match parsed_res:
         case Err(msg):
             return Err(SaveError.corrupt(slot_path, msg))
-        case Ok(pair):
-            match pair.0:
+        case Ok(root):
+            match root:
                 case SdnValue.Dict(top):
                     if not top.contains("save"):
                         return Err(SaveError.corrupt(slot_path, "missing 'save' block"))
@@ -72,7 +72,7 @@ fn decode_save_state_sdn(slot_path: text, source: text) -> Result<SaveState, Sav
                             if sd.contains("schema_version"):
                                 match sd["schema_version"]:
                                     case SdnValue.Int(v): ver = v
-                                    case _: pass_do_nothing
+                                    case _: return Err(SaveError.corrupt(slot_path, "invalid schema_version"))
                             if ver != 1:
                                 return Err(SaveError.unsupported_version(slot_path, ver))
                             var rev: i64 = 0
@@ -82,6 +82,8 @@ fn decode_save_state_sdn(slot_path: text, source: text) -> Result<SaveState, Sav
                                     case _: return Err(SaveError.corrupt(slot_path, "invalid revision"))
                             else:
                                 return Err(SaveError.corrupt(slot_path, "missing revision"))
+                            if rev < 0:
+                                return Err(SaveError.corrupt(slot_path, "negative revision"))
                             var scene_str = ""
                             if sd.contains("scene_id"):
                                 match sd["scene_id"]:

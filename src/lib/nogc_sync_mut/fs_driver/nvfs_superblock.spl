@@ -6,6 +6,7 @@
 use std.fs_driver.block_device.{BlockDevice}
 use std.fs_driver.block_device_owner.{
     fs_block_device_owner_set, fs_block_device_owner_ready,
+    fs_block_device_owner_sector_size,
     fs_block_device_owner_read, fs_block_device_owner_write,
     fs_block_device_owner_flush_acknowledged
 }
@@ -85,7 +86,9 @@ fn _nvfs_checksum(sb: NvfsSuperblock) -> u32:
     ((h0 as u64 + h1 + h2 + flags) % 0xFFFFFFFFu64) as u32
 
 fn _nvfs_sb_to_bytes(sb: NvfsSuperblock) -> [u8]:
-    var buf = alloc_zeroed_bytes(512)
+    val raw_ss = if _nvfs_superblock_has_device(): fs_block_device_owner_sector_size() as i64 else: 512
+    val ss = if raw_ss >= 512: raw_ss else: 512
+    var buf = alloc_zeroed_bytes(ss)
     buf = _put_u32_le(buf, 0, sb.magic)
     buf = _put_u32_le(buf, 4, sb.version)
     buf = _put_u64_le(buf, 8, sb.uuid_hi)
@@ -195,7 +198,16 @@ pub fn nvfs_superblock_recover_disk() -> bool:
     val a_ok = sb_a.valid and sb_a.replica_id == 0u8 and sb_a.checksum == _nvfs_checksum(sb_a)
     val b_ok = sb_b.valid and sb_b.replica_id == 1u8 and sb_b.checksum == _nvfs_checksum(sb_b)
     if a_ok == b_ok:
-        return a_ok
+        if not a_ok:
+            return false
+        if sb_a.uuid_hi != sb_b.uuid_hi or sb_a.uuid_lo != sb_b.uuid_lo:
+            return false
+        if sb_a.mount_generation == sb_b.mount_generation and
+            (sb_a.feature_bits != sb_b.feature_bits or
+             sb_a.checkpoint_root != sb_b.checkpoint_root or
+             sb_a.version != sb_b.version or sb_a.compat_v1 != sb_b.compat_v1):
+            return false
+        return true
     val source = if a_ok: sb_a else: sb_b
     val target_id = if a_ok: 1u8 else: 0u8
     val repaired = _nvfs_superblock_for_replica(source, target_id)
@@ -246,6 +258,8 @@ pub fn nvfs_superblock_read_from_bytes(buf: [u8]) -> Result<NvfsSuperblock, FsEr
     if sb.magic != NVFS_MAGIC:
         return Err(FsError.Corrupt)
     if sb.version != NVFS_VERSION and not (sb.version == 1u32 and sb.compat_v1):
+        return Err(FsError.Corrupt)
+    if sb.replica_id > 1u8:
         return Err(FsError.Corrupt)
     val expected_checksum = _nvfs_checksum(sb)
     if sb.checksum != expected_checksum:

@@ -17,7 +17,7 @@ use compiler.common.native_output_intent.{NativeOutputIntentV1, native_output_in
 #
 # Backend helpers for module compilation and backend resolution
 use std.io_runtime.{dir_create, dir_list_or_empty, file_copy, file_exists, hash_text,
-    file_size_raw, file_delete, getpid,
+    file_move_cross_device, file_size_raw, file_delete, getpid,
     file_write_exact, file_read_nullable,
     env_get_nullable, env_set, process_run}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_is_regular_no_follow,
@@ -721,7 +721,7 @@ fn _driver_native_shadow_witness_from_mir_id_v1(
     # authoritative and empty of external dependencies/resolutions/layouts.
     # Opaque metadata, nonlocal macro/aspect work or initializer effects stay
     # on the full v1 environment even inside the isolated v2 namespace.
-    val witness_config = if leaf_semantic_options == "":
+    val witness_config = if not leaf_semantic_options.starts_with("post-mir-leaf-v2|"):
         config
     else:
         var blockers: [NativePostMirLeafBlockerV2] = []
@@ -739,14 +739,21 @@ fn _driver_native_shadow_witness_from_mir_id_v1(
             blockers.push(NativePostMirLeafBlockerV2.Macro)
         for blocker in native_module_post_mir_aspect_option_blockers_v2(ctx.options.aspect_params):
             blockers.push(blocker)
-        var live_advice = false
-        for hir_name in ctx.hir_modules.keys():
-            if ctx.hir_modules[hir_name].aop_advices.len() != 0:
-                live_advice = true
-                break
-        if live_advice or ctx.hir_aop_advices_saved.len() != 0 or ctx.directory_aspect_drafts_v2.len() != 0 or
-                ctx.directory_aspect_semantics_v2.len() != 0 or ctx.directory_aspect_objects_v2.len() != 0:
-            blockers.push(NativePostMirLeafBlockerV2.Aspect)
+        # Short-circuit the O(M) ctx.hir_modules.keys() scan whenever an earlier
+        # blocker or saved/directory aspect already disqualifies post-mir-leaf-v2
+        # (native_module_post_mir_leaf_config_v2 only checks blockers.len() != 0).
+        if blockers.len() == 0:
+            var has_aspect = ctx.hir_aop_advices_saved.len() != 0 or
+                ctx.directory_aspect_drafts_v2.len() != 0 or
+                ctx.directory_aspect_semantics_v2.len() != 0 or
+                ctx.directory_aspect_objects_v2.len() != 0
+            if not has_aspect:
+                for hir_name in ctx.hir_modules.keys():
+                    if ctx.hir_modules[hir_name].aop_advices.len() != 0:
+                        has_aspect = true
+                        break
+            if has_aspect:
+                blockers.push(NativePostMirLeafBlockerV2.Aspect)
         val selected = native_module_post_mir_leaf_config_v2(config, leaf_semantic_options, blockers)
         if selected.options_identity == leaf_semantic_options and
                 (env_get_nullable("SIMPLE_COMPILER_TRACE") ?? "") == "1":
@@ -834,6 +841,12 @@ fn _sffi_file_exists(path: text) -> bool:
 fn _sffi_file_copy(src: text, dst: text) -> bool:
     unsafe(capabilities: [ffi]):
         file_copy(src, dst)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_file_move_cross_device", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn _sffi_file_move_cross_device(src: text, dst: text) -> bool:
+    unsafe(capabilities: [ffi]):
+        file_move_cross_device(src, dst)
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_dir_create", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
@@ -4896,15 +4909,20 @@ fn _finish_selected_module_compile(
                 val obj_path = native_aot_object_path_v1(output_base, name)
                 if (env_get_nullable("SIMPLE_BOOTSTRAP") ?? "") == "1":
                     val bootstrap_obj = llvm_bootstrap_last_object_path()
-                    if bootstrap_obj != "" and _sffi_file_copy(bootstrap_obj, obj_path):
+                    if bootstrap_obj != "":
                         val keep_intermediates = (env_get_nullable("SIMPLE_KEEP_BUILD_INTERMEDIATES") ?? "") == "1"
                         val keep_ir = (env_get_nullable("SIMPLE_KEEP_LLVM_IR") ?? "") == "1"
-                        if not keep_intermediates:
-                            val _del_boot_obj = file_delete(bootstrap_obj)
-                            if not keep_ir and bootstrap_obj.ends_with(".o"):
+                        # Prefer O(1) same-FS atomic move (with cross-device copy+delete fallback)
+                        # when intermediates are not kept, avoiding a full multi-MB .o duplicate write.
+                        val published = if keep_intermediates:
+                            _sffi_file_copy(bootstrap_obj, obj_path)
+                        else:
+                            _sffi_file_move_cross_device(bootstrap_obj, obj_path)
+                        if published:
+                            if not keep_intermediates and not keep_ir and bootstrap_obj.ends_with(".o"):
                                 val boot_ir = bootstrap_obj.slice(0, bootstrap_obj.byte_len() - 1) + "ll"
                                 val _del_boot_ir = file_delete(boot_ir)
-                        return Ok(obj_path)
+                            return Ok(obj_path)
                 match write_elf_bytes_to_file(obj_path, obj_bytes):
                     case Ok(_):
                         Ok(obj_path)

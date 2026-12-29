@@ -123,53 +123,57 @@ struct SceneClipRect:
 # Internal: pixel write with clip check
 # ============================================================================
 
-fn put_pixel(buffer: [u32], buf_w: i32, buf_h: i32, px: i32, py: i32, color: u32, clip_stack: [SceneClipRect]):
-    """Write a pixel to the buffer if it passes clip and bounds checks."""
-    if px < 0 or py < 0 or px >= buf_w or py >= buf_h:
-        return
+val MAX_CLIP_STACK_DEPTH: i64 = 256
 
-    # Check against active clip (top of stack)
+fn _pixel_index_checked(buf_len: i64, buf_w: i32, buf_h: i32, px: i32, py: i32) -> i64:
+    if buf_w <= 0 or buf_h <= 0:
+        return -1
+    if px < 0 or py < 0 or px >= buf_w or py >= buf_h:
+        return -1
+    val idx = py.to_i64() * buf_w.to_i64() + px.to_i64()
+    if idx < 0 or idx >= buf_len:
+        return -1
+    idx
+
+fn _clip_rect_bounds(buf_w: i32, buf_h: i32, x: i32, y: i32, w: i32, h: i32, clip_stack: [SceneClipRect]) -> [i64]:
+    if buf_w <= 0 or buf_h <= 0 or w <= 0 or h <= 0:
+        return [0, 0, 0, 0]
+    var x0 = x.to_i64()
+    var y0 = y.to_i64()
+    var x1 = x0 + w.to_i64()
+    var y1 = y0 + h.to_i64()
+    val bw = buf_w.to_i64()
+    val bh = buf_h.to_i64()
+    if x0 < 0: x0 = 0
+    if y0 < 0: y0 = 0
+    if x1 > bw: x1 = bw
+    if y1 > bh: y1 = bh
     if clip_stack.len() > 0:
         val clip = clip_stack[clip_stack.len() - 1]
-        if px < clip.x or py < clip.y:
-            return
-        if px >= clip.x + clip.w or py >= clip.y + clip.h:
-            return
+        val cx0 = clip.x.to_i64()
+        val cy0 = clip.y.to_i64()
+        val cx1 = cx0 + (if clip.w > 0: clip.w.to_i64() else: 0)
+        val cy1 = cy0 + (if clip.h > 0: clip.h.to_i64() else: 0)
+        if x0 < cx0: x0 = cx0
+        if y0 < cy0: y0 = cy0
+        if x1 > cx1: x1 = cx1
+        if y1 > cy1: y1 = cy1
+    if x1 <= x0 or y1 <= y0:
+        return [0, 0, 0, 0]
+    [x0, y0, x1, y1]
 
-    val idx = py * buf_w + px
-    buffer[idx] = color
+fn _in_clip_i64(px: i64, py: i64, clip_stack: [SceneClipRect]) -> bool:
+    if clip_stack.len() == 0:
+        return true
+    val clip = clip_stack[clip_stack.len() - 1]
+    val cx0 = clip.x.to_i64()
+    val cy0 = clip.y.to_i64()
+    val cw = if clip.w > 0: clip.w.to_i64() else: 0
+    val ch = if clip.h > 0: clip.h.to_i64() else: 0
+    px >= cx0 and py >= cy0 and px < cx0 + cw and py < cy0 + ch
 
-fn put_pixel_blend(buffer: [u32], buf_w: i32, buf_h: i32, px: i32, py: i32, color: u32, clip_stack: [SceneClipRect]):
-    """Write a pixel with simple alpha blending (source-over).
-    Delegates to the active EffectEngine when one is set.
-    """
-    if px < 0 or py < 0 or px >= buf_w or py >= buf_h:
-        return
-
-    if clip_stack.len() > 0:
-        val clip = clip_stack[clip_stack.len() - 1]
-        if px < clip.x or py < clip.y:
-            return
-        if px >= clip.x + clip.w or py >= clip.y + clip.h:
-            return
-
+fn _blend_fallback(color: u32, dst: u32) -> u32:
     val sa = argb_alpha(color)
-    if sa == 0:
-        return
-    if sa == 255:
-        val idx = py * buf_w + px
-        buffer[idx] = color
-        return
-
-    val idx = py * buf_w + px
-    val dst = buffer[idx]
-
-    # Delegate to effect engine when available
-    if val Some(engine) = _active_engine:
-        buffer[idx] = engine.blend_pixel(color, dst)
-        return
-
-    # Fallback: original inline blending for backwards compatibility
     val da = argb_alpha(dst)
     val dr = argb_red(dst)
     val dg = argb_green(dst)
@@ -178,11 +182,46 @@ fn put_pixel_blend(buffer: [u32], buf_w: i32, buf_h: i32, px: i32, py: i32, colo
     val sg = argb_green(color)
     val sb = argb_blue(color)
     val inv_sa = 255 - sa
-    val out_r = (sr * sa + dr * inv_sa) / 255
-    val out_g = (sg * sa + dg * inv_sa) / 255
-    val out_b = (sb * sa + db * inv_sa) / 255
-    val out_a = sa + (da * inv_sa) / 255
-    buffer[idx] = argb(out_a, out_r, out_g, out_b)
+    val out_r = (sr * sa + dr * inv_sa + 127) / 255
+    val out_g = (sg * sa + dg * inv_sa + 127) / 255
+    val out_b = (sb * sa + db * inv_sa + 127) / 255
+    val out_a = sa + (da * inv_sa + 127) / 255
+    argb(out_a, out_r, out_g, out_b)
+
+fn put_pixel(buffer: [u32], buf_w: i32, buf_h: i32, px: i32, py: i32, color: u32, clip_stack: [SceneClipRect]):
+    """Write a pixel to the buffer if it passes clip and bounds checks."""
+    val idx = _pixel_index_checked(buffer.len(), buf_w, buf_h, px, py)
+    if idx < 0:
+        return
+    if not _in_clip_i64(px.to_i64(), py.to_i64(), clip_stack):
+        return
+    buffer[idx] = color
+
+fn put_pixel_blend(buffer: [u32], buf_w: i32, buf_h: i32, px: i32, py: i32, color: u32, clip_stack: [SceneClipRect]):
+    """Write a pixel with simple alpha blending (source-over).
+    Delegates to the active EffectEngine when one is set.
+    """
+    val idx = _pixel_index_checked(buffer.len(), buf_w, buf_h, px, py)
+    if idx < 0:
+        return
+    if not _in_clip_i64(px.to_i64(), py.to_i64(), clip_stack):
+        return
+
+    val sa = argb_alpha(color)
+    if sa == 0:
+        return
+    if sa == 255:
+        buffer[idx] = color
+        return
+
+    val dst = buffer[idx]
+
+    # Delegate to effect engine when available
+    if val Some(engine) = _active_engine:
+        buffer[idx] = engine.blend_pixel(color, dst)
+        return
+
+    buffer[idx] = _blend_fallback(color, dst)
 
 # ============================================================================
 # Internal: primitive drawing
@@ -199,17 +238,35 @@ fn copy_u32_buffer(buffer: [u32]) -> [u32]:
 
 fn draw_fill_rect(buffer: [u32], buf_w: i32, buf_h: i32, x: i32, y: i32, w: i32, h: i32, color: u32, clip_stack: [SceneClipRect]):
     """Fill a solid rectangle with alpha blending."""
+    val bounds = _clip_rect_bounds(buf_w, buf_h, x, y, w, h, clip_stack)
+    val x0 = bounds[0]
+    val y0 = bounds[1]
+    val x1 = bounds[2]
+    val y1 = bounds[3]
+    if x1 <= x0 or y1 <= y0:
+        return
     val sa = argb_alpha(color)
-    var row: i32 = 0
-    while row < h:
-        var col: i32 = 0
-        while col < w:
-            if sa == 255:
-                put_pixel(buffer, buf_w, buf_h, x + col, y + row, color, clip_stack)
-            else:
-                put_pixel_blend(buffer, buf_w, buf_h, x + col, y + row, color, clip_stack)
-            col = col + 1
-        row = row + 1
+    if sa == 0:
+        return
+    val stride = buf_w.to_i64()
+    val buf_len = buffer.len()
+    var py = y0
+    while py < y1:
+        val row_off = py * stride
+        var px = x0
+        while px < x1:
+            val idx = row_off + px
+            if idx >= 0 and idx < buf_len:
+                if sa == 255:
+                    buffer[idx] = color
+                else:
+                    val dst = buffer[idx]
+                    if val Some(engine) = _active_engine:
+                        buffer[idx] = engine.blend_pixel(color, dst)
+                    else:
+                        buffer[idx] = _blend_fallback(color, dst)
+            px = px + 1
+        py = py + 1
 
 fn draw_fill_rect_value(buffer: [u32], buf_w: i32, buf_h: i32, x: i32, y: i32, w: i32, h: i32, color: u32, clip_stack: [SceneClipRect]) -> [u32]:
     """Return a buffer with a filled rectangle applied.
@@ -217,43 +274,7 @@ fn draw_fill_rect_value(buffer: [u32], buf_w: i32, buf_h: i32, x: i32, y: i32, w
     This mirrors draw_fill_rect for callers that need value-return semantics.
     """
     var out = copy_u32_buffer(buffer)
-    val sa = argb_alpha(color)
-    var row: i32 = 0
-    while row < h:
-        var col: i32 = 0
-        while col < w:
-            val px = x + col
-            val py = y + row
-            if px >= 0 and py >= 0 and px < buf_w and py < buf_h:
-                var clipped = false
-                if clip_stack.len() > 0:
-                    val clip = clip_stack[clip_stack.len() - 1]
-                    if px < clip.x or py < clip.y or px >= clip.x + clip.w or py >= clip.y + clip.h:
-                        clipped = true
-                if not clipped:
-                    val idx = py * buf_w + px
-                    if sa == 255:
-                        out[idx] = color
-                    elif sa > 0:
-                        val dst = out[idx]
-                        if val Some(engine) = _active_engine:
-                            out[idx] = engine.blend_pixel(color, dst)
-                        else:
-                            val da = argb_alpha(dst)
-                            val dr = argb_red(dst)
-                            val dg = argb_green(dst)
-                            val db = argb_blue(dst)
-                            val sr = argb_red(color)
-                            val sg = argb_green(color)
-                            val sb = argb_blue(color)
-                            val inv_sa = 255 - sa
-                            val out_r = (sr * sa + dr * inv_sa) / 255
-                            val out_g = (sg * sa + dg * inv_sa) / 255
-                            val out_b = (sb * sa + db * inv_sa) / 255
-                            val out_a = sa + (da * inv_sa) / 255
-                            out[idx] = argb(out_a, out_r, out_g, out_b)
-            col = col + 1
-        row = row + 1
+    draw_fill_rect(out, buf_w, buf_h, x, y, w, h, color, clip_stack)
     out
 
 fn with_alpha(color: u32, a: u32) -> u32:
@@ -281,6 +302,8 @@ fn draw_stroke_rect(buffer: [u32], buf_w: i32, buf_h: i32, x: i32, y: i32, w: i3
     the main edge at ~90% opacity and bleeding a ~7% fringe into the adjacent
     outside/inside rows.  This matches Chrome's sub-pixel-positioned 1px
     borders (see doc/08_tracking/wm_compare/phase2_report.md)."""
+    if w <= 0 or h <= 0 or sw <= 0 or buf_w <= 0 or buf_h <= 0:
+        return
     if sw == 1 and w >= 2 and h >= 2:
         val aa_main = with_alpha(color, 230)    # ~0.90 coverage
         val aa_fringe = with_alpha(color, 18)   # ~0.07 coverage
@@ -324,29 +347,78 @@ fn draw_stroke_rect(buffer: [u32], buf_w: i32, buf_h: i32, x: i32, y: i32, w: i3
     # Top edge
     draw_fill_rect(buffer, buf_w, buf_h, x, y, w, sw, color, clip_stack)
     # Bottom edge
-    draw_fill_rect(buffer, buf_w, buf_h, x, y + h - sw, w, sw, color, clip_stack)
-    # Left edge
-    draw_fill_rect(buffer, buf_w, buf_h, x, y + sw, sw, h - sw - sw, color, clip_stack)
-    # Right edge
-    draw_fill_rect(buffer, buf_w, buf_h, x + w - sw, y + sw, sw, h - sw - sw, color, clip_stack)
+    val bot_y = y.to_i64() + h.to_i64() - sw.to_i64()
+    if bot_y >= -2147483648 and bot_y <= 2147483647:
+        draw_fill_rect(buffer, buf_w, buf_h, x, bot_y.to_i32(), w, sw, color, clip_stack)
+    val mid_h = h.to_i64() - sw.to_i64() - sw.to_i64()
+    if mid_h > 0:
+        val side_y = y.to_i64() + sw.to_i64()
+        val right_x = x.to_i64() + w.to_i64() - sw.to_i64()
+        if side_y >= -2147483648 and side_y <= 2147483647 and mid_h <= 2147483647:
+            # Left edge
+            draw_fill_rect(buffer, buf_w, buf_h, x, side_y.to_i32(), sw, mid_h.to_i32(), color, clip_stack)
+            # Right edge
+            if right_x >= -2147483648 and right_x <= 2147483647:
+                draw_fill_rect(buffer, buf_w, buf_h, right_x.to_i32(), side_y.to_i32(), sw, mid_h.to_i32(), color, clip_stack)
 
-fn abs_i32(v: i32) -> i32:
+fn _exec_abs_i64(v: i64) -> i64:
     if v < 0: return 0 - v
-    return v
+    v
+
+fn _put_pixel_i64(buffer: [u32], buf_w: i32, buf_h: i32, px: i64, py: i64, color: u32, clip_stack: [SceneClipRect]):
+    if buf_w <= 0 or buf_h <= 0:
+        return
+    if px < 0 or py < 0 or px >= buf_w.to_i64() or py >= buf_h.to_i64():
+        return
+    if not _in_clip_i64(px, py, clip_stack):
+        return
+    val idx = py * buf_w.to_i64() + px
+    if idx >= 0 and idx < buffer.len():
+        buffer[idx] = color
+
+fn _put_pixel_blend_i64(buffer: [u32], buf_w: i32, buf_h: i32, px: i64, py: i64, color: u32, clip_stack: [SceneClipRect]):
+    if buf_w <= 0 or buf_h <= 0:
+        return
+    if px < 0 or py < 0 or px >= buf_w.to_i64() or py >= buf_h.to_i64():
+        return
+    if not _in_clip_i64(px, py, clip_stack):
+        return
+    val sa = argb_alpha(color)
+    if sa == 0:
+        return
+    val idx = py * buf_w.to_i64() + px
+    if idx < 0 or idx >= buffer.len():
+        return
+    if sa == 255:
+        buffer[idx] = color
+        return
+    val dst = buffer[idx]
+    if val Some(engine) = _active_engine:
+        buffer[idx] = engine.blend_pixel(color, dst)
+        return
+    buffer[idx] = _blend_fallback(color, dst)
 
 fn draw_line(buffer: [u32], buf_w: i32, buf_h: i32, x0: i32, y0: i32, x1: i32, y1: i32, color: u32, clip_stack: [SceneClipRect]):
     """Bresenham's line algorithm."""
-    var dx = abs_i32(x1 - x0)
-    var dy = abs_i32(y1 - y0)
-    var sx: i32 = if x0 < x1: 1 else: -1
-    var sy: i32 = if y0 < y1: 1 else: -1
+    if buf_w <= 0 or buf_h <= 0:
+        return
+    var dx = _exec_abs_i64(x1.to_i64() - x0.to_i64())
+    var dy = _exec_abs_i64(y1.to_i64() - y0.to_i64())
+    var sx: i64 = if x0 < x1: 1 else: -1
+    var sy: i64 = if y0 < y1: 1 else: -1
     var err = dx - dy
-    var cx = x0
-    var cy = y0
+    var cx = x0.to_i64()
+    var cy = y0.to_i64()
+    val ex = x1.to_i64()
+    val ey = y1.to_i64()
+    val max_steps = buf_w.to_i64() + buf_h.to_i64() + 16
+    var steps: i64 = 0
+    val raw_limit = dx + dy + 1
+    val step_cap = if raw_limit < max_steps * 4: raw_limit else: max_steps * 4
 
-    while true:
-        put_pixel(buffer, buf_w, buf_h, cx, cy, color, clip_stack)
-        if cx == x1 and cy == y1:
+    while steps < step_cap:
+        _put_pixel_i64(buffer, buf_w, buf_h, cx, cy, color, clip_stack)
+        if cx == ex and cy == ey:
             return
         val e2 = 2 * err
         if e2 > 0 - dy:
@@ -355,22 +427,30 @@ fn draw_line(buffer: [u32], buf_w: i32, buf_h: i32, x0: i32, y0: i32, x1: i32, y
         if e2 < dx:
             err = err + dx
             cy = cy + sy
+        steps = steps + 1
 
 fn draw_circle_outline(buffer: [u32], buf_w: i32, buf_h: i32, cx: i32, cy: i32, r: i32, color: u32, clip_stack: [SceneClipRect]):
     """Midpoint circle algorithm — outline only."""
-    var x: i32 = 0
-    var y: i32 = r
-    var d: i32 = 1 - r
+    if buf_w <= 0 or buf_h <= 0 or r <= 0:
+        return
+    val cx64 = cx.to_i64()
+    val cy64 = cy.to_i64()
+    val max_r = if buf_w > buf_h: buf_w.to_i64() else: buf_h.to_i64()
+    if r.to_i64() > max_r * 2:
+        return
+    var x: i64 = 0
+    var y: i64 = r.to_i64()
+    var d: i64 = 1 - y
 
     while x <= y:
-        put_pixel(buffer, buf_w, buf_h, cx + x, cy + y, color, clip_stack)
-        put_pixel(buffer, buf_w, buf_h, cx - x, cy + y, color, clip_stack)
-        put_pixel(buffer, buf_w, buf_h, cx + x, cy - y, color, clip_stack)
-        put_pixel(buffer, buf_w, buf_h, cx - x, cy - y, color, clip_stack)
-        put_pixel(buffer, buf_w, buf_h, cx + y, cy + x, color, clip_stack)
-        put_pixel(buffer, buf_w, buf_h, cx - y, cy + x, color, clip_stack)
-        put_pixel(buffer, buf_w, buf_h, cx + y, cy - x, color, clip_stack)
-        put_pixel(buffer, buf_w, buf_h, cx - y, cy - x, color, clip_stack)
+        _put_pixel_i64(buffer, buf_w, buf_h, cx64 + x, cy64 + y, color, clip_stack)
+        _put_pixel_i64(buffer, buf_w, buf_h, cx64 - x, cy64 + y, color, clip_stack)
+        _put_pixel_i64(buffer, buf_w, buf_h, cx64 + x, cy64 - y, color, clip_stack)
+        _put_pixel_i64(buffer, buf_w, buf_h, cx64 - x, cy64 - y, color, clip_stack)
+        _put_pixel_i64(buffer, buf_w, buf_h, cx64 + y, cy64 + x, color, clip_stack)
+        _put_pixel_i64(buffer, buf_w, buf_h, cx64 - y, cy64 + x, color, clip_stack)
+        _put_pixel_i64(buffer, buf_w, buf_h, cx64 + y, cy64 - x, color, clip_stack)
+        _put_pixel_i64(buffer, buf_w, buf_h, cx64 - y, cy64 - x, color, clip_stack)
         if d < 0:
             d = d + 2 * x + 3
         else:
@@ -380,16 +460,25 @@ fn draw_circle_outline(buffer: [u32], buf_w: i32, buf_h: i32, cx: i32, cy: i32, 
 
 fn draw_circle_filled(buffer: [u32], buf_w: i32, buf_h: i32, cx: i32, cy: i32, r: i32, color: u32, clip_stack: [SceneClipRect]):
     """Midpoint circle algorithm — filled (draw horizontal scan-lines)."""
-    var x: i32 = 0
-    var y: i32 = r
-    var d: i32 = 1 - r
+    if buf_w <= 0 or buf_h <= 0 or r <= 0:
+        return
+    val cx64 = cx.to_i64()
+    val cy64 = cy.to_i64()
+    val max_r = if buf_w > buf_h: buf_w.to_i64() else: buf_h.to_i64()
+    if r.to_i64() > max_r * 2:
+        return
+    var x: i64 = 0
+    var y: i64 = r.to_i64()
+    var d: i64 = 1 - y
 
     while x <= y:
-        # Horizontal spans for each octant pair
-        draw_hline(buffer, buf_w, buf_h, cx - x, cx + x, cy + y, color, clip_stack)
-        draw_hline(buffer, buf_w, buf_h, cx - x, cx + x, cy - y, color, clip_stack)
-        draw_hline(buffer, buf_w, buf_h, cx - y, cx + y, cy + x, color, clip_stack)
-        draw_hline(buffer, buf_w, buf_h, cx - y, cx + y, cy - x, color, clip_stack)
+        draw_hline_i64(buffer, buf_w, buf_h, cx64 - x, cx64 + x, cy64 + y, color, clip_stack)
+        if y != 0:
+            draw_hline_i64(buffer, buf_w, buf_h, cx64 - x, cx64 + x, cy64 - y, color, clip_stack)
+        if x != y:
+            draw_hline_i64(buffer, buf_w, buf_h, cx64 - y, cx64 + y, cy64 + x, color, clip_stack)
+            if x != 0:
+                draw_hline_i64(buffer, buf_w, buf_h, cx64 - y, cx64 + y, cy64 - x, color, clip_stack)
         if d < 0:
             d = d + 2 * x + 3
         else:
@@ -397,22 +486,43 @@ fn draw_circle_filled(buffer: [u32], buf_w: i32, buf_h: i32, cx: i32, cy: i32, r
             y = y - 1
         x = x + 1
 
+fn draw_hline_i64(buffer: [u32], buf_w: i32, buf_h: i32, x0: i64, x1: i64, y: i64, color: u32, clip_stack: [SceneClipRect]):
+    """Draw a clipped horizontal line from x0 to x1 (inclusive) at row y."""
+    if buf_w <= 0 or buf_h <= 0 or y < 0 or y >= buf_h.to_i64():
+        return
+    val bw = buf_w.to_i64()
+    var start = if x0 < 0: 0 else: x0
+    var end = if x1 >= bw: bw - 1 else: x1
+    if start > end:
+        return
+    val sa = argb_alpha(color)
+    if sa == 0:
+        return
+    var px = start
+    while px <= end:
+        if sa == 255:
+            _put_pixel_i64(buffer, buf_w, buf_h, px, y, color, clip_stack)
+        else:
+            _put_pixel_blend_i64(buffer, buf_w, buf_h, px, y, color, clip_stack)
+        px = px + 1
+
 fn draw_hline(buffer: [u32], buf_w: i32, buf_h: i32, x0: i32, x1: i32, y: i32, color: u32, clip_stack: [SceneClipRect]):
     """Draw a horizontal line from x0 to x1 (inclusive) at row y."""
-    val sa = argb_alpha(color)
-    var x = x0
-    while x <= x1:
-        if sa == 255:
-            put_pixel(buffer, buf_w, buf_h, x, y, color, clip_stack)
-        else:
-            put_pixel_blend(buffer, buf_w, buf_h, x, y, color, clip_stack)
-        x = x + 1
+    draw_hline_i64(buffer, buf_w, buf_h, x0.to_i64(), x1.to_i64(), y.to_i64(), color, clip_stack)
 
 fn draw_rounded_rect(buffer: [u32], buf_w: i32, buf_h: i32, x: i32, y: i32, w: i32, h: i32, color: u32, radius: i32, clip_stack: [SceneClipRect]):
     """Fill a rounded rectangle: inner cross + 4 filled quarter-circles."""
-    val r = if radius > w / 2: w / 2 else: (if radius > h / 2: h / 2 else: radius)
+    if buf_w <= 0 or buf_h <= 0 or w <= 0 or h <= 0:
+        return
+    val max_rx = w / 2
+    val max_ry = h / 2
+    val max_r = if max_rx < max_ry: max_rx else: max_ry
+    val r = if radius <= 0: 0 else: (if radius > max_r: max_r else: radius)
+    if r == 0:
+        draw_fill_rect(buffer, buf_w, buf_h, x, y, w, h, color, clip_stack)
+        return
 
-    # Fill center cross (three rectangles)
+    # Fill center cross (three non-overlapping rectangles)
     # Horizontal bar (full width, between corner rows)
     draw_fill_rect(buffer, buf_w, buf_h, x, y + r, w, h - r - r, color, clip_stack)
     # Top bar (between corners)
@@ -420,25 +530,60 @@ fn draw_rounded_rect(buffer: [u32], buf_w: i32, buf_h: i32, x: i32, y: i32, w: i
     # Bottom bar (between corners)
     draw_fill_rect(buffer, buf_w, buf_h, x + r, y + h - r, w - r - r, r, color, clip_stack)
 
-    # Fill four quarter circles at corners
-    draw_quarter_circle_filled(buffer, buf_w, buf_h, x + r, y + r, r, color, clip_stack)
-    draw_quarter_circle_filled(buffer, buf_w, buf_h, x + w - r - 1, y + r, r, color, clip_stack)
-    draw_quarter_circle_filled(buffer, buf_w, buf_h, x + r, y + h - r - 1, r, color, clip_stack)
-    draw_quarter_circle_filled(buffer, buf_w, buf_h, x + w - r - 1, y + h - r - 1, r, color, clip_stack)
+    # Fill four quarter circles strictly inside their own quadrants
+    draw_quarter_circle_quadrant(buffer, buf_w, buf_h, x + r, y + r, r, -1, -1, color, clip_stack)
+    draw_quarter_circle_quadrant(buffer, buf_w, buf_h, x + w - r - 1, y + r, r, 1, -1, color, clip_stack)
+    draw_quarter_circle_quadrant(buffer, buf_w, buf_h, x + r, y + h - r - 1, r, -1, 1, color, clip_stack)
+    draw_quarter_circle_quadrant(buffer, buf_w, buf_h, x + w - r - 1, y + h - r - 1, r, 1, 1, color, clip_stack)
+
+fn draw_quarter_circle_quadrant(buffer: [u32], buf_w: i32, buf_h: i32, cx: i32, cy: i32, r: i32, sx: i32, sy: i32, color: u32, clip_stack: [SceneClipRect]):
+    """Fill one quadrant of a corner circle without overlapping adjacent bars."""
+    if r <= 0:
+        return
+    val sa = argb_alpha(color)
+    if sa == 0:
+        return
+    val r64 = r.to_i64()
+    val r2 = r64 * r64
+    val cx64 = cx.to_i64()
+    val cy64 = cy.to_i64()
+    var dy: i64 = 1
+    while dy <= r64:
+        val oy = if sy < 0: 0 - dy else: dy
+        var dx: i64 = 1
+        while dx <= r64:
+            if dx * dx + dy * dy <= r2:
+                val ox = if sx < 0: 0 - dx else: dx
+                if sa == 255:
+                    _put_pixel_i64(buffer, buf_w, buf_h, cx64 + ox, cy64 + oy, color, clip_stack)
+                else:
+                    _put_pixel_blend_i64(buffer, buf_w, buf_h, cx64 + ox, cy64 + oy, color, clip_stack)
+            dx = dx + 1
+        dy = dy + 1
 
 fn draw_quarter_circle_filled(buffer: [u32], buf_w: i32, buf_h: i32, cx: i32, cy: i32, r: i32, color: u32, clip_stack: [SceneClipRect]):
-    """Fill a quarter circle (all four quadrants overlap to form a full circle at cx,cy)."""
+    """Fill a circle of radius r at (cx, cy) using i64-safe math."""
+    if r <= 0 or buf_w <= 0 or buf_h <= 0:
+        return
     val sa = argb_alpha(color)
-    var yy: i32 = 0 - r
-    while yy <= r:
-        var xx: i32 = 0 - r
-        while xx <= r:
-            if xx * xx + yy * yy <= r * r:
-                if sa == 255:
-                    put_pixel(buffer, buf_w, buf_h, cx + xx, cy + yy, color, clip_stack)
-                else:
-                    put_pixel_blend(buffer, buf_w, buf_h, cx + xx, cy + yy, color, clip_stack)
-            xx = xx + 1
+    if sa == 0:
+        return
+    val r64 = r.to_i64()
+    val r2 = r64 * r64
+    val cx64 = cx.to_i64()
+    val cy64 = cy.to_i64()
+    var yy: i64 = 0 - r64
+    while yy <= r64:
+        val py = cy64 + yy
+        if py >= 0 and py < buf_h.to_i64():
+            var xx: i64 = 0 - r64
+            while xx <= r64:
+                if xx * xx + yy * yy <= r2:
+                    if sa == 255:
+                        _put_pixel_i64(buffer, buf_w, buf_h, cx64 + xx, py, color, clip_stack)
+                    else:
+                        _put_pixel_blend_i64(buffer, buf_w, buf_h, cx64 + xx, py, color, clip_stack)
+                xx = xx + 1
         yy = yy + 1
 
 fn lerp_channel(a: u32, b: u32, t_num: i32, t_den: i32) -> u32:
@@ -449,39 +594,60 @@ fn lerp_channel(a: u32, b: u32, t_num: i32, t_den: i32) -> u32:
     if val Some(engine) = _active_engine:
         return engine.lerp_channel(a, b, t_num, t_den)
 
-    # Fallback: original inline interpolation for backwards compatibility
-    val av = a & 0xFF
-    val bv = b & 0xFF
+    # Fallback: overflow-safe clamped i64 interpolation
+    val av = (a & 0xFFu32).to_i64()
+    val bv = (b & 0xFFu32).to_i64()
     if t_den == 0:
-        return av
-    val result = av + ((bv - av) * t_num.to_u32()) / t_den.to_u32()
-    result & 0xFF
+        return av.to_u32()
+    val result = av + ((bv - av) * t_num.to_i64()) / t_den.to_i64()
+    if result < 0: return 0u32
+    if result > 255: return 255u32
+    result.to_u32()
 
 fn draw_gradient_rect_engine(buffer: [u32], buf_w: i32, buf_h: i32, x: i32, y: i32, w: i32, h: i32, c1: u32, c2: u32, clip_stack: [SceneClipRect], engine: EffectEngine):
     """Fill a gradient rectangle using the given EffectEngine for color computation."""
-    var row: i32 = 0
-    while row < h:
-        var col: i32 = 0
-        while col < w:
+    val bounds = _clip_rect_bounds(buf_w, buf_h, x, y, w, h, clip_stack)
+    val x0 = bounds[0]
+    val y0 = bounds[1]
+    val x1 = bounds[2]
+    val y1 = bounds[3]
+    if x1 <= x0 or y1 <= y0:
+        return
+    val origin_x = x.to_i64()
+    var py = y0
+    while py < y1:
+        var px = x0
+        while px < x1:
+            val col = (px - origin_x).to_i32()
             val color = engine.gradient_color(c1, c2, col, w)
-            put_pixel(buffer, buf_w, buf_h, x + col, y + row, color, clip_stack)
-            col = col + 1
-        row = row + 1
+            _put_pixel_i64(buffer, buf_w, buf_h, px, py, color, clip_stack)
+            px = px + 1
+        py = py + 1
 
 fn draw_gradient_rect_fallback(buffer: [u32], buf_w: i32, buf_h: i32, x: i32, y: i32, w: i32, h: i32, c1: u32, c2: u32, clip_stack: [SceneClipRect]):
     """Fill a gradient rectangle using original per-channel lerp (no engine)."""
-    var row: i32 = 0
-    while row < h:
-        var col: i32 = 0
-        while col < w:
-            val a = lerp_channel(argb_alpha(c1), argb_alpha(c2), col, w - 1)
-            val r = lerp_channel(argb_red(c1), argb_red(c2), col, w - 1)
-            val g = lerp_channel(argb_green(c1), argb_green(c2), col, w - 1)
-            val b = lerp_channel(argb_blue(c1), argb_blue(c2), col, w - 1)
+    val bounds = _clip_rect_bounds(buf_w, buf_h, x, y, w, h, clip_stack)
+    val x0 = bounds[0]
+    val y0 = bounds[1]
+    val x1 = bounds[2]
+    val y1 = bounds[3]
+    if x1 <= x0 or y1 <= y0:
+        return
+    val origin_x = x.to_i64()
+    val den = if w > 1: w - 1 else: 0
+    var py = y0
+    while py < y1:
+        var px = x0
+        while px < x1:
+            val col = (px - origin_x).to_i32()
+            val a = lerp_channel(argb_alpha(c1), argb_alpha(c2), col, den)
+            val r = lerp_channel(argb_red(c1), argb_red(c2), col, den)
+            val g = lerp_channel(argb_green(c1), argb_green(c2), col, den)
+            val b = lerp_channel(argb_blue(c1), argb_blue(c2), col, den)
             val color = argb(a, r, g, b)
-            put_pixel(buffer, buf_w, buf_h, x + col, y + row, color, clip_stack)
-            col = col + 1
-        row = row + 1
+            _put_pixel_i64(buffer, buf_w, buf_h, px, py, color, clip_stack)
+            px = px + 1
+        py = py + 1
 
 fn draw_gradient_rect(buffer: [u32], buf_w: i32, buf_h: i32, x: i32, y: i32, w: i32, h: i32, c1: u32, c2: u32, clip_stack: [SceneClipRect]):
     """Fill a rectangle with horizontal linear gradient from c1 to c2.
@@ -494,15 +660,31 @@ fn draw_gradient_rect(buffer: [u32], buf_w: i32, buf_h: i32, x: i32, y: i32, w: 
 
 fn draw_image(buffer: [u32], buf_w: i32, buf_h: i32, x: i32, y: i32, w: i32, h: i32, pixels: [u32], pw: i32, ph: i32, clip_stack: [SceneClipRect]):
     """Blit a pixel array into the buffer with bounds checking."""
-    var row: i32 = 0
-    while row < h and row < ph:
-        var col: i32 = 0
-        while col < w and col < pw:
-            val src_idx = row * pw + col
-            if src_idx < pixels.len():
-                put_pixel_blend(buffer, buf_w, buf_h, x + col, y + row, pixels[src_idx], clip_stack)
-            col = col + 1
-        row = row + 1
+    if w <= 0 or h <= 0 or pw <= 0 or ph <= 0:
+        return
+    val draw_w = if w < pw: w else: pw
+    val draw_h = if h < ph: h else: ph
+    val bounds = _clip_rect_bounds(buf_w, buf_h, x, y, draw_w, draw_h, clip_stack)
+    val x0 = bounds[0]
+    val y0 = bounds[1]
+    val x1 = bounds[2]
+    val y1 = bounds[3]
+    if x1 <= x0 or y1 <= y0:
+        return
+    val origin_x = x.to_i64()
+    val origin_y = y.to_i64()
+    val pw64 = pw.to_i64()
+    val pix_len = pixels.len()
+    var py = y0
+    while py < y1:
+        val row_off = (py - origin_y) * pw64
+        var px = x0
+        while px < x1:
+            val src_idx = row_off + (px - origin_x)
+            if src_idx >= 0 and src_idx < pix_len:
+                _put_pixel_blend_i64(buffer, buf_w, buf_h, px, py, pixels[src_idx], clip_stack)
+            px = px + 1
+        py = py + 1
 
 # ============================================================================
 # VGA 8x16 bitmap font (printable ASCII 0x20 - 0x7E)
@@ -634,10 +816,13 @@ fn draw_char_to_buffer(buffer: [u32], buf_w: i32, buf_h: i32, x: i32, y: i32, ch
 
 fn draw_text_to_buffer(buffer: [u32], buf_w: i32, buf_h: i32, x: i32, y: i32, text_str: text, color: u32, clip_stack: [SceneClipRect]):
     """Draw a text string using the 8x16 VGA font (legacy fallback), stepping by UTF-8 codepoint."""
-    var cx = x
+    if buf_w <= 0 or buf_h <= 0:
+        return
+    var cx = x.to_i64()
+    val bw = buf_w.to_i64()
     val n = text_str.byte_len()
     var i: i64 = 0
-    while i < n:
+    while i < n and cx < bw:
         val b0 = text_str.byte_at(i).to_i32() & 0xFF
         var cp: i32 = 0xFFFD
         var step: i64 = 1
@@ -667,7 +852,8 @@ fn draw_text_to_buffer(buffer: [u32], buf_w: i32, buf_h: i32, x: i32, y: i32, te
                 if cand >= 0x10000 and cand <= 0x10FFFF:
                     cp = cand
                     step = 4
-        draw_char_to_buffer(buffer, buf_w, buf_h, cx, y, cp, color, clip_stack)
+        if cx > -8 and cx >= -2147483648 and cx <= 2147483647:
+            draw_char_to_buffer(buffer, buf_w, buf_h, cx.to_i32(), y, cp, color, clip_stack)
         cx = cx + 8
         i = i + step
 
@@ -701,85 +887,77 @@ pub fn execute_scene_to_buffer_receipt(scene: RenderScene, buffer: [u32], buf_w:
     var out = copy_u32_buffer(buffer)
     var clip_stack: [SceneClipRect] = []
     var unsupported: i64 = 0
+    if buf_w <= 0 or buf_h <= 0:
+        return SceneExecReceipt(buffer: out, unsupported: unsupported)
+    val needed = buf_w.to_i64() * buf_h.to_i64()
+    if needed <= 0 or needed > out.len():
+        return SceneExecReceipt(buffer: out, unsupported: unsupported)
 
-    var i: i32 = 0
+    var i: i64 = 0
     while i < scene.commands.len():
         val cmd = scene.commands[i]
 
-        if not _scene_kind_known(cmd.kind):
-            unsupported = unsupported + 1
-
         if cmd.kind == "fill_rect":
-            out = draw_fill_rect_value(out, buf_w, buf_h, cmd.x, cmd.y, cmd.width, cmd.height, cmd.color, clip_stack)
-
-        if cmd.kind == "stroke_rect":
+            draw_fill_rect(out, buf_w, buf_h, cmd.x, cmd.y, cmd.width, cmd.height, cmd.color, clip_stack)
+        elif cmd.kind == "stroke_rect":
             val sw = if cmd.stroke_width > 0: cmd.stroke_width else: 1
             draw_stroke_rect(out, buf_w, buf_h, cmd.x, cmd.y, cmd.width, cmd.height, cmd.color, sw, clip_stack)
-
-        if cmd.kind == "text":
+        elif cmd.kind == "text":
             draw_text_to_buffer(out, buf_w, buf_h, cmd.x, cmd.y, cmd.text_val, cmd.color, clip_stack)
-
-        if cmd.kind == "line":
+        elif cmd.kind == "line":
             # x/y = start, width/height = end point
             draw_line(out, buf_w, buf_h, cmd.x, cmd.y, cmd.width, cmd.height, cmd.color, clip_stack)
-
-        if cmd.kind == "circle":
+        elif cmd.kind == "circle":
             draw_circle_outline(out, buf_w, buf_h, cmd.x, cmd.y, cmd.width, cmd.color, clip_stack)
-
-        if cmd.kind == "circle_filled":
+        elif cmd.kind == "circle_filled":
             draw_circle_filled(out, buf_w, buf_h, cmd.x, cmd.y, cmd.width, cmd.color, clip_stack)
-
-        if cmd.kind == "rounded_rect":
+        elif cmd.kind == "rounded_rect":
             draw_rounded_rect(out, buf_w, buf_h, cmd.x, cmd.y, cmd.width, cmd.height, cmd.color, cmd.border_radius, clip_stack)
-
-        if cmd.kind == "gradient_rect":
+        elif cmd.kind == "gradient_rect":
             draw_gradient_rect(out, buf_w, buf_h, cmd.x, cmd.y, cmd.width, cmd.height, cmd.color, cmd.color2, clip_stack)
-
-        if cmd.kind == "blur_rect":
+        elif cmd.kind == "blur_rect":
             # Backdrop blur: read pixels from buffer, apply box blur, write back
             val blur_radius = cmd.font_size  # blur radius stored in font_size
             if blur_radius > 0:
-                var bx = cmd.x
-                var by = cmd.y
-                var bw = cmd.width
-                var bh = cmd.height
-                if clip_stack.len() > 0:
-                    # Honour the active clip like every other op: blur only the
-                    # intersection so pixels outside the clip stay untouched.
-                    val clip = clip_stack[clip_stack.len() - 1]
-                    val ix0 = if bx > clip.x: bx else: clip.x
-                    val iy0 = if by > clip.y: by else: clip.y
-                    val ix1 = if bx + bw < clip.x + clip.w: bx + bw else: clip.x + clip.w
-                    val iy1 = if by + bh < clip.y + clip.h: by + bh else: clip.y + clip.h
-                    bx = ix0
-                    by = iy0
-                    bw = ix1 - ix0
-                    bh = iy1 - iy0
-                apply_box_blur(out, buf_w, buf_h, bx, by, bw, bh, blur_radius)
-
-        if cmd.kind == "image":
+                val bounds = _clip_rect_bounds(buf_w, buf_h, cmd.x, cmd.y, cmd.width, cmd.height, clip_stack)
+                val bx = bounds[0]
+                val by = bounds[1]
+                val bw = bounds[2] - bx
+                val bh = bounds[3] - by
+                if bw > 0 and bh > 0:
+                    apply_box_blur(out, buf_w, buf_h, bx.to_i32(), by.to_i32(), bw.to_i32(), bh.to_i32(), blur_radius)
+        elif cmd.kind == "image":
             draw_image(out, buf_w, buf_h, cmd.x, cmd.y, cmd.width, cmd.height, cmd.pixels, cmd.pixel_width, cmd.pixel_height, clip_stack)
-
-        if cmd.kind == "clip_push":
-            var cx0 = cmd.x
-            var cy0 = cmd.y
-            var cw = if cmd.width > 0: cmd.width else: 0
-            var ch = if cmd.height > 0: cmd.height else: 0
+        elif cmd.kind == "clip_push":
+            var cx0 = cmd.x.to_i64()
+            var cy0 = cmd.y.to_i64()
+            var cx1 = cx0 + (if cmd.width > 0: cmd.width.to_i64() else: 0)
+            var cy1 = cy0 + (if cmd.height > 0: cmd.height.to_i64() else: 0)
             if clip_stack.len() > 0:
                 val parent = clip_stack[clip_stack.len() - 1]
-                val ix0 = if cx0 > parent.x: cx0 else: parent.x
-                val iy0 = if cy0 > parent.y: cy0 else: parent.y
-                val ix1 = if cx0 + cw < parent.x + parent.w: cx0 + cw else: parent.x + parent.w
-                val iy1 = if cy0 + ch < parent.y + parent.h: cy0 + ch else: parent.y + parent.h
-                cx0 = ix0
-                cy0 = iy0
-                cw = if ix1 > ix0: ix1 - ix0 else: 0
-                ch = if iy1 > iy0: iy1 - iy0 else: 0
-            clip_stack.push(SceneClipRect(x: cx0, y: cy0, w: cw, h: ch))
-
-        if cmd.kind == "clip_pop":
+                val px0 = parent.x.to_i64()
+                val py0 = parent.y.to_i64()
+                val px1 = px0 + (if parent.w > 0: parent.w.to_i64() else: 0)
+                val py1 = py0 + (if parent.h > 0: parent.h.to_i64() else: 0)
+                if cx0 < px0: cx0 = px0
+                if cy0 < py0: cy0 = py0
+                if cx1 > px1: cx1 = px1
+                if cy1 > py1: cy1 = py1
+            val bw = buf_w.to_i64()
+            val bh = buf_h.to_i64()
+            if cx0 < 0: cx0 = 0
+            if cy0 < 0: cy0 = 0
+            if cx1 > bw: cx1 = bw
+            if cy1 > bh: cy1 = bh
+            val cw = if cx1 > cx0: cx1 - cx0 else: 0
+            val ch = if cy1 > cy0: cy1 - cy0 else: 0
+            if clip_stack.len() < MAX_CLIP_STACK_DEPTH:
+                clip_stack.push(SceneClipRect(x: cx0.to_i32(), y: cy0.to_i32(), w: cw.to_i32(), h: ch.to_i32()))
+        elif cmd.kind == "clip_pop":
             if clip_stack.len() > 0:
                 clip_stack.pop()
+        else:
+            unsupported = unsupported + 1
 
         i = i + 1
 
@@ -799,65 +977,71 @@ fn scene_bounds(scene: RenderScene) -> DamageRect:
     Returns a DamageRect with the smallest axis-aligned rectangle that
     covers every command's extent.  Commands with zero area are skipped.
     """
-    var min_x: i32 = 2147483647  # i32 max
-    var min_y: i32 = 2147483647
-    var max_x: i32 = 0
-    var max_y: i32 = 0
+    var min_x: i64 = 0
+    var min_y: i64 = 0
+    var max_x: i64 = 0
+    var max_y: i64 = 0
     var has_any: bool = false
 
-    var i: i32 = 0
+    var i: i64 = 0
     while i < scene.commands.len():
         val cmd = scene.commands[i]
-        var cx0 = cmd.x
-        var cy0 = cmd.y
-        var cx1 = cmd.x
-        var cy1 = cmd.y
+        var cx0 = cmd.x.to_i64()
+        var cy0 = cmd.y.to_i64()
+        var cx1 = cx0
+        var cy1 = cy0
 
-        if cmd.kind == "fill_rect" or cmd.kind == "stroke_rect" or cmd.kind == "rounded_rect" or cmd.kind == "gradient_rect" or cmd.kind == "image" or cmd.kind == "clip_push":
-            cx1 = cmd.x + cmd.width
-            cy1 = cmd.y + cmd.height
-
-        if cmd.kind == "text":
+        if cmd.kind == "fill_rect" or cmd.kind == "stroke_rect" or cmd.kind == "rounded_rect" or cmd.kind == "gradient_rect" or cmd.kind == "blur_rect" or cmd.kind == "image" or cmd.kind == "clip_push":
+            cx1 = cx0 + cmd.width.to_i64()
+            cy1 = cy0 + cmd.height.to_i64()
+        elif cmd.kind == "text":
             val tw = cmd.text_val.len() * 8
-            cx1 = cmd.x + tw
-            cy1 = cmd.y + 16
-
-        if cmd.kind == "line":
+            cx1 = cx0 + tw
+            cy1 = cy0 + 16
+        elif cmd.kind == "line":
             # width/height are actually x2/y2
-            val lx0 = if cmd.x < cmd.width: cmd.x else: cmd.width
-            val ly0 = if cmd.y < cmd.height: cmd.y else: cmd.height
-            val lx1 = if cmd.x > cmd.width: cmd.x else: cmd.width
-            val ly1 = if cmd.y > cmd.height: cmd.y else: cmd.height
+            val lx0 = if cmd.x < cmd.width: cmd.x.to_i64() else: cmd.width.to_i64()
+            val ly0 = if cmd.y < cmd.height: cmd.y.to_i64() else: cmd.height.to_i64()
+            val lx1 = if cmd.x > cmd.width: cmd.x.to_i64() else: cmd.width.to_i64()
+            val ly1 = if cmd.y > cmd.height: cmd.y.to_i64() else: cmd.height.to_i64()
             cx0 = lx0
             cy0 = ly0
             cx1 = lx1 + 1
             cy1 = ly1 + 1
+        elif cmd.kind == "circle" or cmd.kind == "circle_filled":
+            val r = cmd.width.to_i64()
+            if r > 0:
+                cx0 = cmd.x.to_i64() - r
+                cy0 = cmd.y.to_i64() - r
+                cx1 = cmd.x.to_i64() + r + 1
+                cy1 = cmd.y.to_i64() + r + 1
 
-        if cmd.kind == "circle" or cmd.kind == "circle_filled":
-            val r = cmd.width
-            cx0 = cmd.x - r
-            cy0 = cmd.y - r
-            cx1 = cmd.x + r + 1
-            cy1 = cmd.y + r + 1
-
-        # Skip clip_pop and no-area commands
-        if cmd.kind != "clip_pop":
-            if cx0 < min_x: min_x = cx0
-            if cy0 < min_y: min_y = cy0
-            if cx1 > max_x: max_x = cx1
-            if cy1 > max_y: max_y = cy1
-            has_any = true
+        if cmd.kind != "clip_pop" and cx1 > cx0 and cy1 > cy0:
+            if not has_any:
+                min_x = cx0
+                min_y = cy0
+                max_x = cx1
+                max_y = cy1
+                has_any = true
+            else:
+                if cx0 < min_x: min_x = cx0
+                if cy0 < min_y: min_y = cy0
+                if cx1 > max_x: max_x = cx1
+                if cy1 > max_y: max_y = cy1
 
         i = i + 1
 
     if not has_any:
         return damage_rect(0, 0, 0, 0)
 
-    val bx = if min_x < 0: 0 else: min_x.to_u32()
-    val by = if min_y < 0: 0 else: min_y.to_u32()
-    val bw = (max_x - min_x).to_u32()
-    val bh = (max_y - min_y).to_u32()
-    damage_rect(bx, by, bw, bh)
+    val max_u32: i64 = 4294967295
+    val bx64 = if min_x < 0: 0 else: (if min_x > max_u32: max_u32 else: min_x)
+    val by64 = if min_y < 0: 0 else: (if min_y > max_u32: max_u32 else: min_y)
+    val raw_w = max_x - min_x
+    val raw_h = max_y - min_y
+    val bw64 = if raw_w < 0: 0 else: (if raw_w > max_u32: max_u32 else: raw_w)
+    val bh64 = if raw_h < 0: 0 else: (if raw_h > max_u32: max_u32 else: raw_h)
+    damage_rect(bx64.to_u32(), by64.to_u32(), bw64.to_u32(), bh64.to_u32())
 
 # ============================================================================
 # Box Blur (for backdrop-filter)
@@ -871,106 +1055,129 @@ fn apply_box_blur(buffer: [u32], buf_w: i32, buf_h: i32, rx: i32, ry: i32, rw: i
 
     Algorithm adapted from glass_effects_pure.spl and glass_render.c.
     """
-    # Clamp region to buffer bounds
-    val x0 = if rx < 0: 0 else: rx
-    val y0 = if ry < 0: 0 else: ry
-    val x1 = if rx + rw > buf_w: buf_w else: rx + rw
-    val y1 = if ry + rh > buf_h: buf_h else: ry + rh
+    if buf_w <= 0 or buf_h <= 0 or rw <= 0 or rh <= 0 or radius <= 0:
+        return
+    val bw = buf_w.to_i64()
+    val bh = buf_h.to_i64()
+    val buf_len = buffer.len()
+    if bw * bh > buf_len:
+        return
+    # Clamp region to buffer bounds using i64 arithmetic
+    val x0 = if rx.to_i64() < 0: 0 else: rx.to_i64()
+    val y0 = if ry.to_i64() < 0: 0 else: ry.to_i64()
+    val rx1 = rx.to_i64() + rw.to_i64()
+    val ry1 = ry.to_i64() + rh.to_i64()
+    val x1 = if rx1 > bw: bw else: rx1
+    val y1 = if ry1 > bh: bh else: ry1
 
     val region_w = x1 - x0
     val region_h = y1 - y0
     if region_w <= 0 or region_h <= 0:
         return
 
-    val r = if radius > 50: 50 else: radius  # cap for performance
-    val kernel = r * 2 + 1
+    val r: i64 = if radius > 50: 50 else: radius.to_i64()  # cap for performance
 
-    # Horizontal pass: blur each row
-    var y: i32 = y0
+    # Horizontal pass: sliding-window running sum per row — O(region_w * region_h)
+    var y = y0
     while y < y1:
-        # Read row into temp buffer
-        var row_r: [i32] = []
-        var row_g: [i32] = []
-        var row_b: [i32] = []
-        var xi: i32 = x0
+        val row_off = y * bw
+        var row_r: [i64] = []
+        var row_g: [i64] = []
+        var row_b: [i64] = []
+        var xi = x0
         while xi < x1:
-            val idx = y * buf_w + xi
-            val px = buffer[idx]
-            row_r.push(((px >> 16) & 0xFF).to_i32())
-            row_g.push(((px >> 8) & 0xFF).to_i32())
-            row_b.push((px & 0xFF).to_i32())
+            val px = buffer[row_off + xi]
+            row_r.push(((px >> 16) & 0xFF).to_i64())
+            row_g.push(((px >> 8) & 0xFF).to_i64())
+            row_b.push((px & 0xFF).to_i64())
             xi = xi + 1
 
-        # Accumulate and write back
+        var sum_r: i64 = 0
+        var sum_g: i64 = 0
+        var sum_b: i64 = 0
+        var count: i64 = 0
+        val init_end = if r < region_w: r else: region_w - 1
+        var init_i: i64 = 0
+        while init_i <= init_end:
+            sum_r = sum_r + row_r[init_i]
+            sum_g = sum_g + row_g[init_i]
+            sum_b = sum_b + row_b[init_i]
+            count = count + 1
+            init_i = init_i + 1
+
         xi = 0
         while xi < region_w:
-            var sum_r: i32 = 0
-            var sum_g: i32 = 0
-            var sum_b: i32 = 0
-            var count: i32 = 0
-
-            var ki: i32 = -r
-            while ki <= r:
-                val sx = xi + ki
-                if sx >= 0 and sx < region_w:
-                    sum_r = sum_r + row_r[sx]
-                    sum_g = sum_g + row_g[sx]
-                    sum_b = sum_b + row_b[sx]
+            if xi > 0:
+                val add_idx = xi + r
+                if add_idx < region_w:
+                    sum_r = sum_r + row_r[add_idx]
+                    sum_g = sum_g + row_g[add_idx]
+                    sum_b = sum_b + row_b[add_idx]
                     count = count + 1
-                ki = ki + 1
-
+                val rem_idx = xi - r - 1
+                if rem_idx >= 0:
+                    sum_r = sum_r - row_r[rem_idx]
+                    sum_g = sum_g - row_g[rem_idx]
+                    sum_b = sum_b - row_b[rem_idx]
+                    count = count - 1
             if count > 0:
                 val avg_r = (sum_r / count).to_u32()
                 val avg_g = (sum_g / count).to_u32()
                 val avg_b = (sum_b / count).to_u32()
-                val idx = y * buf_w + (x0 + xi)
+                val idx = row_off + x0 + xi
                 val alpha = (buffer[idx] >> 24) & 0xFF
                 buffer[idx] = (alpha << 24) | (avg_r << 16) | (avg_g << 8) | avg_b
-
             xi = xi + 1
         y = y + 1
 
-    # Vertical pass: blur each column
-    var x: i32 = x0
+    # Vertical pass: sliding-window running sum per column — O(region_w * region_h)
+    var x = x0
     while x < x1:
-        # Read column into temp buffer
-        var col_r: [i32] = []
-        var col_g: [i32] = []
-        var col_b: [i32] = []
-        var yi: i32 = y0
+        var col_r: [i64] = []
+        var col_g: [i64] = []
+        var col_b: [i64] = []
+        var yi = y0
         while yi < y1:
-            val idx = yi * buf_w + x
-            val px = buffer[idx]
-            col_r.push(((px >> 16) & 0xFF).to_i32())
-            col_g.push(((px >> 8) & 0xFF).to_i32())
-            col_b.push((px & 0xFF).to_i32())
+            val px = buffer[yi * bw + x]
+            col_r.push(((px >> 16) & 0xFF).to_i64())
+            col_g.push(((px >> 8) & 0xFF).to_i64())
+            col_b.push((px & 0xFF).to_i64())
             yi = yi + 1
 
-        # Accumulate and write back
+        var sum_r: i64 = 0
+        var sum_g: i64 = 0
+        var sum_b: i64 = 0
+        var count: i64 = 0
+        val init_end = if r < region_h: r else: region_h - 1
+        var init_i: i64 = 0
+        while init_i <= init_end:
+            sum_r = sum_r + col_r[init_i]
+            sum_g = sum_g + col_g[init_i]
+            sum_b = sum_b + col_b[init_i]
+            count = count + 1
+            init_i = init_i + 1
+
         yi = 0
         while yi < region_h:
-            var sum_r: i32 = 0
-            var sum_g: i32 = 0
-            var sum_b: i32 = 0
-            var count: i32 = 0
-
-            var ki: i32 = -r
-            while ki <= r:
-                val sy = yi + ki
-                if sy >= 0 and sy < region_h:
-                    sum_r = sum_r + col_r[sy]
-                    sum_g = sum_g + col_g[sy]
-                    sum_b = sum_b + col_b[sy]
+            if yi > 0:
+                val add_idx = yi + r
+                if add_idx < region_h:
+                    sum_r = sum_r + col_r[add_idx]
+                    sum_g = sum_g + col_g[add_idx]
+                    sum_b = sum_b + col_b[add_idx]
                     count = count + 1
-                ki = ki + 1
-
+                val rem_idx = yi - r - 1
+                if rem_idx >= 0:
+                    sum_r = sum_r - col_r[rem_idx]
+                    sum_g = sum_g - col_g[rem_idx]
+                    sum_b = sum_b - col_b[rem_idx]
+                    count = count - 1
             if count > 0:
                 val avg_r = (sum_r / count).to_u32()
                 val avg_g = (sum_g / count).to_u32()
                 val avg_b = (sum_b / count).to_u32()
-                val idx = (y0 + yi) * buf_w + x
+                val idx = (y0 + yi) * bw + x
                 val alpha = (buffer[idx] >> 24) & 0xFF
                 buffer[idx] = (alpha << 24) | (avg_r << 16) | (avg_g << 8) | avg_b
-
             yi = yi + 1
         x = x + 1

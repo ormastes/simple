@@ -25,6 +25,8 @@ struct ProcessMetrics:
 
 fn read_proc_stat_linux(pid: i64) -> text:
     """Read /proc/{pid}/stat file"""
+    if pid <= 0:
+        return ""
     val stat_file = "/proc/{pid}/stat"
     if not file_exists(stat_file):
         return ""
@@ -67,6 +69,8 @@ fn extract_cpu_time_linux(stat_fields: [text]) -> i64:
 
 fn count_file_descriptors_linux(pid: i64) -> i64:
     """Count open file descriptors in /proc/{pid}/fd"""
+    if pid <= 0:
+        return 0
     val fd_dir = "/proc/{pid}/fd"
     if not file_exists(fd_dir):
         return 0
@@ -77,6 +81,8 @@ fn count_file_descriptors_linux(pid: i64) -> i64:
 
 fn count_threads_linux(pid: i64) -> i64:
     """Count threads in /proc/{pid}/task"""
+    if pid <= 0:
+        return 1
     val task_dir = "/proc/{pid}/task"
     if not file_exists(task_dir):
         return 1  # At least main thread
@@ -94,6 +100,8 @@ fn read_proc_status_rss_linux(pid: i64) -> i64:
     Read RSS (resident set size) from /proc/{pid}/status in KB.
     Returns memory in KB.
     """
+    if pid <= 0:
+        return 0
     val status_file = "/proc/{pid}/status"
     if not file_exists(status_file):
         return 0
@@ -122,6 +130,15 @@ fn read_proc_status_rss_linux(pid: i64) -> i64:
 
 fn sample_process_macos(pid: i64) -> ProcessMetrics:
     """Use ps command on macOS for metrics"""
+    if pid <= 0:
+        return ProcessMetrics(
+            pid: pid,
+            cpu_percent: 0.0,
+            memory_mb: 0,
+            open_fds: 0,
+            thread_count: 0,
+            timestamp_ms: 0
+        )
     # ps -p PID -o %cpu,rss
     val cpu_str = shell_output_trimmed("ps -p {pid} -o %cpu= 2>/dev/null", "0.0")
     val rss_str = shell_output_trimmed("ps -p {pid} -o rss= 2>/dev/null", "0")
@@ -288,7 +305,7 @@ fn exceeds_limits(metrics: ProcessMetrics, cpu_limit_percent: f64, memory_limit_
 
 fn to_int(s: text) -> i64:
     """Convert string to integer, return 0 on failure"""
-    if s == "" or s == nil:
+    if s == "":
         return 0
     # Use built-in int() conversion
     val result = int(s)
@@ -296,12 +313,12 @@ fn to_int(s: text) -> i64:
 
 fn to_float(s: text) -> f64:
     """Convert string to float, return 0.0 on failure"""
-    if s == "" or s == nil:
+    if s == "":
         return 0.0
-    # Simple conversion - parse numeric prefix
+    # Parse optional sign, integer digits, and decimal fraction
     var num_chars: [text] = []
     var has_dot = false
-    for i in s.len():
+    for i in 0..s.len():
         val ch = s[i:i + 1]
         if ch >= "0" and ch <= "9":
             num_chars.push(ch)
@@ -317,15 +334,24 @@ fn to_float(s: text) -> f64:
     if num_str == "" or num_str == "-" or num_str == ".":
         return 0.0
 
-    # Convert using int for integer part
+    val is_negative = num_str.starts_with("-")
+    val body = if is_negative: num_str[1:] else: num_str
     if has_dot:
-        val parts = num_str.split(".")
+        val parts = body.split(".")
         if parts.len() == 2:
-            val int_part = to_int(parts[0])
-            val frac_part = to_int(parts[1])
-            val frac_divisor = 10.0  # Simplified
-            int_part + (frac_part / frac_divisor)
+            val int_part = if parts[0] == "": 0 else: to_int(parts[0])
+            val frac_str = parts[1]
+            var frac_val: f64 = 0.0
+            var divisor: f64 = 1.0
+            for j in 0..frac_str.len():
+                val digit = to_int(frac_str[j:j + 1]) as f64
+                divisor = divisor * 10.0
+                frac_val = frac_val + (digit / divisor)
+            val mag = (int_part as f64) + frac_val
+            if is_negative: 0.0 - mag else: mag
         else:
-            to_int(num_str)
+            val mag = to_int(body) as f64
+            if is_negative: 0.0 - mag else: mag
     else:
-        to_int(num_str)
+        val mag = to_int(body) as f64
+        if is_negative: 0.0 - mag else: mag

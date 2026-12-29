@@ -47,9 +47,11 @@ fn _round_f64(v: f64) -> i64:
     if v >= 0.0: (v + 0.5) as i64 else: (v - 0.5) as i64
 
 pub fn chroma_dimensions(width: i64, height: i64, format: PixelFormat) -> (i64, i64):
+    if width <= 0 or height <= 0:
+        return (0, 0)
     match format:
-        case PixelFormat.Yuv420p: ((width + 1) / 2, (height + 1) / 2)
-        case PixelFormat.Yuv422p: ((width + 1) / 2, height)
+        case PixelFormat.Yuv420p: ((width - 1) / 2 + 1, (height - 1) / 2 + 1)
+        case PixelFormat.Yuv422p: ((width - 1) / 2 + 1, height)
         case PixelFormat.Yuv444p: (width, height)
         case _: (0, 0)
 
@@ -136,9 +138,9 @@ pub fn argb_to_yuv444p(
     timebase: RationalTimebase
 ) -> Result<VideoFrame, CodecError>:
     """Convert row-major ARGB pixels to planar YUV 4:4:4."""
-    if width <= 0 or height <= 0 or pixels.len() != width * height:
+    if width <= 0 or height <= 0 or width > pixels.len() or pixels.len() % width != 0 or pixels.len() / width != height:
         return Err(CodecError.InvalidHeader("argb_to_yuv444p dimension/length mismatch"))
-    val n = width * height
+    val n = pixels.len()
     var yp: [u8] = [0u8; n]
     var up: [u8] = [0u8; n]
     var vp: [u8] = [0u8; n]
@@ -179,18 +181,19 @@ pub fn argb_to_yuv420p(
     timebase: RationalTimebase
 ) -> Result<VideoFrame, CodecError>:
     """Convert row-major ARGB pixels to planar YUV 4:2:0 (2x2 box-averaged chroma)."""
-    if width <= 0 or height <= 0 or pixels.len() != width * height:
+    if width <= 0 or height <= 0 or width > pixels.len() or pixels.len() % width != 0 or pixels.len() / width != height:
         return Err(CodecError.InvalidHeader("argb_to_yuv420p dimension/length mismatch"))
-    val cw = (width + 1) / 2
-    val ch = (height + 1) / 2
-    var yp: [u8] = [0u8; width * height]
+    val n = pixels.len()
+    val cw = (width - 1) / 2 + 1
+    val ch = (height - 1) / 2 + 1
+    var yp: [u8] = [0u8; n]
     var up: [u8] = [0u8; cw * ch]
     var vp: [u8] = [0u8; cw * ch]
-    var u_full: [i64] = [0; width * height]
-    var v_full: [i64] = [0; width * height]
+    var u_full: [i64] = [0; n]
+    var v_full: [i64] = [0; n]
 
     var i: i64 = 0
-    while i < width * height:
+    while i < n:
         val px = (pixels[i] as i64) & 0xFFFFFFFF
         val (yv, uv, vv) = rgb_pixel_to_yuv_u8((px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF, matrix, range)
         yp[i] = yv
@@ -241,9 +244,9 @@ pub fn video_frame_to_argb(frame: VideoFrame, budget: ResourceBudget) -> Result<
         return Err(CodecError.UnsupportedFormat("video_frame_to_argb requires Yuv420p, Yuv422p, or Yuv444p"))
     if frame.y_stride < w or frame.uv_stride < cw:
         return Err(CodecError.InvalidHeader("frame stride smaller than plane width"))
-    if frame.y_plane.len() < frame.y_stride * (h - 1) + w:
+    if frame.y_plane.len() < w or (h > 1 and frame.y_stride > (frame.y_plane.len() - w) / (h - 1)):
         return Err(CodecError.TruncatedInput("Y plane shorter than stride*height"))
-    if frame.u_plane.len() < frame.uv_stride * (ch - 1) + cw or frame.v_plane.len() < frame.uv_stride * (ch - 1) + cw:
+    if frame.u_plane.len() < cw or (ch > 1 and frame.uv_stride > (frame.u_plane.len() - cw) / (ch - 1)) or frame.v_plane.len() < cw or (ch > 1 and frame.uv_stride > (frame.v_plane.len() - cw) / (ch - 1)):
         return Err(CodecError.TruncatedInput("UV plane shorter than stride*chroma_height"))
 
     val shift_x = match frame.format:

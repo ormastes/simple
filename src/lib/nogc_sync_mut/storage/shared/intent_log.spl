@@ -79,40 +79,46 @@ fn _intent_read_sector(lba: u64) -> [u8]:
         Err(_):
             []
 
+val INTENT_MAX_RECORDS: i64 = 65536
+var _intent_last_flush_ok: bool = true
+
 fn _intent_put_i64_le(mut buf: [u8], off: i64, v: i64) -> [u8]:
-    buf[off]     = (v % 256) as u8
-    buf[off + 1] = ((v / 256) % 256) as u8
-    buf[off + 2] = ((v / 65536) % 256) as u8
-    buf[off + 3] = ((v / 16777216) % 256) as u8
-    val hi = v / 4294967296
-    buf[off + 4] = (hi % 256) as u8
-    buf[off + 5] = ((hi / 256) % 256) as u8
-    buf[off + 6] = ((hi / 65536) % 256) as u8
-    buf[off + 7] = ((hi / 16777216) % 256) as u8
+    buf[off]     = (v & 0xFF) as u8
+    buf[off + 1] = ((v >> 8) & 0xFF) as u8
+    buf[off + 2] = ((v >> 16) & 0xFF) as u8
+    buf[off + 3] = ((v >> 24) & 0xFF) as u8
+    buf[off + 4] = ((v >> 32) & 0xFF) as u8
+    buf[off + 5] = ((v >> 40) & 0xFF) as u8
+    buf[off + 6] = ((v >> 48) & 0xFF) as u8
+    buf[off + 7] = ((v >> 56) & 0xFF) as u8
     buf
 
 fn _intent_get_i64_le(buf: [u8], off: i64) -> i64:
-    val b0 = buf[off] as i64
-    val b1 = buf[off + 1] as i64
-    val b2 = buf[off + 2] as i64
-    val b3 = buf[off + 3] as i64
-    val b4 = buf[off + 4] as i64
-    val b5 = buf[off + 5] as i64
-    val b6 = buf[off + 6] as i64
-    val b7 = buf[off + 7] as i64
-    b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 + (b4 + b5 * 256 + b6 * 65536 + b7 * 16777216) * 4294967296
+    val b0 = (buf[off] as u64)
+    val b1 = (buf[off + 1] as u64) << 8
+    val b2 = (buf[off + 2] as u64) << 16
+    val b3 = (buf[off + 3] as u64) << 24
+    val b4 = (buf[off + 4] as u64) << 32
+    val b5 = (buf[off + 5] as u64) << 40
+    val b6 = (buf[off + 6] as u64) << 48
+    val b7 = (buf[off + 7] as u64) << 56
+    (b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) as i64
 
 fn _intent_flush_to_device():
     if not _intent_dev_ready:
+        _intent_last_flush_ok = true
         return
     val sz = _intent_dev_store[0].sector_size() as i64
+    val rec_size: i64 = 17
+    if sz < rec_size or _intent_dev_base < 0:
+        _intent_last_flush_ok = false
+        return
     val n = _intent_cb_records.len() as i64
-    var hdr = _alloc_zeroed_bytes(sz)
-    hdr = _intent_put_i64_le(hdr, 0, n)
-    hdr = _intent_put_i64_le(hdr, 8, _intent_cb_head)
-    val base_lba = _intent_dev_base as u64
-    val _ = _intent_write_sector(base_lba, hdr)
-    val rec_per_sector = sz / 17
+    if n < 0 or n > INTENT_MAX_RECORDS:
+        _intent_last_flush_ok = false
+        return
+    val rec_per_sector = sz / rec_size
+    # Write data sectors first, then commit header count and head.
     var ri: i64 = 0
     var sec_idx: i64 = 1
     while ri < n:
@@ -124,44 +130,59 @@ fn _intent_flush_to_device():
             sec_buf = _intent_put_i64_le(sec_buf, pos, rec.txn_id)
             sec_buf = _intent_put_i64_le(sec_buf, pos + 8, rec.lsn)
             sec_buf[pos + 16] = if rec.committed: 1u8 else: 0u8
-            pos = pos + 17
+            pos = pos + rec_size
             ri = ri + 1
             count = count + 1
         val lba = ((_intent_dev_base + sec_idx) as u64)
-        val _ = _intent_write_sector(lba, sec_buf)
+        if not _intent_write_sector(lba, sec_buf):
+            _intent_last_flush_ok = false
+            return
         sec_idx = sec_idx + 1
+    var hdr = _alloc_zeroed_bytes(sz)
+    hdr = _intent_put_i64_le(hdr, 0, n)
+    hdr = _intent_put_i64_le(hdr, 8, _intent_cb_head)
+    val base_lba = _intent_dev_base as u64
+    _intent_last_flush_ok = _intent_write_sector(base_lba, hdr)
 
 fn _intent_load_from_device():
     if not _intent_dev_ready:
         return
     val sz = _intent_dev_store[0].sector_size() as i64
+    val rec_size: i64 = 17
+    if sz < rec_size or _intent_dev_base < 0:
+        return
     val base_lba = _intent_dev_base as u64
     val hdr = _intent_read_sector(base_lba)
     if hdr.len() < 16:
         return
     val n = _intent_get_i64_le(hdr, 0)
     val head = _intent_get_i64_le(hdr, 8)
-    _intent_cb_head = head
-    _intent_cb_records = []
-    val rec_per_sector = sz / 17
+    if n < 0 or n > INTENT_MAX_RECORDS:
+        return
+    var loaded: [IntentLogRecord] = []
+    val rec_per_sector = sz / rec_size
     var ri: i64 = 0
     var sec_idx: i64 = 1
     while ri < n:
         val lba = ((_intent_dev_base + sec_idx) as u64)
         val sec_buf = _intent_read_sector(lba)
-        if sec_buf.len() == 0:
+        if sec_buf.len() as i64 < rec_size:
             return
         var pos: i64 = 0
         var count: i64 = 0
         while count < rec_per_sector and ri < n:
+            if pos + rec_size > sec_buf.len() as i64:
+                return
             val txn_id = _intent_get_i64_le(sec_buf, pos)
             val lsn = _intent_get_i64_le(sec_buf, pos + 8)
             val committed = sec_buf[pos + 16] != 0u8
-            _intent_cb_records.push(IntentLogRecord(txn_id: txn_id, lsn: lsn, committed: committed))
-            pos = pos + 17
+            loaded.push(IntentLogRecord(txn_id: txn_id, lsn: lsn, committed: committed))
+            pos = pos + rec_size
             ri = ri + 1
             count = count + 1
         sec_idx = sec_idx + 1
+    _intent_cb_head = head
+    _intent_cb_records = loaded
 
 fn intent_register_persist_callback(tag: text):
     _intent_persist_cb_registered = true
@@ -254,6 +275,8 @@ struct SharedIntentLog:
                 _intent_cb_records.push(rec)
             _intent_cb_head = self.head_lsn
             _intent_flush_to_device()
+            if not _intent_last_flush_ok:
+                return Err("intent_log: device write failed")
         else:
             _intent_store_records = []
             for rec in self.records:

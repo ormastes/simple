@@ -1,0 +1,115 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_option_result_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_runtime_decode_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_string_interp_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for BUG-NATIVE-RESULT-CHAR-UNWRAP-20261017:
+Covers the full native Result<char, E> matrix beyond the basic unwrap reproducer:
+- untyped `val cu = mk(1).unwrap()` and direct `mk(1).unwrap() == 'A'`
+- `unwrap_or`, `??`, `?` propagation, ordering (`<`, `<=`, `>`), `.ord()`, `.to_text()`
+- `Result<char, text>` directly in string interpolation (`Result::Ok(A)` / `Result::Err(bad)`)
+- `Result<char?, text>.unwrap()` and `Result<i64, char>.unwrap_err()`
+- non-ASCII Unicode scalars (`'é'` 233, `'한'` 54620, `'😀'` 128512) and NUL (`0`)
+- enum payload round-trip (`CharLit(char)`) and generic `wrap<T>(x) -> Result<T, text>`
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREVENTION_SRC =
+    "enum CharNode:\n" +
+    "    CharLit(char)\n" +
+    "    Other\n" +
+    "fn mk(mode: i64) -> Result<char, text>:\n" +
+    "    if mode == 1:\n" +
+    "        val ch: char = 'A'\n" +
+    "        return Ok(ch)\n" +
+    "    if mode == 2:\n" +
+    "        val ch: char = 'é'\n" +
+    "        return Ok(ch)\n" +
+    "    if mode == 3:\n" +
+    "        val ch: char = '한'\n" +
+    "        return Ok(ch)\n" +
+    "    if mode == 4:\n" +
+    "        val ch: char = '😀'\n" +
+    "        return Ok(ch)\n" +
+    "    if mode == 5:\n" +
+    "        val ch: char = 0 as char\n" +
+    "        return Ok(ch)\n" +
+    "    Err(\"bad\")\n" +
+    "fn mk_opt(mode: i64) -> Result<char?, text>:\n" +
+    "    if mode == 1:\n" +
+    "        val ch: char = 'Q'\n" +
+    "        return Ok(Some(ch))\n" +
+    "    if mode == 2:\n" +
+    "        return Ok(None)\n" +
+    "    Err(\"no_opt\")\n" +
+    "fn mk_err_char(ok: bool) -> Result<i64, char>:\n" +
+    "    if ok:\n" +
+    "        return Ok(42)\n" +
+    "    val e: char = 'E'\n" +
+    "    Err(e)\n" +
+    "fn propagate(mode: i64) -> Result<char, text>:\n" +
+    "    val c: char = mk(mode)?\n" +
+    "    Ok(c)\n" +
+    "fn wrap<T>(x: T) -> Result<T, text>:\n" +
+    "    Ok(x)\n" +
+    "fn main():\n" +
+    "    val z: char = 'Z'\n" +
+    "    val qm: char = '?'\n" +
+    "    val cu = mk(1).unwrap()\n" +
+    "    print \"untyped=\{cu\},\{cu == 'A'\},\{(cu as i64)\},\{cu.ord()\},\{cu.to_text()\}\"\n" +
+    "    print \"ord=\{cu < 'B'\},\{cu <= 'A'\},\{cu > '@'\},\{cu == 'B'\}\"\n" +
+    "    print \"direct=\{mk(1).unwrap()\},\{mk(1).unwrap() == 'A'\}\"\n" +
+    "    val uo1 = mk(1).unwrap_or(z)\n" +
+    "    val uo0 = mk(0).unwrap_or(z)\n" +
+    "    print \"uo=\{uo1\},\{uo0\},\{uo1 == 'A'\},\{uo0 == 'Z'\}\"\n" +
+    "    val qq1 = mk(1) ?? z\n" +
+    "    val qq0 = mk(0) ?? z\n" +
+    "    print \"qq=\{qq1\},\{qq0\},\{qq1 == 'A'\},\{qq0 == 'Z'\}\"\n" +
+    "    val p1: char = propagate(1).unwrap()\n" +
+    "    val p0: text = propagate(0).unwrap_err()\n" +
+    "    print \"try=\{p1\}:\{p1 == 'A'\},\{p0\}\"\n" +
+    "    print \"res_interp=\{mk(1)\}|\{mk(0)\}\"\n" +
+    "    val ro1 = mk_opt(1).unwrap()\n" +
+    "    val ro2 = mk_opt(2).unwrap()\n" +
+    "    print \"res_opt=\{ro1 ?? qm\},\{ro2 ?? qm\}\"\n" +
+    "    val ec: char = mk_err_char(false).unwrap_err()\n" +
+    "    print \"unwrap_err=\{ec\}:\{ec == 'E'\}\"\n" +
+    "    val c2: char = mk(2).unwrap()\n" +
+    "    val c3: char = mk(3).unwrap()\n" +
+    "    val c4: char = mk(4).unwrap()\n" +
+    "    val c5: char = mk(5).unwrap()\n" +
+    "    val node: CharNode = CharNode.CharLit(c4)\n" +
+    "    var node_out = \"lost\"\n" +
+    "    match node:\n" +
+    "        case CharNode.CharLit(p):\n" +
+    "            node_out = \"\{p\}:\{(p as i64)\}:\{p == '😀'\}\"\n" +
+    "        case _:\n" +
+    "            ()\n" +
+    "    print \"uni=\{c2\}:\{(c2 as i64)\},\{c3\}:\{(c3 as i64)\},\{c4\}:\{(c4 as i64)\},\{(c5 as i64)\},\{node_out\}\"\n" +
+    "    val kc: char = 'K'\n" +
+    "    val wr: Result<char, text> = wrap(kc)\n" +
+    "    val wc: char = wr.unwrap()\n" +
+    "    print \"gen=\{wc\}:\{wc == 'K'\}\"\n"
+
+describe "native Result<char, E> prevention matrix (BUG-NATIVE-RESULT-CHAR-UNWRAP-20261017)":
+    if host_os() != "linux":
+        skip("preserves Result<char, E> payloads across unwrap, unwrap_or, ??, ?, interp, optional, non-ASCII, enum, and generic paths", "the link line uses Linux linker flags")
+    else:
+        it "preserves Result<char, E> payloads across unwrap, unwrap_or, ??, ?, interp, optional, non-ASCII, enum, and generic paths":
+            val expected =
+                "untyped=A,true,65,65,A\n" +
+                "ord=true,true,true,false\n" +
+                "direct=A,true\n" +
+                "uo=A,Z,true,true\n" +
+                "qq=A,Z,true,true\n" +
+                "try=A:true,bad\n" +
+                "res_interp=Result::Ok(A)|Result::Err(bad)\n" +
+                "res_opt=Q,?\n" +
+                "unwrap_err=E:true\n" +
+                "uni=é:233,한:54620,😀:128512,0,😀:128512:true\n" +
+                "gen=K:true\n"
+            expect(native_program_output(PREVENTION_SRC, "result_char_unwrap_prev")).to_equal(expected)

@@ -16,7 +16,7 @@ val jwks = disco.fetch_jwks()?
 ```
 """
 
-use std.common.json.value.{json_value_field, json_value_items, json_value_text_or}
+use std.common.json.value.{JsonValue, json_value_field, json_value_items, json_value_text_or}
 use std.common.jwt.decode.{json_parse_unique_object}
 use std.io.types.{IoError, IoErrorKind}
 use std.nogc_sync_mut.io.http_get_core.{rt_http_get}
@@ -41,20 +41,25 @@ struct OidcConfig:
         Only the members of the document count. A document that repeats a
         member is refused.
         """
-        val issuer = extract_json_string(json_text, "issuer")
+        val obj = json_parse_unique_object(json_text)?
+        val issuer = _obj_string(obj, "issuer")
         if issuer == "":
             return Err("missing required field: issuer")
+        if _has_ctrl(issuer):
+            return Err("invalid control character in field: issuer")
 
-        val authz = extract_json_string(json_text, "authorization_endpoint")
-        val token = extract_json_string(json_text, "token_endpoint")
-        val userinfo = extract_json_string(json_text, "userinfo_endpoint")
-        val jwks = extract_json_string(json_text, "jwks_uri")
+        val authz = _obj_string(obj, "authorization_endpoint")
+        val token = _obj_string(obj, "token_endpoint")
+        val userinfo = _obj_string(obj, "userinfo_endpoint")
+        val jwks = _obj_string(obj, "jwks_uri")
 
         if jwks == "":
             return Err("missing required field: jwks_uri")
+        if _has_ctrl(jwks):
+            return Err("invalid control character in field: jwks_uri")
 
-        val scopes = extract_json_array(json_text, "scopes_supported")
-        val response_types = extract_json_array(json_text, "response_types_supported")
+        val scopes = _obj_array(obj, "scopes_supported")
+        val response_types = _obj_array(obj, "response_types_supported")
 
         Ok(OidcConfig(
             issuer: issuer,
@@ -106,7 +111,7 @@ impl OidcDiscovery:
         match self.config:
             Some(cached):
                 return Ok(cached)
-            nil:
+            None:
                 pass_do_nothing("OIDC config cache miss")
 
         val url = oidc_configuration_url(self.issuer_url)
@@ -116,10 +121,10 @@ impl OidcDiscovery:
         val error = result.2
 
         if error != "":
-            return Err(IoError(kind: IoErrorKind.Other, message: "OIDC discovery failed: {error}", source: nil))
+            return Err(IoError(kind: IoErrorKind.Other, message: "OIDC discovery failed: {error}", source: None))
 
         if status < 200 or status >= 300:
-            return Err(IoError(kind: IoErrorKind.Other, message: "OIDC discovery HTTP {status}", source: nil))
+            return Err(IoError(kind: IoErrorKind.Other, message: "OIDC discovery HTTP {status}", source: None))
 
         val parsed = OidcConfig.from_issuer_json(self.issuer_url, body)
         match parsed:
@@ -127,7 +132,7 @@ impl OidcDiscovery:
                 self.config = Some(cfg)
                 return Ok(cfg)
             case Err(msg):
-                return Err(IoError(kind: IoErrorKind.InvalidData, message: "OIDC parse error: {msg}", source: nil))
+                return Err(IoError(kind: IoErrorKind.InvalidData, message: "OIDC parse error: {msg}", source: None))
 
     me fetch_jwks() -> Result<text, IoError>:
         """Fetch the JWKS document from the provider's jwks_uri.
@@ -137,7 +142,7 @@ impl OidcDiscovery:
         match self.jwks_cache:
             Some(cached):
                 return Ok(cached)
-            nil:
+            None:
                 pass_do_nothing("JWKS cache miss")
 
         val cfg = self.get_config()?
@@ -147,10 +152,10 @@ impl OidcDiscovery:
         val error = result.2
 
         if error != "":
-            return Err(IoError(kind: IoErrorKind.Other, message: "JWKS fetch failed: {error}", source: nil))
+            return Err(IoError(kind: IoErrorKind.Other, message: "JWKS fetch failed: {error}", source: None))
 
         if status < 200 or status >= 300:
-            return Err(IoError(kind: IoErrorKind.Other, message: "JWKS fetch HTTP {status}", source: nil))
+            return Err(IoError(kind: IoErrorKind.Other, message: "JWKS fetch HTTP {status}", source: None))
 
         self.jwks_cache = Some(body)
         Ok(body)
@@ -160,7 +165,7 @@ impl OidcDiscovery:
         match self.config:
             Some(cached):
                 return Ok(cached)
-            nil:
+            None:
                 pass_do_nothing("OIDC config cache miss")
         self.discover()
 
@@ -168,20 +173,28 @@ impl OidcDiscovery:
 # JSON Helpers
 # ============================================================================
 
+fn _has_ctrl(value: text) -> bool:
+    value.contains("\r") or value.contains("\n") or value.contains("\0")
+
+fn _obj_string(value: JsonValue, key: text) -> text:
+    json_value_text_or(json_value_field(value, key), "")
+
+fn _obj_array(value: JsonValue, key: text) -> [text]:
+    var result: [text] = []
+    for item in json_value_items(json_value_field(value, key)):
+        val entry = json_value_text_or(item, "")
+        if entry != "":
+            result.push(entry)
+    result
+
 fn extract_json_string(json: text, key: text) -> text:
     """The string member `key` of a JSON object; empty when there is none."""
     match json_parse_unique_object(json):
-        Ok(value): json_value_text_or(json_value_field(value, key), "")
+        Ok(value): _obj_string(value, key)
         Err(_): ""
 
 fn extract_json_array(json: text, key: text) -> [text]:
     """The strings in the array member `key` of a JSON object."""
-    var result: [text] = []
     match json_parse_unique_object(json):
-        Ok(value):
-            for item in json_value_items(json_value_field(value, key)):
-                val entry = json_value_text_or(item, "")
-                if entry != "":
-                    result.push(entry)
-        Err(_): pass_do_nothing
-    result
+        Ok(value): _obj_array(value, key)
+        Err(_): []

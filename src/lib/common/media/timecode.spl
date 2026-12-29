@@ -20,15 +20,20 @@ pub struct Timecode:
 fn _nominal_fps(fps_num: i64, fps_den: i64) -> Result<i64, CodecError>:
     if fps_num <= 0 or fps_den <= 0:
         return Err(CodecError.InvalidHeader("timecode: fps num and den must be > 0"))
-    val nominal = (fps_num + fps_den / 2) / fps_den
+    val half = fps_den / 2
+    val q = fps_num / fps_den
+    val r = fps_num % fps_den
+    val nominal = if r >= fps_den - half and half > 0: q + 1 else: q
     if nominal <= 0:
         return Err(CodecError.InvalidHeader("timecode: frame rate below 1 fps"))
+    if nominal > 9223372036854775807 / 3600:
+        return Err(CodecError.InvalidHeader("timecode: frame rate overflow"))
     Ok(nominal)
 
-fn _drop_count(nominal: i64, fps_den: i64, drop_frame: bool) -> Result<i64, CodecError>:
+fn _drop_count(nominal: i64, fps_num: i64, fps_den: i64, drop_frame: bool) -> Result<i64, CodecError>:
     if not drop_frame:
         return Ok(0)
-    if fps_den != 1001 or nominal % 30 != 0:
+    if fps_den != 1001 or (fps_num != 30000 and fps_num != 60000):
         return Err(CodecError.UnsupportedFormat("timecode: drop-frame needs 30000/1001 or 60000/1001"))
     Ok(nominal / 15)
 
@@ -38,17 +43,24 @@ pub fn timecode_from_frame(frame: i64, fps_num: i64, fps_den: i64, drop_frame: b
     """Label a zero-based frame index with its SMPTE timecode."""
     if frame < 0:
         return Err(CodecError.InvalidHeader("timecode: negative frame"))
+    val max_i64: i64 = 9223372036854775807
     val nominal = _nominal_fps(fps_num, fps_den)?
-    val drop = _drop_count(nominal, fps_den, drop_frame)?
+    val drop = _drop_count(nominal, fps_num, fps_den, drop_frame)?
     var labelled = frame
     if drop > 0:
         val per_min = nominal * 60 - drop
         val per_10min = nominal * 600 - drop * 9
         val tens = frame / per_10min
         val rem = frame % per_10min
-        labelled = frame + drop * 9 * tens
+        val add_tens = drop * 9
+        if tens > (max_i64 - frame) / add_tens:
+            return Err(CodecError.InvalidHeader("timecode: frame index overflow"))
+        labelled = frame + add_tens * tens
         if rem >= drop:
-            labelled = labelled + drop * ((rem - drop) / per_min)
+            val add_mins = drop * ((rem - drop) / per_min)
+            if add_mins > max_i64 - labelled:
+                return Err(CodecError.InvalidHeader("timecode: frame index overflow"))
+            labelled = labelled + add_mins
     val per_hour = nominal * 3600
     Ok(Timecode(
         hours: labelled / per_hour,
@@ -62,14 +74,22 @@ pub fn timecode_from_frame(frame: i64, fps_num: i64, fps_den: i64, drop_frame: b
 @allow(primitive_api)
 pub fn timecode_to_frame(tc: Timecode, fps_num: i64, fps_den: i64) -> Result<i64, CodecError>:
     """Zero-based frame index of a timecode; skipped drop-frame labels are refused."""
+    val max_i64: i64 = 9223372036854775807
     val nominal = _nominal_fps(fps_num, fps_den)?
-    val drop = _drop_count(nominal, fps_den, tc.drop_frame)?
+    val drop = _drop_count(nominal, fps_num, fps_den, tc.drop_frame)?
     if tc.hours < 0 or tc.minutes < 0 or tc.minutes > 59 or tc.seconds < 0 or tc.seconds > 59 or tc.frames < 0 or tc.frames >= nominal:
         return Err(CodecError.InvalidHeader("timecode: field out of range"))
+    if tc.hours > (max_i64 - tc.minutes) / 60:
+        return Err(CodecError.InvalidHeader("timecode: hours overflow"))
     val total_minutes = tc.hours * 60 + tc.minutes
     if drop > 0 and tc.seconds == 0 and tc.frames < drop and tc.minutes % 10 != 0:
         return Err(CodecError.InvalidHeader("timecode: label skipped by drop-frame"))
-    Ok(nominal * (total_minutes * 60 + tc.seconds) + tc.frames - drop * (total_minutes - total_minutes / 10))
+    if total_minutes > (max_i64 - tc.seconds) / 60:
+        return Err(CodecError.InvalidHeader("timecode: total seconds overflow"))
+    val total_seconds = total_minutes * 60 + tc.seconds
+    if total_seconds > (max_i64 - tc.frames) / nominal:
+        return Err(CodecError.InvalidHeader("timecode: frame count overflow"))
+    Ok(nominal * total_seconds + tc.frames - drop * (total_minutes - total_minutes / 10))
 
 fn _two(v: i64) -> text:
     if v < 10:
@@ -89,4 +109,38 @@ pub fn frame_to_audio_sample(frame: i64, fps_num: i64, fps_den: i64, sample_rate
         return Err(CodecError.InvalidHeader("sync: fps and sample rate must be > 0"))
     if frame < 0:
         return Err(CodecError.InvalidHeader("sync: negative frame"))
-    Ok((frame * fps_den * sample_rate) / fps_num)
+    val max_i64: i64 = 9223372036854775807
+    if fps_den > max_i64 / sample_rate:
+        val g1 = _tc_gcd(fps_den, fps_num)
+        val den_r = fps_den / g1
+        val num_r = fps_num / g1
+        val g2 = _tc_gcd(sample_rate, num_r)
+        val sr_r = sample_rate / g2
+        val num_r2 = num_r / g2
+        if den_r > max_i64 / sr_r:
+            return Err(CodecError.InvalidHeader("sync: ratio overflow"))
+        val mul = den_r * sr_r
+        if frame > max_i64 / mul:
+            return Err(CodecError.InvalidHeader("sync: sample index overflow"))
+        return Ok((frame * mul) / num_r2)
+    val mul = fps_den * sample_rate
+    val q = frame / fps_num
+    val r = frame % fps_num
+    if q > max_i64 / mul:
+        return Err(CodecError.InvalidHeader("sync: sample index overflow"))
+    val whole = q * mul
+    if r > max_i64 / mul:
+        return Err(CodecError.InvalidHeader("sync: sample remainder overflow"))
+    val frac = (r * mul) / fps_num
+    if frac > max_i64 - whole:
+        return Err(CodecError.InvalidHeader("sync: sample index overflow"))
+    Ok(whole + frac)
+
+fn _tc_gcd(a: i64, b: i64) -> i64:
+    var x = a
+    var y = b
+    while y != 0:
+        val t = x % y
+        x = y
+        y = t
+    if x > 0: x else: 1

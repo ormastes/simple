@@ -103,6 +103,8 @@ fn compute_mse_loss_tensor(pred: i64, target: i64) -> i64:
 # x: [batch, features], weight: [features], eps: small float
 # Returns normalized tensor handle.
 fn rms_norm(x: i64, weight: i64, eps: f64) -> i64:
+    if x <= 0 or weight <= 0 or not (eps > 0.0 and eps <= 1.7976931348623157e308):
+        return 0
     # variance = mean(x^2, dim=-1, keepdim=True)
     val x_sq = unsafe(capabilities: [ffi]):
         rt_torch_torchtensor_mul(x, x)
@@ -142,28 +144,37 @@ fn rms_norm(x: i64, weight: i64, eps: f64) -> i64:
 # If norm > max_norm, scales all gradients down.
 # Returns the total norm (as f64).
 fn clip_grad_norm(param_handles: [i64], max_norm: f64) -> Result<f64, text>:
+    if not (max_norm >= 0.0 and max_norm <= 1.7976931348623157e308):
+        return Err("invalid_max_norm")
     # Compute total squared gradient norm
     var total_sq = 0.0
     var idx = 0
     while idx < param_handles.len():
         val h = param_handles[idx]
-        val g = unsafe(capabilities: [ffi]):
-            rt_torch_autograd_grad(h)
-        if g != 0:
-            val g_sq = unsafe(capabilities: [ffi]):
-                rt_torch_torchtensor_mul(g, g)
-            val g_sum_result = torch_torchtensor_sum_result(g_sq)
-            unsafe(capabilities: [ffi]):
-                rt_torch_torchtensor_free(g_sq)
-            match g_sum_result:
-                case Ok(g_sum): total_sq = total_sq + g_sum
-                case Err(error): return Err(error)
-                case _("fail closed if Result gains another variant"):
-                    return Err("invalid_scalar_result")
+        if h > 0:
+            val g = unsafe(capabilities: [ffi]):
+                rt_torch_autograd_grad(h)
+            if g > 0:
+                val g_sq = unsafe(capabilities: [ffi]):
+                    rt_torch_torchtensor_mul(g, g)
+                unsafe(capabilities: [ffi]):
+                    rt_torch_torchtensor_free(g)
+                if g_sq <= 0:
+                    return Err("grad_square_failed")
+                val g_sum_result = torch_torchtensor_sum_result(g_sq)
+                unsafe(capabilities: [ffi]):
+                    rt_torch_torchtensor_free(g_sq)
+                match g_sum_result:
+                    case Ok(g_sum): total_sq = total_sq + g_sum
+                    case Err(error): return Err(error)
+                    case _("fail closed if Result gains another variant"):
+                        return Err("invalid_scalar_result")
         idx = idx + 1
 
     val total_norm = rt_sqrt(total_sq)
-    if total_norm > max_norm:
+    if not (total_norm >= 0.0 and total_norm <= 1.7976931348623157e308):
+        return Err("non_finite_grad_norm")
+    if total_norm > max_norm and total_norm > 0.0:
         val scale = max_norm / total_norm
         # Scale each gradient in-place via detach + mul_scalar
         unsafe(capabilities: [ffi]):
@@ -171,31 +182,32 @@ fn clip_grad_norm(param_handles: [i64], max_norm: f64) -> Result<f64, text>:
         var j = 0
         while j < param_handles.len():
             val h2 = param_handles[j]
-            val g2 = unsafe(capabilities: [ffi]):
-                rt_torch_autograd_grad(h2)
-            if g2 != 0:
-                val scaled = unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_mul_scalar(g2, scale)
-                # Cannot replace grad in-place — the backward graph handles this.
-                # The scaled tensor is used by the optimizer during the update step.
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(scaled)
+            if h2 > 0:
+                val g2 = unsafe(capabilities: [ffi]):
+                    rt_torch_autograd_grad(h2)
+                if g2 > 0:
+                    val scaled = unsafe(capabilities: [ffi]):
+                        rt_torch_torchtensor_mul_scalar(g2, scale)
+                    unsafe(capabilities: [ffi]):
+                        rt_torch_torchtensor_free(g2)
+                    # Cannot replace grad in-place — the backward graph handles this.
+                    # The scaled tensor is used by the optimizer during the update step.
+                    if scaled > 0:
+                        unsafe(capabilities: [ffi]):
+                            rt_torch_torchtensor_free(scaled)
             j = j + 1
         unsafe(capabilities: [ffi]):
             rt_torch_autograd_no_grad_end()
     Ok(total_norm)
 
 
-# Simple sqrt for f64 (Newton's method, 10 iterations)
+# Square root for f64 handling NaN/Inf and non-positive values cleanly
 fn rt_sqrt(x: f64) -> f64:
-    if x <= 0.0:
-        return 0.0
-    var guess = x
-    var i = 0
-    while i < 15:
-        guess = (guess + x / guess) / 2.0
-        i = i + 1
-    guess
+    if not (x > 0.0):
+        return if x == x: 0.0 else: x
+    if x > 1.7976931348623157e308:
+        return x
+    x.sqrt()
 
 
 # ============================================================================
@@ -247,28 +259,33 @@ fn compute_accuracy(logits: i64, targets: i64) -> Result<f64, text>:
 # Linear warmup: lr increases from 0 to base_lr over warmup_steps,
 # then decays linearly to 0 over remaining steps.
 fn lr_warmup_linear(step: i64, warmup_steps: i64, total_steps: i64, base_lr: f64) -> f64:
-    if step < warmup_steps:
+    if step <= 0:
+        return 0.0
+    if warmup_steps > 0 and step < warmup_steps:
         # Linear warmup
-        return base_lr * step / warmup_steps
+        return base_lr * step.to_f64() / warmup_steps.to_f64()
     # Linear decay after warmup
-    val remaining = total_steps - step
     val decay_steps = total_steps - warmup_steps
     if decay_steps <= 0:
         return base_lr
-    base_lr * remaining / decay_steps
+    val remaining = total_steps - step
+    if remaining <= 0:
+        return 0.0
+    base_lr * remaining.to_f64() / decay_steps.to_f64()
 
 
 # Cosine warmup: lr increases linearly for warmup_steps,
 # then follows cosine decay to min_lr.
 # Uses a polynomial approximation since we lack sin/cos SFFI.
 fn lr_warmup_cosine(step: i64, warmup_steps: i64, total_steps: i64, base_lr: f64, min_lr: f64) -> f64:
-    if step < warmup_steps:
-        return base_lr * step / warmup_steps
-    # Cosine decay approximation using parabolic curve
-    # cos(pi * t) ≈ 1 - 2*t^2 for t in [0, 0.7], acceptable approximation
-    val progress = (step - warmup_steps) * 1.0 / (total_steps - warmup_steps)
-    # Quadratic approximation of (1 + cos(pi * progress)) / 2
-    # = 1 - progress + 0.25*progress (rough, but monotonic decay)
+    if step <= 0:
+        return 0.0
+    if warmup_steps > 0 and step < warmup_steps:
+        return base_lr * step.to_f64() / warmup_steps.to_f64()
+    val decay_steps = total_steps - warmup_steps
+    if decay_steps <= 0:
+        return min_lr
+    val raw_progress = (step - warmup_steps).to_f64() / decay_steps.to_f64()
+    val progress = if raw_progress < 0.0: 0.0 elif raw_progress > 1.0: 1.0 else: raw_progress
     val decay = 1.0 - progress
-    val clamped = if decay < 0.0: 0.0 else: decay
-    min_lr + (base_lr - min_lr) * clamped
+    min_lr + (base_lr - min_lr) * decay

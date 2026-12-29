@@ -1,0 +1,74 @@
+# @cover src/compiler/10.frontend/core/string_interpolation_expand.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_string_interp_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Reproducer spec for native_interpolation_width_hole_prints_as_written_2026-12-26:
+Verifies the unified single rule across Rust seed and self-hosted native LLVM
+lanes (Decision 2026-12-22; python_style_format_specs_literal_on_self_hosted_2026-12-23):
+- `{a:>16}` is not a Simple interpolation format spec (`{x:?}` is the only one);
+  it stays literal text `"width: [{a:>16}]"` in BOTH lanes and emits
+  `W-STR-BRACE-001` naming `std.common.format`.
+- Explicit width/alignment formatting via `std.common.format` (`format_right`,
+  `format_left`, `format_zero_pad`) pads identically across lanes.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use std.common.format.{format_right, format_left, format_zero_pad}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.frontend.core.string_interpolation_expand.{
+    parse_string_interpolation_regions,
+    decode_interpolation_brace_escapes,
+    interp_brace_warnings_reset,
+    interp_brace_warning_count,
+    interp_brace_warning_at,
+    interp_expr_hole_warnings_get
+}
+use test.helpers.native_program_run.{native_program_output}
+
+val LB = "{"
+val RB = "}"
+
+val NATIVE_WIDTH_SRC =
+    "fn mk_int() -> Result<i64, text>:\n" +
+    "    Ok(7)\n" +
+    "fn main():\n" +
+    "    val a: Result<i64, text> = mk_int()\n" +
+    "    print \"plain=[\{a\}]\"\n" +
+    "    print \"debug=[\{a:?\}]\"\n" +
+    "    print \"width=[\{a:>16\}]\"\n"
+
+describe "interpolation width hole unified rule reproducer (2026-12-26)":
+    it "keeps {a:>16} literal and emits W-STR-BRACE-001 naming std.common.format in self-hosted frontend":
+        val warm = parse_and_build_module("fn _w_repro() -> i64:\n    1\n", "width_repro_warm.spl")
+        expect(warm.functions.contains("_w_repro")).to_equal(true)
+        val input = "width: [" + LB + "a:>16" + RB + "]"
+        interp_brace_warnings_reset()
+        val (rewritten, parts) = parse_string_interpolation_regions(input)
+        expect(parts.len()).to_equal(0)
+        expect(decode_interpolation_brace_escapes(rewritten)).to_equal(input)
+        expect(interp_brace_warning_count()).to_equal(1)
+        expect(interp_brace_warning_at(0)).to_contain("W-STR-BRACE-001")
+        expect(interp_brace_warning_at(0)).to_contain("std.common.format")
+        val stderr_warns = interp_expr_hole_warnings_get()
+        expect(stderr_warns.len()).to_equal(1)
+        expect(stderr_warns[0]).to_contain("W-STR-BRACE-001")
+        expect(stderr_warns[0]).to_contain("std.common.format")
+
+    it "pads width and alignment identically through std.common.format":
+        val a: Result<i64, text> = Ok(7)
+        expect("width: [{format_right(\"{a}\", 16)}]").to_equal("width: [   Result::Ok(7)]")
+        expect("[{format_right(\"hi\", 6)}]").to_equal("[    hi]")
+        expect("[{format_left(\"hi\", 6)}]").to_equal("[hi    ]")
+        expect("[{format_zero_pad(\"42\", 5)}]").to_equal("[00042]")
+
+    if host_os() != "linux":
+        skip("prints {a:>16} literally while interpolating {a} and {a:?} natively", "the link line uses Linux linker flags")
+    else:
+        it "prints {a:>16} literally while interpolating {a} and {a:?} natively":
+            val expected =
+                "plain=[Result::Ok(7)]\n" +
+                "debug=[Result::Ok(7)]\n" +
+                "width=[" + LB + "a:>16" + RB + "]\n"
+            expect(native_program_output(NATIVE_WIDTH_SRC, "interp_width_hole_repro")).to_equal(expected)

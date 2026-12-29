@@ -14,7 +14,7 @@ use std.common.exec_contract.abi.{AbiDescriptor, AbiValueKind, AbiEnvironmentKin
 use std.common.exec_contract.host_operation.{HostOperation}
 use std.common.exec_contract.function_unit.{
     ExecLanguage, ExecTier, GcContract, CompileBudget, IrHandle, FunctionUnit,
-    RecoveryCapability, TierEligibility, function_unit_eligibility
+    RecoveryCapability, TierEligibility, exec_tier_code, function_unit_eligibility
 }
 use std.common.exec_contract.profile_key.{
     ProfileKey, ProfileInstrumentation, PROFILE_SITE_WHOLE_FUNCTION, profile_key_for_unit
@@ -147,7 +147,7 @@ class TieredJitManager:
 
     static fn create() -> TieredJitManager:
         val h = _lib_jit_create_raw()
-        val b = _lib_jit_backend_name_raw(h)
+        val b = if h >= 1: _lib_jit_backend_name_raw(h) else: ""
         TieredJitManager(
             jit_handle: h,
             target_arch: "host",
@@ -162,7 +162,7 @@ class TieredJitManager:
 
     static fn create_for_target(arch: text) -> TieredJitManager:
         val h = _lib_jit_create_for_target_raw(arch)
-        val b = _lib_jit_backend_name_raw(h)
+        val b = if h >= 1: _lib_jit_backend_name_raw(h) else: ""
         TieredJitManager(
             jit_handle: h,
             target_arch: arch,
@@ -243,6 +243,10 @@ class TieredJitManager:
         self.sandboxed_modules[slot].call_desc(module_id, function_index, desc, args)
 
     me try_compile(idx: i64) -> text:
+        if idx < 0 or idx >= self.functions.length():
+            return "E-JIT-INDEX-OOB: invalid function index"
+        if self.jit_handle < 1:
+            return "E-JIT-NO-HANDLE: JIT handle is unavailable"
         var hf = self.functions[idx]
         if hf.compiled:
             return ""
@@ -329,6 +333,8 @@ class TieredJitManager:
         return -1
 
     me is_compiled(name: text) -> bool:
+        if self.jit_handle < 1:
+            return false
         return _lib_jit_has_function_raw(self.jit_handle, name)
 
     me stats() -> text:
@@ -345,7 +351,9 @@ class TieredJitManager:
             sb.close()
             self.sandboxed_modules[i] = sb
         self.sandboxed_modules = []
-        _lib_jit_cleanup_raw(self.jit_handle)
+        if self.jit_handle >= 1:
+            _lib_jit_cleanup_raw(self.jit_handle)
+            self.jit_handle = 0
 
 fn std_tiered_jit_manager_create() -> TieredJitManager:
     TieredJitManager.create()

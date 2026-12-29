@@ -101,31 +101,50 @@ fn _required_paths() -> [text]:
 fn _path_is_normalized(path: text) -> bool:
     path == "producer.capture_path" or path == "producer.capture_log_path"
 
+fn _has_control_bytes(value: text) -> bool:
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i)
+        if b < 32u8 or b == 127u8:
+            return true
+        i = i + 1
+    false
+
 fn _normalized_path_value(path: text, value: text) -> text:
     if not _path_is_normalized(path):
         return value
-    var last_slash = -1
-    var i = 0
-    while i < value.len():
-        if value[i] == '/':
-            last_slash = i
+    val n = value.byte_len()
+    var end = n
+    while end > 0 and (value.byte_at(end - 1) == 47u8 or value.byte_at(end - 1) == 92u8):
+        end = end - 1
+    var last_sep: i64 = -1
+    var i: i64 = 0
+    while i < end:
+        val b = value.byte_at(i)
+        if b == 47u8 or b == 92u8:
+            last_sep = i
         i = i + 1
-    if last_slash >= 0 and last_slash + 1 < value.len():
-        return "<artifact>/" + value[last_slash + 1:value.len()]
+    if last_sep >= 0 and last_sep + 1 < end:
+        return "<artifact>/" + value.slice(last_sep + 1, end)
+    if end < n:
+        return value.slice(0, end)
     value
 
 fn _length_value(value: text) -> text:
     value.len().to_text() + ":" + value
 
 fn _canonical_unchecked(record: BackendRenderRecord, semantic_only: bool) -> text:
-    var out = "schema=" + _length_value(record.schema_name) + ";version=" + record.schema_version.to_text() + ";"
+    var parts: [text] = [
+        "schema=" + _length_value(record.schema_name) + ";version=" + record.schema_version.to_text() + ";"
+    ]
     if not semantic_only:
-        out = out + "producer=" + _length_value(record.producer_id) + ";"
+        parts.push("producer=" + _length_value(record.producer_id) + ";")
     for field in record.fields:
         if not semantic_only or field.semantic:
             val value = _normalized_path_value(field.path, field.value)
-            out = out + _length_value(field.path) + "=" + _length_value(field.value_kind) + ":" + _length_value(value) + ";"
-    out
+            parts.push(_length_value(field.path) + "=" + _length_value(field.value_kind) + ":" + _length_value(value) + ";")
+    parts.join("")
 
 pub fn backend_render_record_finalize(producer_id: text, fields: [BackendRenderField]) -> BackendRenderRecord:
     """Create a record and compute both semantic and exact canonical hashes."""
@@ -149,33 +168,56 @@ pub fn backend_render_record_finalize(producer_id: text, fields: [BackendRenderF
     )
 
 fn _is_lower_hex_hash(value: text) -> bool:
-    if value.len() != 64:
+    if value.byte_len() != 64:
         return false
-    val allowed = "0123456789abcdef"
-    var i = 0
-    while i < value.len():
-        if not allowed.contains(value[i].to_text()):
+    var i: i64 = 0
+    while i < 64:
+        val b = value.byte_at(i)
+        val is_digit = b >= 48u8 and b <= 57u8
+        val is_hex = b >= 97u8 and b <= 102u8
+        if not is_digit and not is_hex:
             return false
         i = i + 1
     true
 
-fn _positive_i64(value: text) -> bool:
-    value.to_i64() > 0
+fn _parse_nonneg_i64_strict(value: text) -> i64:
+    val n = value.byte_len()
+    if n == 0 or n > 19:
+        return -1
+    val max_div10: i64 = 922337203685477580
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i)
+        if b < 48u8 or b > 57u8:
+            return -1
+        val d = (b - 48u8).to_i64()
+        if acc > max_div10 or (acc == max_div10 and d > 7):
+            return -1
+        acc = acc * 10 + d
+        i = i + 1
+    acc
 
-fn _nonnegative_i64(value: text) -> bool:
-    value != "" and value.to_i64() >= 0
+fn _positive_i64(value: text) -> bool:
+    _parse_nonneg_i64_strict(value) > 0
 
 fn _validate_required_fields(record: BackendRenderRecord) -> BackendRenderRecordError?:
+    var present: Dict<text, bool> = {}
+    for field in record.fields:
+        if field.value != "":
+            present[field.path] = true
     for path in _required_paths():
-        if _field_value(record, path) == "":
+        if not present.has(path):
             return _record_error("missing-field", path, "required backend-render field is missing")
-    nil
+    None
 
 fn _validate_field_order(record: BackendRenderRecord) -> BackendRenderRecordError?:
     var previous = ""
     for field in record.fields:
         if field.path == "":
             return _record_error("missing-field", "fields.path", "field path is empty")
+        if _path_is_normalized(field.path) and _has_control_bytes(field.value):
+            return _record_error("invalid-path", field.path, "artifact path must not contain control bytes")
         if previous != "" and field.path <= previous:
             val code = if field.path == previous: "duplicate-id" else: "invalid-sequence"
             return _record_error(code, field.path, "record fields must be unique and sorted by path")
@@ -184,24 +226,38 @@ fn _validate_field_order(record: BackendRenderRecord) -> BackendRenderRecordErro
         if field.value_kind == "sha256" and not _is_lower_hex_hash(field.value):
             return _record_error("invalid-hash", field.path, "SHA-256 value must be 64 lowercase hexadecimal characters")
         previous = field.path
-    nil
+    None
 
 fn _validate_dimensions(record: BackendRenderRecord) -> BackendRenderRecordError?:
-    val target_width = _field_value(record, "target.width").to_i64()
-    val target_height = _field_value(record, "target.height").to_i64()
-    val target_stride = _field_value(record, "target.stride").to_i64()
-    val read_width = _field_value(record, "readback.width").to_i64()
-    val read_height = _field_value(record, "readback.height").to_i64()
-    val read_stride = _field_value(record, "readback.stride").to_i64()
+    val target_format = _field_value(record, "target.format")
+    val read_format = _field_value(record, "readback.format")
+    if target_format != read_format:
+        return _record_error("invalid-readback", "readback.format", "readback format must match target format")
+    val target_width = _parse_nonneg_i64_strict(_field_value(record, "target.width"))
+    val target_height = _parse_nonneg_i64_strict(_field_value(record, "target.height"))
+    val target_stride = _parse_nonneg_i64_strict(_field_value(record, "target.stride"))
+    val read_width = _parse_nonneg_i64_strict(_field_value(record, "readback.width"))
+    val read_height = _parse_nonneg_i64_strict(_field_value(record, "readback.height"))
+    val read_stride = _parse_nonneg_i64_strict(_field_value(record, "readback.stride"))
+    val pixel_count = _parse_nonneg_i64_strict(_field_value(record, "readback.pixel_count"))
     if target_width <= 0 or target_height <= 0 or read_width <= 0 or read_height <= 0:
         return _record_error("invalid-dimensions", "target", "target and readback dimensions must be positive")
     if target_width != read_width or target_height != read_height:
         return _record_error("invalid-readback", "readback", "readback dimensions must match the target")
-    if target_stride < target_width * 4 or read_stride < read_width * 4:
+    val max_i64: i64 = 9223372036854775807
+    if target_width > max_i64 / 4 or read_width > max_i64 / 4:
+        return _record_error("invalid-dimensions", "target", "dimensions exceed overflow bounds")
+    val min_stride = target_width * 4
+    if target_stride < min_stride or read_stride < min_stride:
         return _record_error("invalid-stride", "readback.stride", "ARGB stride must cover every pixel")
-    if _field_value(record, "readback.pixel_count").to_i64() != read_width * read_height:
+    if target_height > max_i64 / target_stride or read_height > max_i64 / read_stride:
+        return _record_error("invalid-stride", "readback.stride", "buffer byte size exceeds overflow bounds")
+    if read_width > max_i64 / read_height or pixel_count != read_width * read_height:
         return _record_error("invalid-readback", "readback.pixel_count", "pixel count must match dimensions")
-    nil
+    val nonblank_count = _parse_nonneg_i64_strict(_field_value(record, "readback.nonblank_pixel_count"))
+    if nonblank_count > pixel_count:
+        return _record_error("invalid-readback", "readback.nonblank_pixel_count", "nonblank pixel count cannot exceed pixel count")
+    None
 
 fn _validate_provenance(record: BackendRenderRecord) -> BackendRenderRecordError?:
     val requested = _field_value(record, "producer.requested_backend")
@@ -220,7 +276,7 @@ fn _validate_provenance(record: BackendRenderRecord) -> BackendRenderRecordError
         return _record_error("contradictory-provenance", "readback.source", "software pixels cannot be labeled device readback")
     if native_api == "" or actual == "":
         return _record_error("missing-field", "producer.native_api", "actual backend and native API are required")
-    nil
+    None
 
 pub fn validate_backend_render_record(record: BackendRenderRecord) -> Result<BackendRenderRecord, BackendRenderRecordError>:
     """Validate a backend-render record in stable fail-closed order."""
@@ -306,7 +362,7 @@ fn compare_backend_render_records(expected: BackendRenderRecord, actual: Backend
     var semantic_equal = true
     for diff in differences:
         if diff.kind == "semantic": semantic_equal = false
-    val first = if differences.len() > 0: differences[0] else: nil
+    val first = if differences.len() > 0: differences[0] else: None
     BackendRenderRecordDiff(
         record_equal: differences.len() == 0,
         semantic_equal: semantic_equal,
@@ -331,13 +387,14 @@ fn _equivalence_result(diff: BackendRenderRecordDiff, independent: bool, complet
 
 fn verify_backend_render_equivalence(left: BackendRenderRecord, right: BackendRenderRecord, oracle: BackendRenderOracle) -> BackendRenderEquivalenceResult:
     """Require valid independent records, semantic equality, and exact pixels."""
-    val diff = compare_backend_render_records(left, right)
+    val empty = _empty_diff()
     match validate_backend_render_record(left):
-        case Err(err): return _equivalence_result(diff, false, false, false, false, oracle, false, "left-" + err.code)
+        case Err(err): return _equivalence_result(empty, false, false, false, false, oracle, false, "left-" + err.code)
         case Ok(_left): ()
     match validate_backend_render_record(right):
-        case Err(err): return _equivalence_result(diff, false, false, false, false, oracle, false, "right-" + err.code)
+        case Err(err): return _equivalence_result(empty, false, false, false, false, oracle, false, "right-" + err.code)
         case Ok(_right): ()
+    val diff = compare_backend_render_records(left, right)
     val independent = left.producer_id != right.producer_id
     val completed = _field_value(left, "frame.complete") == "true" and _field_value(right, "frame.complete") == "true"
     val handles = _positive_i64(_field_value(left, "frame.backend_handle")) and _positive_i64(_field_value(right, "frame.backend_handle"))

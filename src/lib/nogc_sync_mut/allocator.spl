@@ -228,6 +228,8 @@ class ArenaAllocator:
         Returns:
             Bytes available for allocation
         """
+        if self.offset >= self.capacity:
+            return 0
         self.capacity - self.offset
 
     fn is_full() -> bool:
@@ -250,13 +252,17 @@ impl Allocator for ArenaAllocator:
             Some(ptr) - Aligned pointer
             nil - Arena full
         """
+        if size < 0 or align < 0:
+            return None
         # Align current offset
         val aligned_offset = align_up(self.offset, align)
+        if aligned_offset < self.offset or aligned_offset > self.capacity:
+            return None
 
-        # Check if allocation fits
-        val end_offset = aligned_offset + size
-        if end_offset > self.capacity:
+        # Check if allocation fits without overflowing aligned_offset + size
+        if size > self.capacity - aligned_offset:
             return None  # Arena full
+        val end_offset = aligned_offset + size
 
         # Allocate by bumping offset
         val ptr = buffer_offset(self.buffer, aligned_offset)
@@ -339,12 +345,14 @@ class PoolAllocator:
         Returns:
             Pool allocator
         """
-        val total_size = object_size * capacity
+        val max_i64: usize = 9223372036854775807
+        val safe_cap = if object_size <= 0 or capacity <= 0 or capacity > max_i64 / object_size: 0 else: capacity
+        val total_size = if safe_cap > 0: object_size * safe_cap else: 0
         val buffer = sys_malloc(total_size, 8)
 
         # Initialize free list (link all objects)
         var free_list: [u8]? = None
-        for i in 0..capacity:
+        for i in 0..safe_cap:
             val obj_ptr = buffer_offset(buffer, i * object_size)
             # Link to previous head
             ptr_write(obj_ptr, free_list)
@@ -353,7 +361,7 @@ class PoolAllocator:
         PoolAllocator(
             buffer: buffer,
             object_size: object_size,
-            capacity: capacity,
+            capacity: safe_cap,
             free_list: free_list,
             allocated_count: 0
         )
@@ -364,6 +372,8 @@ class PoolAllocator:
         Returns:
             Objects available for allocation
         """
+        if self.allocated_count >= self.capacity:
+            return 0
         self.capacity - self.allocated_count
 
     fn is_full() -> bool:
@@ -414,7 +424,8 @@ impl Allocator for PoolAllocator:
         # Push to free list
         ptr_write(ptr, self.free_list)
         self.free_list = Some(ptr)
-        self.allocated_count = self.allocated_count - 1
+        if self.allocated_count > 0:
+            self.allocated_count = self.allocated_count - 1
 
     fn reallocate(ptr: [u8], old_size: usize, new_size: usize, align: usize) -> [u8]?:
         """Pool doesn't support reallocation."""
@@ -487,6 +498,8 @@ class SlabAllocator:
         Returns:
             Index of size class, or -1 if too large
         """
+        if size < 0:
+            return -1
         for i in 0..self.size_classes.len():
             if size <= self.size_classes[i]:
                 return i as i32
@@ -557,7 +570,7 @@ impl Allocator for SlabAllocator:
 # Mock allocator using Simple arrays
 fn sys_malloc(size: usize, align: usize) -> [u8]:
     """Mock malloc: allocate array of given size."""
-    if size == 0:
+    if size <= 0:
         []
     else:
         [0u8; size]
@@ -568,12 +581,14 @@ fn sys_free(ptr: [u8], size: usize, align: usize):
 
 fn sys_realloc(ptr: [u8], old_size: usize, new_size: usize, align: usize) -> [u8]:
     """Mock realloc: allocate new array and copy data."""
-    if new_size == 0:
+    if new_size <= 0:
         []
     else:
         val new_ptr = [0u8; new_size]
         # Copy old data to new array (up to min of old/new size)
-        val copy_size = if old_size < new_size: old_size else: new_size
+        val safe_old = if old_size < 0: 0 else: old_size
+        val bounded_old = if safe_old < ptr.len(): safe_old else: ptr.len()
+        val copy_size = if bounded_old < new_size: bounded_old else: new_size
         for i in 0..copy_size:
             new_ptr[i] = ptr[i]
         new_ptr
@@ -611,18 +626,23 @@ fn memory_copy(dest: [u8], src: [u8], size: usize):
 # Alignment utilities
 fn align_up(value: usize, align: usize) -> usize:
     """Mock align_up: round value up to alignment boundary."""
-    if align == 0 or align == 1:
+    if align <= 1 or value < 0:
         value
     else:
         val remainder = value % align
         if remainder == 0:
             value
         else:
-            value + (align - remainder)
+            val pad = align - remainder
+            val max_i64: usize = 9223372036854775807
+            if value > max_i64 - pad:
+                value
+            else:
+                value + pad
 
 fn is_aligned(value: usize, align: usize) -> bool:
     """Mock is_aligned: check if value is aligned."""
-    if align == 0 or align == 1:
+    if align <= 1:
         true
     else:
         value % align == 0
@@ -661,7 +681,7 @@ fn next_power_of_2(n: usize) -> usize:
         n: Input value
 
     Returns:
-        Next power of 2 >= n
+        Next power of 2 >= n (capped at 2^62 to prevent signed overflow)
 
     Example:
         next_power_of_2(10) == 16
@@ -669,6 +689,10 @@ fn next_power_of_2(n: usize) -> usize:
     """
     if n <= 1:
         return 1
+
+    val max_pow2: usize = 4611686018427387904
+    if n >= max_pow2:
+        return max_pow2
 
     var power: usize = 1
     while power < n:
@@ -684,7 +708,7 @@ fn is_power_of_2(n: usize) -> bool:
     Returns:
         true if n is power of 2
     """
-    n > 0 and (n and (n - 1)) == 0
+    n > 0 and (n & (n - 1)) == 0
 
 # ============================================================================
 # Exports
