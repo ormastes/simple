@@ -17,6 +17,7 @@ Each path came with the PR named.
 | 3D contacts, inertia, broadphase, breakage | `src/lib/nogc_async_mut/engine/physics/` | #21888, #22000 |
 | Reference PBR renderer | `src/lib/nogc_async_mut/engine/render/reference_renderer3d.spl` | #21889 |
 | Live Windows ConPTY spec | `test/03_system/app/llm_caret/feature/caret_windows_conpty_pane_spec.spl` | #21885 |
+| 3D tool: meshes, fitted views, section, pick, window | `src/app/model3d/{main,view3d}.spl`, guide `doc/07_guide/app/model3d/usage.md` | #22287 |
 | CAD/CAM application | repository `ormastes/simple-engineering` | its #2 |
 | Diagram documents in the IDE | repository `ormastes/simple-ide` | its #42 |
 
@@ -40,3 +41,6 @@ Each path came with the PR named.
 
 ## Update rule
 Refresh this file before committing work in this area.
+- `list + f().reverse()` on class instances crashes in the seed JIT; loop instead
+  (`seed_jit_concat_of_reversed_class_list_crashes_2026-12-30`).
+- A live window: a redraw request must not cause a redraw, or presenting never stops.
