@@ -173,6 +173,7 @@ fn _parse_create_table(stmt: text) -> Result<_WTableDef, SqliteError>:
 
     val items = _split_top_level_items(stmt[open + 1:close])
     var columns: [text] = []
+    var seen_cols: Dict<text, bool> = {}
     var ipk: i64 = -1
     var col_idx: i64 = 0
     for item in items:
@@ -184,6 +185,10 @@ fn _parse_create_table(stmt: text) -> Result<_WTableDef, SqliteError>:
             return Err(SqliteError.MalformedSchema(message: "CREATE TABLE: bad column definition"))
         if _is_constraint_keyword(first.0):
             return Err(SqliteError.UnsupportedFeature( what: "table-level constraint '{first.0}' in writer gate"))
+        val col_lower = ascii_lower(first.0)
+        if seen_cols.contains_key(col_lower):
+            return Err(SqliteError.InvalidInput(message: "duplicate column '{first.0}' in table '{name_tok.0}'"))
+        seen_cols[col_lower] = true
         val rest = item[first.1:]
         if _column_tail_unsupported(rest):
             return Err(SqliteError.UnsupportedFeature( what: "column constraint in '{item}' needs an index b-tree (later gate)"))
@@ -252,30 +257,43 @@ fn _build_cells(tdef: _WTableDef, data: SqliteTableData) -> Result<[_WCell], Sql
         sort_keys.push(rid_val)
         payloads.push(sqlite_record_encode(record_values))
 
-    # Insertion sort by rowid (stable, deterministic); duplicate rowids fail.
-    var n = sort_keys.len()
-    var i: i64 = 1
-    while i < n:
-        var j = i
-        while j > 0 and sort_keys[j - 1] > sort_keys[j]:
-            val tk = sort_keys[j - 1]
-            sort_keys[j - 1] = sort_keys[j]
-            sort_keys[j] = tk
-            val tp = payloads[j - 1]
-            payloads[j - 1] = payloads[j]
-            payloads[j] = tp
-            j = j - 1
-        i = i + 1
+    # Bottom-up merge sort by rowid (O(n log n), stable, deterministic);
+    # duplicate rowids fail.
+    val n = sort_keys.len()
+    var order: [i64] = []
+    var oi: i64 = 0
+    while oi < n:
+        order.push(oi)
+        oi = oi + 1
+    var width: i64 = 1
+    while width < n:
+        var merged: [i64] = []
+        var low: i64 = 0
+        while low < n:
+            val mid = if low + width < n: low + width else: n
+            val high = if mid + width < n: mid + width else: n
+            var left = low
+            var right = mid
+            while left < mid or right < high:
+                if right >= high or (left < mid and sort_keys[order[left]] <= sort_keys[order[right]]):
+                    merged.push(order[left])
+                    left = left + 1
+                else:
+                    merged.push(order[right])
+                    right = right + 1
+            low = high
+        order = merged
+        width = width * 2
     var k: i64 = 1
     while k < n:
-        if sort_keys[k] == sort_keys[k - 1]:
-            return Err(SqliteError.InvalidInput( message: "table {data.name}: duplicate rowid {sort_keys[k]}"))
+        if sort_keys[order[k]] == sort_keys[order[k - 1]]:
+            return Err(SqliteError.InvalidInput( message: "table {data.name}: duplicate rowid {sort_keys[order[k]]}"))
         k = k + 1
 
     var cells: [_WCell] = []
-    var _empty_payload: [u8] = []
     for t in 0..n:
-        cells.push(_WCell(rid: sort_keys[t], payload: payloads[t], overflow: []))
+        val src = order[t]
+        cells.push(_WCell(rid: sort_keys[src], payload: payloads[src], overflow: []))
     Ok(cells)
 
 # ---------------------------------------------------------------------------
@@ -619,11 +637,17 @@ pub fn sqlite_format_create_image_reserved(schema_sql: text, tables: [SqliteTabl
 
     # 1. Parse + strictly validate the schema statements.
     var defs: [_WTableDef] = []
+    var seen_tables: Dict<text, bool> = {}
     for stmt in _split_statements(schema_sql):
         val trimmed = _trim_text(stmt)
         if trimmed.len() == 0:
             continue
-        defs.push(_parse_create_table(trimmed)?)
+        val tdef = _parse_create_table(trimmed)?
+        val tlower = ascii_lower(tdef.name)
+        if seen_tables.contains_key(tlower):
+            return Err(SqliteError.InvalidInput(message: "duplicate table '{tdef.name}' in schema"))
+        seen_tables[tlower] = true
+        defs.push(tdef)
     if defs.len() != tables.len():
         return Err(SqliteError.InvalidInput( message: "schema declares {defs.len()} tables but {tables.len()} table data sets were given"))
 
