@@ -1,0 +1,190 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_hofs_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl
+# @cover src/compiler/50.mir/array_move/boxed_number_rc_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Unpushed empty array literals and untyped collection parameter accessors
+
+Fix and prevention for `untyped_var_collection_binding_loses_identity_2026-10-10`:
+- unpushed empty `val b = []` / `var b = []` `.get(0)` / `.at(0)` / `.first()` / `.last()` return `None`;
+- untyped parameters (`fn grab(xs, i): xs.get(i)`, `.at(i)`, `.first()`, `.last()`) dispatch cleanly
+  across arrays (`[i64]`, `[text]`, `[f64]`, `[]`, OOB, negative index) and dicts (present `0`, `false`,
+  `""`, `f64`, `i64` and missing keys) under glibc `M_PERTURB`;
+- non-collection values (`grab(42, 0)`, `head(42)`) trap cleanly with a non-zero exit code.
+"""
+
+# @tag: unit, compiler, mir, collection
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "unpushed empty array literal and untyped parameter .get/.at/.first/.last, native":
+    if host_os() != "linux":
+        skip("handles empty array literals and untyped collection parameters natively", "the link line uses Linux linker flags")
+    else:
+        it "returns None for get, at, first, and last on unpushed empty val and var arrays":
+            step("Compile and run empty val/var array literal accessors natively")
+            val src = """
+fn main() -> i64:
+    val b = []
+    var v = []
+    print "vg={b.get(0).is_none()} va={b.at(0).is_none()} vf={b.first().is_none()} vl={b.last().is_none()}"
+    print "mg={v.get(0).is_none()} ma={v.at(0).is_none()} mf={v.first().is_none()} ml={v.last().is_none()}"
+    0
+"""
+            expect(native_program_output(src, "untyped_empty_arr_access")).to_equal("vg=true va=true vf=true vl=true\nmg=true ma=true mf=true ml=true\n")
+
+        it "dispatches untyped parameter get, at, first, and last across arrays and dicts under M_PERTURB":
+            step("Compile and run untyped param accessors over int, text, float, empty arrays, and dicts")
+            val src = """
+fn grab(xs, i) -> Any?:
+    xs.get(i)
+
+fn grab_at(xs, i) -> Any?:
+    xs.at(i)
+
+fn head(xs) -> Any?:
+    xs.first()
+
+fn tail(xs) -> Any?:
+    xs.last()
+
+fn grab_a(xs) -> Any?:
+    xs.get("a")
+
+fn show_inside(xs, i):
+    if val v = xs.get(i):
+        print "in={v}"
+    else:
+        print "in=none"
+
+fn main() -> i64:
+    val ints = [10, 20, 30]
+    val strs = ["hi", ""]
+    val flts = [1.5, 2.25]
+    val empty = []
+    val d = {"a": 42, "zero": 0, "no": false, "empty": "", "flt": 3.5}
+
+    var out_i = -1
+    if val x = grab(ints, 1): out_i = x
+    var out_at = -1
+    if val x = grab_at(ints, 2): out_at = x
+    val neg_none = grab(ints, -1).is_none()
+    val oob_none = grab(ints, 9).is_none()
+    val emp_none = grab(empty, 0).is_none()
+
+    var out_s = "miss"
+    if val s = grab(strs, 0): out_s = s
+    var out_es = "miss"
+    if val s = grab(strs, 1): out_es = s
+
+    var out_f = 0.0
+    if val f = grab(flts, 0): out_f = f
+    var out_hf = 0.0
+    if val f = head(flts): out_hf = f
+    var out_tf = 0.0
+    if val f = tail(flts): out_tf = f
+    val emp_h = head(empty).is_none()
+    val emp_t = tail(empty).is_none()
+
+    var d_a = -1
+    if val x = grab(d, "a"): d_a = x
+    var d_a_lit = -1
+    if val x = grab_a(d): d_a_lit = x
+    var d_z = -1
+    if val x = grab(d, "zero"): d_z = x
+    var d_no = true
+    if val x = grab(d, "no"): d_no = x
+    var d_es = "miss"
+    if val x = grab(d, "empty"): d_es = x
+    var d_f = 0.0
+    if val x = grab(d, "flt"): d_f = x
+    val d_miss = grab(d, "missing").is_none()
+
+    print "i={out_i} at={out_at} neg={neg_none} oob={oob_none} emp={emp_none}"
+    print "s={out_s} es=[{out_es}]"
+    print "f={out_f} hf={out_hf} tf={out_tf} eh={emp_h} et={emp_t}"
+    print "da={d_a} dal={d_a_lit} dz={d_z} dno={d_no} des=[{d_es}] df={d_f} dmiss={d_miss}"
+    show_inside(ints, 0)
+    show_inside(d, "missing")
+    0
+"""
+            expect(native_program_output(src, "untyped_param_coll_access")).to_equal("i=20 at=30 neg=true oob=true emp=true\ns=hi es=[]\nf=1.5 hf=1.5 tf=2.25 eh=true et=true\nda=42 dal=42 dz=0 dno=false des=[] df=3.5 dmiss=true\nin=10\nin=none\n")
+
+        it "traps cleanly when untyped parameter get or first receives a non-collection":
+            step("Verify grab(42, 0) exits non-zero cleanly")
+            val non_coll_get = """
+fn grab(xs, i) -> Any?:
+    xs.get(i)
+
+fn main() -> i64:
+    val r = grab(42, 0)
+    print "{r.is_none()}"
+    0
+"""
+            val out_get = native_program_output(non_coll_get, "untyped_param_non_coll_get")
+            expect(out_get).to_contain("exit ")
+
+            step("Verify head(42) exits non-zero cleanly")
+            val non_coll_first = """
+fn head(xs) -> Any?:
+    xs.first()
+
+fn main() -> i64:
+    val r = head(42)
+    print "{r.is_none()}"
+    0
+"""
+            val out_first = native_program_output(non_coll_first, "untyped_param_non_coll_first")
+            expect(out_first).to_contain("exit ")
+
+        it "unwraps plain typed slots cleanly and traps on empty arrays under M_PERTURB":
+            step("Verify plain i64, text, and f64 slots unwrap Option<Any> instead of leaking handle address")
+            val plain_src = """
+fn grab_i64(xs, i) -> i64:
+    xs.get(i)
+
+fn grab_text(xs, i) -> text:
+    xs.get(i)
+
+fn grab_f64(xs, i) -> f64:
+    xs.get(i)
+
+fn read_local_plain(xs):
+    val x: i64 = xs.get(0)
+    print "loc={x}"
+
+fn main() -> i64:
+    val a = grab_i64([10, 20], 0)
+    val s = grab_text(["hi", "yo"], 0)
+    val f = grab_f64([1.5, 2.5], 1)
+    val d = grab_i64({"k": 77}, "k")
+    print "a={a} s={s} f={f} d={d}"
+    read_local_plain([99])
+    0
+"""
+            expect(native_program_output(plain_src, "untyped_param_plain_slots")).to_equal("a=10 s=hi f=2.5 d=77\nloc=99\n")
+
+            step("Verify plain typed slot traps cleanly on empty array")
+            val plain_empty = """
+fn grab_i64(xs, i) -> i64:
+    xs.get(i)
+
+fn main() -> i64:
+    print "{grab_i64([], 0)}"
+    0
+"""
+            expect(native_program_output(plain_empty, "untyped_param_plain_empty_trap")).to_contain("exit ")
+
+        it "traps cleanly when untyped array index is nil, bool, or text":
+            step("Verify nil, true, false, and text indices on untyped array parameter all trap cleanly")
+            val idx_nil = "fn grab(xs, i) -> Any?:\n    xs.get(i)\nfn main() -> i64:\n    val r = grab([10, 20, 30], nil)\n    print \"\{r.is_none()\}\"\n    0\n"
+            val idx_true = "fn grab(xs, i) -> Any?:\n    xs.get(i)\nfn main() -> i64:\n    val r = grab([10, 20, 30], true)\n    print \"\{r.is_none()\}\"\n    0\n"
+            val idx_false = "fn grab(xs, i) -> Any?:\n    xs.get(i)\nfn main() -> i64:\n    val r = grab([10, 20, 30], false)\n    print \"\{r.is_none()\}\"\n    0\n"
+            val idx_str = "fn grab(xs, i) -> Any?:\n    xs.get(i)\nfn main() -> i64:\n    val r = grab([10, 20, 30], \"a\")\n    print \"\{r.is_none()\}\"\n    0\n"
+            expect(native_program_output(idx_nil, "untyped_param_idx_nil")).to_contain("exit ")
+            expect(native_program_output(idx_true, "untyped_param_idx_true")).to_contain("exit ")
+            expect(native_program_output(idx_false, "untyped_param_idx_false")).to_contain("exit ")
+            expect(native_program_output(idx_str, "untyped_param_idx_str")).to_contain("exit ")
