@@ -24,6 +24,11 @@ const IF_MERGE_TY_MAX_DEPTH: usize = 64;
 /// Only the *tail* statement can produce that value (`HirStmt::Expr` sets
 /// `last_expr_value`; a nested tail `if` merges its own arms first). Returns
 /// `None` when the block ends in something that leaves no value.
+/// HIR type of the tail value left in `last_expr_value` by `stmts`, if any.
+pub(super) fn tail_expr_type(stmts: &[HirStmt]) -> Option<TypeId> {
+    if_merge_tail_value_ty(stmts, 0)
+}
+
 fn if_merge_tail_value_ty(stmts: &[HirStmt], depth: usize) -> Option<TypeId> {
     if depth > IF_MERGE_TY_MAX_DEPTH {
         return None;
@@ -2190,6 +2195,7 @@ impl<'a> MirLowerer<'a> {
                     // `l[i] & 0xFF` over an untyped `list`) must be untagged, or
                     // the caller reads `v << 3`.
                     let reg = self.unbox_scalar_for_raw_slot(ret_ty, v.ty, reg)?;
+                    let reg = self.narrow_int_for_return(ret_ty, v.ty, reg)?;
                     Some(reg)
                 } else {
                     None
@@ -4620,7 +4626,8 @@ impl<'a> MirLowerer<'a> {
                 let reg = self.float_slot_from_int_literal(ret_ty, v, reg)?;
                 let reg = self.box_scalar_for_tagged_slot(ret_ty, v.ty, reg)?;
                 let reg = self.coerce_option_for_any_return(ret_ty, v, reg)?;
-                Some(self.unbox_scalar_for_raw_slot(ret_ty, v.ty, reg)?)
+                let reg = self.unbox_scalar_for_raw_slot(ret_ty, v.ty, reg)?;
+                Some(self.narrow_int_for_return(ret_ty, v.ty, reg)?)
             }
             // A bare `return` leaves with nil (Simple's missing value) where
             // the body has a nil-like value: tagged nil for a nil/void/`any`

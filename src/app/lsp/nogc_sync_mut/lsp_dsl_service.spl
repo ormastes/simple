@@ -28,6 +28,56 @@ use app.lsp.nogc_sync_mut.lsp_document_sync.{
     lsp_document_overlay_generation_for_client_v1,
     lsp_read_analyzed_source
 }
+use std.common.code_mode.contracts.{ToolCatalogSnapshotV1, cm_default_limits}
+use std.common.code_mode.catalog.{cm_catalog_build}
+use std.common.code_mode.language_service.{
+    cm_complete_buffer, cm_check_buffer, cm_hover_at,
+    cm_completions_to_json, cm_diagnostics_to_json, cm_hover_to_json
+}
+
+var _LSP_CODE_MODE_CATALOG_SET: bool = false
+var _LSP_CODE_MODE_CATALOG: ToolCatalogSnapshotV1 = cm_catalog_build("empty", "policy-v1", "ws:lsp", [])
+
+pub fn lsp_dsl_set_code_mode_catalog_v1(snapshot: ToolCatalogSnapshotV1):
+    _LSP_CODE_MODE_CATALOG = snapshot
+    _LSP_CODE_MODE_CATALOG_SET = true
+
+pub fn lsp_dsl_clear_code_mode_catalog_v1():
+    _LSP_CODE_MODE_CATALOG = cm_catalog_build("empty", "policy-v1", "ws:lsp", [])
+    _LSP_CODE_MODE_CATALOG_SET = false
+
+fn _lsp_is_code_mode_buffer(file_path: text, content: text) -> bool:
+    file_path.ends_with(".cm.spl") or content.contains("use tools.") or content.contains("tools.")
+
+fn _lsp_cm_kind_code(kind: text) -> i64:
+    if kind == "local": return 6
+    if kind == "namespace": return 9
+    if kind == "tool_function" or kind == "signature": return 3
+    if kind == "param" or kind == "member": return 5
+    1
+
+fn _lsp_cm_completions_to_lsp_array_json(source: text, line0: i64, char0: i64, snap: ToolCatalogSnapshotV1) -> text:
+    val items = cm_complete_buffer(source, line0 + 1, char0 + 1, snap)
+    var out: [text] = []
+    for it in items:
+        var obj = LB()
+        obj = obj + jp("label", js(it.label))
+        obj = obj + "," + jp("kind", "{_lsp_cm_kind_code(it.kind)}")
+        obj = obj + "," + jp("detail", js(it.detail))
+        obj = obj + "," + jp("documentation", js(it.documentation))
+        obj = obj + "," + jp("insertText", js(it.insert_text))
+        obj = obj + RB()
+        out.push(obj)
+    SB_L() + out.join(",") + SB_R()
+
+fn _lsp_cm_hover_to_lsp_json(source: text, line0: i64, char0: i64, snap: ToolCatalogSnapshotV1) -> text:
+    match cm_hover_at(source, line0 + 1, char0 + 1, snap):
+        case None:
+            return "null"
+        case Some(h):
+            val md = h.signature + "\n\n" + h.summary + " [" + h.effect + ", " + h.placement + "]"
+            val contents = jo2(jp("kind", js("markdown")), jp("value", js(md)))
+            return jo1(jp("contents", contents))
 
 var _LSP_DSL_SESSION_READY: bool = false
 var _LSP_DSL_SESSION: LanguageServiceSessionV1 = LanguageServiceSessionV1.create(
@@ -309,6 +359,8 @@ pub fn lsp_dsl_completion_response_for_client_v1(
         if is_external_dsl_file_v1(file_path):
             return (true, "external DSL source unavailable", true)
         return (false, "", false)
+    if _LSP_CODE_MODE_CATALOG_SET and _lsp_is_code_mode_buffer(file_path, content):
+        return (true, _lsp_cm_completions_to_lsp_array_json(content, line0, char0, _LSP_CODE_MODE_CATALOG), false)
     if not _LSP_DSL_SESSION_READY and not is_external_dsl_file_v1(file_path) and not has_potential_domain_region_v1(SessionBlockCatalog.empty(1), LanguageProviderRegistryV1.empty(1), file_path, content):
         return (false, "", false)
     var session = _ensure_lsp_dsl_session()
@@ -339,6 +391,8 @@ pub fn lsp_dsl_hover_response_for_client_v1(
         if is_external_dsl_file_v1(file_path):
             return (true, "external DSL source unavailable", true)
         return (false, "", false)
+    if _LSP_CODE_MODE_CATALOG_SET and _lsp_is_code_mode_buffer(file_path, content):
+        return (true, _lsp_cm_hover_to_lsp_json(content, line0, char0, _LSP_CODE_MODE_CATALOG), false)
     if not _LSP_DSL_SESSION_READY and not is_external_dsl_file_v1(file_path) and not has_potential_domain_region_v1(SessionBlockCatalog.empty(1), LanguageProviderRegistryV1.empty(1), file_path, content):
         return (false, "", false)
     var session = _ensure_lsp_dsl_session()
@@ -438,6 +492,39 @@ pub fn lsp_dsl_extract_preview_response_for_client_v1(
     ]
     (true, LB() + fields.join(",") + RB(), "")
 
+# --- Code Mode Language Service Seam (§1 & §4) ---
+# Uses the shared source-aware Code Mode language service on unsaved LSP
+# overlay buffers against a pinned ToolCatalogSnapshotV1 with zero tool
+# executions and zero plugin activations.
+
+# reason: LSP 0-based line/character coordinates match existing lsp_dsl_*_for_client_v1 signatures
+@allow(primitive_api)
+pub fn lsp_dsl_code_mode_complete_v1(
+    source: text,
+    line0: i64,
+    char0: i64,
+    snapshot: ToolCatalogSnapshotV1
+) -> text:
+    val items = cm_complete_buffer(source, line0 + 1, char0 + 1, snapshot)
+    cm_completions_to_json(items, snapshot.revision)
+
+# reason: LSP 0-based line/character coordinates match existing lsp_dsl_*_for_client_v1 signatures
+@allow(primitive_api)
+pub fn lsp_dsl_code_mode_hover_v1(
+    source: text,
+    line0: i64,
+    char0: i64,
+    snapshot: ToolCatalogSnapshotV1
+) -> text:
+    cm_hover_to_json(cm_hover_at(source, line0 + 1, char0 + 1, snapshot))
+
+pub fn lsp_dsl_code_mode_diagnostics_v1(
+    source: text,
+    snapshot: ToolCatalogSnapshotV1
+) -> text:
+    val diags = cm_check_buffer(source, snapshot, cm_default_limits())
+    cm_diagnostics_to_json(diags, snapshot.revision)
+
 export lsp_dsl_set_catalog_v1, lsp_dsl_register_slot_v1, lsp_dsl_reset_session_v1
 export lsp_dsl_session_generations_v1, lsp_dsl_loaded_domains_v1
 export lsp_dsl_passive_execution_count_v1, lsp_dsl_cache_len_v1, lsp_dsl_invalidate_uri_v1
@@ -445,3 +532,5 @@ export lsp_dsl_read_source_for_client_v1, lsp_dsl_snapshot_for_client_v1
 export lsp_dsl_analyze_for_client_v1, lsp_dsl_diagnostic_to_json_v1
 export lsp_dsl_completion_response_for_client_v1, lsp_dsl_hover_response_for_client_v1
 export lsp_dsl_semantic_tokens_response_for_client_v1, lsp_dsl_extract_preview_response_for_client_v1
+export lsp_dsl_set_code_mode_catalog_v1, lsp_dsl_clear_code_mode_catalog_v1
+export lsp_dsl_code_mode_complete_v1, lsp_dsl_code_mode_hover_v1, lsp_dsl_code_mode_diagnostics_v1

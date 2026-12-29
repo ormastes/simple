@@ -51,14 +51,20 @@ class SkVulkanSurface:
     canvas: SkCanvas
     pixels: [i64]
 
+val _SK_VK_MAX_DIM: i64 = 16384
+val _SK_VK_MAX_PIXELS: i64 = 67108864
+val _SK_VK_MAX_STACK_DEPTH: i64 = 256
+val _SK_VK_MAX_SYNTHETIC_OPS: i64 = 65536
+
 fn sk_vulkan_surface_make(ctx: SkVulkanContext, width: i64, height: i64) -> SkVulkanSurface:
-    val info = sk_image_info_n32_premul(width, height)
-    val safe_w = if width > 0: width else: 1
-    val safe_h = if height > 0: height else: 1
+    val valid = width > 0 and height > 0 and width <= _SK_VK_MAX_DIM and height <= _SK_VK_MAX_DIM and width <= _SK_VK_MAX_PIXELS / height
+    val safe_w = if valid: width else: 1
+    val safe_h = if valid: height else: 1
+    val info = sk_image_info_n32_premul(safe_w, safe_h)
     val total = safe_w * safe_h * 4
     val pixels: [i64] = [0i64; total]
     val cull = SkRect(left: 0.0, top: 0.0, right: safe_w.to_f64(), bottom: safe_h.to_f64())
-    val canvas = sk_canvas_make(width, height).begin_recording(cull)
+    val canvas = sk_canvas_make(safe_w, safe_h).begin_recording(cull)
     SkVulkanSurface(info: info, context: ctx, canvas: canvas, pixels: pixels)
 
 impl SkVulkanSurface:
@@ -89,37 +95,45 @@ impl SkVulkanSurface:
     fn read_pixels(dst_rect: SkIRect) -> [i64]:
         val w = self.info.width
         val h = self.info.height
-        if dst_rect.right > dst_rect.left and dst_rect.bottom > dst_rect.top:
-            val rw = dst_rect.right.to_i64() - dst_rect.left.to_i64()
-            val rh = dst_rect.bottom.to_i64() - dst_rect.top.to_i64()
-            val total = rw * rh * 4
-            if (total > 0 and total <= 2147483647 and
-                dst_rect.left >= 0 and dst_rect.top >= 0 and
-                dst_rect.right <= w and dst_rect.bottom <= h):
-                val last = ((dst_rect.bottom.to_i64() - 1) * w + (dst_rect.right.to_i64() - 1)) * 4
-                if last + 3 < self.pixels.len():
-                    var result: [i64] = [0i64; total]
-                    var write_at = 0
-                    var y = dst_rect.top
-                    while y < dst_rect.bottom:
-                        var x = dst_rect.left
-                        while x < dst_rect.right:
-                            val base = (y * w + x) * 4
-                            result[write_at] = self.pixels[base]
-                            result[write_at + 1] = self.pixels[base + 1]
-                            result[write_at + 2] = self.pixels[base + 2]
-                            result[write_at + 3] = self.pixels[base + 3]
-                            write_at = write_at + 4
-                            x = x + 1
-                        y = y + 1
-                    return result
+        if w <= 0 or h <= 0 or self.pixels.len() == 0:
+            return []
+        val x0 = if dst_rect.left > 0: dst_rect.left else: 0
+        val y0 = if dst_rect.top > 0: dst_rect.top else: 0
+        val x1 = if dst_rect.right < w: dst_rect.right else: w
+        val y1 = if dst_rect.bottom < h: dst_rect.bottom else: h
+        if x1 <= x0 or y1 <= y0:
+            return []
+        val rw = x1 - x0
+        val rh = y1 - y0
+        if rw > _SK_VK_MAX_PIXELS / rh:
+            return []
+        val total = rw * rh * 4
+        if total <= 0 or total > 2147483647:
+            return []
+        val last = ((y1 - 1) * w + (x1 - 1)) * 4
+        if last >= 0 and last + 3 < self.pixels.len():
+            var result: [i64] = [0i64; total]
+            var write_at = 0
+            var y = y0
+            while y < y1:
+                var x = x0
+                while x < x1:
+                    val base = (y * w + x) * 4
+                    result[write_at] = self.pixels[base]
+                    result[write_at + 1] = self.pixels[base + 1]
+                    result[write_at + 2] = self.pixels[base + 2]
+                    result[write_at + 3] = self.pixels[base + 3]
+                    write_at = write_at + 4
+                    x = x + 1
+                y = y + 1
+            return result
         var result: [i64] = []
-        var y = dst_rect.top
-        while y < dst_rect.bottom:
-            var x = dst_rect.left
-            while x < dst_rect.right:
+        var y = y0
+        while y < y1:
+            var x = x0
+            while x < x1:
                 val base = (y * w + x) * 4
-                if (base + 3) < self.pixels.len():
+                if base >= 0 and (base + 3) < self.pixels.len():
                     result.push(self.pixels[base])
                     result.push(self.pixels[base + 1])
                     result.push(self.pixels[base + 2])
@@ -147,6 +161,8 @@ impl SkVulkanSurface:
             return self
         val w = if self.info.width > 0: self.info.width else: 1
         val h = if self.info.height > 0: self.info.height else: 1
+        if w > _SK_VK_MAX_DIM or h > _SK_VK_MAX_DIM or w > _SK_VK_MAX_PIXELS / h:
+            return self
         val cull = SkRect(left: 0.0, top: 0.0, right: w.to_f64(), bottom: h.to_f64())
         var vk = vk_backend_init(self.context)
         val cb = vk.render_picture(picture, cull)
@@ -380,7 +396,7 @@ fn _find_cached_pipeline(cache: [PipelineCacheEntry], key: PipelineKey) -> Pipel
         if entry.key.equals(key):
             return entry.pipeline
         i = i + 1
-    nil
+    None
 
 # ============================================================================
 # Path flattening — collect polygon vertices from SkPath segments
@@ -396,62 +412,58 @@ fn _flatten_path(path: SkPath) -> [Vertex]:
     while i < path.segments.len():
         val seg = path.segments[i]
         if seg.verb == SkPathVerb.Move:
-            cur_x = seg.pts[0].x
-            cur_y = seg.pts[0].y
-            start_x = cur_x
-            start_y = cur_y
-            pts.push(Vertex(x: cur_x, y: cur_y))
-        else:
-            if seg.verb == SkPathVerb.Line:
+            if seg.pts.len() >= 1:
                 cur_x = seg.pts[0].x
                 cur_y = seg.pts[0].y
+                start_x = cur_x
+                start_y = cur_y
                 pts.push(Vertex(x: cur_x, y: cur_y))
+        else:
+            if seg.verb == SkPathVerb.Line:
+                if seg.pts.len() >= 1:
+                    cur_x = seg.pts[0].x
+                    cur_y = seg.pts[0].y
+                    pts.push(Vertex(x: cur_x, y: cur_y))
             else:
                 if seg.verb == SkPathVerb.Close:
                     cur_x = start_x
                     cur_y = start_y
                 else:
                     if seg.verb == SkPathVerb.Quad:
-                        val p1x = seg.pts[0].x
-                        val p1y = seg.pts[0].y
-                        val p2x = seg.pts[1].x
-                        val p2y = seg.pts[1].y
-                        var step = 1
-                        var prev_x = cur_x
-                        var prev_y = cur_y
-                        while step <= 8:
-                            val t = (step as f64) / 8.0
-                            val mt = 1.0 - t
-                            val nx = mt * mt * cur_x + 2.0 * mt * t * p1x + t * t * p2x
-                            val ny = mt * mt * cur_y + 2.0 * mt * t * p1y + t * t * p2y
-                            pts.push(Vertex(x: nx, y: ny))
-                            prev_x = nx
-                            prev_y = ny
-                            step = step + 1
-                        cur_x = p2x
-                        cur_y = p2y
-                    else:
-                        if seg.verb == SkPathVerb.Cubic:
+                        if seg.pts.len() >= 2:
                             val p1x = seg.pts[0].x
                             val p1y = seg.pts[0].y
                             val p2x = seg.pts[1].x
                             val p2y = seg.pts[1].y
-                            val p3x = seg.pts[2].x
-                            val p3y = seg.pts[2].y
                             var step = 1
-                            var prev_x = cur_x
-                            var prev_y = cur_y
-                            while step <= 16:
-                                val t = (step as f64) / 16.0
+                            while step <= 8:
+                                val t = (step as f64) / 8.0
                                 val mt = 1.0 - t
-                                val nx = mt*mt*mt*cur_x + 3.0*mt*mt*t*p1x + 3.0*mt*t*t*p2x + t*t*t*p3x
-                                val ny = mt*mt*mt*cur_y + 3.0*mt*mt*t*p1y + 3.0*mt*t*t*p2y + t*t*t*p3y
+                                val nx = mt * mt * cur_x + 2.0 * mt * t * p1x + t * t * p2x
+                                val ny = mt * mt * cur_y + 2.0 * mt * t * p1y + t * t * p2y
                                 pts.push(Vertex(x: nx, y: ny))
-                                prev_x = nx
-                                prev_y = ny
                                 step = step + 1
-                            cur_x = p3x
-                            cur_y = p3y
+                            cur_x = p2x
+                            cur_y = p2y
+                    else:
+                        if seg.verb == SkPathVerb.Cubic:
+                            if seg.pts.len() >= 3:
+                                val p1x = seg.pts[0].x
+                                val p1y = seg.pts[0].y
+                                val p2x = seg.pts[1].x
+                                val p2y = seg.pts[1].y
+                                val p3x = seg.pts[2].x
+                                val p3y = seg.pts[2].y
+                                var step = 1
+                                while step <= 16:
+                                    val t = (step as f64) / 16.0
+                                    val mt = 1.0 - t
+                                    val nx = mt*mt*mt*cur_x + 3.0*mt*mt*t*p1x + 3.0*mt*t*t*p2x + t*t*t*p3x
+                                    val ny = mt*mt*mt*cur_y + 3.0*mt*mt*t*p1y + 3.0*mt*t*t*p2y + t*t*t*p3y
+                                    pts.push(Vertex(x: nx, y: ny))
+                                    step = step + 1
+                                cur_x = p3x
+                                cur_y = p3y
                         else:
                             pass_do_nothing
         i = i + 1
@@ -695,17 +707,19 @@ impl SkiaVulkanBackend:
             var layer_stack: [bool] = []
             for op in picture.ops:
                 if op.kind == SkPictureOpKind.Save:
-                    layer_stack.push(false)
+                    if layer_stack.len() < _SK_VK_MAX_STACK_DEPTH:
+                        layer_stack.push(false)
                 elif op.kind == SkPictureOpKind.SaveLayer:
-                    layer_stack.push(true)
-                    val pass_bounds = if op.rect.right > op.rect.left and op.rect.bottom > op.rect.top: op.rect else: cull
-                    commands.push(VkCommand(
-                        kind: VkCommandKind.BeginRenderPass,
-                        pipeline_id: 0,
-                        vertex_count: 0,
-                        descriptor_set_id: 0,
-                        render_pass_bounds: pass_bounds
-                    ))
+                    if layer_stack.len() < _SK_VK_MAX_STACK_DEPTH:
+                        layer_stack.push(true)
+                        val pass_bounds = if op.rect.right > op.rect.left and op.rect.bottom > op.rect.top: op.rect else: cull
+                        commands.push(VkCommand(
+                            kind: VkCommandKind.BeginRenderPass,
+                            pipeline_id: 0,
+                            vertex_count: 0,
+                            descriptor_set_id: 0,
+                            render_pass_bounds: pass_bounds
+                        ))
                 elif op.kind == SkPictureOpKind.Restore:
                     if layer_stack.len() > 0:
                         val is_layer = layer_stack[layer_stack.len() - 1]
@@ -751,8 +765,9 @@ impl SkiaVulkanBackend:
                 unique_pipelines: unique
             )
         var op_idx = 0
+        val capped_ops = if picture.op_count < 0: 0 elif picture.op_count > _SK_VK_MAX_SYNTHETIC_OPS: _SK_VK_MAX_SYNTHETIC_OPS else: picture.op_count
         # Synthetic picture without ops list — preserve op_count translation.
-        while op_idx < picture.op_count:
+        while op_idx < capped_ops:
             val paint = sk_paint_new()
             val key = _paint_to_pipeline_key(paint)
             val cached = _find_cached_pipeline(me.pipeline_cache, key)

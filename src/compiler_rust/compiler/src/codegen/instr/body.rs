@@ -1719,7 +1719,19 @@ pub fn compile_function_body<M: Module>(
                                 if val_type.bits() > ret_ty.bits() {
                                     builder.ins().ireduce(ret_ty, rv)
                                 } else if val_type.bits() < ret_ty.bits() {
-                                    builder.ins().uextend(ret_ty, rv)
+                                    let is_signed = matches!(
+                                        func.return_type,
+                                        TypeId::I8 | TypeId::I16 | TypeId::I32
+                                    ) || (matches!(func.return_type, TypeId::I64)
+                                        && matches!(
+                                            vreg_types.get(v).copied(),
+                                            Some(TypeId::I8 | TypeId::I16 | TypeId::I32)
+                                        ));
+                                    if is_signed {
+                                        builder.ins().sextend(ret_ty, rv)
+                                    } else {
+                                        builder.ins().uextend(ret_ty, rv)
+                                    }
                                 } else {
                                     rv
                                 }

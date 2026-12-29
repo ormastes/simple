@@ -35,10 +35,17 @@ class SkCpuSurface:
     pixels: [i64]
     canvas: SkCanvas
 
+val _SK_CPU_MAX_DIM: i64 = 32767
+val _SK_CPU_MAX_PIXELS: i64 = 67108864
+val _SK_CPU_MAX_STACK_DEPTH: i64 = 256
+
 fn sk_cpu_surface_make(width: i64, height: i64) -> SkCpuSurface:
+    if width <= 0 or height <= 0 or width > _SK_CPU_MAX_DIM or height > _SK_CPU_MAX_DIM or width > _SK_CPU_MAX_PIXELS / height:
+        val empty_info = sk_image_info_n32_premul(0, 0)
+        return SkCpuSurface(info: empty_info, pixels: [], canvas: sk_canvas_make(0, 0))
     val info = sk_image_info_n32_premul(width, height)
     val pixel_count = width * height * 4
-    val pixels: [i64] = if pixel_count > 0: [0i64; pixel_count] else: []
+    val pixels: [i64] = [0i64; pixel_count]
     val canvas = sk_canvas_make(width, height)
     SkCpuSurface(info: info, pixels: pixels, canvas: canvas)
 
@@ -60,43 +67,46 @@ impl SkCpuSurface:
 
     fn read_pixels(dst_rect: SkIRect) -> [i64]:
         val w = self.info.width
-        # Preallocate 4*w*h in one shot when the whole rect is inside the
-        # buffer (i64-guarded product, same style as the raster Bitmap.zeros
-        # fix). The push loop below is kept verbatim as the degenerate-path
-        # fallback so an out-of-bounds rect still yields the same shortened,
-        # cursor-ordered result it always did.
-        if dst_rect.right > dst_rect.left and dst_rect.bottom > dst_rect.top:
-            val rw = dst_rect.right.to_i64() - dst_rect.left.to_i64()
-            val rh = dst_rect.bottom.to_i64() - dst_rect.top.to_i64()
-            val total = rw * rh * 4
-            if (total > 0 and total <= 2147483647 and
-                dst_rect.left >= 0 and dst_rect.top >= 0 and
-                dst_rect.right <= w and dst_rect.bottom <= self.info.height):
-                val last = ((dst_rect.bottom.to_i64() - 1) * w +
-                    (dst_rect.right.to_i64() - 1)) * 4
-                if last + 3 < self.pixels.len():
-                    var result: [i64] = [0i64; total]
-                    var write_at = 0
-                    var y = dst_rect.top
-                    while y < dst_rect.bottom:
-                        var x = dst_rect.left
-                        while x < dst_rect.right:
-                            val base = (y * w + x) * 4
-                            result[write_at] = self.pixels[base]
-                            result[write_at + 1] = self.pixels[base + 1]
-                            result[write_at + 2] = self.pixels[base + 2]
-                            result[write_at + 3] = self.pixels[base + 3]
-                            write_at += 4
-                            x = x + 1
-                        y = y + 1
-                    return result
+        val h = self.info.height
+        if w <= 0 or h <= 0 or self.pixels.len() == 0:
+            return []
+        val x0 = if dst_rect.left > 0: dst_rect.left else: 0
+        val y0 = if dst_rect.top > 0: dst_rect.top else: 0
+        val x1 = if dst_rect.right < w: dst_rect.right else: w
+        val y1 = if dst_rect.bottom < h: dst_rect.bottom else: h
+        if x1 <= x0 or y1 <= y0:
+            return []
+        val rw = x1 - x0
+        val rh = y1 - y0
+        if rw > _SK_CPU_MAX_PIXELS / rh:
+            return []
+        val total = rw * rh * 4
+        if total <= 0 or total > 2147483647:
+            return []
+        val last = ((y1 - 1) * w + (x1 - 1)) * 4
+        if last >= 0 and last + 3 < self.pixels.len():
+            var result: [i64] = [0i64; total]
+            var write_at = 0
+            var y = y0
+            while y < y1:
+                var x = x0
+                while x < x1:
+                    val base = (y * w + x) * 4
+                    result[write_at] = self.pixels[base]
+                    result[write_at + 1] = self.pixels[base + 1]
+                    result[write_at + 2] = self.pixels[base + 2]
+                    result[write_at + 3] = self.pixels[base + 3]
+                    write_at += 4
+                    x = x + 1
+                y = y + 1
+            return result
         var result: [i64] = []
-        var y = dst_rect.top
-        while y < dst_rect.bottom:
-            var x = dst_rect.left
-            while x < dst_rect.right:
+        var y = y0
+        while y < y1:
+            var x = x0
+            while x < x1:
                 val base = (y * w + x) * 4
-                if (base + 3) < self.pixels.len():
+                if base >= 0 and (base + 3) < self.pixels.len():
                     result.push(self.pixels[base])
                     result.push(self.pixels[base + 1])
                     result.push(self.pixels[base + 2])
@@ -156,7 +166,7 @@ fn _clone_state(src: CanvasState) -> CanvasState:
     )
 
 fn _clamp_f64_unit(v: f64) -> f64:
-    if v < 0.0: 0.0 elif v > 1.0: 1.0 else: v
+    if not (v > 0.0): 0.0 elif v > 1.0: 1.0 else: v
 
 fn _read_premul_pixel(bitmap: Bitmap, x: i64, y: i64) -> SkColor4f:
     val idx = (y * bitmap.width + x) * 4
@@ -316,8 +326,10 @@ pub fn cpu_backend_new() -> CpuBackend:
 
 impl CpuBackend:
     fn render_picture(picture: SkPicture, cull: SkRect) -> Bitmap:
-        val w = (cull.right - cull.left).to_i64()
-        val h = (cull.bottom - cull.top).to_i64()
+        val raw_w = cull.right - cull.left
+        val raw_h = cull.bottom - cull.top
+        val w = if raw_w == raw_w and raw_w > 0.0 and raw_w < _SK_CPU_MAX_DIM.to_f64(): raw_w.to_i64() elif raw_w >= _SK_CPU_MAX_DIM.to_f64(): _SK_CPU_MAX_DIM else: 1
+        val h = if raw_h == raw_h and raw_h > 0.0 and raw_h < _SK_CPU_MAX_DIM.to_f64(): raw_h.to_i64() elif raw_h >= _SK_CPU_MAX_DIM.to_f64(): _SK_CPU_MAX_DIM else: 1
         val safe_w = if w > 0: w else: 1
         val safe_h = if h > 0: h else: 1
         val bitmap = Bitmap.zeros(safe_w, safe_h)
@@ -348,43 +360,45 @@ impl CpuBackend:
             val op = picture.ops[i]
 
             if op.kind == SkPictureOpKind.Save:
-                val top = match state_stack.at(stack_depth - 1):
-                    Some(value):
-                        value
-                    None:
-                        state_stack[0]
-                state_stack.push(_clone_state(top))
-                stack_depth = stack_depth + 1
-            else:
-                if op.kind == SkPictureOpKind.SaveLayer:
+                if stack_depth < _SK_CPU_MAX_STACK_DEPTH:
                     val top = match state_stack.at(stack_depth - 1):
                         Some(value):
                             value
                         None:
                             state_stack[0]
-                    val layer_color = _paint_color4f(op.paint)
-                    val layer_clip = if _rect_is_empty(op.rect):
-                        SkRect(
-                            left: top.clip.left,
-                            top: top.clip.top,
-                            right: top.clip.right,
-                            bottom: top.clip.bottom
-                        )
-                    else:
-                        intersect_rect(top.clip, _transformed_rect_bounds(op.rect, top.transform))
-                    val layer_bm = Bitmap.zeros(safe_w, safe_h)
-                    val new_state = CanvasState(
-                        alpha: 1.0,
-                        clip: layer_clip,
-                        transform: top.transform,
-                        target: layer_bm,
-                        is_layer: true,
-                        layer_alpha: top.alpha * layer_color.a,
-                        layer_mode: op.paint.blend_mode,
-                        layer_clip: layer_clip
-                    )
-                    state_stack.push(new_state)
+                    state_stack.push(_clone_state(top))
                     stack_depth = stack_depth + 1
+            else:
+                if op.kind == SkPictureOpKind.SaveLayer:
+                    if stack_depth < _SK_CPU_MAX_STACK_DEPTH:
+                        val top = match state_stack.at(stack_depth - 1):
+                            Some(value):
+                                value
+                            None:
+                                state_stack[0]
+                        val layer_color = _paint_color4f(op.paint)
+                        val layer_clip = if _rect_is_empty(op.rect):
+                            SkRect(
+                                left: top.clip.left,
+                                top: top.clip.top,
+                                right: top.clip.right,
+                                bottom: top.clip.bottom
+                            )
+                        else:
+                            intersect_rect(top.clip, _transformed_rect_bounds(op.rect, top.transform))
+                        val layer_bm = Bitmap.zeros(safe_w, safe_h)
+                        val new_state = CanvasState(
+                            alpha: 1.0,
+                            clip: layer_clip,
+                            transform: top.transform,
+                            target: layer_bm,
+                            is_layer: true,
+                            layer_alpha: top.alpha * layer_color.a,
+                            layer_mode: op.paint.blend_mode,
+                            layer_clip: layer_clip
+                        )
+                        state_stack.push(new_state)
+                        stack_depth = stack_depth + 1
                 else:
                     if op.kind == SkPictureOpKind.Restore:
                         if stack_depth > 1:
@@ -516,8 +530,15 @@ impl CpuBackend:
                                             if op.paint.style == SkPaintStyle.Fill and cur.transform.is_identity() and mode == SkBlendMode.SrcOver:
                                                 if op.rx <= 0.0 and op.ry <= 0.0:
                                                     fill_rect(target_bm, visible, color)
-                                                else:
+                                                elif (op.rect.left >= cur.clip.left and op.rect.top >= cur.clip.top and
+                                                    op.rect.right <= cur.clip.right and op.rect.bottom <= cur.clip.bottom):
                                                     fill_rrect(target_bm, op.rect, op.rx, op.ry, color)
+                                                else:
+                                                    val clip_rrect = sk_path_new().add_rrect(
+                                                        sk_rrect_make(op.rect, op.rx, op.ry),
+                                                        SkPathDirection.Cw
+                                                    )
+                                                    _fill_path_mode(target_bm, clip_rrect, cur.clip, color, mode)
                                             else:
                                                 val raw_rrect = sk_path_new().add_rrect(
                                                     sk_rrect_make(op.rect, op.rx, op.ry),

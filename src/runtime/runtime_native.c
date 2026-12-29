@@ -15807,6 +15807,18 @@ int64_t rt_push(int64_t receiver, int64_t value) {
 int8_t rt_array_clear(SplArray* a) {
     RtCoreArray* array = rt_core_array_ptr(a);
     if (!array) return 0;
+    if (array->len > 0 && array->data &&
+        !(array->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED))) {
+        if (__atomic_load_n(&rt_core_num_rc_table.len, __ATOMIC_ACQUIRE) > 0) {
+            int64_t* items = (int64_t*)array->data;
+            int64_t n = array->len;
+            array->len = 0;
+            for (int64_t i = 0; i < n; i++) {
+                rt_num_box_rc_release(items[i]);
+            }
+            return 1;
+        }
+    }
     array->len = 0;
     return 1;
 }

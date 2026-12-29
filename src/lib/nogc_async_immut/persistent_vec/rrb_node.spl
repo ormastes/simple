@@ -188,24 +188,31 @@ fn rrb_array_push<T>(arr: [T], value: T) -> [T]:
 # shift = current bit offset (0 at deepest single-level, 5 at two levels, etc.)
 # The caller is responsible for bounds checking and tail-vs-tree routing.
 fn rrb_get<T>(node: RrbNode<T>?, index: i64, shift: i64) -> T?:
-    if node == None:
+    if node == None or index < 0:
         return None
     match node:
         case Leaf(items):
             # At a leaf: index directly into items
+            if index >= items.len():
+                return None
             return items[index]
         case Branch(children, size_table):
+            if shift < 0:
+                return None
             if size_table == None:
                 # Strict node: radix indexing
                 val child_idx = (index >> shift) & RRB_MASK
+                if child_idx < 0 or child_idx >= children.len():
+                    return None
                 val child = children[child_idx]
                 val sub_index = index & ((1 << shift) - 1)
                 return rrb_get(child, index: sub_index, shift: shift - RRB_BITS)
 
             # Relaxed node: scan size table for the correct child
             val n_children = children.len()
+            val table_len = size_table.len()
             var child_idx = 0
-            while child_idx < n_children:
+            while child_idx < n_children and child_idx < table_len:
                 val child_size = size_table[child_idx]
                 if index < child_size:
                     if child_idx > 0:
@@ -225,15 +232,21 @@ fn rrb_get<T>(node: RrbNode<T>?, index: i64, shift: i64) -> T?:
 # Return a new tree with the value at index replaced.
 # Only copies the path from root to the modified leaf - everything else is shared.
 fn rrb_set<T>(node: RrbNode<T>?, index: i64, value: T, shift: i64) -> RrbNode<T>?:
-    if node == None:
-        return None
+    if node == None or index < 0:
+        return node
     match node:
         case Leaf(items):
+            if index >= items.len():
+                return node
             return rrb_leaf_set(node, index, value)
         case Branch(children, size_table):
+            if shift < 0:
+                return node
             if size_table == None:
                 # Strict node: radix indexing
                 val child_idx = (index >> shift) & RRB_MASK
+                if child_idx < 0 or child_idx >= children.len():
+                    return node
                 val child = children[child_idx]
                 val sub_index = index & ((1 << shift) - 1)
                 val new_child = rrb_set(child, index: sub_index, value: value, shift: shift - RRB_BITS)
@@ -242,8 +255,9 @@ fn rrb_set<T>(node: RrbNode<T>?, index: i64, value: T, shift: i64) -> RrbNode<T>
 
             # Relaxed node: scan size table
             val n_children = children.len()
+            val table_len = size_table.len()
             var child_idx = 0
-            while child_idx < n_children:
+            while child_idx < n_children and child_idx < table_len:
                 val child_size = size_table[child_idx]
                 if index < child_size:
                     var sub_index = index
@@ -286,13 +300,17 @@ fn rrb_push_tail<T>(node: RrbNode<T>?, tail_node: RrbNode<T>, shift: i64) -> Rrb
         case Branch(children, size_table):
             val n_children = children.len()
 
-            if shift == RRB_BITS:
+            if shift <= RRB_BITS:
                 # One level above leaves: insert tail_node directly as new child
                 if n_children >= RRB_BRANCH_FACTOR:
                     # No room - signal overflow
                     return None
                 val new_children = rrb_array_push(children, tail_node)
                 return rrb_branch(new_children, None)
+
+            if n_children == 0:
+                val new_path = rrb_new_path(shift - RRB_BITS, tail_node)
+                return rrb_branch([new_path], None)
 
             # Deeper levels: try to push into the rightmost child
             val rightmost = children[n_children - 1]
@@ -330,7 +348,10 @@ fn rrb_pop_tail<T>(node: RrbNode<T>?, shift: i64) -> RrbNode<T>?:
         case Branch(children, size_table):
             val n_children = children.len()
 
-            if shift == RRB_BITS:
+            if n_children == 0:
+                return None
+
+            if shift <= RRB_BITS:
                 # One level above leaves: remove the last child
                 if n_children <= 1:
                     return None
@@ -367,6 +388,8 @@ fn rrb_rightmost_leaf<T>(node: RrbNode<T>?) -> RrbNode<T>?:
         case Branch(children, size_table):
             # Branch: follow rightmost child
             val n_children = children.len()
+            if n_children == 0:
+                return None
             val rightmost = children[n_children - 1]
             return rrb_rightmost_leaf(rightmost)
 

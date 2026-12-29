@@ -649,6 +649,31 @@ fn pattern_matches_inner(
         }
 
         Pattern::Literal(lit_expr) => {
+            if matches!(lit_expr.as_ref(), Expr::Nil) {
+                if warn_option_pattern_over_result("nil", value) {
+                    return Ok(false);
+                }
+                return Ok(matches!(value, Value::Nil)
+                    || matches!(value, Value::Enum { ref variant, .. } if variant == "None"));
+            }
+            // A `T?` value (`Some(3)`, `Some("hi")`, `Some(true)`) is wrapped
+            // in `Option::Some(...)` on the interpreter while flat on the JIT.
+            // Peel one Option::Some layer for non-nil literal arms so `case 3:`
+            // matches `Some(3)` and never matches `None` / `nil`.
+            let value = match value {
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(inner),
+                } if enum_name == "Option" && variant == "Some" => inner.as_ref(),
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    ..
+                } if enum_name == "Option" && variant == "None" => return Ok(false),
+                Value::Nil => return Ok(false),
+                other => other,
+            };
             match lit_expr.as_ref() {
                 Expr::Integer(_) | Expr::TypedInteger(_, _) => {
                     match value {
@@ -716,13 +741,6 @@ fn pattern_matches_inner(
                     } else {
                         Ok(false)
                     }
-                }
-                Expr::Nil => {
-                    if warn_option_pattern_over_result("nil", value) {
-                        return Ok(false);
-                    }
-                    Ok(matches!(value, Value::Nil)
-                        || matches!(value, Value::Enum { ref variant, .. } if variant == "None"))
                 }
                 _ => Ok(false),
             }
@@ -1138,6 +1156,22 @@ fn pattern_matches_inner(
         }
 
         Pattern::Range { start, end, inclusive } => {
+            // Peel one Option::Some layer so range patterns over `i64?`/`u8?`
+            // match `Some(3)` and never match `None`/`nil`, matching the JIT.
+            let value = match value {
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(inner),
+                } if enum_name == "Option" && variant == "Some" => inner.as_ref(),
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    ..
+                } if enum_name == "Option" && variant == "None" => return Ok(false),
+                Value::Nil => return Ok(false),
+                other => other,
+            };
             // Range patterns only work with integers. Signed and unsigned
             // scrutinees compare by numeric value in i128, so a `Value::UInt`
             // (`u: u64`, `x.to_u64()`) is in `1..=9` exactly when its value is.
@@ -2908,5 +2942,54 @@ main = (from_struct(UnitTag()) - 1) + (from_enum(Foreign.UnitTag) - 2)
                 "expected field `id` alias path for owner-flattened BlockId"
             );
         });
+    }
+
+    #[test]
+    fn literal_and_range_patterns_unwrap_option_some_and_reject_none() {
+        let enums = super::Enums::new();
+        let classes = super::Classes::new();
+        let mut bindings = HashMap::new();
+
+        let pat_3 = Pattern::Literal(Box::new(Expr::Integer(3)));
+        let pat_hi = Pattern::Literal(Box::new(Expr::String("hi".to_string())));
+        let pat_true = Pattern::Literal(Box::new(Expr::Bool(true)));
+        let pat_false = Pattern::Literal(Box::new(Expr::Bool(false)));
+        let pat_nil = Pattern::Literal(Box::new(Expr::Nil));
+        let pat_range = Pattern::Range {
+            start: Box::new(Expr::Integer(1)),
+            end: Box::new(Expr::Integer(5)),
+            inclusive: true,
+        };
+
+        let some_3 = Value::some(Value::Int(3));
+        let some_3_u8 = Value::some(Value::UInt { value: 3, width: 8 });
+        let some_0 = Value::some(Value::Int(0));
+        let some_hi = Value::some(Value::text("hi"));
+        let some_true = Value::some(Value::Bool(true));
+        let some_false = Value::some(Value::Bool(false));
+        let opt_none = Value::none();
+
+        assert!(pattern_matches(&pat_3, &some_3, &mut bindings, &enums, &classes).unwrap());
+        assert!(pattern_matches(&pat_3, &some_3_u8, &mut bindings, &enums, &classes).unwrap());
+        assert!(!pattern_matches(&pat_3, &some_0, &mut bindings, &enums, &classes).unwrap());
+        assert!(!pattern_matches(&pat_3, &opt_none, &mut bindings, &enums, &classes).unwrap());
+        assert!(!pattern_matches(&pat_3, &Value::Nil, &mut bindings, &enums, &classes).unwrap());
+
+        assert!(pattern_matches(&pat_hi, &some_hi, &mut bindings, &enums, &classes).unwrap());
+        assert!(!pattern_matches(&pat_hi, &opt_none, &mut bindings, &enums, &classes).unwrap());
+
+        assert!(pattern_matches(&pat_true, &some_true, &mut bindings, &enums, &classes).unwrap());
+        assert!(!pattern_matches(&pat_true, &some_false, &mut bindings, &enums, &classes).unwrap());
+        assert!(pattern_matches(&pat_false, &some_false, &mut bindings, &enums, &classes).unwrap());
+        assert!(!pattern_matches(&pat_false, &opt_none, &mut bindings, &enums, &classes).unwrap());
+
+        assert!(pattern_matches(&pat_nil, &opt_none, &mut bindings, &enums, &classes).unwrap());
+        assert!(pattern_matches(&pat_nil, &Value::Nil, &mut bindings, &enums, &classes).unwrap());
+        assert!(!pattern_matches(&pat_nil, &some_3, &mut bindings, &enums, &classes).unwrap());
+
+        assert!(pattern_matches(&pat_range, &some_3, &mut bindings, &enums, &classes).unwrap());
+        assert!(!pattern_matches(&pat_range, &some_0, &mut bindings, &enums, &classes).unwrap());
+        assert!(!pattern_matches(&pat_range, &opt_none, &mut bindings, &enums, &classes).unwrap());
+        assert!(!pattern_matches(&pat_range, &Value::Nil, &mut bindings, &enums, &classes).unwrap());
     }
 }

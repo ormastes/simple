@@ -152,6 +152,8 @@ impl StyledLayout:
 # `_text_box_geometry` — no line breaking, no real font metrics); comment
 # nodes still generate no box. The first element child of the document
 # becomes the layout root.
+val STYLE_BRIDGE_MAX_NODES: i64 = 65536
+
 pub fn build_styled_layout(
     tree: DomTree,
     sheet: CssStyleSheet,
@@ -168,12 +170,15 @@ pub fn build_styled_layout(
     var stack_ids: [i64] = []
     var stack_styles: [ComputedStyle] = []
     val root_style = computed_style_default()
+    val max_nodes = tree.nodes.len()
 
     # Seed with the document root's element children.
     match tree.get_node(tree.root_id):
         Some(doc):
             var cid = doc.first_child
-            while cid >= 0:
+            var sib_steps = 0
+            while cid >= 0 and sib_steps < max_nodes and stack_ids.len() < STYLE_BRIDGE_MAX_NODES:
+                sib_steps = sib_steps + 1
                 stack_ids.push(cid)
                 stack_styles.push(root_style)
                 match tree.get_node(cid):
@@ -186,7 +191,7 @@ pub fn build_styled_layout(
 
     var layout_root = -1
     var si = 0
-    while si < stack_ids.len():
+    while si < stack_ids.len() and si < STYLE_BRIDGE_MAX_NODES:
         val nid = stack_ids[si as i32]
         val parent_style = stack_styles[si as i32]
         si = si + 1
@@ -198,13 +203,16 @@ pub fn build_styled_layout(
                         var box = block_flow_box_new(nid, geometry_from_style(style))
                         var kids: [i64] = []
                         var cid2 = node.first_child
-                        while cid2 >= 0:
+                        var child_steps = 0
+                        while cid2 >= 0 and child_steps < max_nodes:
+                            child_steps = child_steps + 1
                             match tree.get_node(cid2):
                                 Some(c2):
                                     if c2.node_type == NodeType.Element:
-                                        kids.push(cid2)
-                                        stack_ids.push(cid2)
-                                        stack_styles.push(style)
+                                        if stack_ids.len() < STYLE_BRIDGE_MAX_NODES:
+                                            kids.push(cid2)
+                                            stack_ids.push(cid2)
+                                            stack_styles.push(style)
                                     elif c2.node_type == NodeType.Text:
                                         # Text nodes generate a box directly here
                                         # (not via the work stack): they never

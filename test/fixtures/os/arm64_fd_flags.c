@@ -40,8 +40,12 @@ void spl_start(void)
             ARM64_VM_USER | ARM64_VM_WRITABLE | ARM64_VM_NO_EXECUTE)) return;
     rt_arm64_record_user_handoff(0x1000, 0x10ff0, root);
     if (rt_arm64_probe_recorded_user_handoff() != 1) return;
-    __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
-        : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
+    uint64_t sctlr_cur;
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr_cur));
+    if (!(sctlr_cur & 1ULL)) {
+        __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
+            : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
+    }
     uint64_t step = arm64_enter_user_virtual(root, 0x1000, 0x10ff0, ARM64_MAIR_VALUE, ARM64_TCR_VALUE);
     if (step) {
         serial_puts("ARM64_FD_FLAGS_FAILED_STEP=");

@@ -1,0 +1,449 @@
+#![allow(primitive_api)]
+# reason: CLI entrypoint returns i64 exit codes (0=ok, 1=usage/infra, 2=validation, 3=policy, 4=tool) and accepts 1-based line/column coordinates.
+# Simple CLI `simple code-mode` Entrypoint
+#
+# Implements §2 CLI contract of the Code Mode design:
+#   simple code-mode search "<query>" [--namespace <ns>] [--json]
+#   simple code-mode describe <tool-id> [--revision <rev>] [--json]
+#   simple code-mode check <file> [--source-stdin] [--json]
+#   simple code-mode complete <file> --line <n> --column <n> [--source-stdin] [--json]
+#   simple code-mode run <file> | --stdin [--revision <rev>] [--json]
+#   simple code-mode serve --stdio
+#
+# Cursor positions are 1-based lines and 1-based UTF-8 byte columns.
+# Exit codes distinguish failure classes:
+#   0 = success
+#   1 = infrastructure / usage failure
+#   2 = validation / syntax / stale catalog failure
+#   3 = policy / approval denied
+#   4 = tool execution failure
+
+use std.cli.cli_util.{get_cli_args}
+use std.io_runtime.{file_exists, read_file_text}
+use std.nogc_sync_mut.sffi.stdin_frame.{stdin_read_line_raw, stdin_read_text}
+use app.cli.command_registry.{cli_command_registry_v1}
+use app.cli.code_mode_http.{code_mode_http_serve}
+use app.plugin.registry.{plugin_manifest_path, load_plugin_manifest, plugin_entries_to_code_mode_catalog}
+use std.editor.extensions.host.{ExtensionHost}
+use std.editor.extensions.manifest_sdn.{extension_manifest_decode}
+use std.common.code_mode.contracts.{
+    ToolDescriptorV1, ToolCatalogSnapshotV1, ToolResultErrorClass,
+    ToolPlacement, ToolBindingKind, ToolEffectClass, ToolApprovalClass,
+    CODE_MODE_DEFAULT_TIMEOUT_MS, CODE_MODE_DEFAULT_MAX_RESULT_BYTES,
+    cm_param, cm_default_context, cm_default_limits, cm_sanitize_ident
+}
+use std.common.code_mode.catalog.{
+    cm_catalog_build, cm_catalog_search, cm_catalog_describe
+}
+use std.common.code_mode.broker.{CodeModeBroker, cm_broker_run_program}
+use std.common.code_mode.mcp_adapter.{
+    cm_search_response_to_json, cm_describe_response_to_json, cm_run_receipt_to_json,
+    cm_json_str, cm_json_extract_str
+}
+use std.common.code_mode.language_service.{
+    cm_complete_buffer, cm_check_buffer, cm_completions_to_json, cm_diagnostics_to_json
+}
+use std.common.code_mode.request_dispatcher.{
+    cm_request_context_local, cm_dispatch_request_scoped
+}
+
+extern fn print_raw(s: text)
+
+fn _cm_cli_usage():
+    print "Simple Code Mode CLI"
+    print ""
+    print "Usage:"
+    print "  simple code-mode search \"<query>\" [--namespace <ns>] [--json]"
+    print "  simple code-mode describe <tool-id> [--revision <rev>] [--json]"
+    print "  simple code-mode check <file> [--source-stdin] [--json]"
+    print "  simple code-mode complete <file> --line <n> --column <n> [--source-stdin] [--json]"
+    print "  simple code-mode run <file> [--revision <rev>] [--json]"
+    print "  simple code-mode run --stdin [--revision <rev>] [--json]"
+    print "  simple code-mode serve --stdio"
+    print "  simple code-mode serve --http [--host 127.0.0.1] [--port 8765] [--token <tok>] [--origin <url>] [--max-requests <n>]"
+    print ""
+    print "Cursor positions use 1-based line numbers and 1-based UTF-8 byte columns."
+
+fn _cm_cli_is_read_only_cmd(name: text) -> bool:
+    name == "info" or name == "brief" or name == "status" or name == "diff" or
+        name == "list" or name == "tree" or name == "targets" or name == "linkers" or
+        name == "inspect" or name == "query" or name == "trace" or name == "tags" or
+        name == "doc-coverage" or name == "build-progress"
+
+pub fn code_mode_cli_build_catalog(workspace_handle: text) -> ToolCatalogSnapshotV1:
+    val ws = if workspace_handle != "": workspace_handle else: "ws:local"
+    var descs: [ToolDescriptorV1] = []
+    # 1. Project root CLI command registry (dormant metadata only)
+    for spec in cli_command_registry_v1():
+        if spec.name == "code-mode":
+            continue
+        val is_ro = _cm_cli_is_read_only_cmd(spec.name)
+        descs.push(ToolDescriptorV1(
+            provider_instance_id: "simple-cli",
+            operation_id: "cli:" + spec.name,
+            tool_name: spec.name,
+            namespace_alias: "cli",
+            simple_fn_name: cm_sanitize_ident("cli_" + spec.name),
+            summary: spec.summary,
+            tags: ["cli", spec.group],
+            params: [],
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}" + "}" + "},\"required\":[]}",
+            output_schema_json: "",
+            effect: if is_ro: ToolEffectClass.ReadOnly else: ToolEffectClass.Mutating,
+            approval: if is_ro: ToolApprovalClass.AutoReadOnly else: ToolApprovalClass.ExplicitApproval,
+            placement: ToolPlacement.SubprocessCli,
+            required_grants: [],
+            timeout_ms: CODE_MODE_DEFAULT_TIMEOUT_MS,
+            max_result_bytes: CODE_MODE_DEFAULT_MAX_RESULT_BYTES,
+            binding_kind: ToolBindingKind.CliSubcommand,
+            binding_ref: "cli:" + spec.name,
+            read_only: is_ro,
+            destructive: false,
+            idempotent: is_ro,
+            open_world: false
+        ))
+    # 2. Add in-process workspace-bounded source read & semantic summary adapters
+    descs.push(ToolDescriptorV1(
+        provider_instance_id: "simple-source",
+        operation_id: "source:read_summary",
+        tool_name: "source_read_summary",
+        namespace_alias: "source",
+        simple_fn_name: "source_read_summary",
+        summary: "Read workspace file line count and byte length safely (read-only).",
+        tags: ["source", "read", "in_process"],
+        params: [cm_param("path", "string", "Relative workspace file path", true)],
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}" + "},\"required\":[\"path\"]}",
+        output_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"lines\":{\"type\":\"integer\"},\"bytes\":{\"type\":\"integer\"}" + "}" + "}",
+        effect: ToolEffectClass.ReadOnly,
+        approval: ToolApprovalClass.AutoReadOnly,
+        placement: ToolPlacement.InProcess,
+        required_grants: [],
+        timeout_ms: CODE_MODE_DEFAULT_TIMEOUT_MS,
+        max_result_bytes: CODE_MODE_DEFAULT_MAX_RESULT_BYTES,
+        binding_kind: ToolBindingKind.McpTool,
+        binding_ref: "source:read_summary",
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false
+    ))
+    # 3. Project dormant ExtensionHost builtin plugin tool (zero eager activation)
+    val dormant_ext = _cm_cli_dormant_extension_host()
+    val ext_snap = dormant_ext.code_mode_catalog_snapshot(ws)
+    for ed in ext_snap.descriptors:
+        descs.push(ed)
+    # 4. Project installed SFFI plugin entries (dormant, zero dlopen)
+    val plugin_entries = load_plugin_manifest(plugin_manifest_path())
+    if plugin_entries.len() > 0:
+        val p_snap = plugin_entries_to_code_mode_catalog(plugin_entries, ws)
+        for pd in p_snap.descriptors:
+            descs.push(pd)
+    cm_catalog_build("simple-cli-v1", "policy-v1", ws, descs)
+
+fn _cm_cli_dormant_extension_host() -> ExtensionHost:
+    val sdn =
+        "extension:\n" +
+        "  schema: \"simple.ide.extension/1\"\n" +
+        "  id: \"builtin.codemode_probe\"\n" +
+        "  display_name: \"Builtin Code Mode Probe\"\n" +
+        "  version: \"1.0.0\"\n" +
+        "  host: \"in_process\"\n" +
+        "permissions:\n" +
+        "  workspace_read: true\n" +
+        "activation:\n" +
+        '  events: ["onTool:probe.ping", "onCommand:probe.ping"]' + "\n" +
+        "contributes:\n" +
+        '  tools: [{id: "probe.ping", name: "plugin_probe_ping", namespace: "plugin", summary: "Dormant plugin probe activated only on invoke", effect: "read_only", command_ref: "probe.ping"}]' + "\n"
+    var host = ExtensionHost.new()
+    val loaded = extension_manifest_decode(sdn)
+    if loaded.ok:
+        host.register_manifest(loaded.manifest, "<builtin:codemode_probe>")
+        host.register_command_handler("builtin.codemode_probe", "probe.ping", "Probe Ping", fn(payload: text) -> Result<text, text>:
+            Ok("{\"plugin\":\"builtin.codemode_probe\",\"activated\":true,\"status\":\"ok\"}")
+        )
+    host
+
+fn _cm_cli_safe_rel_path(path: text) -> bool:
+    val p = path.trim()
+    if p == "" or p.starts_with("/") or p.starts_with("\\") or p.contains(".."):
+        return false
+    true
+
+fn _cm_cli_dispatch_builtin(binding_ref: text, args_json: text) -> Result<text, text>:
+    if binding_ref == "cli:info":
+        return Ok("{\"tool\":\"cli:info\",\"status\":\"ok\",\"catalog\":\"simple-cli-v1\"}")
+    if binding_ref == "cli:targets":
+        return Ok("{\"targets\":[\"x86_64-unknown-linux-gnu\",\"aarch64-unknown-linux-gnu\",\"x86_64-pc-windows-msvc\",\"aarch64-apple-darwin\"]}")
+    if binding_ref == "cli:linkers":
+        return Ok("{\"linkers\":[\"internal:elf\",\"lld\",\"ld\",\"link.exe\"]}")
+    if binding_ref == "source:read_summary":
+        val p = cm_json_extract_str(args_json, "path")
+        val target = if p != "": p else: cm_json_extract_str(args_json, "value")
+        if not _cm_cli_safe_rel_path(target):
+            return Err("invalid or outside-workspace path: " + target)
+        if not file_exists(target):
+            return Err("file not found: " + target)
+        val txt = read_file_text(target) ?? ""
+        val lines = txt.split("\n").len()
+        return Ok("{\"path\":" + cm_json_str(target) + ",\"lines\":" + "{lines}" + ",\"bytes\":" + "{txt.byte_len()}" + "}")
+    if binding_ref == "probe.ping":
+        var host = _cm_cli_dormant_extension_host()
+        return host.code_mode_invoke("plugin_probe_ping", args_json)
+    Err("no in-process adapter bound for " + binding_ref)
+
+fn _cm_cli_flag_value(args: [text], flag: text) -> text:
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == flag and i + 1 < args.len():
+            return args[i + 1]
+        if a.starts_with(flag + "="):
+            return a.substring(flag.byte_len() + 1)
+        i = i + 1
+    ""
+
+fn _cm_cli_has_flag(args: [text], flag: text) -> bool:
+    for a in args:
+        if a == flag:
+            return true
+    false
+
+fn _cm_cli_parse_i64(raw: text, default_val: i64) -> i64:
+    val s = raw.trim()
+    if s == "":
+        return default_val
+    var acc: i64 = 0
+    var i = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return default_val
+        acc = (acc * 10) + (b - 48)
+        i = i + 1
+    acc
+
+fn _cm_cli_read_all_stdin() -> text:
+    var lines: [text] = []
+    while true:
+        val line = stdin_read_line_raw()
+        if line == "":
+            break
+        lines.push(line)
+    lines.join("")
+
+fn _cm_cli_exit_for_error_class(cls: ToolResultErrorClass) -> i64:
+    match cls:
+        case ToolResultErrorClass.Ok: 0
+        case ToolResultErrorClass.ValidationError: 2
+        case ToolResultErrorClass.StaleCatalog: 2
+        case ToolResultErrorClass.BudgetExceeded: 2
+        case ToolResultErrorClass.PolicyDenied: 3
+        case ToolResultErrorClass.ApprovalRequired: 3
+        case ToolResultErrorClass.ToolFailure: 4
+        case _: 1
+
+fn _cm_cli_serve_stdio(snap: ToolCatalogSnapshotV1) -> i64:
+    val ctx = cm_request_context_local(snap.workspace_handle)
+    val dispatch_cb = fn(binding_ref: text, args_json: text) -> Result<text, text>:
+        _cm_cli_dispatch_builtin(binding_ref, args_json)
+    var jsonl_mode = false
+    while true:
+        var content_len: i64 = 0
+        var msg = ""
+        while true:
+            val raw = stdin_read_line_raw()
+            if raw == "":
+                if content_len > 0:
+                    break
+                return 0
+            val trimmed = raw.trim()
+            if trimmed == "":
+                if content_len > 0:
+                    break
+                continue
+            if trimmed.starts_with("{"):
+                jsonl_mode = true
+                msg = trimmed
+                break
+            if trimmed.starts_with("Content-Length:"):
+                content_len = _cm_cli_parse_i64(trimmed.substring(15), 0)
+        if msg == "" and content_len > 0:
+            msg = stdin_read_text(content_len)
+        if msg == "":
+            return 0
+        match cm_dispatch_request_scoped("simple-code-mode", "1.0.0", snap, ctx, msg, dispatch_cb):
+            case Some(resp):
+                if jsonl_mode:
+                    print_raw(resp + "\n")
+                else:
+                    print_raw("Content-Length: " + "{resp.byte_len()}" + "\r\n\r\n" + resp)
+            case None:
+                pass_do_nothing
+    0
+
+fn _cm_cli_strip_prefix(all_args: [text]) -> [text]:
+    var out: [text] = []
+    var seen = false
+    for a in all_args:
+        if seen:
+            out.push(a)
+        elif a == "code-mode" or a.ends_with("code_mode_entry.spl"):
+            seen = true
+    if seen:
+        return out
+    all_args
+
+pub fn code_mode_cli_run(args: [text]) -> i64:
+    if args.len() == 0 or args[0] == "-h" or args[0] == "--help" or args[0] == "help":
+        _cm_cli_usage()
+        return 0
+    val sub = args[0]
+    val as_json = _cm_cli_has_flag(args, "--json")
+    val snap = code_mode_cli_build_catalog("ws:local")
+
+    if sub == "search":
+        var query = ""
+        if args.len() >= 2 and not args[1].starts_with("-"):
+            query = args[1]
+        val ns = _cm_cli_flag_value(args, "--namespace")
+        val resp = cm_catalog_search(snap, query, ns, "", 50)
+        if as_json:
+            print cm_search_response_to_json(resp)
+            return 0
+        print "catalog_revision: " + resp.catalog_revision
+        print "matches: " + "{resp.total_matches}"
+        for h in resp.hits:
+            print "  " + h.operation_id + " (" + h.simple_fn_name + ") [" + h.effect + "] - " + h.summary
+        return 0
+
+    if sub == "describe":
+        if args.len() < 2 or args[1].starts_with("-"):
+            print "error: describe requires <tool-id>"
+            return 1
+        val rev = _cm_cli_flag_value(args, "--revision")
+        val resp = cm_catalog_describe(snap, [args[1]], rev)
+        if as_json:
+            print cm_describe_response_to_json(resp)
+        elif not resp.ok:
+            print "error: " + resp.error_message
+        else:
+            for e in resp.entries:
+                print e.operation_id + " [" + e.effect + ", " + e.placement + "]"
+                print "  " + e.simple_signature
+                print "  " + e.summary
+        if not resp.ok:
+            return _cm_cli_exit_for_error_class(resp.error_class)
+        if resp.entries.len() == 0:
+            return 2
+        return 0
+
+    if sub == "check":
+        val use_stdin = _cm_cli_has_flag(args, "--source-stdin")
+        var source = ""
+        if use_stdin:
+            source = _cm_cli_read_all_stdin()
+        elif args.len() >= 2 and not args[1].starts_with("-"):
+            if not file_exists(args[1]):
+                print "error: file not found: " + args[1]
+                return 1
+            source = read_file_text(args[1]) ?? ""
+        else:
+            print "error: check requires <file> or --source-stdin"
+            return 1
+        val diags = cm_check_buffer(source, snap, cm_default_limits())
+        if as_json:
+            print cm_diagnostics_to_json(diags, snap.revision)
+        elif diags.len() == 0:
+            print "ok (" + snap.revision + ")"
+        else:
+            for d in diags:
+                print "line " + "{d.line}" + ":" + "{d.column}" + " [" + d.code + "] " + d.message
+        if diags.len() > 0:
+            return 2
+        return 0
+
+    if sub == "complete":
+        val use_stdin = _cm_cli_has_flag(args, "--source-stdin")
+        val line1 = _cm_cli_parse_i64(_cm_cli_flag_value(args, "--line"), 1)
+        val col1 = _cm_cli_parse_i64(_cm_cli_flag_value(args, "--column"), 1)
+        var source = ""
+        if use_stdin:
+            source = _cm_cli_read_all_stdin()
+        elif args.len() >= 2 and not args[1].starts_with("-"):
+            if not file_exists(args[1]):
+                print "error: file not found: " + args[1]
+                return 1
+            source = read_file_text(args[1]) ?? ""
+        else:
+            print "error: complete requires <file> or --source-stdin"
+            return 1
+        val items = cm_complete_buffer(source, line1, col1, snap)
+        if as_json:
+            print cm_completions_to_json(items, snap.revision)
+            return 0
+        for it in items:
+            print it.label + " [" + it.kind + "] - " + it.detail
+        return 0
+
+    if sub == "run":
+        val use_stdin = _cm_cli_has_flag(args, "--stdin")
+        val rev = _cm_cli_flag_value(args, "--revision")
+        var source = ""
+        if use_stdin:
+            source = _cm_cli_read_all_stdin()
+        elif args.len() >= 2 and not args[1].starts_with("-"):
+            if not file_exists(args[1]):
+                print "error: file not found: " + args[1]
+                return 1
+            source = read_file_text(args[1]) ?? ""
+        else:
+            print "error: run requires <file> or --stdin"
+            return 1
+        val ctx = cm_default_context(snap.workspace_handle, rev)
+        val broker = CodeModeBroker.create(snap, fn(bref: text, ajson: text) -> Result<text, text>:
+            _cm_cli_dispatch_builtin(bref, ajson)
+        )
+        val receipt = cm_broker_run_program(broker, source, "{}", ctx, cm_default_limits())
+        if as_json:
+            print cm_run_receipt_to_json(receipt)
+        elif receipt.status == "ok":
+            print receipt.output_text
+        else:
+            print "error [" + receipt.status + "]: " + receipt.error_message
+        return _cm_cli_exit_for_error_class(receipt.error_class)
+
+    if sub == "serve":
+        if _cm_cli_has_flag(args, "--http"):
+            val host = _cm_cli_flag_value(args, "--host")
+            val port = _cm_cli_parse_i64(_cm_cli_flag_value(args, "--port"), 8765)
+            val token = _cm_cli_flag_value(args, "--token")
+            val origin = _cm_cli_flag_value(args, "--origin")
+            val max_req = _cm_cli_parse_i64(_cm_cli_flag_value(args, "--max-requests"), 0)
+            var origins: [text] = []
+            if origin != "":
+                origins.push(origin)
+            else:
+                origins.push("*")
+            val dispatch_cb = fn(bref: text, ajson: text) -> Result<text, text>:
+                _cm_cli_dispatch_builtin(bref, ajson)
+            return code_mode_http_serve(
+                if host != "": host else: "127.0.0.1",
+                port,
+                token,
+                origins,
+                snap.workspace_handle,
+                snap,
+                dispatch_cb,
+                max_req
+            )
+        return _cm_cli_serve_stdio(snap)
+
+    print "error: unknown code-mode subcommand: " + sub
+    _cm_cli_usage()
+    1
+
+fn main() -> i64:
+    code_mode_cli_run(_cm_cli_strip_prefix(get_cli_args()))
+
+export code_mode_cli_build_catalog
+export code_mode_cli_run

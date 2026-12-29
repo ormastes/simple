@@ -88,11 +88,16 @@ fn _is_whitespace(c: i64) -> bool:
 # and all classification helpers above treat it as "not a match".
 # ============================================================================
 
-fn _peek(source: String, pos: i64) -> i64:
-    val bytes = source.bytes()
+val CSS_MAX_INPUT_BYTES: i64 = 1048576
+val CSS_MAX_TOKENS: i64 = 65536
+
+fn _peek_byte(bytes: [u8], pos: i64) -> i64:
     if pos < 0 or pos >= bytes.len():
         return -1
     (bytes[pos] as i64) & 0xff
+
+fn _peek(source: String, pos: i64) -> i64:
+    _peek_byte(source.bytes(), pos)
 
 # ============================================================================
 # _slice_text — copy source[start..end) back into a String.
@@ -111,21 +116,23 @@ fn _slice_text(source: String, start: i64, end: i64) -> String:
 
 fn tokenize_css(source: String) -> [CssToken]:
     var tokens: [CssToken] = []
-    val n = source.bytes().len()
+    val bytes = source.bytes()
+    val raw_n = bytes.len()
+    val n = if raw_n > CSS_MAX_INPUT_BYTES: CSS_MAX_INPUT_BYTES else: raw_n
     var i = 0
     var line = 1
     var col = 1
 
-    while i < n:
-        val c = _peek(source, i)
+    while i < n and tokens.len() < CSS_MAX_TOKENS:
+        val c = _peek_byte(bytes, i)
 
         # --- whitespace (run collapsed into one Whitespace token) ---
         if _is_whitespace(c):
             val ws_start_line = line
             val ws_start_col = col
             val ws_start = i
-            while i < n and _is_whitespace(_peek(source, i)):
-                if _peek(source, i) == 10:
+            while i < n and _is_whitespace(_peek_byte(bytes, i)):
+                if _peek_byte(bytes, i) == 10:
                     line = line + 1
                     col = 1
                 else:
@@ -136,7 +143,7 @@ fn tokenize_css(source: String) -> [CssToken]:
             continue
 
         # --- block comment `/* ... */` (emitted) ---
-        if c == 47 and _peek(source, i + 1) == 42:
+        if c == 47 and _peek_byte(bytes, i + 1) == 42:
             val start_col = col
             val start_line = line
             # skip opening `/*`
@@ -145,8 +152,8 @@ fn tokenize_css(source: String) -> [CssToken]:
             val inner_start = i
             var inner_end = i
             while i < n:
-                val bc = _peek(source, i)
-                if bc == 42 and _peek(source, i + 1) == 47:
+                val bc = _peek_byte(bytes, i)
+                if bc == 42 and _peek_byte(bytes, i + 1) == 47:
                     inner_end = i
                     i = i + 2
                     col = col + 2
@@ -172,8 +179,8 @@ fn tokenize_css(source: String) -> [CssToken]:
             col = col + 1
             val inner_start = i
             var inner_end = i
-            while i < n and _peek(source, i) != quote:
-                if _peek(source, i) == 10:
+            while i < n and _peek_byte(bytes, i) != quote:
+                if _peek_byte(bytes, i) == 10:
                     line = line + 1
                     col = 1
                 else:
@@ -190,12 +197,12 @@ fn tokenize_css(source: String) -> [CssToken]:
             continue
 
         # --- at-keyword `@name` (only if followed by ident-start) ---
-        if c == 64 and _is_ident_start(_peek(source, i + 1)):
+        if c == 64 and _is_ident_start(_peek_byte(bytes, i + 1)):
             # skip `@`
             i = i + 1
             col = col + 1
             val start = i
-            while i < n and _is_ident_continue(_peek(source, i)):
+            while i < n and _is_ident_continue(_peek_byte(bytes, i)):
                 i = i + 1
                 col = col + 1
             val text = _slice_text(source, start, i)
@@ -203,12 +210,12 @@ fn tokenize_css(source: String) -> [CssToken]:
             continue
 
         # --- hash `#name` (only if followed by ident-continue) ---
-        if c == 35 and _is_ident_continue(_peek(source, i + 1)):
+        if c == 35 and _is_ident_continue(_peek_byte(bytes, i + 1)):
             # skip `#`
             i = i + 1
             col = col + 1
             val start = i
-            while i < n and _is_ident_continue(_peek(source, i)):
+            while i < n and _is_ident_continue(_peek_byte(bytes, i)):
                 i = i + 1
                 col = col + 1
             val text = _slice_text(source, start, i)
@@ -218,7 +225,7 @@ fn tokenize_css(source: String) -> [CssToken]:
         # --- identifier ---
         if _is_ident_start(c):
             val start = i
-            while i < n and _is_ident_continue(_peek(source, i)):
+            while i < n and _is_ident_continue(_peek_byte(bytes, i)):
                 i = i + 1
                 col = col + 1
             val text = _slice_text(source, start, i)
@@ -228,14 +235,14 @@ fn tokenize_css(source: String) -> [CssToken]:
         # --- number (int or float) ---
         if _is_digit(c):
             val start = i
-            while i < n and _is_digit(_peek(source, i)):
+            while i < n and _is_digit(_peek_byte(bytes, i)):
                 i = i + 1
                 col = col + 1
-            if i < n and _peek(source, i) == 46 and _is_digit(_peek(source, i + 1)):
+            if i < n and _peek_byte(bytes, i) == 46 and _is_digit(_peek_byte(bytes, i + 1)):
                 # consume `.` and fractional digits
                 i = i + 1
                 col = col + 1
-                while i < n and _is_digit(_peek(source, i)):
+                while i < n and _is_digit(_peek_byte(bytes, i)):
                     i = i + 1
                     col = col + 1
             val text = _slice_text(source, start, i)

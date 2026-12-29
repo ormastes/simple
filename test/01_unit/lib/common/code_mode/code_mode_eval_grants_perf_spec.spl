@@ -1,0 +1,143 @@
+# Unit tests for Code Mode evaluator (positional/named args, field projection),
+# single-use grants, unknown-outcome write protection, 10-call workflow, and 200-tool catalog search
+
+use std.spec.{describe, it, expect}
+use std.common.code_mode.{
+    ToolDescriptorV1, ToolCatalogSnapshotV1, ToolInvokeContextV1,
+    ToolResultErrorClass, CodeModeRunLimitsV1, CodeModeBroker,
+    cm_param, cm_tool_descriptor_from_mcp, cm_catalog_build,
+    cm_catalog_search, cm_default_context, cm_default_limits,
+    cm_broker_run_program, cm_json_extract_str
+}
+
+fn _reports_catalog() -> ToolCatalogSnapshotV1:
+    val base = cm_tool_descriptor_from_mcp(
+        "reports-mcp", "reports", "list_checks",
+        "List workspace checks and failure count.",
+        "{\"type\":\"object\",\"properties\":{\"workspace\":{\"type\":\"string\"}" + "},\"required\":[\"workspace\"]}",
+        true, false, true, false, ["reports"]
+    )
+    val t_read = ToolDescriptorV1(
+        provider_instance_id: base.provider_instance_id,
+        operation_id: base.operation_id,
+        tool_name: base.tool_name,
+        namespace_alias: base.namespace_alias,
+        simple_fn_name: base.simple_fn_name,
+        summary: base.summary,
+        tags: base.tags,
+        params: [cm_param("workspace", "string", "Workspace name", true)],
+        input_schema_json: base.input_schema_json,
+        output_schema_json: base.output_schema_json,
+        effect: base.effect,
+        approval: base.approval,
+        placement: base.placement,
+        required_grants: base.required_grants,
+        timeout_ms: base.timeout_ms,
+        max_result_bytes: base.max_result_bytes,
+        binding_kind: base.binding_kind,
+        binding_ref: base.binding_ref,
+        read_only: base.read_only,
+        destructive: base.destructive,
+        idempotent: base.idempotent,
+        open_world: base.open_world
+    )
+    val t_write = cm_tool_descriptor_from_mcp(
+        "reports-mcp", "reports", "publish_report",
+        "Publish report artifact (mutating).",
+        "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}" + "},\"required\":[\"id\"]}",
+        false, false, false, false, ["reports", "write"]
+    )
+    cm_catalog_build("rep-v2", "pol-1", "ws:current", [t_read, t_write])
+
+describe "Code Mode evaluator, grants, replay safety, and scale":
+    it "runs the exact §2 Simple workflow with positional args and JSON field projection":
+        val snap = _reports_catalog()
+        val broker = CodeModeBroker.create(snap, fn(tool_ref: text, args_json: text) -> Result<text, text>:
+            if tool_ref == "list_checks":
+                val ws = cm_json_extract_str(args_json, "workspace")
+                if ws != "current_workspace":
+                    return Err("wrong workspace arg: " + ws)
+                return Ok("{\"workspace\":\"current_workspace\",\"passed\":12,\"failed\":3}")
+            Err("unexpected: " + tool_ref)
+        )
+        val src =
+            'use tools.core.{ToolError}' + "\n" +
+            'use tools.reports.{list_checks}' + "\n" +
+            "fn main() -> Result<i64, ToolError>:\n" +
+            "    val summary = list_checks(\"current_workspace\")?\n" +
+            "    Ok(summary.failed)\n"
+        val ctx = cm_default_context("ws:current", snap.revision)
+        val receipt = cm_broker_run_program(broker, src, "{}", ctx, cm_default_limits())
+        expect(receipt.status).to_equal("ok")
+        expect(receipt.calls.len()).to_equal(1)
+        expect(receipt.output_text).to_equal("3")
+
+    it "supports named Simple arguments and enforces single-use grants + unknown-outcome replay block":
+        val snap = _reports_catalog()
+        val ctx = cm_default_context("ws:current", snap.revision)
+
+        # Single-use grant allows exactly ONE write call; second call is denied
+        var broker = CodeModeBroker.create(snap, fn(tool_ref: text, args_json: text) -> Result<text, text>:
+            val rid = cm_json_extract_str(args_json, "id")
+            Ok("published:" + rid)
+        )
+        broker.grant_single_use("publish_report")
+        val two_writes = "val a = publish_report(id: \"r1\")?\nval b = publish_report(id: \"r2\")?\nreturn b"
+        val res_two = cm_broker_run_program(broker, two_writes, "{}", ctx, cm_default_limits())
+        expect(res_two.status).to_equal("approval_required")
+        expect(res_two.calls.len()).to_equal(2)
+        expect(res_two.calls[0].status).to_equal("ok")
+        expect(res_two.calls[1].status).to_equal("denied")
+
+        # Unknown completion outcome blocks automatic replay even with allow_mutating=true
+        val mut_ctx = ToolInvokeContextV1(
+            correlation_id: "cm-mut-1",
+            principal_id: "local",
+            workspace_handle: "ws:current",
+            catalog_revision: snap.revision,
+            granted_scopes: ["workspace_read"],
+            allow_mutating: true,
+            deadline_ms: 15000,
+            cancelled: false
+        )
+        var unk_broker = CodeModeBroker.create(snap, fn(tool_ref: text, args_json: text) -> Result<text, text>:
+            Err("unknown_completion: transport disconnected mid-write")
+        )
+        val first_try = cm_broker_run_program(unk_broker, "val a = publish_report(id: \"r1\")?", "{}", mut_ctx, cm_default_limits())
+        expect(first_try.status).to_equal("unknown_completion")
+        expect(first_try.calls.len()).to_equal(1)
+        expect(first_try.calls[0].status).to_equal("unknown_completion")
+
+    it "runs a 10-call read-only workflow and searches a 200-descriptor catalog deterministically":
+        var descs: [ToolDescriptorV1] = []
+        var i = 0
+        while i < 200:
+            descs.push(cm_tool_descriptor_from_mcp(
+                "scale-mcp", "bench", "bench_read_" + "{i}",
+                "Benchmark read operation #" + "{i}",
+                "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+                true, false, true, false, ["bench"]
+            ))
+            i = i + 1
+        val big_snap = cm_catalog_build("scale-gen-1", "pol-1", "ws:scale", descs)
+        expect(big_snap.descriptors.len()).to_equal(200)
+
+        val search_res = cm_catalog_search(big_snap, "bench_read_199", "bench", "", 10)
+        expect(search_res.total_matches).to_equal(1)
+        expect(search_res.hits[0].tool_name).to_equal("bench_read_199")
+
+        # 10-call workflow in-process with parity against direct handler
+        val broker = CodeModeBroker.create(big_snap, fn(tool_ref: text, args_json: text) -> Result<text, text>:
+            Ok("res:" + tool_ref)
+        )
+        var lines: [text] = []
+        var k = 0
+        while k < 10:
+            lines.push("val v" + "{k}" + " = bench_read_" + "{k}" + "({})?")
+            k = k + 1
+        lines.push("return v9")
+        val ctx = cm_default_context("ws:scale", big_snap.revision)
+        val receipt = cm_broker_run_program(broker, lines.join("\n"), "{}", ctx, cm_default_limits())
+        expect(receipt.status).to_equal("ok")
+        expect(receipt.calls.len()).to_equal(10)
+        expect(receipt.output_text).to_equal("res:bench_read_9")

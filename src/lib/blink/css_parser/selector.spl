@@ -118,47 +118,28 @@ fn str_split_char(s: String, delim: i64) -> [String]:
     parts.push(s.slice(start, length))
     parts
 
+val CSS_SELECTOR_MAX_LENGTH: i64 = 4096
+val CSS_SELECTOR_MAX_COMPOUNDS: i64 = 64
+val CSS_SELECTOR_MAX_SIMPLES: i64 = 64
+val CSS_SELECTOR_MAX_ANCESTOR_STEPS: i64 = 4096
+
 # Trim leading and trailing ASCII spaces/tabs from a string.
 fn str_trim(s: String) -> String:
     val length = s.byte_len()
-    var lo = 0
-    while lo < length:
-        val ch = (s.byte_at(lo) as i64)
-        if ch != 32 && ch != 9:
-            lo = length   # break
-        lo = lo + 1
-    # Undo the overshoot: lo is now one past the first non-space.
-    # Re-scan properly.
     var left = 0
     while left < length:
         val ch = (s.byte_at(left) as i64)
-        if ch != 32 && ch != 9:
-            left = length + 1   # signal found
-        else:
-            left = left + 1
-    if left == length:
-        # All spaces — return empty string.
+        if ch != 32 and ch != 9:
+            break
+        left = left + 1
+    if left >= length:
         return ""
-    left = left - 1   # fix overshoot
-    # Intentional re-scan to get correct left index.
-    left = 0
-    var found_left = false
-    while left < length && !found_left:
-        val ch = (s.byte_at(left) as i64)
-        if ch != 32 && ch != 9:
-            found_left = true
-        else:
-            left = left + 1
     var right = length - 1
-    var found_right = false
-    while right >= 0 && !found_right:
+    while right > left:
         val ch = (s.byte_at(right) as i64)
-        if ch != 32 && ch != 9:
-            found_right = true
-        else:
-            right = right - 1
-    if !found_left:
-        return ""
+        if ch != 32 and ch != 9:
+            break
+        right = right - 1
     s.slice(left, right + 1)
 
 # Return true if the space-separated token list `class_value` contains `token`.
@@ -179,7 +160,7 @@ fn class_list_contains(class_value: String, token: String) -> bool:
 # Returns None on error, Some(CompoundSelector) on success.
 fn parse_compound(raw: String) -> Option<CompoundSelector>:
     val length = raw.byte_len()
-    if length == 0:
+    if length == 0 or length > CSS_SELECTOR_MAX_LENGTH:
         return None
     val compound = compound_selector_new()
     # Walk character by character building token runs.
@@ -195,6 +176,8 @@ fn parse_compound(raw: String) -> Option<CompoundSelector>:
             ch = (raw.byte_at(i) as i64)
         val flush = i == length || ch == 46 || ch == 35 || ch == 91 || ch == 58   # . # [ :
         if flush && state != 0:
+            if compound.simples.len() >= CSS_SELECTOR_MAX_SIMPLES:
+                return None
             val token = raw.slice(token_start, i)
             if state == 1:
                 # Type selector.
@@ -261,7 +244,7 @@ fn parse_selector(selector_text: String) -> Option<ComplexSelector>:
     # Strategy: walk byte by byte, collecting UTF-8-intact segments and
     # recording Child vs Descendant combinators between them.
     val length = selector_text.byte_len()
-    if length == 0:
+    if length == 0 or length > CSS_SELECTOR_MAX_LENGTH:
         return None
     # Phase 1: collect tokens separated by whitespace or '>'.
     # A token is either ">" or a non-empty identifier chunk.
@@ -324,6 +307,8 @@ fn parse_selector(selector_text: String) -> Option<ComplexSelector>:
                 else:
                     complex.combinators.push(Combinator.Descendant)
             complex.compounds.push(compound)
+            if complex.compounds.len() > CSS_SELECTOR_MAX_COMPOUNDS:
+                return None
             expecting_combinator = true
             prev_was_gt = false
             next_combinator_is_child = false
@@ -443,8 +428,13 @@ fn matches_complex_with_state(tree: DomTree, node_id: i64, selector: ComplexSele
 # Internal: compounds[compound_idx] already matched at anchored_id; check the
 # remaining compounds to its left, trying every viable ancestor (backtracking).
 fn complex_matches_upward(tree: DomTree, anchored_id: i64, selector: ComplexSelector, compound_idx: i64, state: InteractionState) -> bool:
+    _complex_matches_upward_bounded(tree, anchored_id, selector, compound_idx, state, CSS_SELECTOR_MAX_ANCESTOR_STEPS)
+
+fn _complex_matches_upward_bounded(tree: DomTree, anchored_id: i64, selector: ComplexSelector, compound_idx: i64, state: InteractionState, budget: i64) -> bool:
     if compound_idx == 0:
         return true
+    if budget <= 0:
+        return false
     val combinator = selector.combinators[compound_idx - 1]
     val maybe_current = tree.get_node(anchored_id)
     val current = match maybe_current:
@@ -463,16 +453,21 @@ fn complex_matches_upward(tree: DomTree, anchored_id: i64, selector: ComplexSele
                 return false
         if !matches_compound_with_state(parent_node, parent_id, selector.compounds[compound_idx - 1], state):
             return false
-        complex_matches_upward(tree, parent_id, selector, compound_idx - 1, state)
+        _complex_matches_upward_bounded(tree, parent_id, selector, compound_idx - 1, state, budget - 1)
     else:
         # Descendant: try EVERY matching ancestor until one satisfies the rest.
         var ancestor_id = current.parent
-        while ancestor_id >= 0:
+        var hops = 0
+        var remaining = budget
+        val max_hops = tree.nodes.len()
+        while ancestor_id >= 0 and hops < max_hops and remaining > 0:
+            hops = hops + 1
+            remaining = remaining - 1
             val maybe_anc = tree.get_node(ancestor_id)
             match maybe_anc:
                 case Some(anc_node):
                     if matches_compound_with_state(anc_node, ancestor_id, selector.compounds[compound_idx - 1], state):
-                        if complex_matches_upward(tree, ancestor_id, selector, compound_idx - 1, state):
+                        if _complex_matches_upward_bounded(tree, ancestor_id, selector, compound_idx - 1, state, remaining):
                             return true
                     ancestor_id = anc_node.parent
                 case None:

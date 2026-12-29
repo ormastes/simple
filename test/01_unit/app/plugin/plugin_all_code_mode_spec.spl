@@ -1,0 +1,90 @@
+# Code Mode verification across all plugin hosts, registries, and manifests
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{read_file_text}
+use std.common.code_mode.{cm_catalog_search, cm_descriptors_from_mcp_manifest_sdn}
+use std.editor.extensions.host.{ExtensionHost}
+use std.editor.extensions.manifest_sdn.{extension_manifest_decode}
+use app.plugin.registry.{plugin_entry_new, plugin_entries_to_code_mode_catalog}
+use std.nogc_sync_mut.composition.cli_registry.{
+    InProcessCliProviderV1, SimpleCliRegistryV1, simple_cli_registry_code_mode_catalog_v1
+}
+use common.plugin.iface_id.{CODE_MODE_TOOL_PROVIDER_IFACE_NAME_V1, code_mode_tool_provider_iface_v1}
+use tooling_kernel.plugin_adapter.adapter.{tooling_adapter_code_mode_descriptor_v1}
+
+describe "Code Mode applied across all plugin systems":
+    it "indexes dormant editor extension tool contributions and activates only on invoke":
+        val sdn =
+            "extension:\n" +
+            "  schema: \"simple.ide.extension/1\"\n" +
+            "  id: \"demo.codemode\"\n" +
+            "  display_name: \"Demo Code Mode\"\n" +
+            "  version: \"1.0.0\"\n" +
+            "  host: \"in_process\"\n" +
+            "permissions:\n" +
+            "  workspace_read: true\n" +
+            "activation:\n" +
+            '  events: ["onTool:demo.status", "onCommand:demo.status"]' + "\n" +
+            "contributes:\n" +
+            '  commands: [{id: "demo.status", title: "Demo Status", category: "Demo"}]' + "\n" +
+            '  tools: [{id: "demo.status", name: "demo_status", namespace: "demo", summary: "Read demo extension status", effect: "read_only", command_ref: "demo.status"}]' + "\n"
+        val loaded = extension_manifest_decode(sdn)
+        expect(loaded.ok).to_equal(true)
+        expect(loaded.issues.len()).to_equal(0)
+        expect(loaded.manifest.contributes_tools.len()).to_equal(1)
+
+        var host = ExtensionHost.new()
+        host.register_manifest(loaded.manifest, "<test>")
+        host.register_command_handler("demo.codemode", "demo.status", "Demo Status", fn(p: text) -> Result<text, text>:
+            Ok("demo-active:" + p)
+        )
+
+        # Building Code Mode catalog MUST NOT activate the dormant extension
+        val snap = host.code_mode_catalog_snapshot("ws:test")
+        expect(host.is_active("demo.codemode")).to_equal(false)
+        val hits = cm_catalog_search(snap, "demo_status", "demo", "", 10)
+        expect(hits.total_matches).to_equal(1)
+
+        # Invoking via Code Mode activates the extension on demand and runs the handler
+        match host.code_mode_invoke("demo_status", "{\"ping\":1}"):
+            case Ok(out):
+                expect(out).to_equal("demo-active:{\"ping\":1}")
+            case Err(msg):
+                expect(msg).to_equal("")
+        expect(host.is_active("demo.codemode")).to_equal(true)
+
+    it "projects SFFI plugins, CLI composition providers, plugin iface negotiation, tooling kernel, and repo plugin manifests":
+        val sffi_entry = plugin_entry_new("regex", "/tmp/libregex.so", "0.1.0", ["rt_regex_new", "rt_regex_match"])
+        val sffi_snap = plugin_entries_to_code_mode_catalog([sffi_entry], "ws:sffi")
+        expect(sffi_snap.descriptors.len()).to_equal(2)
+
+        var cli_reg = SimpleCliRegistryV1.create()
+        cli_reg.register_in_process(InProcessCliProviderV1(
+            provider_handle: 1,
+            context_handle: 1,
+            provider_identity_digest: 11,
+            implementation_digest: 22,
+            abi_digest: "deadbeef",
+            required_capability_bits: 0,
+            command_name: "query_symbols",
+            summary: "Inspect symbols in-process"
+        ))
+        val cli_snap = simple_cli_registry_code_mode_catalog_v1(cli_reg, "ws:cli")
+        expect(cli_snap.descriptors.len()).to_equal(1)
+        expect(cli_snap.descriptors[0].read_only).to_equal(true)
+
+        val iface = code_mode_tool_provider_iface_v1("abcd")
+        expect(iface.name).to_equal(CODE_MODE_TOOL_PROVIDER_IFACE_NAME_V1)
+        expect(iface.major).to_equal(1)
+
+        val tk_desc = tooling_adapter_code_mode_descriptor_v1("cmm", "cmm", "Analyze CMM file")
+        expect(tk_desc.read_only).to_equal(true)
+        expect(tk_desc.operation_id).to_equal("tooling_kernel:cmm:cmm")
+
+        val manifest_text = read_file_text("plugins/llm_caret_messaging/mcp/manifest.sdn") ?? ""
+        expect(manifest_text).to_contain("simple.code_mode.plugin_tool/v1")
+        val caret_descs = cm_descriptors_from_mcp_manifest_sdn(manifest_text)
+        expect(caret_descs.len()).to_be_greater_than(10)
+
+        val spipe_plugin_text = read_file_text("plugins/spipe/plugin.json") ?? ""
+        expect(spipe_plugin_text).to_contain("simple.code_mode.plugin_tool/v1")

@@ -5,6 +5,9 @@
 
 use std.editor.core.session.{EditSession}
 use std.editor.core.path_text.{editor_path_has_plain_parts}
+use std.common.code_mode.contracts.{ToolDescriptorV1, ToolCatalogSnapshotV1, cm_tool_descriptor_from_mcp}
+use std.common.code_mode.catalog.{cm_catalog_build}
+use std.common.code_mode.mcp_adapter.{cm_handle_mcp_tool_call, cm_json_extract_str}
 
 struct EditorMcpSessionResult:
     ok: bool
@@ -49,3 +52,49 @@ fn editor_mcp_session_tool_supported(name: text) -> bool:
 fn editor_mcp_session_dispatch(session: EditSession, tool_name: text, args: [text]) -> EditorMcpSessionResult:
     var bridge = EditorMcpSessionBridge(session: session)
     bridge.dispatch(tool_name, args)
+
+pub fn editor_mcp_code_mode_snapshot() -> ToolCatalogSnapshotV1:
+    var descs: [ToolDescriptorV1] = []
+    descs.push(cm_tool_descriptor_from_mcp(
+        "editor-mcp", "editor", "editor.open_file",
+        "Open a workspace file in the active editor session.",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}" + "},\"required\":[\"path\"]}",
+        true, false, true, false, ["editor"]
+    ))
+    descs.push(cm_tool_descriptor_from_mcp(
+        "editor-mcp", "editor", "editor.read_buffer",
+        "Read the contents of the active editor buffer.",
+        "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+        true, false, true, false, ["editor"]
+    ))
+    descs.push(cm_tool_descriptor_from_mcp(
+        "editor-mcp", "editor", "editor.list_open_files",
+        "List all currently open file paths in the editor session.",
+        "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+        true, false, true, false, ["editor"]
+    ))
+    cm_catalog_build("editor-mcp-v1", "policy-v1", "ws:default", descs)
+
+pub fn editor_mcp_handle_code_mode(
+    session: EditSession,
+    tool_name: text,
+    args_raw: text
+) -> Result<text, text>:
+    val snap = editor_mcp_code_mode_snapshot()
+    var bridge = EditorMcpSessionBridge(session: session)
+    val dispatch_cb = fn(inner_name: text, inner_args: text) -> Result<text, text>:
+        var argv: [text] = []
+        if inner_name == "editor.open_file":
+            val p = cm_json_extract_str(inner_args, "path")
+            if p != "":
+                argv.push(p)
+        val res = bridge.dispatch(inner_name, argv)
+        if res.ok:
+            return Ok(res.content)
+        Err(res.content)
+    cm_handle_mcp_tool_call(snap, tool_name, args_raw, dispatch_cb, false)
+
+export editor_mcp_session_tool_supported
+export editor_mcp_session_dispatch
+export editor_mcp_code_mode_snapshot
+export editor_mcp_handle_code_mode

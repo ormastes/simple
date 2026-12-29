@@ -1,0 +1,117 @@
+# Two separate processes play one Signal Relay session over real UDP sockets on
+# loopback. The first client exits without a word after eight inputs; the host
+# notices it, and a second client process continues the same session to its one
+# completion. This is one machine: it shows the processes and the sockets, not
+# two computers and not two network identities.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+use std.nogc_sync_mut.spec.engine_probe.{self_exe_path}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout, process_spawn_piped_result,
+    process_read_stdout_timeout_result, process_close_piped, PipedReadV1}
+
+# Loopback addresses that were free a moment ago; all are held until the last
+# one is known, so they differ.
+fn free_addresses(count: i64) -> [text]:
+    var held: [UdpSocket] = []
+    var found: [text] = []
+    while found.len() < count:
+        val socket = UdpSocket.bind("127.0.0.1:0").unwrap()
+        found.push(socket.local_addr().unwrap())
+        held.push(socket)
+    for socket in held:
+        val _ = socket.close()
+    found
+
+val PEER_MAIN: text = "src/app/game_suite/signal_relay_peer.spl"
+val PORTS: [text] = free_addresses(2)
+val HOST_ADDR: text = PORTS[0]
+val CLIENT_ADDR: text = PORTS[1]
+val DEADLINE_MS: text = "60000"
+
+fn simple_exe() -> text:
+    val chosen = env_get("SIMPLE_BIN") ?? ""
+    if chosen != "": return chosen
+    self_exe_path() ?? "bin/simple"
+
+fn events(output: text) -> [text]:
+    var found: [text] = []
+    for line in output.split("\n"):
+        if line.starts_with("peer-event "): found.push(line.substring(11).trim())
+    found
+
+fn event(output: text, kind: text) -> text:
+    for line in events(output):
+        if line.split(" ")[0] == kind: return line
+    ""
+
+fn event_count(output: text, kind: text) -> i64:
+    var n = 0
+    for line in events(output):
+        if line.split(" ")[0] == kind: n = n + 1
+    n
+
+fn field(line: text, name: text) -> text:
+    for part in line.split(" "):
+        if part.starts_with(name + "="): return part.substring(name.len() + 1)
+    ""
+
+# Reads the child's stdout until `marker` is seen or the child ends.
+fn read_until(pid: i64, marker: text, rounds: i64) -> text:
+    var output = ""
+    var left = rounds
+    while left > 0 and (marker == "" or not output.contains(marker)):
+        left = left - 1
+        match process_read_stdout_timeout_result(pid, 1000):
+            case Ok(PipedReadV1.Data(chunk)): output = output + chunk
+            case Ok(PipedReadV1.Eof): return output
+            case Ok(PipedReadV1.Timeout): pass
+            case Err(reason): return output + "\nread-error " + reason
+    output
+
+fn run_client(name: text, extra: [text]) -> (text, text, i32):
+    process_run_timeout(simple_exe(), ["run", PEER_MAIN, "client", CLIENT_ADDR, HOST_ADDR, name, DEADLINE_MS] + extra, 90000)
+
+describe "Two-process game session on loopback":
+    it "joins, survives a dropped client, and completes once with one state hash":
+        val spawned = process_spawn_piped_result(simple_exe(),
+            ["run", PEER_MAIN, "host", HOST_ADDR, CLIENT_ADDR, "p0", "p1", DEADLINE_MS])
+        expect(spawned.is_ok()).to_equal(true)
+        val host_pid = spawned.unwrap()
+        var host_out = read_until(host_pid, "listening role=host", 60)
+        expect(event_count(host_out, "listening")).to_equal(1)
+
+        val first = run_client("p1", ["8"])
+        expect(first.2.to_i64()).to_equal(9)
+        expect(field(event(first.0, "joined"), "resume")).to_equal("0")
+        # The host must notice by itself, before any second client exists.
+        host_out = host_out + read_until(host_pid, "peer-lost", 20)
+        expect(event_count(host_out, "peer-lost")).to_equal(1)
+
+        val second = run_client("p1", [])
+        host_out = host_out + read_until(host_pid, "", 20)
+        val _closed = process_close_piped(host_pid)
+        print "HOST {events(host_out)}"
+        print "CLIENT {events(second.0)}"
+        expect(second.2.to_i64()).to_equal(0)
+        val host_done = event(host_out, "completed")
+        val client_done = event(second.0, "completed")
+        expect(field(event(second.0, "joined"), "resume").to_i64()).to_be_greater_than(0)
+        expect(event_count(host_out, "peer-rejoined")).to_equal(1)
+        expect(event_count(host_out, "completed")).to_equal(1)
+        expect(event_count(second.0, "completed")).to_equal(1)
+        expect(field(host_done, "completions")).to_equal("1")
+        expect(field(host_done, "hash").len()).to_equal(64)
+        expect(field(client_done, "hash")).to_equal(field(host_done, "hash"))
+
+    it "refuses a player the host does not list":
+        val spawned = process_spawn_piped_result(simple_exe(),
+            ["run", PEER_MAIN, "host", HOST_ADDR, CLIENT_ADDR, "p0", "p1", DEADLINE_MS])
+        expect(spawned.is_ok()).to_equal(true)
+        val host_pid = spawned.unwrap()
+        val host_out = read_until(host_pid, "listening role=host", 60)
+        expect(event_count(host_out, "listening")).to_equal(1)
+        val stranger = run_client("p9", [])
+        val _closed = process_close_piped(host_pid)
+        expect(stranger.2.to_i64()).to_equal(5)
+        expect(event_count(stranger.0, "joined")).to_equal(0)

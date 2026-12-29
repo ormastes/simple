@@ -30,34 +30,36 @@ class Rv64Plic:
     num_contexts: i64
 
     static fn create(num_sources: i64, num_contexts: i64) -> Rv64Plic:
+        val safe_sources = if num_sources < 0: 0 else: num_sources
+        val safe_contexts = if num_contexts < 0: 0 else: num_contexts
         var prio: [i64] = []
         var pend: [bool] = []
         var claim: [bool] = []
         var i = 0
-        while i < num_sources:
-            prio = prio + [0]
-            pend = pend + [false]
-            claim = claim + [false]
+        while i < safe_sources:
+            prio.push(0)
+            pend.push(false)
+            claim.push(false)
             i = i + 1
 
         # Enable bits: words of 64 bits each
-        val words_per_ctx = (num_sources + 63) / 64
+        val words_per_ctx = (safe_sources + 63) / 64
         var en: [i64] = []
         i = 0
-        while i < num_contexts * words_per_ctx:
-            en = en + [0]
+        while i < safe_contexts * words_per_ctx:
+            en.push(0)
             i = i + 1
 
         var thresh: [i64] = []
         i = 0
-        while i < num_contexts:
-            thresh = thresh + [0]
+        while i < safe_contexts:
+            thresh.push(0)
             i = i + 1
 
         Rv64Plic(
             priorities: prio, pending: pend, claimed: claim,
             enable: en, threshold: thresh,
-            num_sources: num_sources, num_contexts: num_contexts
+            num_sources: safe_sources, num_contexts: safe_contexts
         )
 
     fn _words_per_ctx() -> i64:
@@ -65,10 +67,14 @@ class Rv64Plic:
 
     fn _is_enabled(context: i64, source: i64) -> bool:
         """Check if a source is enabled for a context."""
+        if context < 0 or context >= self.num_contexts or source < 0 or source >= self.num_sources:
+            return false
         val wpc = self._words_per_ctx()
         val word_idx = source / 64
         val bit_idx = source - (word_idx * 64)
         val idx = context * wpc + word_idx
+        if idx < 0 or idx >= self.enable.len():
+            return false
         (self.enable[idx] and (1 << bit_idx)) != 0
 
     me set_pending(source: i64):
@@ -84,6 +90,8 @@ class Rv64Plic:
     fn claim(context: i64) -> i64:
         """Claim the highest-priority pending interrupt for a context.
         Returns source ID, or 0 if no interrupt."""
+        if context < 0 or context >= self.num_contexts:
+            return 0
         var best_source: i64 = 0
         var best_prio: i64 = 0
         val thresh = self.threshold[context]
@@ -121,7 +129,7 @@ class Rv64Plic:
         """Read PLIC register by offset."""
         if offset >= PLIC_PRIORITY_BASE and offset < PLIC_PENDING_BASE:
             val source = (offset - PLIC_PRIORITY_BASE) / 4
-            if source < self.num_sources: self.priorities[source] else: 0
+            if source >= 0 and source < self.num_sources: self.priorities[source] else: 0
 
         elif offset >= PLIC_PENDING_BASE and offset < PLIC_ENABLE_BASE:
             # Read pending bits as 32-bit word
@@ -131,7 +139,7 @@ class Rv64Plic:
             var b = 0
             while b < 32:
                 val src = base_src + b
-                if src < self.num_sources and self.pending[src]:
+                if src >= 0 and src < self.num_sources and self.pending[src]:
                     result = result or (1 << b)
                 b = b + 1
             result
@@ -140,7 +148,7 @@ class Rv64Plic:
             val ctx_off = offset - PLIC_CONTEXT_BASE
             val context = ctx_off / PLIC_CONTEXT_STRIDE
             val reg_off = ctx_off - (context * PLIC_CONTEXT_STRIDE)
-            if context < self.num_contexts:
+            if context >= 0 and context < self.num_contexts:
                 if reg_off == 0: self.threshold[context]
                 elif reg_off == 4: self.claim(context)
                 else: 0
@@ -152,7 +160,7 @@ class Rv64Plic:
         """Write PLIC register by offset."""
         if offset >= PLIC_PRIORITY_BASE and offset < PLIC_PENDING_BASE:
             val source = (offset - PLIC_PRIORITY_BASE) / 4
-            if source < self.num_sources:
+            if source >= 0 and source < self.num_sources:
                 self.priorities[source] = value and 0x7  # 3-bit priority
 
         elif offset >= PLIC_ENABLE_BASE and offset < PLIC_CONTEXT_BASE:
@@ -161,14 +169,14 @@ class Rv64Plic:
             val word_off = (en_off - context * 0x80) / 8
             val wpc = self._words_per_ctx()
             val idx = context * wpc + word_off
-            if idx < self.num_contexts * wpc:
+            if idx >= 0 and idx < self.num_contexts * wpc:
                 self.enable[idx] = value
 
         elif offset >= PLIC_CONTEXT_BASE:
             val ctx_off = offset - PLIC_CONTEXT_BASE
             val context = ctx_off / PLIC_CONTEXT_STRIDE
             val reg_off = ctx_off - (context * PLIC_CONTEXT_STRIDE)
-            if context < self.num_contexts:
+            if context >= 0 and context < self.num_contexts:
                 if reg_off == 0:
                     self.threshold[context] = value and 0x7
                 elif reg_off == 4:

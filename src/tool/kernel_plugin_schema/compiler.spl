@@ -125,16 +125,42 @@ fn _compile_interface(value: SdnValue, package_name: text) -> Result<KpfInterfac
         required_operation_mask: required_mask,
     ))
 
+val MAX_KPF_INTERFACES: i64 = 1024
+
+fn _validate_package_name(value: text) -> Result<text, text>:
+    if value.byte_len() == 0:
+        return Err("schema.package must not be empty")
+    var i = 0
+    while i < value.byte_len():
+        val b = (value.byte_at(i) as i64) & 0xff
+        val ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 46 or b == 45
+        if not ok:
+            return Err("schema.package must use ASCII letters, digits, underscore, dot, or hyphen")
+        i = i + 1
+    Ok(value)
+
+fn _validate_version(value: text) -> Result<text, text>:
+    if value.byte_len() == 0:
+        return Err("schema.version must not be empty")
+    var i = 0
+    while i < value.byte_len():
+        val b = (value.byte_at(i) as i64) & 0xff
+        val ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 46 or b == 45 or b == 43
+        if not ok:
+            return Err("schema.version must use ASCII letters, digits, dot, hyphen, underscore, or plus")
+        i = i + 1
+    Ok(value)
+
 fn _canonicalize(package_name: text, version: text, interfaces: [KpfInterfaceIr]) -> text:
-    var output = "kpf-schema-v1\npackage={package_name}\nversion={version}\n"
+    var parts: [text] = ["kpf-schema-v1\npackage={package_name}\nversion={version}\n"]
     for interface_ir in interfaces:
-        output = output + "interface={interface_ir.name}|major={interface_ir.major}|id={interface_ir.interface_id}\n"
+        parts.push("interface={interface_ir.name}|major={interface_ir.major}|id={interface_ir.interface_id}\n")
         for operation_ir in interface_ir.operations:
             var required_text = "false"
             if operation_ir.required:
                 required_text = "true"
-            output = output + "operation={operation_ir.name}|required={required_text}|id={operation_ir.operation_id}\n"
-    output
+            parts.push("operation={operation_ir.name}|required={required_text}|id={operation_ir.operation_id}\n")
+    parts.join("")
 
 # Parse, validate and canonicalize one KPF package expressed in existing SDN.
 # The returned IR is deterministic under interface and operation reordering.
@@ -145,11 +171,13 @@ pub fn compile_kpf_schema(source: text) -> Result<KpfPackageIr, text>:
             return Err("duplicate SDN key at {issue.path}")
 
     val root = parsed.0
-    val package_name = _required_text(root, "package", "schema")?
-    val version = _required_text(root, "version", "schema")?
+    val package_name = _validate_package_name(_required_text(root, "package", "schema")?)?
+    val version = _validate_version(_required_text(root, "version", "schema")?)?
     val raw_interfaces = _required_array(root, "interfaces", "schema")?
     if raw_interfaces.len() == 0:
         return Err("schema.interfaces must not be empty")
+    if raw_interfaces.len() > MAX_KPF_INTERFACES:
+        return Err("schema.interfaces exceeds maximum of {MAX_KPF_INTERFACES}")
 
     var interfaces: [KpfInterfaceIr] = []
     var names: Dict<text, bool> = {}

@@ -43,6 +43,13 @@ use std.editor.core.keybinding_manager.{
 }
 use std.editor.common.keybindings.{KeyBinding}
 use std.io_runtime.{dir_walk}
+use std.common.code_mode.contracts.{ToolDescriptorV1, ToolCatalogSnapshotV1}
+use std.common.code_mode.catalog.{cm_catalog_find}
+use std.common.code_mode.plugin_adapter.{
+    CodeModePluginToolContributionV1, cm_plugin_tool_contribution_new,
+    cm_descriptor_from_plugin_contribution, cm_descriptor_from_extension_command,
+    cm_catalog_from_plugin_descriptors
+}
 
 struct ExtensionEntry:
     manifest: ExtensionManifest
@@ -628,6 +635,72 @@ impl ExtensionHost:
                 dispatch_ok = false
         me.crash_state = runtime_crash_record(me.crash_state, owner, dispatch_ok)
         result
+
+    # Project all indexed (including dormant) extensions' tool and command
+    # contributions into a Code Mode ToolCatalogSnapshotV1 without activating
+    # any extension.
+    fn code_mode_catalog_snapshot(workspace_handle: text) -> ToolCatalogSnapshotV1:
+        var descs: [ToolDescriptorV1] = []
+        for entry in self.extensions:
+            val m = entry.manifest
+            val host_kind = if m.host != "": m.host else: "editor_host"
+            for tc in m.contributes_tools:
+                var contrib = cm_plugin_tool_contribution_new(
+                    tc.id,
+                    tc.name,
+                    if tc.namespace != "": tc.namespace else: m.name,
+                    tc.summary,
+                    tc.effect,
+                    if tc.command_ref != "": tc.command_ref else: tc.id
+                )
+                var grants: [text] = []
+                if m.permissions.workspace_write:
+                    grants.push("workspace_write")
+                elif m.permissions.workspace_read:
+                    grants.push("workspace_read")
+                contrib = CodeModePluginToolContributionV1(
+                    schema: contrib.schema,
+                    id: contrib.id,
+                    name: contrib.name,
+                    namespace: contrib.namespace,
+                    summary: contrib.summary,
+                    input_schema_json: if tc.input_schema_json != "": tc.input_schema_json else: contrib.input_schema_json,
+                    output_schema_json: contrib.output_schema_json,
+                    effect: contrib.effect,
+                    approval: if tc.approval != "": tc.approval else: contrib.approval,
+                    placement: host_kind,
+                    required_grants: grants,
+                    command_ref: contrib.command_ref,
+                    symbol_ref: "",
+                    dormant_activation_event: "onTool:" + tc.id
+                )
+                descs.push(cm_descriptor_from_plugin_contribution("ext:" + m.name, contrib))
+            for cmd in m.contributes_commands:
+                descs.push(cm_descriptor_from_extension_command(
+                    m.name,
+                    host_kind,
+                    cmd.id,
+                    cmd.title,
+                    cmd.category,
+                    m.permissions.workspace_write
+                ))
+        cm_catalog_from_plugin_descriptors(
+            "extension-host-v1",
+            if workspace_handle != "": workspace_handle else: "ws:editor",
+            descs
+        )
+
+    # Activate the owning extension on demand (onTool:<id> / onCommand:<ref>)
+    # and dispatch the resolved Code Mode tool through the host's command
+    # execution, placement, and crash-isolation gates.
+    me code_mode_invoke(tool_id: text, args_json: text) -> Result<text, text>:
+        val snap = me.code_mode_catalog_snapshot("ws:editor")
+        match cm_catalog_find(snap, tool_id):
+            case None:
+                return Err("unknown extension code_mode tool: " + tool_id)
+            case Some(desc):
+                me.activate_event("onTool:" + desc.tool_name)
+                return me.dispatch_command(desc.binding_ref, args_json)
 
     fn _unbound_worker_error(entry: ExtensionEntry) -> Result<text, text>:
         match runtime_check_permission(entry.manifest.permissions, "process_spawn"):
