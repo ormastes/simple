@@ -119,11 +119,20 @@ fn _d11_pr_ok(present_ok: bool, readback_handle: i64, pixels: [u32], pixel_count
 fn _d11_pr_err(present_ok: bool, upload_ok: bool, msg: text) -> D3d11PresentReadbackResult:
     D3d11PresentReadbackResult(present_ok: present_ok, upload_ok: upload_ok, readback_ok: false, error: msg, readback_handle: 0, pixels: [], pixel_count: 0, checksum: 0)
 
+fn _d11_checked_pixel_count(width: i64, height: i64) -> i64:
+    if width <= 0 or height <= 0:
+        return 0
+    if width > 9223372036854775807 / height:
+        return 0
+    width * height
+
 fn _d11_pixel_checksum(pixels: [u32]) -> i64:
     var checksum: i64 = 0
     var idx = 0
     while idx < pixels.len():
-        checksum = (checksum + pixels[idx].to_i64() * (idx.to_i64() + 1)) % 2147483647
+        val p_mod = pixels[idx].to_i64() % 2147483647
+        val w_mod = (idx.to_i64() + 1) % 2147483647
+        checksum = (checksum + (p_mod * w_mod) % 2147483647) % 2147483647
         idx = idx + 1
     checksum
 
@@ -178,6 +187,7 @@ pub fn dxvk_d3d11_create_device() -> D3d11DeviceResult:
         return _d11_dev_err("icd-instance-failed")
     val dev_result = vk_icd_create_device(inst_result.instance_handle)
     if dev_result.is_ok == false:
+        vk_icd_destroy_device(inst_result.dispatch_handle)
         return _d11_dev_err("icd-device-failed")
     # Real backing already validated above (both ICD calls returned
     # is_ok=true, which itself requires a real Vulkan/DXVK/VKD3D library on
@@ -213,6 +223,8 @@ pub fn dxvk_d3d11_create_swapchain(device_handle: i64, width: i64, height: i64) 
     """
     if _d11_is_valid(device_handle) == false:
         return _d11_sc_err("invalid-device")
+    if width <= 0 or height <= 0:
+        return _d11_sc_err("invalid-dimensions")
     # device_handle is only valid for a device whose ICD chain reported
     # is_ok=true (see dxvk_d3d11_create_device), so this slot index is tied
     # to a live, gated device -- not an unconditional fabrication.
@@ -276,7 +288,7 @@ pub fn dxvk_d3d11_create_render_target(device_handle: i64, width: i64, height: i
     Returns:
         Positive render-target handle, or 0 on invalid device.
     """
-    if _d11_is_valid(device_handle) == false:
+    if _d11_is_valid(device_handle) == false or width <= 0 or height <= 0:
         return 0
     # Gated behind the same live-device check as above; not a standalone
     # fabrication.
@@ -292,7 +304,7 @@ pub fn dxvk_d3d11_create_readback_target(device_handle: i64, width: i64, height:
     """
     if _d11_is_valid(device_handle) == false:
         return 0
-    if width <= 0 or height <= 0:
+    if _d11_checked_pixel_count(width, height) == 0:
         return 0
     # Gated behind the same live-device check as above; not a standalone
     # fabrication.
@@ -311,8 +323,8 @@ pub fn dxvk_d3d11_upload_framebuffer(readback_handle: i64, pixels: [u32], width:
     val state = _d11_readbacks[idx]
     if width != state.width or height != state.height:
         return false
-    val expected = width * height
-    if pixels.len().to_i64() != expected:
+    val expected = _d11_checked_pixel_count(width, height)
+    if expected == 0 or pixels.len().to_i64() != expected:
         return false
     val copy = _d11_copy_pixels(pixels)
     _d11_readbacks[idx] = _D3d11ReadbackState(readback_handle: state.readback_handle, device_handle: state.device_handle, width: state.width, height: state.height, pixels: copy, checksum: _d11_pixel_checksum(copy), uploaded: true)
@@ -343,10 +355,10 @@ pub fn dxvk_d3d11_present_readback(swapchain_handle: i64, readback_handle: i64, 
     if upload_ok == false:
         return _d11_pr_err(present_ok, false, "upload-failed")
     val readback = dxvk_d3d11_readback_pixels(readback_handle)
-    val expected_count = width * height
+    val expected_count = _d11_checked_pixel_count(width, height)
     if readback.is_ok == false:
         return _d11_pr_err(present_ok, true, readback.error)
-    if readback.pixel_count != expected_count:
+    if expected_count == 0 or readback.pixel_count != expected_count:
         return _d11_pr_err(present_ok, true, "readback-size-mismatch")
     _d11_pr_ok(present_ok, readback.readback_handle, readback.pixels, readback.pixel_count, readback.checksum)
 
