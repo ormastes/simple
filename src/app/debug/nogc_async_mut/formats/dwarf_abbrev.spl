@@ -69,14 +69,22 @@ pub fn read_sleb128(data: [u8], offset: i64) -> (i64, i64):
 # Abbreviation Table Parsing
 # ============================================================================
 
+val DWARF_MAX_ABBREV_ENTRIES: i64 = 65536
+val DWARF_MAX_ABBREV_ATTRS: i64 = 1024
+
 @allow(primitive_api)  # reason: pre-existing signature moved out of src/lib unchanged; pub only so its importer outside this directory still resolves
 pub fn dwarf_parse_abbrev_table(data: [u8], offset: i64) -> DwarfAbbrevTable:
     var entries: [DwarfAbbrevEntry] = []
+    if offset < 0:
+        return DwarfAbbrevTable(entries: entries)
     var pos = offset
 
-    while pos < data.len():
+    while pos < data.len() and entries.len() < DWARF_MAX_ABBREV_ENTRIES:
+        val start_pos = pos
         val code_result = read_uleb128(data, pos)
         val code = code_result.0
+        if code_result.1 <= pos:
+            break
         pos = code_result.1
 
         if code == 0:
@@ -84,6 +92,8 @@ pub fn dwarf_parse_abbrev_table(data: [u8], offset: i64) -> DwarfAbbrevTable:
 
         val tag_result = read_uleb128(data, pos)
         val tag = tag_result.0
+        if tag_result.1 <= pos:
+            break
         pos = tag_result.1
 
         if pos >= data.len():
@@ -93,13 +103,18 @@ pub fn dwarf_parse_abbrev_table(data: [u8], offset: i64) -> DwarfAbbrevTable:
         val has_children = children_byte != 0
 
         var attrs: [DwarfAttrSpec] = []
-        while pos < data.len():
+        while pos < data.len() and attrs.len() < DWARF_MAX_ABBREV_ATTRS:
+            val attr_start = pos
             val attr_result = read_uleb128(data, pos)
             val attr_name = attr_result.0
+            if attr_result.1 <= pos:
+                break
             pos = attr_result.1
 
             val form_result = read_uleb128(data, pos)
             val form = form_result.0
+            if form_result.1 <= pos:
+                break
             pos = form_result.1
 
             if attr_name == 0 and form == 0:
@@ -109,6 +124,8 @@ pub fn dwarf_parse_abbrev_table(data: [u8], offset: i64) -> DwarfAbbrevTable:
             if form == DW_FORM_implicit_const:
                 val iv_result = read_sleb128(data, pos)
                 implicit_value = iv_result.0
+                if iv_result.1 <= pos:
+                    break
                 pos = iv_result.1
 
             attrs = attrs.push(DwarfAttrSpec(
@@ -116,6 +133,8 @@ pub fn dwarf_parse_abbrev_table(data: [u8], offset: i64) -> DwarfAbbrevTable:
                 form: form,
                 implicit_value: implicit_value,
             ))
+            if pos <= attr_start:
+                break
 
         entries = entries.push(DwarfAbbrevEntry(
             code: code,
@@ -123,6 +142,8 @@ pub fn dwarf_parse_abbrev_table(data: [u8], offset: i64) -> DwarfAbbrevTable:
             has_children: has_children,
             attrs: attrs,
         ))
+        if pos <= start_pos:
+            break
 
     DwarfAbbrevTable(entries: entries)
 

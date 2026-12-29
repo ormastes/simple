@@ -9,6 +9,9 @@ use app.debug.nogc_async_mut.remote.protocol.trace32.Trace32Client
 use std.nogc_async_mut.debug.coordinator.{VarInfo, FrameInfo}
 use std.common.types.{DurationMs}
 
+fn _t32b_has_ctrl(value: text) -> bool:
+    value.contains("\0") or value.contains("\r") or value.contains("\n")
+
 class T32GdbBridgeClient:
     t32: Trace32Client
     gdb: Option<GdbMiClient>
@@ -20,11 +23,18 @@ class T32GdbBridgeClient:
 impl T32GdbBridgeClient:
     # Connect: first to T32 via t32rem, then enable GDB server and connect GDB
     static fn connect(t32_config: DebugConfig, gdb_port: i32) -> Result<T32GdbBridgeClient, text>:
+        if gdb_port <= 0 or gdb_port > 65535:
+            return Err("invalid T32 GDB port: {gdb_port}")
         # Connect to Trace32 via t32rem
         val t32 = Trace32Client.connect(t32_config)?
 
         # Enable T32 GDB server
-        t32.run_command("SETUP.API.GDB.Enable /PORT {gdb_port}")?
+        val enable_res = t32.run_command("SETUP.API.GDB.Enable /PORT {gdb_port}")
+        match enable_res:
+            Ok(_): pass
+            Err(e):
+                t32.disconnect()
+                return Err(e)
 
         # Connect GDB to T32's GDB server
         val gdb_config = DebugConfig(
@@ -34,7 +44,13 @@ impl T32GdbBridgeClient:
             program: t32_config.program,
             options: {}
         )
-        val gdb = GdbMiClient.connect(gdb_config)?
+        val gdb_res = GdbMiClient.connect(gdb_config)
+        val gdb = match gdb_res:
+            Ok(client): client
+            Err(e):
+                t32.run_command("SETUP.API.GDB.Disable")
+                t32.disconnect()
+                return Err(e)
 
         Ok(T32GdbBridgeClient(
             t32: t32,
@@ -181,6 +197,8 @@ impl T32GdbBridgeClient:
         self.t32.system_reset()
 
     fn practice_script(script: text) -> Result<text, text>:
+        if _t32b_has_ctrl(script):
+            return Err("PRACTICE script path contains control characters")
         self.t32.run_command("DO {script}")
 
     fn run_practice_command(cmd: text) -> Result<text, text>:
@@ -203,6 +221,8 @@ impl T32GdbBridgeClient:
         self.current_core_id
 
     me select_core(core_id: text) -> Result<text, text>:
+        if _t32b_has_ctrl(core_id) or core_id.trim() == "":
+            return Err("invalid core id")
         # Route core switch via InterCom
         val cmd = "InterCom.execute {core_id} SYStem.Mode.Prepare"
         val result = self.t32.run_command(cmd)
@@ -219,12 +239,18 @@ impl T32GdbBridgeClient:
     # --- Window/Capture Delegation ---
 
     fn window_capture(window_name: text) -> Result<text, text>:
+        if _t32b_has_ctrl(window_name):
+            return Err("window name contains control characters")
         self.t32.window_print(window_name)
 
     fn screenshot(output_path: text) -> Result<text, text>:
+        if _t32b_has_ctrl(output_path):
+            return Err("screenshot path contains control characters")
         self.t32.screenshot(output_path)
 
     fn run_practice(script: text) -> Result<text, text>:
+        if _t32b_has_ctrl(script):
+            return Err("PRACTICE script path contains control characters")
         self.t32.do_script(script)
 
     fn eval_expression(expr: text) -> Result<text, text>:

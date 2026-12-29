@@ -1,0 +1,257 @@
+# Focused unit regression spec for Batch 74 S44 debug/nogc_async_mut hardening.
+# Exercises real production modules without spawning live GDB/Trace32/OpenOCD/QEMU.
+
+use std.spec.*
+use std.nogc_sync_mut.debug.remote.types.{DebugConfig, Architecture}
+use app.debug.nogc_async_mut.remote.protocol.gdb_mi.{GdbMiClient}
+use app.debug.nogc_async_mut.remote.protocol.gdb_mi_parser.{GdbMiParser}
+use app.debug.nogc_async_mut.remote.protocol.gdb_rsp.{GdbRspClient}
+use app.debug.nogc_async_mut.remote.protocol.trace32.{Trace32Client, Trace32Parser}
+use app.debug.nogc_async_mut.remote.protocol.t32_practice_runner.{
+    t32_run_cmm, t32_run_cmm_with_args, t32_dialog_set, t32_dialog_query_string,
+}
+use app.debug.nogc_async_mut.remote.protocol.t32_gdb_bridge.{T32GdbBridgeClient}
+use app.debug.nogc_async_mut.remote.exec.capability_report.{probe_command}
+use app.debug.nogc_async_mut.remote.exec.adapter_ch32v307.{
+    strip_ansi_escape, parse_ch32v307_register_value, parse_ch32v307_dump_bytes,
+    Ch32V307Adapter,
+}
+use app.debug.nogc_async_mut.remote.exec.adapter_arduino_r4.{ArduinoR4Adapter}
+use app.debug.nogc_async_mut.remote.exec.adapter_esp32.{Esp32Adapter}
+use app.debug.nogc_async_mut.remote.exec.adapter_stm32h7.{Stm32H7Adapter}
+use app.debug.nogc_async_mut.remote.exec.adapter_stm32wb.{Stm32WbAdapter}
+use app.debug.nogc_async_mut.remote.exec.adapter_qemu_arm.{QemuArmAdapter}
+use app.debug.nogc_async_mut.remote.exec.adapter_qemu_rv32.{QemuRv32Adapter}
+use app.debug.nogc_async_mut.remote.exec.adapter_qemu_rv64.{QemuRv64Adapter}
+use app.debug.nogc_async_mut.remote.exec.adapter_ghdl_rv32.{GhdlRv32MailboxAdapter}
+use app.debug.nogc_async_mut.remote.exec.adapter_trace32.{Trace32Adapter}
+use app.debug.nogc_async_mut.remote.feature.emulation.{emulate_flash_program}
+use app.debug.nogc_async_mut.remote.breakpoint_manager.{BreakpointManager}
+use app.debug.nogc_async_mut.remote.frame_inspector.{FrameInspector}
+use app.debug.nogc_async_mut.formats.dwarf_abbrev.{dwarf_parse_abbrev_table}
+use app.debug.nogc_async_mut.formats.dwarf_line_program.{dwarf_parse_line_header, dwarf_decode_line_program, DwarfLineHeader}
+use app.debug.nogc_async_mut.formats.dwarf_parser.{DwarfParser}
+use app.debug.nogc_async_mut.formats.msf_parser.{msf_parse_header, msf_parse}
+use app.debug.nogc_async_mut.formats.pdb_parser.{_parse_module_infos}
+use app.debug.nogc_async_mut.formats.codeview_records.{
+    cv_parse_symbol_records, cv_parse_line_subsections, cv_parse_file_checksums,
+    cv_extract_string_table,
+}
+
+fn _make_config(host: text, port: i32, program: text) -> DebugConfig:
+    DebugConfig(host: host, port: port, target: Architecture.X86_64, program: program, options: {})
+
+fn _dummy_gdb() -> GdbMiClient:
+    GdbMiClient(
+        fifo_in: "",
+        fifo_out: "",
+        pid: "-1",
+        token_counter: 1,
+        connected: false,
+        program: "",
+    )
+
+fn _dummy_t32(host: text, port: i32) -> Trace32Client:
+    Trace32Client(
+        host: host,
+        port: port,
+        t32rem_path: "t32rem",
+        backend: "remote_cmd",
+        connected: false,
+        program: "",
+        bp_counter: 0,
+    )
+
+fn _msf_magic_bytes() -> [u8]:
+    [
+        0x4d, 0x69, 0x63, 0x72, 0x6f, 0x73, 0x6f, 0x66,
+        0x74, 0x20, 0x43, 0x2f, 0x43, 0x2b, 0x2b, 0x20,
+        0x4d, 0x53, 0x46, 0x20, 0x37, 0x2e, 0x30, 0x30,
+        0x0d, 0x0a, 0x1a, 0x44, 0x53, 0x00, 0x00, 0x00,
+    ]
+
+describe "nogc_async_mut debug hardening (S44)":
+
+    it "rejects invalid host, port, and control characters in GdbMiClient.connect":
+        expect(GdbMiClient.connect(_make_config("", 1234, "")).is_err()).to_equal(true)
+        expect(GdbMiClient.connect(_make_config("bad host", 1234, "")).is_err()).to_equal(true)
+        expect(GdbMiClient.connect(_make_config("localhost\n", 1234, "")).is_err()).to_equal(true)
+        expect(GdbMiClient.connect(_make_config("localhost", 0, "")).is_err()).to_equal(true)
+        expect(GdbMiClient.connect(_make_config("localhost", 70000, "")).is_err()).to_equal(true)
+        expect(GdbMiClient.connect(_make_config("localhost", 1234, "a\nb")).is_err()).to_equal(true)
+
+    it "quotes MI arguments and rejects control chars and oversized reads in GdbMiClient":
+        val quoted = GdbMiClient.quote_mi_argument("a\\b\"c\nd\re\0")
+        expect(quoted).to_equal("\"a\\\\b\\\"c\\nd\\re\"")
+        var gdb = _dummy_gdb()
+        expect(gdb.send_command("exec-run\nfoo").is_err()).to_equal(true)
+        expect(gdb.read_memory(0, -1).is_err()).to_equal(true)
+        expect(gdb.read_memory(0, 16777217).is_err()).to_equal(true)
+        expect(gdb.read_memory(0, 0).unwrap().len()).to_equal(0)
+        expect(gdb.write_memory(0, [256]).is_err()).to_equal(true)
+        expect(gdb.set_watchpoint("x\n-gdb-exit", "write").is_err()).to_equal(true)
+        expect(gdb.set_breakpoint("main\n-gdb-exit").is_err()).to_equal(true)
+
+    it "parses MI records and unescapes strings safely without quadratic concat":
+        val unesc = GdbMiParser.unescape_mi_string("C:\\\\src\\\\main.spl\\nline2\\\"ok")
+        expect(unesc).to_equal("C:\\src\\main.spl\nline2\"ok")
+        expect(GdbMiParser.find_char("a,b", "", 0)).to_equal(-1)
+        expect(GdbMiParser.find_char("a,b", ",", -5)).to_equal(1)
+        val kv = GdbMiParser.parse_kv_pairs("name=\"x\",nested={a=\"1\"")
+        expect(kv.get("name") ?? "").to_equal("x")
+
+    it "validates GdbRspClient connect bounds and handles hex/response helpers":
+        expect(GdbRspClient.connect("", 1234).is_err()).to_equal(true)
+        expect(GdbRspClient.connect("bad host", 1234).is_err()).to_equal(true)
+        expect(GdbRspClient.connect("localhost", 0).is_err()).to_equal(true)
+        expect(GdbRspClient.connect("localhost", 65536).is_err()).to_equal(true)
+        expect(GdbRspClient.parse_response("+$OK#9a")).to_equal("OK")
+        expect(GdbRspClient._i64_to_hex(0x1a2b)).to_equal("1a2b")
+        expect(GdbRspClient._i64_to_hex_le(0x0102)).to_equal("0201000000000000")
+        expect(GdbRspClient._hex_le_to_i64("0201000000000000")).to_equal(0x0102)
+        expect(GdbRspClient.compute_checksum("OK")).to_equal("9a")
+
+    it "validates Trace32Client arguments and parses memory/register dumps safely":
+        val bad_host = _dummy_t32("", 20000)
+        expect(bad_host.run_command("PING").is_err()).to_equal(true)
+        val bad_port = _dummy_t32("localhost", 99999)
+        expect(bad_port.run_command("PING").is_err()).to_equal(true)
+        val ctrl_cmd = _dummy_t32("localhost", 20000)
+        expect(ctrl_cmd.run_command("PING\nBreak").is_err()).to_equal(true)
+        expect(Trace32Parser.to_lower_ascii("HelloT32")).to_equal("hellot32")
+        expect(Trace32Parser.parse_register_value("0x").is_err()).to_equal(true)
+        val dump = Trace32Parser.parse_memory_dump("0x20000000: DE AD BE EF")
+        expect(dump.len()).to_equal(4)
+        expect(dump[0]).to_equal(0xde)
+        expect(dump[3]).to_equal(0xef)
+
+    it "rejects control characters in PRACTICE runner and T32GdbBridgeClient":
+        val t32 = _dummy_t32("localhost", 20000)
+        expect(t32_run_cmm(t32, "a.cmm\nBreak").is_err()).to_equal(true)
+        expect(t32_run_cmm_with_args(t32, "a.cmm", ["ok", "bad\narg"]).is_err()).to_equal(true)
+        expect(t32_dialog_set(t32, "lbl\n", "val").is_err()).to_equal(true)
+        expect(t32_dialog_set(t32, "lbl", "val\r\n").is_err()).to_equal(true)
+        expect(t32_dialog_query_string(t32, "lbl\0").is_err()).to_equal(true)
+        expect(T32GdbBridgeClient.connect(_make_config("localhost", 20000, ""), 0).is_err()).to_equal(true)
+        var bridge = T32GdbBridgeClient.from_clients(t32, _dummy_gdb(), 2331)
+        expect(bridge.select_core("").is_err()).to_equal(true)
+        expect(bridge.select_core("core0\nBreak").is_err()).to_equal(true)
+        expect(bridge.practice_script("run.cmm\nBreak").is_err()).to_equal(true)
+        expect(bridge.window_capture("win\n").is_err()).to_equal(true)
+        expect(bridge.screenshot("out.png\n").is_err()).to_equal(true)
+
+    it "rejects unsafe command probes and adapter paths/ports/control chars":
+        expect(probe_command("")).to_equal(false)
+        expect(probe_command("-v")).to_equal(false)
+        expect(probe_command("ls;echo")).to_equal(false)
+        expect(probe_command("ls\nid")).to_equal(false)
+        expect(probe_command("ls")).to_equal(true)
+
+        val r4 = ArduinoR4Adapter.with_ports(0, 25444)
+        expect(r4.telnet_cmd("reset halt\n").len()).to_equal(0)
+        val esp = Esp32Adapter.with_ports(0, 26444)
+        expect(esp.telnet_cmd("reset halt\r").len()).to_equal(0)
+        val h7 = Stm32H7Adapter.with_ports(0, 24444)
+        expect(h7.telnet_cmd("reset halt\0").len()).to_equal(0)
+
+        var ch32 = Ch32V307Adapter.new()
+        expect(ch32.run_cmd("regs\nstatus").is_err()).to_equal(true)
+        expect(strip_ansi_escape("\u001b[32mOK\u001b[0m")).to_equal("OK")
+        expect(parse_ch32v307_register_value("dpc(pc): 0x20001000\n", 32)).to_equal(0x20001000)
+        val ch32_bytes = parse_ch32v307_dump_bytes("0x2000: 01 02 aa ff\n", 3)
+        expect(ch32_bytes.len()).to_equal(3)
+        expect(ch32_bytes[2]).to_equal(0xaa)
+
+        var ghdl = GhdlRv32MailboxAdapter.new()
+        ghdl.set_elf("-bad.elf")
+        expect(ghdl.execute().is_err()).to_equal(true)
+        ghdl.set_elf("ok.elf\nrm")
+        expect(ghdl.execute().is_err()).to_equal(true)
+
+        var t32_ad = Trace32Adapter.with_ports(0, 2331, Stm32WbAdapter.new().memory_map)
+        expect(t32_ad.connect().is_err()).to_equal(true)
+        expect(QemuArmAdapter.new().wait_halt(10).is_err()).to_equal(true)
+        expect(QemuRv32Adapter.new().wait_halt(10).is_err()).to_equal(true)
+        expect(QemuRv64Adapter.new().wait_halt(10).is_err()).to_equal(true)
+
+    it "guards emulation, breakpoint manager, and frame inspector inputs":
+        expect(emulate_flash_program([]).is_err()).to_equal(true)
+        expect(emulate_flash_program(["-bad.elf"]).is_err()).to_equal(true)
+        expect(emulate_flash_program(["a;b.elf"]).is_err()).to_equal(true)
+        expect(emulate_flash_program(["a\nb.elf"]).is_err()).to_equal(true)
+
+        var bp_mgr = BreakpointManager.create(_dummy_gdb())
+        expect(bp_mgr.add_conditional_breakpoint("a.spl", 1, "x\n-gdb-exit").is_err()).to_equal(true)
+        expect(bp_mgr.add_temporary_breakpoint("a.spl\n", 1).is_err()).to_equal(true)
+        expect(bp_mgr.set_log_message(1, "hi\nquit").is_err()).to_equal(true)
+        expect(bp_mgr.set_condition(1, "x==1\rquit").is_err()).to_equal(true)
+
+        var inspector = FrameInspector.create(_dummy_gdb())
+        expect(inspector.select_frame(-1).is_err()).to_equal(true)
+        expect(inspector.get_frame_locals(-1).is_err()).to_equal(true)
+        expect(inspector.get_frame_arguments(-1).is_err()).to_equal(true)
+        expect(inspector.set_variable("x", "1", -1).is_err()).to_equal(true)
+        expect(inspector.eval_expression("x", -1).is_err()).to_equal(true)
+
+    it "rejects malformed DWARF, Mach-O, MSF, PDB, and CodeView inputs without crash or loop":
+        # Negative abbrev offset returns empty
+        expect(dwarf_parse_abbrev_table([1, 2, 0], -1).entries.len()).to_equal(0)
+
+        # DWARF line header with line_range == 0 must return Err (no div-by-zero)
+        val zero_range: [u8] = [
+            12, 0, 0, 0,   # unit_length = 12
+            3, 0,          # version = 3
+            6, 0, 0, 0,    # header_length = 6
+            1,             # min_instruction_length
+            1,             # default_is_stmt
+            0,             # line_base
+            0,             # line_range = 0 (invalid)
+            1,             # opcode_base
+            0,             # end dirs
+        ]
+        expect(dwarf_parse_line_header(zero_range, 0, 8).is_err()).to_equal(true)
+
+        # dwarf_decode_line_program with line_range == 0 returns empty
+        val bad_header = DwarfLineHeader(
+            unit_length: 1, version: 3, header_length: 1,
+            min_instruction_length: 1, maximum_ops_per_instruction: 1,
+            default_is_stmt: true, line_base: 0, line_range: 0, opcode_base: 1,
+            standard_opcode_lengths: [], include_directories: [],
+            file_names: [], file_dir_indices: [], program_offset: 0, program_end: 1,
+        )
+        expect(dwarf_decode_line_program([0x01], bad_header, 8).len()).to_equal(0)
+
+        # Mach-O with cmdsize == 0 must terminate immediately (no infinite loop)
+        val bad_macho: [u8] = [
+            0xcf, 0xfa, 0xed, 0xfe,  # MH_MAGIC_64
+            0, 0, 0, 0,              # cputype
+            0, 0, 0, 0,              # cpusubtype
+            0, 0, 0, 0,              # filetype
+            1, 0, 0, 0,              # ncmds = 1
+            8, 0, 0, 0,              # sizeofcmds
+            0, 0, 0, 0,              # flags
+            0, 0, 0, 0,              # reserved
+            0x19, 0, 0, 0,           # LC_SEGMENT_64
+            0, 0, 0, 0,              # cmdsize = 0 (malicious)
+        ]
+        expect(DwarfParser.from_macho(bad_macho).is_err()).to_equal(true)
+
+        # MSF with page_size == 0 or huge directory_size rejected
+        var bad_msf = _msf_magic_bytes()
+        for b in [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]:
+            bad_msf.push(b as u8)
+        expect(msf_parse_header(bad_msf).is_err()).to_equal(true)
+        expect(msf_parse(bad_msf).is_err()).to_equal(true)
+
+        # PDB module info with huge mod_info_size returns empty without OOB
+        expect(_parse_module_infos([0, 0, 0, 0], 0x7fffffff).len()).to_equal(0)
+
+        # CodeView malformed subsection sizes terminate cleanly
+        val bad_cv: [u8] = [
+            0xf2, 0x00, 0x00, 0x00,  # DEBUG_S_LINES
+            0xff, 0xff, 0xff, 0x7f,  # huge sub_size
+        ]
+        expect(cv_parse_line_subsections(bad_cv).len()).to_equal(0)
+        expect(cv_parse_file_checksums(bad_cv).len()).to_equal(0)
+        expect(cv_extract_string_table(bad_cv).len()).to_equal(0)
+        expect(cv_parse_symbol_records([1, 0, 0, 0]).len()).to_equal(0)
