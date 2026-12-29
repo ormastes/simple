@@ -70,11 +70,11 @@ Work inside one step can proceed in parallel. A step starts when the exit condit
 
 TPM library work can start any time after S1. Central mode needs it only where policy requires platform attestation. Existing required checks keep their authority until the S7 cutover.
 
-### Decisions the owner still has to make
+### Owner decisions, 2026-12-29
 
-1. Does the receipt key need its own host user, or is the mount namespace enough? ([07](../simple_ci_components/07_container.md))
-2. In what order do the shared SSH library (`simple`) and the SimpleOS callers (`simple-os`) land, so no second protocol copy stays? ([11](11_stdlib.md))
-3. Simply tracks `main` for the `simple` project, but this work lands on `release/1.0.0`. Which should the catalog follow? ([02](02_simply.md))
+1. The receipt key gets its own host user. The mount namespace alone is not enough. ([07](../simple_ci_components/07_container.md))
+2. The shared SSH library lands in `simple` first. The SimpleOS callers then move to it in `simple-os`, and the old protocol copy is removed in that change. ([11](11_stdlib.md))
+3. The Simply catalog follows `main` for the `simple` project. Work that lands on `release/1.0.0` appears there only after it is promoted to `main`. ([02](02_simply.md))
 
 ## Latency and trust comparison
 
