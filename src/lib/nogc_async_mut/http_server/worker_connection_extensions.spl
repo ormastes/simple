@@ -164,10 +164,16 @@ impl Worker:
             self.handle_h2_recv(fd, raw_bytes, now)
             return
 
-        # h2c (cleartext HTTP/2) preface detection. A short "PRI" prefix is
-        # not sufficient: partial/malformed input must stay on the HTTP/1.1
-        # parser and fail closed instead of changing protocol mid-request.
-        val h2c_ok = not self.tls_sessions.contains_key(fd) and raw_bytes.len() >= H2_CONNECTION_PREFACE_LEN and h2_validate_preface(raw_bytes)
+        # h2c (cleartext HTTP/2) preface detection. Only a fresh HTTP/1.1
+        # connection with no parsed/buffered bytes may switch to h2c; partial
+        # or malformed input must stay on the HTTP/1.1 parser and fail closed
+        # instead of changing protocol mid-request.
+        val h2c_fresh = (self.connections.contains_key(fd) and
+            self.connections[fd].requests_count == 0 and
+            self.connections[fd].parser.reading_head() and
+            not self.connections[fd].parser.has_pending_data())
+        val h2c_ok = (h2c_fresh and not self.tls_sessions.contains_key(fd) and
+            raw_bytes.len() >= H2_CONNECTION_PREFACE_LEN and h2_validate_preface(raw_bytes))
         if h2c_ok and not self.config.http2:
             self.send_error(fd, 505, "HTTP Version Not Supported", now)
             return
@@ -651,6 +657,8 @@ impl Worker:
         SETTINGS, and starts reading.
         """
         if self.active_count >= self.config.max_connections:
+            self.tls_sessions.remove(fd)
+            self.tls_rx_streams.remove(fd)
             self.close_client(fd)
             return
 

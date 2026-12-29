@@ -1,0 +1,135 @@
+# Purpose and audience: executable evidence for physics maintainers that the 3D
+# solver applies inverse inertia in world space.
+# @req REQ-SSPEC-LIB
+"""
+# PhysicsWorld3D — world-space inverse inertia
+
+A body stores the diagonal of its inverse inertia in its own axes. Impulses and
+torques act in world axes, so the solver must use `W = R * D * transpose(R)`.
+
+Hand-worked fixture used below: `D = diag(1, 5, 2)`, `R` = +30 degrees about z
+(c = sqrt(3)/2, s = 1/2):
+
+- `Wxx = c*c*1 + s*s*5 = 2`
+- `Wyy = s*s*1 + c*c*5 = 4`
+- `Wxy = s*c*(1 - 5) = -sqrt(3)` (the transposed rotation gives `+sqrt(3)`)
+- `Wzz = 2`, all other entries are 0
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.math.{math_abs}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_3d, Vec3}
+use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+
+val SQRT3: f64 = 1.7320508075688772
+val COS15: f64 = 0.9659258262890683
+val SIN15: f64 = 0.25881904510252074
+
+fn node(idx: i64) -> NodeId:
+    NodeId(raw: RawHandle.new(idx, 1))
+
+fn near(actual: f64, expected: f64) -> bool:
+    math_abs(actual - expected) < 0.000000001
+
+# Body 0 is static, body 1 is a 1 kg body at the origin with D = diag(1, 5, 2).
+fn fixture(friction: f64) -> PhysicsWorld3D:
+    var config = default_physics_config_3d()
+    config.gravity = Vec3(x: 0.0, y: 0.0, z: 0.0)
+    config.restitution = 0.0
+    config.friction = friction
+    var world = PhysicsWorld3D.create(config)
+    val _ = world.add_static_body(node(1), 0.0, 0.0, 0.0)
+    val _ = world.add_dynamic_body(node(2), 0.0, 0.0, 0.0, 1.0)
+    world.bodies.inv_inertia_x[1] = 1.0
+    world.bodies.inv_inertia_y[1] = 5.0
+    world.bodies.inv_inertia_z[1] = 2.0
+    world.bodies.linear_damping[1] = 0.0
+    world.bodies.angular_damping[1] = 0.0
+    world
+
+describe "PhysicsWorld3D world-space inverse inertia":
+    it "uses the rotated tensor in the effective mass":
+        # @req REQ-SSPEC-LIB
+        step("Evaluate the angular term for r = z, d = (1,-1,0), so r x d = (1,1,0)")
+        var world = fixture(0.0)
+        # oracle, unrotated: 1 + 5 = 6 exactly
+        expect(world.angular_term_3d(1, 0.0, 0.0, 1.0, 1.0, -1.0, 0.0)).to_equal(6.0)
+        world.set_body_rotation_quat(node(2), COS15, 0.0, 0.0, SIN15)
+        val rotated = world.angular_term_3d(1, 0.0, 0.0, 1.0, 1.0, -1.0, 0.0)
+        # oracle: Wxx + 2 Wxy + Wyy = 2 - 2 sqrt(3) + 4
+        expect(near(rotated, 6.0 - 2.0 * SQRT3)).to_equal(true)
+
+    it "ignores the length of a non-unit rotation quaternion":
+        # @req REQ-SSPEC-LIB
+        step("Scale the 30 degree quaternion by 3")
+        var world = fixture(0.0)
+        world.set_body_rotation_quat(node(2), 3.0 * COS15, 0.0, 0.0, 3.0 * SIN15)
+        val rotated = world.angular_term_3d(1, 0.0, 0.0, 1.0, 1.0, -1.0, 0.0)
+        # oracle: q and 3q are the same rotation
+        expect(near(rotated, 6.0 - 2.0 * SQRT3)).to_equal(true)
+
+    it "spins a rotated body about the coupled axis on a normal impulse":
+        # @req REQ-SSPEC-LIB
+        step("Hit the body at r = y with normal z while it moves at -1 along z")
+        var world = fixture(0.0)
+        world.set_body_rotation_quat(node(2), COS15, 0.0, 0.0, SIN15)
+        world.bodies.vel_z[1] = -1.0
+        world.constraints.add(0, 1, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0, 0)
+        world.solve_velocity_inline_3d(1)
+        # oracle: r x n = x, effective mass = 1 + Wxx = 3, impulse = 1/3
+        #   omega = W * (1/3, 0, 0) = (2/3, -sqrt(3)/3, 0), vz = -1 + 1/3
+        val omega = world.get_angular_velocity(node(2))
+        expect(near(omega.x, 2.0 / 3.0)).to_equal(true)
+        expect(near(omega.y, 0.0 - SQRT3 / 3.0)).to_equal(true)
+        expect(near(omega.z, 0.0)).to_equal(true)
+        expect(near(world.get_velocity(node(2)).z, -2.0 / 3.0)).to_equal(true)
+
+    it "keeps the diagonal response of an unrotated body exactly":
+        # @req REQ-SSPEC-LIB
+        step("Repeat the normal impulse without rotation")
+        var world = fixture(0.0)
+        world.bodies.vel_z[1] = -1.0
+        world.constraints.add(0, 1, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0, 0)
+        world.solve_velocity_inline_3d(1)
+        # oracle: effective mass = 1 + 1 = 2, impulse = 1/2, omega = (1/2, 0, 0)
+        val omega = world.get_angular_velocity(node(2))
+        expect(omega.x).to_equal(0.5)
+        expect(omega.y).to_equal(0.0)
+        expect(omega.z).to_equal(0.0)
+        expect(world.get_velocity(node(2)).z).to_equal(-0.5)
+
+    it "applies friction impulses through the rotated tensor":
+        # @req REQ-SSPEC-LIB
+        step("Slide the body along y while pressing it along z at r = z")
+        var world = fixture(1.0)
+        world.set_body_rotation_quat(node(2), COS15, 0.0, 0.0, SIN15)
+        world.bodies.vel_y[1] = 1.0
+        world.bodies.vel_z[1] = -1.0
+        world.constraints.add(0, 1, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0, 0)
+        world.solve_velocity_inline_3d(1)
+        # oracle: r x n = 0, so the normal impulse is 1 and friction may reach 1.
+        #   t1 = -y: r x t1 = x, mass 1 + Wxx = 3, impulse 1/3
+        #     omega = (2/3, -1/sqrt(3), 0), slip along x becomes -1/sqrt(3)
+        #   t2 = x: r x t2 = y, mass 1 + Wyy = 5, impulse 1/(5 sqrt(3))
+        #     omega += W * (0, 1/(5 sqrt(3)), 0) = (-1/5, 4/(5 sqrt(3)), 0)
+        val omega = world.get_angular_velocity(node(2))
+        val velocity = world.get_velocity(node(2))
+        expect(near(omega.x, 7.0 / 15.0)).to_equal(true)
+        expect(near(omega.y, 0.0 - 1.0 / (5.0 * SQRT3))).to_equal(true)
+        expect(near(velocity.x, 1.0 / (5.0 * SQRT3))).to_equal(true)
+        expect(near(velocity.y, 2.0 / 3.0)).to_equal(true)
+        expect(near(velocity.z, 0.0)).to_equal(true)
+
+    it "integrates an accumulated torque through the rotated tensor":
+        # @req REQ-SSPEC-LIB
+        step("Apply a unit torque about x for one second")
+        var world = fixture(0.0)
+        world.set_body_rotation_quat(node(2), COS15, 0.0, 0.0, SIN15)
+        world.bodies.torque_x[1] = 1.0
+        world.bodies.integrate(1.0, 0.0, 0.0, 0.0)
+        # oracle: omega = W * (1, 0, 0) = (Wxx, Wxy, 0)
+        val omega = world.get_angular_velocity(node(2))
+        expect(near(omega.x, 2.0)).to_equal(true)
+        expect(near(omega.y, 0.0 - SQRT3)).to_equal(true)
+        expect(near(omega.z, 0.0)).to_equal(true)

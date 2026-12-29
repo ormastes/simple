@@ -1,0 +1,149 @@
+# Material3D texture slot tests
+
+"""
+## Purpose and audience
+Verifies the optional glTF style texture slots of Material3D and how the CPU
+sampler reads them: channel assignment, colour space, filtering and the value
+used when a map is missing.
+Audience: engineers maintaining the CPU reference renderer.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.color.{EngineColor}
+use std.common.engine.ids.{TextureId}
+use std.common.math.math.{math_abs}
+use std.nogc_sync_mut.engine.render.material3d.{Material3D, MaterialType3D, pbr_material}
+use std.nogc_sync_mut.engine.render.software_backend3d.{CpuTexture}
+use std.nogc_sync_mut.engine.render.material_sampling3d.{
+    MaterialSlot3D, TextureColorSpace3D, LinearRgb, material_sample
+}
+
+val _EPS = 0.000001
+
+fn expect_near(actual: f64, expected: f64):
+    expect(math_abs(actual - expected)).to_be_less_than(_EPS)
+
+fn texture(id: i64, width: i64, height: i64, bytes: [u8]) -> CpuTexture:
+    CpuTexture(id: id, width: width, height: height, data: bytes)
+
+fn is_linear(slot: MaterialSlot3D) -> bool:
+    match slot.color_space():
+        TextureColorSpace3D.Linear: true
+        TextureColorSpace3D.Srgb: false
+
+# @req: REQ-ENGINE-Material3d-002
+describe "Material3D texture slots":
+    it "leaves every slot empty by default":
+        step("Create materials through the factory and the full constructor")
+        val built = pbr_material(EngineColor.white(), 0.5, 0.5)
+        val spelled = Material3D(
+            material_type: MaterialType3D.PBR,
+            albedo: EngineColor.white(),
+            albedo_texture: TextureId.invalid(),
+            metallic: 0.5,
+            roughness: 0.5,
+            emissive: EngineColor.black(),
+            emissive_intensity: 0.0
+        )
+        for mat in [built, spelled]:
+            expect(mat.normal_texture.is_valid()).to_equal(false)
+            expect(mat.metallic_roughness_texture.is_valid()).to_equal(false)
+            expect(mat.occlusion_texture.is_valid()).to_equal(false)
+            expect(mat.emissive_texture.is_valid()).to_equal(false)
+
+    it "decodes base and emissive as sRGB and data maps as linear":
+        step("Ask each slot for its colour space")
+        expect(is_linear(MaterialSlot3D.BaseColor)).to_equal(false)
+        expect(is_linear(MaterialSlot3D.Emissive)).to_equal(false)
+        expect(is_linear(MaterialSlot3D.Normal)).to_equal(true)
+        expect(is_linear(MaterialSlot3D.MetallicRoughness)).to_equal(true)
+        expect(is_linear(MaterialSlot3D.Occlusion)).to_equal(true)
+
+describe "material_sample":
+    it "uses the material factors when no map is bound":
+        step("Sample a material without textures")
+        var mat = pbr_material(EngineColor(r: 0.2, g: 0.4, b: 0.6, a: 1.0), 0.25, 0.75)
+        mat.emissive = EngineColor(r: 1.0, g: 0.5, b: 0.0, a: 1.0)
+        mat.emissive_intensity = 4.0
+        val s = material_sample(mat, [], 0.5, 0.5)
+        # oracle: factors are linear and pass through; emissive = colour * 4
+        expect(s.base_color.r).to_equal(0.2)
+        expect(s.base_color.b).to_equal(0.6)
+        expect(s.metallic).to_equal(0.25)
+        expect(s.roughness).to_equal(0.75)
+        expect(s.occlusion).to_equal(1.0)
+        expect(s.emissive.r).to_equal(4.0)
+        expect(s.emissive.g).to_equal(2.0)
+        expect(s.normal_texel.is_none()).to_equal(true)
+
+    it "falls back to the default when a bound id has no texels":
+        step("Reference a texture that was never loaded")
+        var mat = pbr_material(EngineColor.white(), 0.5, 0.5)
+        mat.occlusion_texture = TextureId(raw: 77)
+        mat.normal_texture = TextureId(raw: 78)
+        val short_data = texture(78, 2, 2, [0, 0, 0, 255])
+        val s = material_sample(mat, [short_data], 0.5, 0.5)
+        expect(s.occlusion).to_equal(1.0)
+        expect(s.normal_texel.is_none()).to_equal(true)
+
+    it "reads roughness from green and metallic from blue as linear data":
+        step("Bind a texel with distinct channels")
+        var mat = pbr_material(EngineColor.white(), 0.5, 0.8)
+        mat.metallic_roughness_texture = TextureId(raw: 3)
+        val s = material_sample(mat, [texture(3, 1, 1, [10, 188, 51, 255])], 0.5, 0.5)
+        # oracle: 0.8 * 188/255 = 0.5898039, 0.5 * 51/255 = 0.1
+        expect_near(s.roughness, 0.5898039)
+        expect_near(s.metallic, 0.1)
+
+    it "reads occlusion from red":
+        step("Bind an occlusion texel")
+        var mat = pbr_material(EngineColor.white(), 0.0, 0.5)
+        mat.occlusion_texture = TextureId(raw: 4)
+        val s = material_sample(mat, [texture(4, 1, 1, [51, 255, 255, 255])], 0.5, 0.5)
+        expect_near(s.occlusion, 0.2)
+
+    it "decodes base colour from sRGB before multiplying the factor":
+        step("Bind a mid grey base texel")
+        var mat = pbr_material(EngineColor(r: 0.5, g: 1.0, b: 1.0, a: 1.0), 0.0, 0.5)
+        mat.albedo_texture = TextureId(raw: 5)
+        val s = material_sample(mat, [texture(5, 1, 1, [188, 128, 255, 255])], 0.5, 0.5)
+        # oracle: ((188/255 + 0.055)/1.055)^2.4 = 0.5028865, halved by the
+        # factor; ((128/255 + 0.055)/1.055)^2.4 = 0.2158605
+        expect_near(s.base_color.r, 0.2514432)
+        expect_near(s.base_color.g, 0.2158605)
+        expect_near(s.base_color.b, 1.0)
+
+    it "filters after decoding and repeats outside the unit square":
+        step("Sample a black to white texture at centres, midpoint and wrapped")
+        var mat = pbr_material(EngineColor.white(), 0.0, 0.5)
+        mat.albedo_texture = TextureId(raw: 6)
+        val tex = [texture(6, 2, 1, [0, 0, 0, 255, 255, 255, 255, 255])]
+        # oracle: texel centres are u = 0.25 and 0.75. The midpoint is 0.5 in
+        # linear light; filtering the encoded bytes first would give 0.214.
+        expect_near(material_sample(mat, tex, 0.25, 0.5).base_color.r, 0.0)
+        expect_near(material_sample(mat, tex, 0.75, 0.5).base_color.r, 1.0)
+        expect_near(material_sample(mat, tex, 0.5, 0.5).base_color.r, 0.5)
+        expect_near(material_sample(mat, tex, 1.75, 0.5).base_color.r, 1.0)
+        expect_near(material_sample(mat, tex, -0.75, 0.5).base_color.r, 0.0)
+        # u = 0 lies halfway between the last and the first texel
+        expect_near(material_sample(mat, tex, 0.0, 0.5).base_color.r, 0.5)
+
+    it "puts row zero at v = 0":
+        step("Sample the top and bottom row")
+        var mat = pbr_material(EngineColor.white(), 0.0, 0.5)
+        mat.occlusion_texture = TextureId(raw: 7)
+        val tex = [texture(7, 1, 2, [0, 0, 0, 255, 255, 0, 0, 255])]
+        expect_near(material_sample(mat, tex, 0.5, 0.25).occlusion, 0.0)
+        expect_near(material_sample(mat, tex, 0.5, 0.75).occlusion, 1.0)
+
+    it "scales the emissive texel by colour and intensity":
+        step("Bind an emissive texel")
+        var mat = pbr_material(EngineColor.black(), 0.0, 0.5)
+        mat.emissive = EngineColor(r: 1.0, g: 0.5, b: 0.0, a: 1.0)
+        mat.emissive_intensity = 3.0
+        mat.emissive_texture = TextureId(raw: 8)
+        val s = material_sample(mat, [texture(8, 1, 1, [255, 188, 255, 255])], 0.5, 0.5)
+        # oracle: 1*1*3 = 3 and 0.5028865 * 0.5 * 3 = 0.7543297
+        expect_near(s.emissive.r, 3.0)
+        expect_near(s.emissive.g, 0.7543297)
+        expect_near(s.emissive.b, 0.0)

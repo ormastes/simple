@@ -1,0 +1,139 @@
+# Physics2 — 3D Sort-and-Sweep Broadphase
+#
+# Bounds are sorted by their lower x and swept once; a pair becomes a candidate
+# when its bounds overlap on all three axes and at least one side can move.
+# The sorted order is kept between calls, so a scene that moves a little needs
+# only a few swaps. Candidates are returned in (lower index, higher index)
+# order, the order of a plain double loop, because the contact solver depends
+# on it.
+
+# Added on every side of a bound to absorb rounding differences between the
+# bounds and the narrow phase.
+val BOUNDS_MARGIN: f64 = 0.001
+val UNBOUNDED: f64 = 1.0e308
+
+class SweepBroadphase3D:
+    order: [i64]
+    min_x: [f64]
+    max_x: [f64]
+    min_y: [f64]
+    max_y: [f64]
+    min_z: [f64]
+    max_z: [f64]
+    movable: [bool]
+    candidate_count: i64
+
+    static fn create() -> SweepBroadphase3D:
+        SweepBroadphase3D(
+            order: [], min_x: [], max_x: [], min_y: [], max_y: [], min_z: [], max_z: [],
+            movable: [], candidate_count: 0
+        )
+
+    me clear_bounds():
+        self.order = []
+        self.min_x = []
+        self.max_x = []
+        self.min_y = []
+        self.max_y = []
+        self.min_z = []
+        self.max_z = []
+        self.movable = []
+        self.candidate_count = 0
+
+    # Adds the bounds of the next collider index: centre and half extents.
+    me push_bounds(can_move: bool, x: f64, y: f64, z: f64, ex: f64, ey: f64, ez: f64):
+        val bx = _padded_range(x, ex)
+        val by = _padded_range(y, ey)
+        val bz = _padded_range(z, ez)
+        self.min_x.push(bx.0)
+        self.max_x.push(bx.1)
+        self.min_y.push(by.0)
+        self.max_y.push(by.1)
+        self.min_z.push(bz.0)
+        self.max_z.push(bz.1)
+        self.movable.push(can_move)
+
+    me candidate_pairs() -> [(i64, i64)]:
+        self._sort_order()
+        val n = self.order.len()
+        # Two linked lists of candidate records: by higher index first, then by
+        # lower index. Prepending in descending order leaves each list ascending.
+        var by_high: [i64] = []
+        var by_low: [i64] = []
+        var i = 0
+        while i < n:
+            by_high.push(-1)
+            by_low.push(-1)
+            i = i + 1
+        var lows: [i64] = []
+        var next_high: [i64] = []
+        var s = 0
+        while s < n:
+            val a = self.order[s]
+            val reach = self.max_x[a]
+            var t = s + 1
+            while t < n:
+                val b = self.order[t]
+                if self.min_x[b] > reach:
+                    break
+                if self._overlaps_yz(a, b) and (self.movable[a] or self.movable[b]):
+                    val high = if a < b: b else: a
+                    lows.push(if a < b: a else: b)
+                    next_high.push(by_high[high])
+                    by_high[high] = lows.len() - 1
+                t = t + 1
+            s = s + 1
+        self.candidate_count = lows.len()
+
+        var highs: [i64] = []
+        var next_low: [i64] = []
+        var high = n - 1
+        while high >= 0:
+            var record = by_high[high]
+            while record >= 0:
+                val low = lows[record]
+                highs.push(high)
+                next_low.push(by_low[low])
+                by_low[low] = highs.len() - 1
+                record = next_high[record]
+            high = high - 1
+
+        var pairs: [(i64, i64)] = []
+        var low = 0
+        while low < n:
+            var record = by_low[low]
+            while record >= 0:
+                pairs.push((low, highs[record]))
+                record = next_low[record]
+            low = low + 1
+        pairs
+
+    fn _overlaps_yz(a: i64, b: i64) -> bool:
+        self.min_y[a] <= self.max_y[b] and self.min_y[b] <= self.max_y[a] and
+            self.min_z[a] <= self.max_z[b] and self.min_z[b] <= self.max_z[a]
+
+    # Insertion sort of the kept order by lower x.
+    me _sort_order():
+        while self.order.len() < self.min_x.len():
+            self.order.push(self.order.len())
+        var i = 1
+        while i < self.order.len():
+            val moving = self.order[i]
+            val key = self.min_x[moving]
+            var j = i - 1
+            while j >= 0 and self.min_x[self.order[j]] > key:
+                self.order[j + 1] = self.order[j]
+                j = j - 1
+            self.order[j + 1] = moving
+            i = i + 1
+
+# A range that is not ordered (NaN, negative extent) overlaps everything, so the
+# narrow phase still decides about it.
+fn _padded_range(center: f64, extent: f64) -> (f64, f64):
+    val lo = center - extent - BOUNDS_MARGIN
+    val hi = center + extent + BOUNDS_MARGIN
+    if lo <= hi:
+        return (lo, hi)
+    (-UNBOUNDED, UNBOUNDED)
+
+export SweepBroadphase3D

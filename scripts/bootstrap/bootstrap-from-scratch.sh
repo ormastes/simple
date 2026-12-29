@@ -4733,7 +4733,7 @@ if [ "${full_bootstrap}" -eq 1 ] \
     build --locked --offline \
     --manifest-path src/compiler_rust/Cargo.toml --profile bootstrap \
     --target "${PLATFORM_RUST_TRIPLE}" -p simple-compiler-backfill
-  if [ "${os}" = "windows" ] && [ "${PLATFORM_ABI:-}" = "gnu" ]; then
+  if [ "${os}" = "windows" ] && { [ "${PLATFORM_ABI:-}" = "gnu" ] || [ "${PLATFORM_ABI:-}" = "msvc" ]; }; then
     sh "${script_dir}/localize-windows-compiler-backfill.shs" \
       "${rust_authority_profile_dir}/${archive_prefix}simple_compiler_backfill${archive_suffix}" \
       "${rust_authority_profile_dir}/${archive_prefix}simple_compiler_backfill${archive_suffix}" || {

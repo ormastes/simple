@@ -1,0 +1,146 @@
+"""Focused validation and bounds tests for SOSIX operation_v1, completion_v1, and wait_v1."""
+
+use std.spec.*
+use std.common.contracts.sosix.operation_v1.{
+    SOSIX_OPERATION_FREE,
+    SOSIX_OPERATION_PENDING,
+    SOSIX_OPERATION_COMPLETED,
+    SosixOperationId,
+    SosixOperationSlot,
+    sosix_operation_slot_new,
+    sosix_operation_begin,
+    sosix_operation_complete,
+    sosix_operation_record_progress,
+    sosix_operation_cancel,
+    sosix_operation_expire_deadline,
+    sosix_operation_release
+}
+use std.common.contracts.sosix.completion_v1.{
+    SosixCompletion,
+    SosixCompletionQueue,
+    sosix_completion_from_slot,
+    sosix_completion_expect_api
+}
+use std.common.contracts.sosix.wait_v1.{
+    SOSIX_WAIT_SET_MAX_OPERATIONS,
+    SOSIX_NATIVE_WAIT_TIMED_OUT,
+    SOSIX_SYNC_WAIT_ERROR,
+    SosixWaitSet,
+    SosixSyncWaitState
+}
+
+fn _make_completed(slot_index: u32) -> SosixCompletion:
+    val begun = sosix_operation_begin(slot_index, sosix_operation_slot_new(), 0)
+    val done = sosix_operation_complete(begun.slot, begun.operation, 0, 8, 8)
+    sosix_completion_from_slot(begun.operation, 0x0101, done.slot).completion
+
+describe "SOSIX operation_v1 generation and state validation":
+    it "rejects zero generation in begin and all lifecycle transitions":
+        val zero_free = SosixOperationSlot(
+            generation: 0, state: SOSIX_OPERATION_FREE, status: 0,
+            transferred: 0, partial_progress: false, cancellation_requested: false, deadline_ns: 0
+        )
+        val begun = sosix_operation_begin(1, zero_free, 100)
+        expect(begun.accepted).to_be(false)
+        expect(begun.reason).to_equal("invalid-generation")
+
+        val zero_pending = SosixOperationSlot(
+            generation: 0, state: SOSIX_OPERATION_PENDING, status: 0,
+            transferred: 0, partial_progress: false, cancellation_requested: false, deadline_ns: 100
+        )
+        val zero_terminal = SosixOperationSlot(
+            generation: 0, state: SOSIX_OPERATION_COMPLETED, status: 0,
+            transferred: 4, partial_progress: false, cancellation_requested: false, deadline_ns: 100
+        )
+        val zero_id = SosixOperationId(slot: 1, generation: 0)
+
+        expect(sosix_operation_complete(zero_pending, zero_id, 0, 4, 4).accepted).to_be(false)
+        expect(sosix_operation_complete(zero_pending, zero_id, 0, 4, 4).reason).to_equal("stale-generation")
+        expect(sosix_operation_record_progress(zero_pending, zero_id, 2).accepted).to_be(false)
+        expect(sosix_operation_record_progress(zero_pending, zero_id, 2).reason).to_equal("stale-generation")
+        expect(sosix_operation_cancel(zero_pending, zero_id).accepted).to_be(false)
+        expect(sosix_operation_cancel(zero_pending, zero_id).reason).to_equal("stale-generation")
+        expect(sosix_operation_expire_deadline(zero_pending, zero_id, 200).accepted).to_be(false)
+        expect(sosix_operation_expire_deadline(zero_pending, zero_id, 200).reason).to_equal("stale-generation")
+        expect(sosix_operation_release(zero_terminal, zero_id).accepted).to_be(false)
+        expect(sosix_operation_release(zero_terminal, zero_id).reason).to_equal("stale-generation")
+
+    it "rejects releasing a slot with an unknown non-terminal state":
+        val corrupt = SosixOperationSlot(
+            generation: 1, state: 99, status: 0,
+            transferred: 0, partial_progress: false, cancellation_requested: false, deadline_ns: 0
+        )
+        val released = sosix_operation_release(corrupt, SosixOperationId(slot: 2, generation: 1))
+        expect(released.accepted).to_be(false)
+        expect(released.reason).to_equal("operation-not-terminal")
+        expect(released.slot.state).to_equal(99)
+
+describe "SOSIX completion_v1 zero-generation validation":
+    it "rejects zero generation in completion constructors and queue operations":
+        val zero_terminal = SosixOperationSlot(
+            generation: 0, state: SOSIX_OPERATION_COMPLETED, status: 0,
+            transferred: 4, partial_progress: false, cancellation_requested: false, deadline_ns: 0
+        )
+        val zero_id = SosixOperationId(slot: 3, generation: 0)
+        val created = sosix_completion_from_slot(zero_id, 0x0101, zero_terminal)
+        expect(created.accepted).to_be(false)
+        expect(created.reason).to_equal("invalid-generation")
+
+        val zero_completion = SosixCompletion(
+            operation: zero_id, api_id: 0x0101, status: 0,
+            transferred: 4, partial_progress: false, terminal_state: SOSIX_OPERATION_COMPLETED
+        )
+        val decoded = sosix_completion_expect_api(zero_completion, 0x0101)
+        expect(decoded.accepted).to_be(false)
+        expect(decoded.reason).to_equal("invalid-generation")
+
+        val queue = SosixCompletionQueue.create(4)
+        expect(queue.publish(zero_completion)).to_be(false)
+        expect(queue.len()).to_equal(0)
+        expect(queue.rejected_count()).to_equal(1u64)
+        expect(queue.discard(zero_id)).to_be(false)
+
+describe "SOSIX wait_v1 bounded ready queue and zero-generation guards":
+    it "bounds ready notifications at SOSIX_WAIT_SET_MAX_OPERATIONS while preserving the pending watch":
+        val waits = SosixWaitSet.create()
+        var i: i64 = 0
+        while i < SOSIX_WAIT_SET_MAX_OPERATIONS:
+            val comp = _make_completed(i.to_u32())
+            expect(waits.watch(comp.operation)).to_be(true)
+            expect(waits.notify(comp)).to_be(true)
+            i = i + 1
+        expect(waits.ready_count()).to_equal(SOSIX_WAIT_SET_MAX_OPERATIONS)
+
+        val overflow = _make_completed(SOSIX_WAIT_SET_MAX_OPERATIONS.to_u32())
+        expect(waits.watch(overflow.operation)).to_be(true)
+        expect(waits.notify(overflow)).to_be(false)
+        expect(waits.ready_count()).to_equal(SOSIX_WAIT_SET_MAX_OPERATIONS)
+        expect(waits.rejected_notifications).to_equal(1u64)
+        expect(waits.watches(overflow.operation)).to_be(true)
+
+        expect(waits.take_ready() != nil).to_be(true)
+        expect(waits.notify(overflow)).to_be(true)
+        expect(waits.ready_count()).to_equal(SOSIX_WAIT_SET_MAX_OPERATIONS)
+
+    it "rejects zero generation in wait_set and sync wait state":
+        val waits = SosixWaitSet.create()
+        val zero_id = SosixOperationId(slot: 5, generation: 0)
+        val zero_comp = SosixCompletion(
+            operation: zero_id, api_id: 0x0101, status: 0,
+            transferred: 0, partial_progress: false, terminal_state: SOSIX_OPERATION_COMPLETED
+        )
+        expect(waits.notify(zero_comp)).to_be(false)
+        expect(waits.rejected_notifications).to_equal(1u64)
+        expect(waits.take_ready_for(zero_id) == nil).to_be(true)
+
+        val state_before = SosixSyncWaitState.begin(zero_id, 0x0101, waits)
+        val d_before = state_before.before_wait(waits)
+        expect(d_before.outcome).to_equal(SOSIX_SYNC_WAIT_ERROR)
+        expect(d_before.reason).to_equal("invalid-generation")
+        expect(d_before.cleanup_watch).to_be(true)
+
+        val state_after = SosixSyncWaitState.begin(zero_id, 0x0101, waits)
+        val d_after = state_after.after_wait(waits, SOSIX_NATIVE_WAIT_TIMED_OUT, 0)
+        expect(d_after.outcome).to_equal(SOSIX_SYNC_WAIT_ERROR)
+        expect(d_after.reason).to_equal("invalid-generation")
+        expect(d_after.cleanup_watch).to_be(true)

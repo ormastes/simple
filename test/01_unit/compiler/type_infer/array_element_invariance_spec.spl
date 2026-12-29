@@ -132,12 +132,12 @@ describe "an array where an array of another element type is declared":
         # warning is added, the mismatch is not replaced.
         expect(ae_kinds("    val ts: [text] = [\"a\"]\n    val fl: [bool] = [true]\n    val z: [[bool]] = [fl, ts]\n    z.len()")).to_equal("element of an outer array;ERR")
 
-    it "is an error of an explicit check, as the mismatch was before":
+    it "is an error of an explicit check, including optional push/insert":
         expect(ae_refused("    take(bs)")).to_equal(1)
         expect(ae_refused("    val xs: [u32] = hs\n    xs.len()")).to_equal(1)
         expect(ae_refused("    take(ws) + takeb(bs)")).to_equal(0)
-        # The optional given to push was never reported: a warning for now.
-        expect(ae_refused("    var xs: [i64] = []\n    xs.push(opt(1))\n    xs.len()")).to_equal(0)
+        # Decision 20 promoted [W-TYPE-ARRAY-ELEM] (element) to an error too.
+        expect(ae_refused("    var xs: [i64] = []\n    xs.push(opt(1))\n    xs.len()")).to_equal(1)
 
     it "stays silent for a fill literal":
         expect(ae_kinds("    val a: [u8] = [0; 4]\n    val z: [u8] = [0u8; 4]\n    a.len() + z.len()")).to_equal("")
@@ -158,9 +158,10 @@ describe "an array where an array of another element type is declared":
         val silent = ae_receipt(fns)
         expect(ae_count(silent.warnings)).to_equal(0)
         expect(silent.errors.len()).to_equal(0)
-        # An arm that is not a literal keeps the warning.
+        # An arm that is not a literal keeps the error.
         val mixed = ae_receipt("    bs.len()\n\nfn m1(n: text, ws: [i64]) -> [u8]:\n    match n:\n        \"a\": ws\n        _: [1, 2]")
-        expect(ae_count(mixed.warnings)).to_equal(1)
+        expect(ae_count(mixed.warnings)).to_equal(0)
+        expect(ae_count(mixed.errors)).to_equal(1)
         # A float literal is not an integer: the mismatch stays (one E1003 per float element).
         expect(ae_refused("    bs.len()\n\nfn m2() -> [u8]:\n    [0.5, 1.5]")).to_equal(2)
 
@@ -203,7 +204,8 @@ describe "an array where an array of another element type is declared":
         # As a tail an explicit check refuses it with the generic mismatch; a
         # default build is silent there, as it was before the rule.
         expect(ae_kinds(b1) + ae_kinds(b2) + ae_kinds(b3)).to_equal("return;return;ERR")
-        expect("{ae_count(ae_receipt(b1).warnings)} {ae_count(ae_receipt(b2).warnings)} {ae_count(ae_receipt(b3).warnings)}").to_equal("1 1 0")
+        expect("{ae_count(ae_receipt(b1).errors)} {ae_count(ae_receipt(b2).errors)} {ae_count(ae_receipt(b3).errors)}").to_equal("1 1 0")
+        expect("{ae_count(ae_receipt(b1).warnings)} {ae_count(ae_receipt(b2).warnings)} {ae_count(ae_receipt(b3).warnings)}").to_equal("0 0 0")
 
     it "stays silent for a generic slot, whatever the order of the arguments":
         # What `T` stands for comes from the first argument, so only one
@@ -217,20 +219,33 @@ describe "an array where an array of another element type is declared":
         expect(ae_kinds("    pair(bs, [1, 2]) + pair(ws, [1, 2])")).to_equal("")
         expect(ae_kinds("    pair([1, 2], bs)")).to_equal("ERR")
 
-    it "shows the warning in a default build and does not fail it":
+    it "fails compilation in a default build for mismatched array elements":
         val r = ae_receipt("    take(bs)")
-        expect(ae_count(r.warnings)).to_equal(1)
-        expect(r.errors.len()).to_equal(0)
+        expect(ae_count(r.warnings)).to_equal(0)
+        expect(ae_count(r.errors)).to_equal(1)
         val clean = ae_receipt("    take(ws) + takeb(bs)")
         expect(ae_count(clean.warnings)).to_equal(0)
         expect(clean.errors.len()).to_equal(0)
 
-    it "warns inside string interpolation":
+    it "fails compilation for [u8]->[i64], [i32]->[u32], [f64]->[i64], [i64]->[f64], and [i64]->[u8]":
+        for body in [
+            "    val xs: [i64] = bs\n    xs.len()",
+            "    val xs: [u32] = hs\n    xs.len()",
+            "    val fs: [f64] = [1.5]\n    val xs: [i64] = fs\n    xs.len()",
+            "    val fs: [f64] = ws\n    fs.len()",
+            "    val xs: [u8] = ws\n    xs.len()"
+        ]:
+            expect(ae_refused(body)).to_equal(1)
+            val r = ae_receipt(body)
+            expect(ae_count(r.errors)).to_equal(1)
+            expect(ae_count(r.warnings)).to_equal(0)
+
+    it "fails inside string interpolation":
         expect(ae_kinds("    print \"{{take(bs)}}\"\n    0")).to_equal("argument;")
         expect(ae_refused("    print \"{{take(bs)}}\"\n    0")).to_equal(1)
         val r = ae_receipt("    print \"{{take(bs)}}\"\n    0")
-        expect(ae_count(r.warnings)).to_equal(1)
-        expect(r.errors.len()).to_equal(0)
+        expect(ae_count(r.warnings)).to_equal(0)
+        expect(ae_count(r.errors)).to_equal(1)
         expect(ae_kinds("    val s = \"{{take(bs)}} {{take(bs)}}\"\n    s.len()")).to_equal("argument;argument;")
         expect(ae_kinds("    print \"{{take(ws)}} {{takeb(bs)}} {{take([1, 2])}} {{bs.len()}}\"\n    0")).to_equal("")
         expect(ae_kinds("    val s = \"{{bs}}\"\n    s.len()")).to_equal("")
