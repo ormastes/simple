@@ -82,6 +82,44 @@ fn length_deferred(x: Any) -> Result<i64, text>:
     Ok(1)
 """
 
+# The type of the receiver is known only while the call is lowered.
+val LATE_RECEIVER = """
+class Store:
+    base: i64
+    fn fetch(ok: bool) -> Result<Leaf, text>:
+        if ok: Ok(Leaf(size: self.base)) else: Err("no leaf")
+fn make_store(base: i64) -> Store:
+    Store(base: base)
+fn of_local(ok: bool) -> Result<i64, text>:
+    val store = make_store(9)
+    var n = 0
+    context store:
+        n = fetch(ok)?.size
+    Ok(n)
+fn of_call(ok: bool) -> Result<i64, text>:
+    var n = 0
+    context make_store(9):
+        n = fetch(ok)?.size
+    Ok(n)
+fn of_constructor(ok: bool) -> Result<i64, text>:
+    var n = 0
+    context Store(base: 9):
+        n = fetch(ok)?.doubled()
+    Ok(n)
+fn of_if(ok: bool) -> Result<i64, text>:
+    val store = if ok: make_store(9) else: Store(base: 1)
+    Ok(store.fetch(ok)?.size)
+fn of_match(ok: bool) -> Result<i64, text>:
+    val store = match ok:
+        case true: make_store(9)
+        case _: Store(base: 1)
+    Ok(store.fetch(ok)?.size)
+fn of_payload(ok: bool) -> Result<i64, text>:
+    match Some(make_store(9)):
+        case Some(store): Ok(store.fetch(ok)?.size)
+        case None: Ok(0)
+"""
+
 fn lowered(source: text) -> HirModule:
     ast_reset()
     val parsed = parse_full_frontend(source, "chain.spl", "chain", Logger(level: 0))
@@ -129,6 +167,10 @@ describe "`?.` on a Result in the later stages":
     it "lowers a Result and an optional receiver without a run-time type test":
         expect(mir_report(DECLS + ON_RESULT)).to_equal([])
         expect(mir_report(DECLS + ON_OPTIONAL)).to_equal([])
+
+    it "knows a receiver from a context block or a branch":
+        expect(build_errors(DECLS + LATE_RECEIVER)).to_equal([])
+        expect(mir_report(DECLS + LATE_RECEIVER)).to_equal([])
 
     it "lowers the program of the native fence without an error":
         val program = read_file_text("test/fixtures/language/result_member_chain/main.spl")

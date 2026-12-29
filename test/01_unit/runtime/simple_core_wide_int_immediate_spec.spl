@@ -1,6 +1,13 @@
 use std.spec.*
 use std.spec.step
-use runtime.simple_core.core_values.{rt_value_int, rt_value_int_wide, rt_value_as_int_wide, rt_value_u64, rt_value_as_u64}
+use runtime.simple_core.core_values.{rt_value_int, rt_value_int_wide, rt_value_as_int_wide, rt_value_u64, rt_value_as_u64, rt_value_nil, rt_try_is_absent}
+
+extern fn rt_enum_new(enum_id: i32, discriminant: i32, payload: i64) -> i64
+extern fn rt_enum_id(value: Any) -> i64
+
+enum Shape:
+    Round(i64)
+    Square(i64)
 
 describe "simple-core container integer encoding":
     it "encodes signed payload endpoints and common indices as immediates":
@@ -19,3 +26,21 @@ describe "simple-core container integer encoding":
             expect(rt_value_as_int_wide(word)).to_equal(value)
         step("recover all bits of the unsigned maximum")
         expect(rt_value_as_u64(rt_value_u64(-1))).to_equal(-1)
+
+describe "simple-core `?` absence test":
+    it "takes an Err for absent only under a Result id or the expected id":
+        # ids: Option 1, Result 0; id 2 (C runtime) has no interpreter value
+        val user_id = rt_enum_id(Shape.Square(40))
+        val payload = rt_value_int(40)
+        step("nil and None are absent, Some and Ok are present, for every expected id")
+        for expected in [0, 2, user_id]:
+            expect(rt_try_is_absent(rt_value_nil(), expected, 1)).to_equal(1)
+            expect(rt_try_is_absent(rt_enum_new(1, 1, rt_value_nil()), expected, 1)).to_equal(1)
+            expect(rt_try_is_absent(rt_enum_new(1, 0, payload), expected, 1)).to_equal(0)
+            expect(rt_try_is_absent(rt_enum_new(0, 0, payload), expected, 1)).to_equal(0)
+            expect(rt_try_is_absent(rt_enum_new(0, 1, payload), expected, 1)).to_equal(1)
+            expect(rt_try_is_absent(payload, expected, 1)).to_equal(0)
+        step("variant 1 of a user enum is a present value unless its own id is expected")
+        expect(rt_try_is_absent(rt_enum_new(user_id, 1, payload), 0, 1)).to_equal(0)
+        expect(rt_try_is_absent(rt_enum_new(user_id, 1, payload), 2, 1)).to_equal(0)
+        expect(rt_try_is_absent(rt_enum_new(user_id, 1, payload), user_id, 1)).to_equal(1)
