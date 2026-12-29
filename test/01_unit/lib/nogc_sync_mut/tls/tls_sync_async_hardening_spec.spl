@@ -97,16 +97,19 @@ describe "TLS 1.3 KeyUpdate hardening":
                 fail("expected Ok(1), got: " + e)
         match tls13_key_update_parse([2u8]):
             KeyUpdateResult.Ok(_): fail("expected Err for value 2")
-            KeyUpdateResult.Err(_): expect(true).to_equal(true)
+            KeyUpdateResult.Err(e): expect(e).to_contain("invalid KeyUpdateRequest")
         match tls13_key_update_parse([]):
             KeyUpdateResult.Ok(_): fail("expected Err for empty body")
-            KeyUpdateResult.Err(_): expect(true).to_equal(true)
+            KeyUpdateResult.Err(e): expect(e).to_contain("exactly 1 byte")
 
     it "emits 5-byte KeyUpdate wire message and hex":
         val emitted = tls13_key_update_emit(1)
         expect(emitted.data.len()).to_equal(5)
         expect(tls13_key_update_emit_hex(0)).to_equal("1800000100")
         expect(tls13_key_update_emit_hex(1)).to_equal("1800000101")
+        expect(tls13_key_update_emit(2).data.len()).to_equal(0)
+        expect(tls13_key_update_emit(-1).data.len()).to_equal(0)
+        expect(tls13_key_update_emit_hex(2)).to_equal("")
 
     it "builds RFC 8446 HkdfLabel with 17-byte 'tls13 traffic upd' label":
         val lbl32 = tls13_key_update_hkdf_label(32)
@@ -173,28 +176,46 @@ describe "TLS record bounds":
         expect(parse_tls_record_hex("1303030000").?).to_equal(false)   # content_type 19
         expect(parse_tls_record_hex("1803030000").?).to_equal(false)   # content_type 24
         expect(parse_tls_record_hex("1603034801").?).to_equal(false)   # length 18433 > 18432
-        expect(parse_tls_record_hex("1603030002aabb").?).to_equal(true)
+        match parse_tls_record_hex("1603030002aabb"):
+            Some(rec):
+                expect(rec.0).to_equal(0x16)
+                expect(rec.1).to_equal(0x0303)
+                expect(rec.2).to_equal("aabb")
+            None:
+                fail("expected Some for valid TLS record hex")
 
     it "rejects out-of-range header bytes, invalid content type, and oversized length in parse_tls_record":
         expect(parse_tls_record([22, 3, 3, 0, -1]).?).to_equal(false)
         expect(parse_tls_record([19, 3, 3, 0, 0]).?).to_equal(false)
         expect(parse_tls_record([22, 3, 3, 0x48, 0x01]).?).to_equal(false)
-        expect(parse_tls_record([22, 3, 3, 0, 1, 99]).?).to_equal(true)
+        expect(parse_tls_record([22, 3, 3, 0, 1, 99]).unwrap().2).to_equal([99])
 
     it "validates alert hex and bytes":
         expect(parse_alert_hex("02zz").?).to_equal(false)
         expect(parse_alert_hex("022").?).to_equal(false)
-        expect(parse_alert_hex("0228").?).to_equal(true)
+        match parse_alert_hex("0228"):
+            Some(alert):
+                expect(alert.0).to_equal(2)
+                expect(alert.1).to_equal(0x28)
+            None:
+                fail("expected Some for valid alert hex")
         expect(parse_alert([-1, 0]).?).to_equal(false)
         expect(parse_alert([2, 256]).?).to_equal(false)
-        expect(parse_alert([2, 40]).?).to_equal(true)
+        expect(parse_alert([2, 40]).unwrap().1).to_equal(40)
 
 describe "TLS handshake and extension bounds":
     it "rejects invalid hex and out-of-range headers in handshake message parsers":
         expect(parse_handshake_message_hex("01000001zz").?).to_equal(false)
         expect(parse_handshake_message_hex("0100000").?).to_equal(false)
+        match parse_handshake_message_hex("010000012a"):
+            Some(hs):
+                expect(hs.0).to_equal(1)
+                expect(hs.1).to_equal(1)
+                expect(hs.2).to_equal("2a")
+            None:
+                fail("expected Some for valid handshake message hex")
         expect(parse_handshake_message([1, 0, 0, -1]).?).to_equal(false)
-        expect(parse_handshake_message([1, 0, 0, 1, 42]).?).to_equal(true)
+        expect(parse_handshake_message([1, 0, 0, 1, 42]).unwrap().2).to_equal([42])
 
     it "builds ClientHello hex with extensions":
         val ch = build_client_hello_hex(0x0303, "00".repeat(32), "", [0xc02f], [(0x0017, "")])
@@ -228,12 +249,35 @@ describe "TLS handshake and extension bounds":
         expect(parse_server_hello(bad_sid).?).to_equal(false)
 
         val ok_sh = "0303" + "00".repeat(32) + "00c02f00"
-        expect(parse_server_hello_hex(ok_sh).?).to_equal(true)
+        match parse_server_hello_hex(ok_sh):
+            Some(parsed):
+                expect(parsed.0).to_equal(0x0303)
+                expect(parsed.3).to_equal(0xc02f)
+                expect(parsed.4.len()).to_equal(0)
+            None:
+                fail("expected Some for valid ServerHello hex")
         val bad_sh_comp = "0303" + "00".repeat(32) + "00c02f01"
         expect(parse_server_hello_hex(bad_sh_comp).?).to_equal(false)
         val bad_sh_sid = "0303" + "00".repeat(32) + "21" + "00".repeat(33) + "c02f00"
         expect(parse_server_hello_hex(bad_sh_sid).?).to_equal(false)
         expect(parse_server_hello_hex("0303" + "zz".repeat(36)).?).to_equal(false)
+        # ServerHello with trailing/malformed/duplicate extensions must fail closed (None)
+        expect(parse_server_hello_hex(ok_sh + "000000170000").?).to_equal(false)
+        expect(parse_server_hello_hex(ok_sh + "00080017000000170000").?).to_equal(false)
+        expect(parse_server_hello_hex(ok_sh + "000a00170000").?).to_equal(false)
+
+        var sh_trailing = sh
+        sh_trailing.push(0)
+        sh_trailing.push(0)
+        sh_trailing.push(0)
+        sh_trailing.push(23)
+        sh_trailing.push(0)
+        sh_trailing.push(0)
+        expect(parse_server_hello(sh_trailing).?).to_equal(false)
+        var sh_dup = sh
+        for b in [0, 8, 0, 23, 0, 0, 0, 23, 0, 0]:
+            sh_dup.push(b)
+        expect(parse_server_hello(sh_dup).?).to_equal(false)
 
         var neg_sid: [i64] = [0x03, 0x03]
         for b in _make_32_zeros():
@@ -247,9 +291,13 @@ describe "TLS handshake and extension bounds":
     it "rejects invalid and odd hex in parse_finished_message_hex":
         expect(parse_finished_message_hex("zzzzzzzzzzzzzzzzzzzzzzzz").?).to_equal(false)
         expect(parse_finished_message_hex("00112233445566778899aabb0").?).to_equal(false)
-        expect(parse_finished_message_hex("00112233445566778899aabb").?).to_equal(true)
+        match parse_finished_message_hex("00112233445566778899aabb"):
+            Some(fin):
+                expect(fin).to_equal("00112233445566778899aabb")
+            None:
+                fail("expected Some for valid Finished hex")
 
-    it "enforces ext_list_len and rejects duplicate or truncated extensions":
+    it "enforces ext_list_len and rejects duplicate, trailing, or truncated extensions":
         # Trailing bytes past ext_list_len=0 must not be parsed
         expect(parse_extensions([0, 0, 0, 23, 0, 0]).len()).to_equal(0)
         expect(parse_extensions_hex("000000170000").len()).to_equal(0)
@@ -262,6 +310,16 @@ describe "TLS handshake and extension bounds":
         # First-match semantics in find_extension
         val exts: [(i64, [i64])] = [(16, [1]), (16, [2])]
         expect(find_extension(exts, 16).unwrap()).to_equal([1])
+        # >100 unique extensions parse without silent truncation
+        var many_exts: [i64] = [0x01, 0xa4] # 105 * 4 = 420 bytes
+        var ei: i64 = 0
+        while ei < 105:
+            many_exts.push(0)
+            many_exts.push(ei)
+            many_exts.push(0)
+            many_exts.push(0)
+            ei = ei + 1
+        expect(parse_extensions(many_exts).len()).to_equal(105)
 
 describe "TLS cipher PRF and key derivation bounds":
     it "handles non-positive, oversized, and >640-byte PRF lengths":
@@ -317,10 +375,19 @@ describe "TLS ECH bounds and state validation":
         match detect_ech_extension(ok_inner):
             Some(p):
                 match p.ech_type:
-                    case EchClientHelloType.Inner: expect(true).to_equal(true)
+                    case EchClientHelloType.Inner:
+                        expect(p.config_id).to_equal(0)
+                        expect(p.enc.len()).to_equal(0)
+                        expect(p.payload.len()).to_equal(0)
                     case EchClientHelloType.Outer: fail("expected Inner")
             None:
                 fail("expected valid Inner ECH extension")
+        # Duplicate ECH extension (two Inner 0xfe0d entries) must be rejected
+        val dup_inner: [i64] = [0, 10, 0xfe, 0x0d, 0, 1, 1, 0xfe, 0x0d, 0, 1, 1]
+        expect(detect_ech_extension(dup_inner).?).to_equal(false)
+        # Trailing corrupt extension after valid Inner must be rejected
+        val bad_trailing_inner: [i64] = [0, 7, 0xfe, 0x0d, 0, 1, 1, 0, 23]
+        expect(detect_ech_extension(bad_trailing_inner).?).to_equal(false)
         # Outer where enc_len=10 overflows ext_data_len=10 into trailing extension bytes
         val bad_enc: [i64] = [
             0, 20,
@@ -329,6 +396,29 @@ describe "TLS ECH bounds and state validation":
             0, 23, 0, 0, 0, 0
         ]
         expect(detect_ech_extension(bad_enc).?).to_equal(false)
+        # Outer where payload u16 length prefix mismatches ext_data_len
+        val bad_payload_len: [i64] = [
+            0, 16,
+            0xfe, 0x0d, 0, 12,
+            0, 0, 1, 0, 1, 7, 0, 1, 0xaa, 0, 5, 0xbb
+        ]
+        expect(detect_ech_extension(bad_payload_len).?).to_equal(false)
+        # Valid Outer round-trip from ech_grease_extension_data (74 bytes)
+        val grease = ech_grease_extension_data([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        var grease_ext: [i64] = [0, grease.len() + 4, 0xfe, 0x0d, 0, grease.len()]
+        for gb in grease:
+            grease_ext.push(gb)
+        match detect_ech_extension(grease_ext):
+            Some(p):
+                match p.ech_type:
+                    case EchClientHelloType.Outer:
+                        expect(p.config_id).to_equal(1)
+                        expect(p.enc.len()).to_equal(32)
+                        expect(p.payload.len()).to_equal(32)
+                    case EchClientHelloType.Inner:
+                        fail("expected Outer")
+            None:
+                fail("expected valid Outer ECH extension")
 
     it "builds GREASE ECH extension when given >= 10 bytes":
         expect(ech_grease_extension_data([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).len()).to_equal(74)
@@ -356,3 +446,22 @@ describe "TLS certificate is_self_signed":
         expect(no_cn.is_self_signed()).to_equal(false)
         val same_cn = TlsCertificate(raw_der: "", parsed: empty_x509, subject_cn: "example.com", issuer_cn: "example.com")
         expect(same_cn.is_self_signed()).to_equal(true)
+        val diff_dn_x509 = X509Cert(
+            version: 2,
+            serial: [],
+            sig_alg_oid: [],
+            issuer: [0x30u8, 0x01u8, 0x01u8],
+            not_before_unix: 0,
+            not_after_unix: 0,
+            subject: [0x30u8, 0x01u8, 0x02u8],
+            spki_alg_oid: [],
+            spki_params: [],
+            spki_key: [],
+            extensions: [],
+            sig_value: [],
+            signed: [],
+            sig_alg: [],
+            spki: []
+        )
+        val diff_dn_same_cn = TlsCertificate(raw_der: "", parsed: diff_dn_x509, subject_cn: "example.com", issuer_cn: "example.com")
+        expect(diff_dn_same_cn.is_self_signed()).to_equal(false)

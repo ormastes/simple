@@ -104,20 +104,6 @@ fn concat_hex(a: text, b: text) -> text:
 #   hex: Hex-encoded string
 #   index: Byte index (0-based, each byte = 2 hex chars)
 # Returns: Byte value 0-255
-fn _is_valid_hex_char(c: i64) -> bool:
-    (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
-
-fn _is_valid_hex_string(s: text) -> bool:
-    val n = s.byte_len()
-    if (n % 2) != 0:
-        return false
-    var i: i64 = 0
-    while i < n:
-        if not _is_valid_hex_char(s.byte_at(i).to_i64()):
-            return false
-        i = i + 1
-    true
-
 fn hex_byte_at(hex: text, index: i64) -> i64:
     if index < 0:
         return 0
@@ -241,12 +227,36 @@ fn sha384_hex(hex_data: text) -> text:
 #   a: First hex string
 #   b: Second hex string
 # Returns: true if equal, false otherwise
+fn _ct_is_ge(a: i64, b: i64) -> i64:
+    # Branchless a >= b for byte-range non-negative integers (0..255).
+    ((b - a - 1) >> 63) & 1
+
+fn _ct_is_range(c: i64, lo: i64, hi: i64) -> i64:
+    _ct_is_ge(c, lo) & _ct_is_ge(hi, c)
+
+fn _ct_hex_nibble_checked(c: i64) -> (i64, i64):
+    # Returns (nibble 0..15, invalid_flag 0 if valid hex else 1) with zero
+    # branches on secret hex characters.
+    val is_digit = _ct_is_range(c, 48, 57)   # '0'-'9'
+    val is_lower = _ct_is_range(c, 97, 102)  # 'a'-'f'
+    val is_upper = _ct_is_range(c, 65, 70)   # 'A'-'F'
+    val valid = is_digit | is_lower | is_upper
+    val v = (is_digit * (c - 48)) + (is_lower * (c - 87)) + (is_upper * (c - 55))
+    (v, 1 ^ valid)
+
 fn constant_time_compare_hex(a: text, b: text) -> bool:
-    if not _is_valid_hex_string(a) or not _is_valid_hex_string(b):
+    val la = a.byte_len()
+    val lb = b.byte_len()
+    if la != lb or (la & 1) != 0:
         return false
-    val bytes_a = hex_to_bytes(a)
-    val bytes_b = hex_to_bytes(b)
-    constant_time_compare(bytes_a, bytes_b)
+    var diff: i64 = 0
+    var i: i64 = 0
+    while i < la:
+        val na = _ct_hex_nibble_checked(a.byte_at(i).to_i64())
+        val nb = _ct_hex_nibble_checked(b.byte_at(i).to_i64())
+        diff = diff | (na.0 ^ nb.0) | na.1 | nb.1
+        i = i + 1
+    black_box_is_zero(diff)
 
 # Generate cryptographically secure random bytes from the OS CSPRNG.
 #
