@@ -1405,31 +1405,66 @@ fn parser_parse_type_impl(allow_spaced_generics: bool) -> i64:
                 if kind == 130:
                     parser_advance()
                     kind = par_kind_get()
-                    opt_result = TYPE_OPTION
+                    val next_opt = option_generic_type_register(opt_result)
+                    opt_result = if next_opt >= 0: next_opt else: TYPE_OPTION
                 elif kind == 132 and allow_spaced_generics:
                     parser_advance()
                     kind = par_kind_get()
-                    opt_result = TYPE_OPTION
+                    val next_opt1 = option_generic_type_register(opt_result)
+                    val step1 = if next_opt1 >= 0: next_opt1 else: TYPE_OPTION
+                    val next_opt2 = option_generic_type_register(step1)
+                    opt_result = if next_opt2 >= 0: next_opt2 else: TYPE_OPTION
                 else:
                     break
             return opt_result
         # Check for ?? as double optional shorthand: i64?? -> Option<Option<i64>>
         # In cast position (`a as T ?? b`), leave `??` for null-coalescing.
+        # Keep the inner payload type across each `?` layer via
+        # option_generic_type_register instead of collapsing to bare TYPE_OPTION
+        # (`Optional(Any)`), which triggered E-MIR-TYPE-Any on `f32??`.
         if kind == 132 and allow_spaced_generics:
             parser_advance()
             kind = par_kind_get()
-            # i64?? = Option<Option<i64>>, treat as TYPE_OPTION (nested)
+            var opt1 = TYPE_OPTION
+            if type_name == "i64":
+                opt1 = TYPE_OPTION_I64
+            elif type_name == "f64":
+                opt1 = TYPE_OPTION_F64
+            elif type_name == "text":
+                opt1 = TYPE_OPTION_TEXT
+            elif type_name == "bool":
+                opt1 = TYPE_OPTION_BOOL
+            elif parser_fixed_width_int_tag(type_name) >= 0:
+                val fw_opt1 = option_generic_type_register(parser_fixed_width_int_tag(type_name))
+                if fw_opt1 >= 0:
+                    opt1 = fw_opt1
+            else:
+                var dbl_nid = named_type_find(type_name)
+                if dbl_nid < 0 and type_name != "" and primitive_integer_bit_width_from_name(type_name) == 0:
+                    dbl_nid = named_type_register(type_name, [], [])
+                if dbl_nid >= 0:
+                    val dbl_opt1 = option_generic_type_register(TYPE_NAMED_BASE + dbl_nid)
+                    if dbl_opt1 >= 0:
+                        opt1 = dbl_opt1
+            val opt2_reg = option_generic_type_register(opt1)
+            var opt_result = if opt2_reg >= 0: opt2_reg else: TYPE_OPTION
             # Check for additional ? marks
             for qi in 0..10:
                 if kind == 130:
                     parser_advance()
                     kind = par_kind_get()
+                    val extra1 = option_generic_type_register(opt_result)
+                    opt_result = if extra1 >= 0: extra1 else: TYPE_OPTION
                 elif kind == 132:
                     parser_advance()
                     kind = par_kind_get()
+                    val extra_a = option_generic_type_register(opt_result)
+                    val step_a = if extra_a >= 0: extra_a else: TYPE_OPTION
+                    val extra_b = option_generic_type_register(step_a)
+                    opt_result = if extra_b >= 0: extra_b else: TYPE_OPTION
                 else:
                     break
-            return TYPE_OPTION
+            return opt_result
         # Simple primitive types
         if type_name == "i64":
             return TYPE_I64
