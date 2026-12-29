@@ -1,0 +1,389 @@
+# Prevention spec for Stage-3 stale surface index [impls] across staged surface
+# teardown and rebuild cycles (s3_selfbuild_stale_surface_index_impls_backend_2026-11-07).
+#
+# Complementary to impl_index_staleness_guard_spec.spl:
+#   1. Full invalidate_impl_index() reset of impl, trait, foreign-impl, and
+#      promotion watermark projections.
+#   2. Multi-module backend-like (type_mapper + codegen_types) teardown and
+#      surface re-materialization cycles lowering real consumer calls with zero
+#      unknown-method or stale-surface regressions.
+#   3. Direct fail-closed execution of register_imported_type_methods_inner and
+#      register_imported_trait_impl_methods on stale/OOB positions (live_len=1
+#      and live_len=0) instead of OOB panics, followed by teardown recovery.
+#   4. Key isolation across live impl-length mutations and registry generation
+#      increments in ensure_impl_index().
+#
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_reexport_materialization.spl
+# @cover src/compiler/20.hir/hir_lowering/types.spl
+# @req: REQ-SSPEC-LOCAL-001
+
+"""
+## Purpose and audience
+
+Purpose: Pin complementary prevention invariants for impl-index teardown
+invalidation, multi-module backend surface re-materialization, and fail-closed
+OOB diagnostics (`stale surface index [impls]` and `[trait_values]`).
+Audience: Compiler engineers maintaining HIR surface lowering and Stage-3
+self-bootstrap.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/hir/impl_index_teardown_invalidation_prevention_spec.spl --mode=interpreter`.
+2. Every scenario must pass with zero regressions.
+
+## Compatibility and limitations
+
+Interpreter-mode HIR lowering unit verification exercising real compiler HIR
+functions against multi-module backend-shaped fixtures.
+"""
+
+use std.spec.{describe, it, expect, assert_true}
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurface, ModuleSurfacesByName, module_surfaces_from_modules}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurfaceImpl}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering._Items.module_import_registration.*
+use compiler.hir.hir_lowering._Items.module_reexport_materialization.*
+use compiler.hir.hir_lowering.context_helpers.*
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.hir.hir_types.*
+
+fn type_mapper_source() -> text:
+    "pub struct LlvmTypeMapper:\n" +
+    "    word_bits: i64\n\n" +
+    "impl LlvmTypeMapper:\n" +
+    "    fn map_i64() -> i64:\n" +
+    "        64\n\n" +
+    "impl LlvmTypeMapper:\n" +
+    "    fn map_ptr() -> i64:\n" +
+    "        self.word_bits\n\n" +
+    "impl LlvmTypeMapper:\n" +
+    "    fn map_struct() -> i64:\n" +
+    "        128\n\n" +
+    "impl LlvmTypeMapper:\n" +
+    "    fn map_fn_sig() -> i64:\n" +
+    "        256\n"
+
+fn codegen_types_source() -> text:
+    "use compiler.backend.common.type_mapper.\{LlvmTypeMapper\}\n\n" +
+    "pub trait BackendCodegen:\n" +
+    "    fn emit_module() -> i64:\n" +
+    "        10\n" +
+    "    fn default_target_triple() -> i64:\n" +
+    "        20\n\n" +
+    "pub class VhdlBackend:\n" +
+    "    arch_id: i64\n\n" +
+    "impl VhdlBackend:\n" +
+    "    fn vhdl_init() -> i64:\n" +
+    "        1\n\n" +
+    "impl VhdlBackend:\n" +
+    "    fn vhdl_emit() -> i64:\n" +
+    "        self.arch_id\n\n" +
+    "impl BackendCodegen for VhdlBackend:\n" +
+    "    fn emit_module() -> i64:\n" +
+    "        42\n\n" +
+    "impl LlvmTypeMapper:\n" +
+    "    fn map_vhdl_ext() -> i64:\n" +
+    "        512\n"
+
+fn mir_to_llvm_consumer_source() -> text:
+    "use compiler.backend.common.type_mapper.\{LlvmTypeMapper\}\n" +
+    "use compiler.backend.codegen_types.\{VhdlBackend\}\n\n" +
+    "fn lower_backend_pair(mapper: LlvmTypeMapper, vhdl: VhdlBackend) -> i64:\n" +
+    "    val a = mapper.map_i64()\n" +
+    "    val b = mapper.map_ptr()\n" +
+    "    val c = mapper.map_struct()\n" +
+    "    val d = mapper.map_fn_sig()\n" +
+    "    val e = vhdl.vhdl_init()\n" +
+    "    val f = vhdl.vhdl_emit()\n" +
+    "    val g = vhdl.emit_module()\n" +
+    "    val h = vhdl.default_target_triple()\n" +
+    "    a + b + c + d + e + f + g + h\n"
+
+fn adapter_consumer_source() -> text:
+    "use compiler.backend.common.type_mapper.\{LlvmTypeMapper\}\n" +
+    "use compiler.backend.codegen_types.\{VhdlBackend\}\n\n" +
+    "fn adapt_backend_pair(mapper: LlvmTypeMapper, vhdl: VhdlBackend) -> i64:\n" +
+    "    val a = mapper.map_fn_sig()\n" +
+    "    val b = vhdl.emit_module()\n" +
+    "    val c = vhdl.default_target_triple()\n" +
+    "    a + b + c\n"
+
+fn build_backend_fixture() -> (Dict<text, ParserModule>, ModuleSurfacesByName):
+    val log = Logger(level: 0)
+    val src_tm = type_mapper_source()
+    val src_ct = codegen_types_source()
+    val src_m2l = mir_to_llvm_consumer_source()
+    val src_adp = adapter_consumer_source()
+    var modules: Dict<text, ParserModule> = {}
+    modules["compiler.backend.common.type_mapper"] = parse_full_frontend(
+        src_tm, "compiler/backend/common/type_mapper.spl", "compiler.backend.common.type_mapper", log)
+    modules["compiler.backend.codegen_types"] = parse_full_frontend(
+        src_ct, "compiler/backend/codegen_types.spl", "compiler.backend.codegen_types", log)
+    modules["compiler.backend.mir_to_llvm"] = parse_full_frontend(
+        src_m2l, "compiler/backend/mir_to_llvm.spl", "compiler.backend.mir_to_llvm", log)
+    modules["compiler.backend.llvm_codegen_adapter"] = parse_full_frontend(
+        src_adp, "compiler/backend/llvm_codegen_adapter.spl", "compiler.backend.llvm_codegen_adapter", log)
+    val sources = [
+        SourceFile(path: "compiler/backend/common/type_mapper.spl", content: src_tm, module_name: "compiler.backend.common.type_mapper"),
+        SourceFile(path: "compiler/backend/codegen_types.spl", content: src_ct, module_name: "compiler.backend.codegen_types"),
+        SourceFile(path: "compiler/backend/mir_to_llvm.spl", content: src_m2l, module_name: "compiler.backend.mir_to_llvm"),
+        SourceFile(path: "compiler/backend/llvm_codegen_adapter.spl", content: src_adp, module_name: "compiler.backend.llvm_codegen_adapter")
+    ]
+    val registry = module_surfaces_from_modules(modules, sources).unwrap()
+    (modules, registry)
+
+fn collect_all_diagnostics(lowering: HirLowering) -> [text]:
+    var all: [text] = []
+    var i = 0
+    while i < lowering.lowering_error_count():
+        all = all.push(lowering.lowering_error_message_at(i, "compiler.backend.mir_to_llvm"))
+        i = i + 1
+    all
+
+fn collect_matching_diagnostics(lowering: HirLowering, needle: text) -> [text]:
+    var matches: [text] = []
+    var i = 0
+    while i < lowering.lowering_error_count():
+        val message = lowering.lowering_error_message_at(i, "compiler.backend.mir_to_llvm")
+        if message.contains(needle):
+            matches = matches.push(message)
+        i = i + 1
+    matches
+
+describe("impl index teardown invalidation prevention", fn():
+    it("invalidate_impl_index clears impl, trait, foreign-impl, and watermark projections", fn():
+        # @req: REQ-SSPEC-LOCAL-001
+        step("Verify: populate impl_index_*, trait, and foreign_impl tables, then invalidate")
+        val fixture = build_backend_fixture()
+        val registry = fixture.1
+        val tm_idx = registry.index_by_name["compiler.backend.common.type_mapper"]
+        val ct_idx = registry.index_by_name["compiler.backend.codegen_types"]
+        expect(registry.surfaces[tm_idx].impls.len()).to_equal(4)
+        expect(registry.surfaces[ct_idx].impls.len()).to_equal(4)
+
+        var lowering = hirlowering_for_module("compiler/backend/mir_to_llvm.spl", registry)
+        lowering.begin_module("compiler/backend/mir_to_llvm.spl")
+        val tm_key = lowering.ensure_impl_index(registry.surfaces[tm_idx])
+        val ct_key = lowering.ensure_impl_index(registry.surfaces[ct_idx])
+        lowering.ensure_foreign_impl_index()
+
+        expect(lowering.impl_index_build_count).to_equal(2)
+        assert_true(lowering.impl_index_built.contains_key(tm_key))
+        assert_true(lowering.impl_index_built.contains_key(ct_key))
+        assert_true(lowering.impl_index_positions.len() >= 2)
+        expect(lowering.impl_method_name_index.len()).to_equal(8)
+        expect(lowering.impl_trait_name_index.len()).to_equal(1)
+        assert_true(lowering.foreign_impl_rows.len() > 0)
+        assert_true(lowering.foreign_impl_names.len() > 0)
+        expect(lowering.foreign_impl_generation).to_equal(registry.generation)
+
+        # Seed promotion watermarks above -1 so invalidate_impl_index() is verified to reset them.
+        lowering.foreign_impl_promoted_len = lowering.foreign_impl_rows.len()
+        lowering.impl_index_promoted_build_v1 = lowering.impl_index_build_count
+        assert_true(lowering.foreign_impl_promoted_len > 0)
+        assert_true(lowering.impl_index_promoted_build_v1 > 0)
+
+        lowering.invalidate_impl_index()
+
+        expect(lowering.impl_index_built.len()).to_equal(0)
+        expect(lowering.impl_index_positions.len()).to_equal(0)
+        expect(lowering.impl_method_name_index.len()).to_equal(0)
+        expect(lowering.impl_trait_name_index.len()).to_equal(0)
+        expect(lowering.impl_index_build_count).to_equal(0)
+        expect(lowering.foreign_impl_rows.len()).to_equal(0)
+        expect(lowering.foreign_impl_names.len()).to_equal(0)
+        expect(lowering.foreign_impl_generation).to_equal(-1)
+        expect(lowering.foreign_impl_promoted_len).to_equal(-1)
+        expect(lowering.impl_index_promoted_build_v1).to_equal(-1)
+
+        # Repopulate foreign impl index after teardown to verify clean rebuild.
+        lowering.ensure_foreign_impl_index()
+        expect(lowering.foreign_impl_generation).to_equal(registry.generation)
+        assert_true(lowering.foreign_impl_rows.len() > 0)
+    )
+
+    it("multi-module backend teardown and rebuild cycles lower all methods without unknown-method regressions", fn():
+        # @req: REQ-SSPEC-LOCAL-001
+        step("Verify: cycle 1 -> invalidate_impl_index -> rebuilt registry cycle 2 -> cycle 3")
+        val fixture1 = build_backend_fixture()
+        val modules1 = fixture1.0
+        val registry1 = fixture1.1
+        var lowering = hirlowering_for_module("compiler/backend/mir_to_llvm.spl", registry1)
+        val _hir1 = lowering.lower_module(modules1["compiler.backend.mir_to_llvm"])
+
+        expect(collect_all_diagnostics(lowering)).to_equal([])
+        expect(lowering.impl_index_build_count).to_equal(2)
+        assert_true(lowering.symbols.lookup_or_invalid("compiler.backend.common.type_mapper.LlvmTypeMapper::map_i64").is_valid())
+        assert_true(lowering.symbols.lookup_or_invalid("compiler.backend.common.type_mapper.LlvmTypeMapper::map_fn_sig").is_valid())
+        assert_true(lowering.symbols.lookup_or_invalid("compiler.backend.codegen_types.VhdlBackend::vhdl_init").is_valid())
+        assert_true(lowering.symbols.lookup_or_invalid("compiler.backend.codegen_types.VhdlBackend::emit_module").is_valid())
+        assert_true(lowering.symbols.lookup_or_invalid("compiler.backend.codegen_types.VhdlBackend::default_target_triple").is_valid())
+
+        # Staged teardown and re-materialization with a fresh registry generation.
+        lowering.invalidate_impl_index()
+        expect(lowering.impl_index_build_count).to_equal(0)
+        val fixture2 = build_backend_fixture()
+        val modules2 = fixture2.0
+        val registry2 = fixture2.1
+        assert_true(registry2.generation != registry1.generation)
+        lowering.module_surfaces = registry2
+        lowering.begin_module("compiler/backend/llvm_codegen_adapter.spl")
+        val _hir2 = lowering.lower_module(modules2["compiler.backend.llvm_codegen_adapter"])
+
+        expect(collect_all_diagnostics(lowering)).to_equal([])
+        expect(lowering.impl_index_build_count).to_equal(2)
+        assert_true(lowering.symbols.lookup_or_invalid("compiler.backend.common.type_mapper.LlvmTypeMapper::map_fn_sig").is_valid())
+        assert_true(lowering.symbols.lookup_or_invalid("compiler.backend.codegen_types.VhdlBackend::emit_module").is_valid())
+        assert_true(lowering.symbols.lookup_or_invalid("compiler.backend.codegen_types.VhdlBackend::default_target_triple").is_valid())
+
+        # Second consecutive teardown and rebuild cycle.
+        lowering.invalidate_impl_index()
+        expect(lowering.impl_index_build_count).to_equal(0)
+        val fixture3 = build_backend_fixture()
+        val modules3 = fixture3.0
+        val registry3 = fixture3.1
+        assert_true(registry3.generation != registry2.generation)
+        lowering.module_surfaces = registry3
+        lowering.begin_module("compiler/backend/mir_to_llvm.spl")
+        val _hir3 = lowering.lower_module(modules3["compiler.backend.mir_to_llvm"])
+
+        expect(collect_all_diagnostics(lowering)).to_equal([])
+        expect(lowering.impl_index_build_count).to_equal(2)
+        assert_true(lowering.symbols.lookup_or_invalid("compiler.backend.common.type_mapper.LlvmTypeMapper::map_struct").is_valid())
+        assert_true(lowering.symbols.lookup_or_invalid("compiler.backend.codegen_types.VhdlBackend::vhdl_emit").is_valid())
+    )
+
+    it("stale out-of-bounds impl position (live_len=1) fails closed instead of panicking and teardown recovers", fn():
+        # @req: REQ-SSPEC-LOCAL-001
+        step("Verify: corrupted memo position=3 against live_len=1 emits stale surface index [impls], then invalidate recovers")
+        val fixture = build_backend_fixture()
+        val registry = fixture.1
+        val tm_idx = registry.index_by_name["compiler.backend.common.type_mapper"]
+        val live = registry.surfaces[tm_idx]
+        var shrunk = live
+        val first_row: ModuleSurfaceImpl = live.impls[0]
+        shrunk.impls = [first_row]
+
+        var lowering = hirlowering_for_module("compiler/backend/mir_to_llvm.spl", registry)
+        lowering.begin_module("compiler/backend/mir_to_llvm.spl")
+        val surface_key = lowering.ensure_impl_index(shrunk)
+        val wanted_key = surface_key + " LlvmTypeMapper"
+        val stale_positions: [i64] = [3]
+        lowering.impl_index_positions[wanted_key] = stale_positions
+        lowering.impl_method_name_index[surface_key + " #3"] = ["map_fn_sig"]
+
+        lowering.register_imported_type_methods_inner(
+            shrunk, "compiler.backend.common.type_mapper", "LlvmTypeMapper", SymbolId(id: 0), Span.empty(), true)
+
+        val stale_diags = collect_matching_diagnostics(lowering, "stale surface index [impls]")
+        expect(stale_diags.len()).to_equal(1)
+        val diag = stale_diags[0]
+        assert_true(diag.contains("module=compiler.backend.common.type_mapper"))
+        assert_true(diag.contains("owner=LlvmTypeMapper"))
+        assert_true(diag.contains("position=3"))
+        assert_true(diag.contains("live_len=1"))
+        expect(lowering.symbols.lookup_or_invalid("compiler.backend.common.type_mapper.LlvmTypeMapper::map_fn_sig").is_valid()).to_equal(false)
+
+        # Teardown invalidation clears the corrupted projection so live rows register cleanly.
+        lowering.invalidate_impl_index()
+        lowering.register_imported_type_methods_inner(
+            shrunk, "compiler.backend.common.type_mapper", "LlvmTypeMapper", SymbolId(id: 0), Span.empty(), true)
+        expect(collect_matching_diagnostics(lowering, "stale surface index [impls]").len()).to_equal(1)
+        expect(lowering.impl_index_build_count).to_equal(1)
+        assert_true(lowering.symbols.lookup_or_invalid("compiler.backend.common.type_mapper.LlvmTypeMapper::map_i64").is_valid())
+    )
+
+    it("stale out-of-bounds impl position against emptied surface (live_len=0) fails closed without panic", fn():
+        # @req: REQ-SSPEC-LOCAL-001
+        step("Verify: exact s3 shape position=3 live_len=0 emits precise fail-closed diagnostic")
+        val fixture = build_backend_fixture()
+        val registry = fixture.1
+        val tm_idx = registry.index_by_name["compiler.backend.common.type_mapper"]
+        var dead = registry.surfaces[tm_idx]
+        dead.impls = []
+
+        var lowering = hirlowering_for_module("compiler/backend/mir_to_llvm.spl", registry)
+        lowering.begin_module("compiler/backend/mir_to_llvm.spl")
+        val surface_key = lowering.ensure_impl_index(dead)
+        val wanted_key = surface_key + " LlvmTypeMapper"
+        val stale_positions: [i64] = [3]
+        lowering.impl_index_positions[wanted_key] = stale_positions
+        lowering.impl_method_name_index[surface_key + " #3"] = ["map_fn_sig"]
+
+        lowering.register_imported_type_methods_inner(
+            dead, "compiler.backend.common.type_mapper", "LlvmTypeMapper", SymbolId(id: 0), Span.empty(), true)
+
+        val stale_diags = collect_matching_diagnostics(lowering, "stale surface index [impls]")
+        expect(stale_diags.len()).to_equal(1)
+        val diag = stale_diags[0]
+        assert_true(diag.contains("module=compiler.backend.common.type_mapper"))
+        assert_true(diag.contains("surface_key=" + surface_key))
+        assert_true(diag.contains("owner=LlvmTypeMapper"))
+        assert_true(diag.contains("position=3"))
+        assert_true(diag.contains("live_len=0"))
+    )
+
+    it("truncated trait_values fails closed with stale surface index [trait_values] instead of panicking", fn():
+        # @req: REQ-SSPEC-LOCAL-001
+        step("Verify: trait_names entry without matching trait_values row emits [trait_values] diagnostic")
+        val fixture = build_backend_fixture()
+        val registry = fixture.1
+        val ct_idx = registry.index_by_name["compiler.backend.codegen_types"]
+        var corrupted = registry.surfaces[ct_idx]
+        assert_true(corrupted.trait_names.len() == 1)
+        assert_true(corrupted.trait_values.len() == 1)
+        corrupted.trait_values = []
+
+        var lowering = hirlowering_for_module("compiler/backend/mir_to_llvm.spl", registry)
+        lowering.begin_module("compiler/backend/mir_to_llvm.spl")
+        lowering.register_imported_type_methods(
+            corrupted, "compiler.backend.codegen_types", "VhdlBackend", SymbolId(id: 0), Span.empty(), true)
+
+        val stale_diags = collect_matching_diagnostics(lowering, "stale surface index [trait_values]")
+        expect(stale_diags.len()).to_equal(1)
+        val diag = stale_diags[0]
+        assert_true(diag.contains("module=compiler.backend.codegen_types"))
+        assert_true(diag.contains("owner=BackendCodegen"))
+        assert_true(diag.contains("position=0"))
+        assert_true(diag.contains("live_len=0"))
+    )
+
+    it("ensure_impl_index isolates surface keys across live impl length changes and generation changes", fn():
+        # @req: REQ-SSPEC-LOCAL-001
+        step("Verify: distinct keys for impls.len() 4 vs 2 vs 0 and across new registry generation")
+        val fixture1 = build_backend_fixture()
+        val registry1 = fixture1.1
+        val tm_idx1 = registry1.index_by_name["compiler.backend.common.type_mapper"]
+        var surface = registry1.surfaces[tm_idx1]
+        val row0: ModuleSurfaceImpl = surface.impls[0]
+        val row1: ModuleSurfaceImpl = surface.impls[1]
+
+        var lowering = hirlowering_for_module("compiler/backend/mir_to_llvm.spl", registry1)
+        lowering.begin_module("compiler/backend/mir_to_llvm.spl")
+        val key_full = lowering.ensure_impl_index(surface)
+        surface.impls = [row0, row1]
+        val key_half = lowering.ensure_impl_index(surface)
+        surface.impls = []
+        val key_empty = lowering.ensure_impl_index(surface)
+
+        assert_true(key_full != key_half)
+        assert_true(key_half != key_empty)
+        assert_true(key_full != key_empty)
+        expect(lowering.impl_index_build_count).to_equal(3)
+
+        val fixture2 = build_backend_fixture()
+        val registry2 = fixture2.1
+        val tm_idx2 = registry2.index_by_name["compiler.backend.common.type_mapper"]
+        lowering.module_surfaces = registry2
+        val key_gen2 = lowering.ensure_impl_index(registry2.surfaces[tm_idx2])
+        assert_true(key_gen2 != key_full)
+        expect(lowering.impl_index_build_count).to_equal(4)
+    )
+)
