@@ -21,20 +21,34 @@
 
 ## 1. Provenance Diff (`cc2c5d385200..2b5310d49a98466e8a3101dfc446b868d927e1df`)
 
-`git diff --stat cc2c5d385200..HEAD` on the Win32 POv4 owner files confirmed zero changes to:
+`git merge-base --is-ancestor 0ba26bfbc130 cc2c5d385200` returned non-zero (`0ba26bfbc130` is not a direct ancestor of `cc2c5d385200`), however `cc2c5d385200` contains the exact same four Win32 POv4 owner files with an empty `git diff --stat cc2c5d385200..HEAD`:
 - `src/runtime/runtime_process_observation_v4_win32_impl.h`
 - `src/runtime/runtime_process_owned.c`
 - `src/lib/common/process/observation_v4.spl`
 - `src/lib/nogc_sync_mut/io/process_observation_v4.spl`
 
-Only unrelated hunks (`_resolve_posix_tool` and `process_run_bounded` timeout clamping) changed in `src/lib/nogc_sync_mut/io/process_ops.spl`.
+Unrelated hunks present between `cc2c5d385200` and `HEAD`:
+- `src/lib/nogc_sync_mut/io/process_ops.spl` (7 hunks, none touching `OwnedCwdPinV4` or POv4):
+  1. `_resolve_posix_tool` (path suffix slicing and `-c` positional forwarding)
+  2. `process_run_bounded` (`timeout_ms` overflow clamping)
+  3. `process_run_bounded_environment_v1` (`.len()` -> `.byte_len()`)
+  4. `process_admitted_capture_v1` (`.len()` -> `.byte_len()`)
+  5. `process_run_bounded_observed_v1` (`.len()` -> `.byte_len()`)
+  6. `process_run_bounded_environment_admitted_v1` (`.len()` -> `.byte_len()`)
+  7. `process_run_timeout_unix` (shell argument forwarding instead of manual quoting)
+- `src/app/cli/native_build_output_plan.spl` (2 hunks, neither touching `native_build_phased_pools_admitted_v1`):
+  1. `native_build_apply_failure_policy_v1` (`if arg == "--": break` at lines 24–25)
+  2. `native_build_whole_source_requested_v1` (`if arg == "--": break` at lines 47–48)
+
+### ABI Scope Note
+The removed `blk_win32_pov4_stage2_rebuild` named `Windows x86_64 llvm-mingw UCRT` (`x86_64-pc-windows-gnu`), while the live Stage-2 proof below ran on `x86_64-pc-windows-msvc` (`cc2c5d385200`). `src/runtime/runtime_process_observation_v4_win32_impl.h` is shared `_WIN32` C code, prior `crit_c_selfcheck` runs passed on `llvm-mingw`, and the `win_stage2` scope selector is ABI-neutral (`host_os=windows`, `host_arch=x86_64`, `stage=stage2`). A separate GNU (`x86_64-pc-windows-gnu`) Stage-2 runtime proof is tracked as an out-of-scope follow-up.
 
 ## 2. Retirement of Legacy `hir-shard` Warm-Up Pool Route
 
 Confirmed directly in source:
 - `src/app/cli/native_build_output_plan.spl:200-217`: `native_build_phased_pools_admitted_v1()` unconditionally returns `false` (`"""Always false: phased HIR/MIR/OBJ shard pools are permanently disabled; only file -> obj is supported."""`).
 - `src/app/cli/native_build_main.spl:5144-5229`: `hir_shard_count` is unconditionally `0`, so the legacy `hir-shard` warm-up pool and `native_build_route: hir_workers=<n> verdict=admitted` log line (`:5229`) are permanently unreachable under `file -> obj`-only policy.
-- `crit_stage2_no_v4_refusal` is therefore retargeted to the live Stage-2 MSVC Win32 POv4 runtime provider + managed child execution/collection/retirement proof, while keeping the permanent `hir-shard` retirement documented explicitly.
+- `crit_stage2_no_v4_refusal` is therefore retargeted to `src/runtime/runtime_process_observation_v4_win32_impl.h` — matching what was actually exercised live on Stage-2 MSVC `cc2c5d385200` — while keeping the permanent `hir-shard` retirement documented explicitly.
 
 ## 3. Re-verified C Selfcheck & Unit Specs
 
@@ -57,11 +71,16 @@ Confirmed directly in source:
 
 ## 4. Live Stage-2 MSVC Win32 POv4 Managed Child Proof (`crit_stage2_no_v4_refusal`)
 
-### 4.1 Probe Strategy Note
+### 4.1 Probe Strategy Note & Explicit Limitations
 - Full `native-build` of the wrapper probe importing `std.nogc_sync_mut.io.process_ops` (4406 lines, 89-module closure) hit the 420s timeout cap during `codegen-pool` IR translation (`peak_commit_mib=4716.44 MiB`, `ir 5/7`).
 - A probe importing `std.common.process.observation_v4` (13-module closure) hit the 420s cap after `mir_setup:composite_inventory` on `lib.common.process.observation_v4` (`peak_commit_mib=1606.20 MiB`).
 - `simple.exe run` timed out at 180s interpreting `process_ops.spl` (`peak_commit_mib=262.48 MiB`).
 - To test the **exact live Win32 POv4 runtime provider linked into `cc2c5d385200` Stage-2 MSVC `simple.exe`** within the 8192 MiB / 420s budget, a minimal zero-import probe (`tmp_pov4_probe/pov4_zero_probe.spl`, deleted before commit) encoded canonical `POV4REQ\0` codec v1 inline (matching `src/lib/common/process/observation_v4.spl:568-610`) and called the exact `rt_process_observation_v4_*` and `rt_process_pin_executable_*` C runtime ABI against a compiled C child (`tmp_pov4_probe/child.c`, allocating/touching a 2 MiB buffer and printing `POV4_PROBE_ENV` + `cwd`).
+- **Explicit scope limitations:**
+  - The Simple wrapper facade (`src/lib/nogc_sync_mut/io/process_observation_v4.spl`, `src/lib/nogc_sync_mut/io/process_ops.spl`, `src/lib/common/process/observation_v4.spl` codec) and managed consumer (`src/app/bootstrap_builder/worker.spl:164-182`) were **not** exercised live on Stage-2 (all 3 wrapper attempts above timed out).
+  - Only the happy-path single-child exit-0 path ran live on Stage-2 MSVC; rejection, deadline-timeout, and descendant-kill paths rely on `crit_c_selfcheck` (`src/runtime/test/runtime_process_observation_v4_win32_selfcheck.c`).
+  - `tmp_pov4_probe/pov4_zero_probe.spl` and the raw captured log file were deleted before commit (disclosed limitation; verbatim excerpt is recorded in §4.2 below).
+  - `doc/07_guide/infra/tracking/platform_verification_checklist_1.0.0.md` is left untouched to keep this PR tightly scoped (follow-up).
 
 ### 4.2 Build & Execution Results
 - Build command (`--max-mem-mib 8192 --timeout-seconds 420`, `SIMPLE_WINDOWS_ABI=msvc`, `file -> obj` only):
