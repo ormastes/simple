@@ -7,6 +7,9 @@ use std.spec.{describe, it, expect}
 use std.common.contracts.container.runtime_v1.*
 use std.nogc_async_mut.container.providers.linux.oci_runtime_v1.*
 use std.nogc_async_mut.container.providers.linux.private_network_v1.*
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{dir_remove_all}
 
 val PIN: text = "@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 val OBSERVED: text = "bridge|true|false|10.89.77.0/24;|lan|boot-1|7\n"
@@ -103,7 +106,7 @@ describe "Linux private network lifecycle":
         val p = opened([exists(0), inspect(OBSERVED), remove(0)])
         expect(reason(p.open_private_network_v1(plan()))).to_equal("private-network-already-open")
         expect(reason(p.close_private_network_v1(plan()))).to_equal("ok")
-        expect(p.validate(request("p0", "private:lan:10.89.77.2")).reason).to_equal("private-network-not-open")
+        expect(p.create(request("p0", "private:lan:10.89.77.2")).reason).to_equal("private-network-not-open")
 
     it "removes a network again when the engine did not make it internal":
         val p = provider([exists(1), create(), inspect(OBSERVED.replace("|true|", "|false|")), remove(0)])
@@ -134,12 +137,31 @@ describe "Linux private network lifecycle":
 
 describe "Linux private network membership":
     it "admits only the listed pod with its own address on an open network":
-        val p = opened([])
-        expect(p.validate(request("p1", "private:lan:10.89.77.3")).accepted).to_equal(true)
-        expect(p.validate(request("p1", "private:lan:10.89.77.2")).reason).to_equal("private-network-address-not-assigned")
-        expect(p.validate(request("p9", "private:lan:10.89.77.4")).reason).to_equal("private-network-peer-not-listed")
-        expect(p.validate(request("p1", "private:wan:10.89.77.3")).reason).to_equal("private-network-not-open")
-        expect(p.validate(request("p1", "private:lan")).reason).to_equal("private-network-policy-invalid")
+        val r = request("p1", "private:lan:10.89.77.3")
+        val p = opened([reply(build_create_command("podman", "/var/lib/simpleorch", r, "op-p1", 7, "boot-1").1, "ctr-1\n", 0)])
+        val calls = p.executor_call_count()
+        expect(p.create(request("p1", "private:lan:10.89.77.2")).reason).to_equal("private-network-address-not-assigned")
+        expect(p.create(request("p9", "private:lan:10.89.77.4")).reason).to_equal("private-network-peer-not-listed")
+        expect(p.create(request("p1", "private:wan:10.89.77.3")).reason).to_equal("private-network-not-open")
+        expect(p.create(request("p1", "private:lan")).reason).to_equal("network-policy-unsupported")
+        expect(p.executor_call_count()).to_equal(calls)
+        expect(p.create(r).status).to_equal(RUNTIME_STATUS_OK)
+
+    it "is stopped and destroyed by a new provider that never opened the network":
+        val r = request("p1", "private:lan:10.89.77.3")
+        val state = secure_temp_dir(get_temp_dir().replace("\\", "/"), "private-network-restart-").unwrap()
+        val first = LinuxOciRuntimeProviderV1.new("linux", "podman", state, "boot-1", 7, false)
+        expect(first.persist_intent(r, "op-p1")).to_equal(true)
+        val name = linux_oci_container_name("p1", 1).unwrap()
+        val next = LinuxOciRuntimeProviderV1.scripted("linux", "podman", state, "boot-1", 7, [
+            reply(build_inspect_command("podman", state, name).1, "p1|1|boot-1|7|op-p1|ctr-1|running", 0),
+            reply(build_stop_command("podman", state, "ctr-1", OCI_DEFAULT_STOP_TIMEOUT_SECONDS).1, "", 0),
+            reply(build_destroy_command("podman", state, "ctr-1", false).1, "", 0)])
+        expect(next.recover(r).state.phase).to_equal(RUNTIME_PHASE_RUNNING)
+        expect(next.stop(r).status).to_equal(RUNTIME_STATUS_OK)
+        expect(next.destroy(r).reason).to_equal("destroyed")
+        expect(next.private_networks.len()).to_equal(0)
+        expect(dir_remove_all(state)).to_equal(true)
 
     it "creates the container on that network and address only":
         val args = create_args(request("p1", "private:lan:10.89.77.3"))

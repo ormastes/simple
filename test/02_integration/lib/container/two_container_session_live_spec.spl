@@ -179,7 +179,7 @@ describe "Two Simple containers on one private network":
         expect(owned_networks()).to_equal("")
         expect(dir_remove_all(state_dir)).to_equal(true)
 
-    it "reach neither the host nor a container of another network, and are removed after a crash":
+    it "reach neither the host nor a container of another network, and are removed by a second provider object":
         if blocker() != "":
             pending("BLOCKED: " + blocker())
             return
@@ -224,10 +224,16 @@ describe "Two Simple containers on one private network":
         expect(reached(asked.1, host_target)).to_equal("false")
         expect(reached(asked.1, bridge_target)).to_equal("false")
 
-        step("A pod that is not listed is refused before the engine is asked")
+        step("A pod that is not listed, and an input that links to /run, are refused before the engine is asked")
         val calls = provider.executor_call_count()
         val stranger = request("p9", 1, policy(lan, "ask"), PROBE_MAIN, ["facts"])
         expect(provider.create(stranger).reason).to_equal("private-network-peer-not-listed")
+        val linked = state_dir + "/linked-input"
+        expect(process_run_timeout("ln", ["-s", "/run", linked], 5000).2.to_i64()).to_equal(0)
+        var through_link = request("open", 9, "none", PROBE_MAIN, ["facts"])
+        through_link.build_input_root = linked
+        through_link.build_output_root = state_dir + "/output"
+        expect(provider.create(through_link).reason).to_equal("build-root-host-control-path")
         expect(provider.executor_call_count()).to_equal(calls)
 
         step("The kernel reports the default launch profile")
@@ -250,7 +256,7 @@ describe "Two Simple containers on one private network":
         expect(fact(facts, "default_routes")).to_equal("0")
         expect(fact(facts, "routes")).to_equal("1")
 
-        step("The first provider is gone; a new one finds and removes what it left")
+        step("A second provider object, as after a restart, finds and removes what the first left")
         val restarted = new_provider(state_dir)
         expect(result_text(restarted.open_private_network_v1(other))).to_equal("ok")
         expect(result_text(restarted.close_private_network_v1(other))).to_contain("private-network-remove-failed")
@@ -259,7 +265,7 @@ describe "Two Simple containers on one private network":
         val late = run_to_end(restarted, request("late", 1, policy(other, "late"), PROBE_MAIN,
             ["ask", "0.0.0.0:4100", echo_target]))
         expect(reached(late.1, echo_target)).to_equal("false")
-        expect(result_text(restarted.open_private_network_v1(lan))).to_equal("ok")
+        # `lan` stays closed for this provider: its containers are removed all the same.
         for r in [echo, request("late", 1, policy(other, "late"), PROBE_MAIN, ["ask", "0.0.0.0:4100", echo_target]),
                 request("near", 1, policy(other, "near"), PROBE_MAIN, ["ask", "0.0.0.0:4100", echo_target]),
                 request("open", 1, "bridge", PROBE_MAIN, ["ask", "0.0.0.0:4100", host_target]),

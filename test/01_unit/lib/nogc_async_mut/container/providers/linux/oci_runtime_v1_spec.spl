@@ -227,6 +227,32 @@ describe "Linux OCI LinuxOciRuntimeProviderV1":
         expect(dr.state.phase).to_equal(RUNTIME_PHASE_DESTROYED)
         expect(provider.destroy(r).status).to_equal(RUNTIME_STATUS_OK)
 
+    it "reports a failed native stop and keeps the container until the engine says it ended":
+        val r = request("create-1")
+        val state = "/var/lib/simpleorch"
+        val stop_cmd = build_stop_command(OCI_ENGINE_PODMAN, state, "ctr-123", OCI_DEFAULT_STOP_TIMEOUT_SECONDS).1
+        val refused = "rootless netns: kill network process: permission denied"
+        val observed = "pod-1|1|boot-1|7|create-1|ctr-123|"
+        val inspect_cmd = build_inspect_command(OCI_ENGINE_PODMAN, state, "ctr-123").1
+        val provider = LinuxOciRuntimeProviderV1.scripted("linux", OCI_ENGINE_PODMAN, state, "boot-1", 7,
+            [scripted_result(build_create_command(OCI_ENGINE_PODMAN, state, r, "create-1", 7, "boot-1").1, "ctr-123\n", 0),
+             scripted_result(build_start_command(OCI_ENGINE_PODMAN, state, "ctr-123").1, "ctr-123\n", 0),
+             ScriptedCommandResultV1(operation: stop_cmd.operation, program: stop_cmd.program,
+                args: stop_cmd.args, stdout: "", stderr: refused, exit_code: 125),
+             scripted_result(inspect_cmd, observed + "exited", 0),
+             scripted_result(build_destroy_command(OCI_ENGINE_PODMAN, state, "ctr-123", false).1, "", 0)])
+        expect(provider.create(r).status).to_equal(RUNTIME_STATUS_OK)
+        expect(provider.start(r).status).to_equal(RUNTIME_STATUS_OK)
+        val stopped = provider.stop(r)
+        expect(stopped.status).to_equal(RUNTIME_STATUS_REJECTED)
+        expect(stopped.reason).to_equal("native-stop-failed")
+        expect(stopped.exit_code).to_equal(125)
+        expect(stopped.stderr).to_equal(refused)
+        expect(provider.state_for(r).phase).to_equal(RUNTIME_PHASE_RUNNING)
+        expect(provider.destroy(r).reason).to_equal("running-workload-requires-force")
+        expect(provider.inspect(r).state.phase).to_equal(RUNTIME_PHASE_EXITED)
+        expect(provider.destroy(r).state.phase).to_equal(RUNTIME_PHASE_DESTROYED)
+
     it "recovers only a matching operation, generation, native identity, and boot":
         val r = request("create-1")
         val name_cmd = build_inspect_command(OCI_DEFAULT_ENGINE, "/var/lib/simpleorch",
