@@ -1448,3 +1448,19 @@ fn keeps_span_outside_the_write_span_source_shape() {
     let src = "impl Array:\n    fn write_span(src: [u32], a: i64, b: i64, n: i64) -> i64:\n        n\n\nfn f(sw: Sw, c: u32) -> i64:\n    val span = [c; 4]\n    sw.buf.write_span(span, 0, 0, 4)\n";
     assert_eq!(jit_method_frees(src, "f"), 0);
 }
+
+/// Every Metal call passes a fresh list to `spl_wffi_call_i64`, which only
+/// copies the integers out of it. Any other extern, and a user function of
+/// that name, may keep the list.
+#[test]
+fn releases_the_argument_list_of_a_dynamic_i64_call() {
+    let f = "fn f(p: i64, n: i64) -> i64:\n    val xs = [n, 1]\n    val r = NAME(p, xs, 2)\n    r\n";
+    let with = |decl: &str, name: &str| frees_in(&lower(&format!("{decl}\n{}", f.replace("NAME", name)), true), "f");
+    let sig = "(fptr: i64, args: [i64], nargs: i64) -> i64";
+    assert_eq!(with(&format!("extern fn spl_wffi_call_i64{sig}\n"), "spl_wffi_call_i64"), 1);
+    assert_eq!(with(&format!("extern fn some_other_call{sig}\n"), "some_other_call"), 0);
+    assert_eq!(
+        with(&format!("fn spl_wffi_call_i64{sig}:\n    g_slot = args\n    1\n"), "spl_wffi_call_i64"),
+        0
+    );
+}

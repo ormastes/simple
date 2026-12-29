@@ -1,8 +1,8 @@
 # FV-OWN-02: executable solver twin for the source-linked Lean transfer model.
-# This exercises production events/overlap/CFG, not source-presence assertions.
-# Execution is NOT_RUN until an admitted Simple runner produces a receipt.
+# Exercises production events, overlap, CFG merge/replay, BorrowKind conflict,
+# indexed fast-path refinement, and mutation-negative fail-closed guards.
 use std.spec.{describe, it, expect, step}
-use compiler.borrow.borrow_check.borrow_graph.{Place, PlaceBase, PlaceElem, place_local, place_field, place_index, place_conflicts_with}
+use compiler.borrow.borrow_check.borrow_graph.{Place, PlaceBase, PlaceElem, BorrowKind, BorrowSet, place_local, place_field, place_index, place_conflicts_with, kind_conflicts_with}
 use compiler.borrow.borrow_check.ownership_flow.{OwnershipFlow, OwnershipEvent, ownership_contains, ownership_event_transfer, ownership_write_covers}
 
 fn ownership_refinement_constant(base: Place, index: i64) -> Place:
@@ -106,3 +106,104 @@ describe "FV-OWN-02 ownership-flow transfer refinement":
         val errors = flow.check(0, {0: [0]}, {}, 0)
         expect(errors.len()).to_equal(1)
         expect(errors[0].message).to_contain("budget exhausted")
+
+    it "rejects double-move and whole-owner read after partial field move":
+        step("Detect overlapping move and ancestor read hazards")
+        val owner = place_local(10)
+        val field0 = place_field(owner, 0)
+        var flow = OwnershipFlow.create()
+        flow.record(0, OwnershipEvent.Move(field0))
+        flow.record(1, OwnershipEvent.Move(field0))
+        flow.record(2, OwnershipEvent.Read(owner))
+        val errors = flow.check(0, {0: [0, 1, 2]}, {})
+        expect(errors.len()).to_equal(2)
+        expect(errors[0].point).to_equal(1)
+        expect(errors[0].message).to_contain("Use of moved value")
+        expect(errors[1].point).to_equal(2)
+        expect(errors[1].message).to_contain("Use of moved value")
+
+    it "rejects symbolic-index write from reviving an identical symbolic index":
+        step("Keep symbolic index write non-definite in full solver")
+        val root = place_local(3)
+        val sym = place_index(root, 42)
+        var flow = OwnershipFlow.create()
+        flow.record(0, OwnershipEvent.Move(sym))
+        flow.record(1, OwnershipEvent.Write(sym))
+        flow.record(2, OwnershipEvent.Revive(sym))
+        flow.record(3, OwnershipEvent.Read(sym))
+        val errors = flow.check(0, {0: [0, 1, 2, 3]}, {})
+        expect(errors.len()).to_equal(1)
+        expect(errors[0].point).to_equal(3)
+        expect(errors[0].message).to_contain("Use of moved value")
+
+    it "refines indexed block-state lookup against linear transfer on large state":
+        step("Preserve moved hazard and reject ancestor write with >8 moved locals")
+        var flow = OwnershipFlow.create()
+        var block_points: [i64] = []
+        var k = 0
+        while k < 16:
+            flow.record(k, OwnershipEvent.Move(place_local(k)))
+            block_points = block_points.push(k)
+            k = k + 1
+        # Unrelated revive must not disturb local(5); descendant write must fail.
+        flow.record(16, OwnershipEvent.Revive(place_local(99)))
+        flow.record(17, OwnershipEvent.Write(place_field(place_local(5), 0)))
+        flow.record(18, OwnershipEvent.Read(place_local(5)))
+        block_points = block_points.push(16)
+        block_points = block_points.push(17)
+        block_points = block_points.push(18)
+        val errors = flow.check(0, {0: block_points}, {})
+        expect(errors.len()).to_equal(2)
+        expect(errors[0].point).to_equal(17)
+        expect(errors[0].message).to_contain("Write through moved owner")
+        expect(errors[1].point).to_equal(18)
+        expect(errors[1].message).to_contain("Use of moved value")
+
+    it "enforces exclusive borrow conflict symmetry and shared compatibility":
+        step("Check production kind_conflicts_with matrix")
+        expect(kind_conflicts_with(BorrowKind.Shared, BorrowKind.Shared)).to_equal(false)
+        expect(kind_conflicts_with(BorrowKind.Shared, BorrowKind.Mutable)).to_equal(true)
+        expect(kind_conflicts_with(BorrowKind.Mutable, BorrowKind.Shared)).to_equal(true)
+        expect(kind_conflicts_with(BorrowKind.Mutable, BorrowKind.Mutable)).to_equal(true)
+        expect(kind_conflicts_with(BorrowKind.Unique, BorrowKind.Shared)).to_equal(true)
+        expect(kind_conflicts_with(BorrowKind.Shared, BorrowKind.Unique)).to_equal(true)
+        expect(kind_conflicts_with(BorrowKind.Unique, BorrowKind.Unique)).to_equal(true)
+
+    it "fails closed on malformed CFG entry, duplicate point, dangling event, and missing target":
+        step("Reject every malformed CFG mutation")
+        val flow = OwnershipFlow.create()
+        val no_entry = flow.check(9, {0: [0]}, {})
+        expect(no_entry.len()).to_equal(1)
+        expect(no_entry[0].message).to_contain("no entry block")
+        val dup_point = flow.check(0, {0: [1], 2: [1]}, {})
+        expect(dup_point.len()).to_equal(1)
+        expect(dup_point[0].message).to_contain("multiple positions")
+        val bad_edge = flow.check(0, {0: [0]}, {0: [42]})
+        expect(bad_edge.len()).to_equal(1)
+        expect(bad_edge[0].message).to_contain("missing block")
+        var dangling = OwnershipFlow.create()
+        dangling.record(99, OwnershipEvent.Read(place_local(0)))
+        val dangling_err = dangling.check(0, {0: [0]}, {})
+        expect(dangling_err.len()).to_equal(1)
+        expect(dangling_err[0].message).to_contain("no CFG point")
+
+    it "matches moved-use diagnostics across the queue and reverse-postorder threshold":
+        step("Compare 32-block queue and 33-block RPO CFG paths")
+        for total_blocks in [32, 33]:
+            var flow = OwnershipFlow.create()
+            var points: Dict<i64, [i64]> = {}
+            var edges: Dict<i64, [i64]> = {}
+            var b = 0
+            while b < total_blocks:
+                points[b] = [b]
+                if b + 1 < total_blocks:
+                    edges[b] = [b + 1]
+                else:
+                    edges[b] = []
+                b = b + 1
+            flow.record(1, OwnershipEvent.Move(place_local(0)))
+            flow.record(total_blocks - 1, OwnershipEvent.Read(place_local(0)))
+            val errors = flow.check(0, points, edges)
+            expect(errors.len()).to_equal(1)
+            expect(errors[0].point).to_equal(total_blocks - 1)
+            expect(errors[0].message).to_equal("Use of moved value: local(0)")

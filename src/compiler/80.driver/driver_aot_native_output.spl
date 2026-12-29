@@ -163,8 +163,148 @@ use compiler.common.cache.phase_compatibility_path_io.{
     phase_compatibility_publish_staged_io_v1
 }
 use compiler.mir.mir_data.{MirModule}
+use compiler.mir._MirLowering.module_lowering.{mir_dynamic_module_init_name}
 use compiler.mir.mir_instruction_graph.{mir_unproven_call_origin_sites_v1}
 use compiler.mir_opt.mod.{TargetOptContext, target_opt_context_default}
+
+pub fn driver_module_init_topological_order_v1(
+    entry_module: text,
+    module_names: [text],
+    imports_by_module: Dict<text, [text]>,
+    init_symbols_by_module: Dict<text, text>
+) -> [text]:
+    """Order module initializer symbols in topological import order so every
+    imported module runs before its importer.
+
+    Traverses `imports_by_module` depth-first from `entry_module` following
+    each module's declared import order (matching
+    `hir_module_initializations_in_order` and the Rust seed interpreter), then
+    visits any unreached modules in deterministic alphabetical order. Cycles
+    break safely at the first-reached module."""
+    var known: Dict<text, bool> = {}
+    var sorted_modules: [text] = []
+    for name in module_names:
+        if name != "" and not known.contains_key(name):
+            known[name] = true
+            sorted_modules.push(name)
+    for name in imports_by_module.keys():
+        if name != "" and not known.contains_key(name):
+            known[name] = true
+            sorted_modules.push(name)
+    for name in init_symbols_by_module.keys():
+        if name != "" and not known.contains_key(name):
+            known[name] = true
+            sorted_modules.push(name)
+    sorted_modules.sort()
+
+    var roots: [text] = []
+    if entry_module != "" and known.contains_key(entry_module):
+        roots.push(entry_module)
+    for name in sorted_modules:
+        if name != entry_module:
+            roots.push(name)
+
+    var visited: Dict<text, bool> = {}
+    var emitted_syms: Dict<text, bool> = {}
+    var out: [text] = []
+
+    for root in roots:
+        if visited.contains_key(root):
+            continue
+        visited[root] = true
+        var stack: [text] = [root]
+        var next_idx: [i64] = [0]
+        while stack.len() > 0:
+            val top = stack.len() - 1
+            val current = stack[top]
+            val idx = next_idx[top]
+            val deps: [text] = if imports_by_module.contains_key(current):
+                imports_by_module[current]
+            else:
+                []
+            if idx < deps.len():
+                next_idx[top] = idx + 1
+                val dep = deps[idx]
+                if dep != "" and known.contains_key(dep) and not visited.contains_key(dep):
+                    visited[dep] = true
+                    stack.push(dep)
+                    next_idx.push(0)
+            else:
+                stack.pop()
+                next_idx.pop()
+                if init_symbols_by_module.contains_key(current):
+                    val sym = init_symbols_by_module[current]
+                    if sym != "" and not emitted_syms.contains_key(sym):
+                        emitted_syms[sym] = true
+                        out.push(sym)
+    out
+
+fn _driver_preferred_module_init_order_v1(
+    ctx: CompileContext,
+    entry_module_hint: text,
+    all_module_names: [text],
+    captured_init_symbols: Dict<text, text>
+) -> [text]:
+    var init_syms: Dict<text, text> = {}
+    for mod_name in captured_init_symbols.keys():
+        val sym = captured_init_symbols[mod_name]
+        if sym != "":
+            init_syms[mod_name] = sym
+    for r_mod in ctx.initializer_object_receipts_v1.keys():
+        val r_sym = ctx.initializer_object_receipts_v1[r_mod].bodies.plan.emitted_init_symbol
+        if r_sym != "" and not init_syms.contains_key(r_mod):
+            init_syms[r_mod] = r_sym
+
+    var imports_by_module: Dict<text, [text]> = {}
+    var seen_mod: Dict<text, bool> = {}
+    var candidate_modules: [text] = []
+    for snap_mod in ctx.native_module_input_fact_snapshots_v1.keys():
+        val snap = ctx.native_module_input_fact_snapshots_v1[snap_mod]
+        if snap.valid:
+            var deps: [text] = []
+            for dep in snap.dependencies:
+                if dep.module_id != "":
+                    deps.push(dep.module_id)
+            imports_by_module[snap_mod] = deps
+            if not seen_mod.contains_key(snap_mod):
+                seen_mod[snap_mod] = true
+                candidate_modules.push(snap_mod)
+    if ctx.hir_modules.len() > 0:
+        for h_mod in ctx.hir_modules.keys():
+            if not imports_by_module.contains_key(h_mod):
+                imports_by_module[h_mod] = ctx.hir_modules[h_mod].initialization_imports
+            if not seen_mod.contains_key(h_mod):
+                seen_mod[h_mod] = true
+                candidate_modules.push(h_mod)
+    for mod_name in all_module_names:
+        if mod_name == "":
+            continue
+        if not seen_mod.contains_key(mod_name):
+            seen_mod[mod_name] = true
+            candidate_modules.push(mod_name)
+        if not init_syms.contains_key(mod_name):
+            var src = driver_native_module_cache_source(ctx, mod_name)
+            if src == "":
+                src = ctx.frozen_native_cache_source_v1(mod_name)
+            if src != "":
+                init_syms[mod_name] = mir_dynamic_module_init_name(src)
+    for snap_mod in ctx.native_module_input_fact_snapshots_v1.keys():
+        if not init_syms.contains_key(snap_mod):
+            var src = driver_native_module_cache_source(ctx, snap_mod)
+            if src == "":
+                src = ctx.frozen_native_cache_source_v1(snap_mod)
+            if src != "":
+                init_syms[snap_mod] = mir_dynamic_module_init_name(src)
+
+    if imports_by_module.len() == 0:
+        return []
+    val entry_mod = if entry_module_hint != "" and imports_by_module.contains_key(entry_module_hint):
+        entry_module_hint
+    elif ctx.bootstrap_entry_mir_name != "" and imports_by_module.contains_key(ctx.bootstrap_entry_mir_name):
+        ctx.bootstrap_entry_mir_name
+    else:
+        entry_module_hint
+    driver_module_init_topological_order_v1(entry_mod, candidate_modules, imports_by_module, init_syms)
 
 fn driver_publish_demand_scc_outputs_v1(ctx: CompileContext) -> bool:
     if ctx.demand_scc_publication.is_none():
@@ -2708,6 +2848,15 @@ impl CompilerDriver:
             (env_get_nullable("SIMPLE_KEEP_MIR") ?? "") != "1", effective_evict_format)
         _driver_install_frozen_source_table_v1(ctx)
         val all_module_names = ctx.mir_modules.keys()
+        val init_order_entry_hint = if ctx.bootstrap_entry_mir_name != "":
+            ctx.bootstrap_entry_mir_name
+        else:
+            bootstrap_entry_module_name(ctx)
+        var captured_init_symbols: Dict<text, text> = {}
+        for init_mod_name in all_module_names:
+            if val init_plan = ctx.mir_modules[init_mod_name].initializer_plan_v1:
+                if init_plan.emitted_init_symbol != "":
+                    captured_init_symbols[init_mod_name] = init_plan.emitted_init_symbol
         var module_names = all_module_names
         var native_group: NativeGroupManifestV1? = None
         var group_name_by_source: {text: text} = {}
@@ -3757,6 +3906,8 @@ impl CompilerDriver:
         val dynlib_unit_inits = unit_plan.dynlib_unit_inits
         val dynlib_retained_syms = unit_plan.dynlib_retained_syms
         val dynlib_extra_flags = unit_plan.dynlib_extra_flags
+        val preferred_init_order = _driver_preferred_module_init_order_v1(
+            ctx, init_order_entry_hint, all_module_names, captured_init_symbols)
         if effective_backend == "llvm" or effective_backend == "llvm-lib":
             # LLVM path: compile C runtime and link with entry point
             if trace:
@@ -3791,6 +3942,7 @@ impl CompilerDriver:
                 unit_dynlibs: dynlib_unit_files,
                 retained_symbols: dynlib_retained_syms,
                 unit_init_symbols: dynlib_unit_inits,
+                preferred_init_order: preferred_init_order,
                 xray_thread_context_v1: llvm_thread_context,
                 xray_startup_consumer_v1: ctx.options.xray_startup_consumer_v1,
                 startup_extensions: if ctx.options.disable_startup_extensions: HostedStartupExtensionPolicy.Disabled else: HostedStartupExtensionPolicy.Enabled,
@@ -3843,6 +3995,7 @@ impl CompilerDriver:
                 unit_dynlibs: dynlib_unit_files,
                 retained_symbols: dynlib_retained_syms,
                 unit_init_symbols: dynlib_unit_inits,
+                preferred_init_order: preferred_init_order,
                 debug: ctx.options.debug_info,
                 strip_output: ctx.options.strip_output,
                 verbose: ctx.options.verbose,

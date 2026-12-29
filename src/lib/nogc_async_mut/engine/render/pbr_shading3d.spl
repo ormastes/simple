@@ -1,0 +1,122 @@
+# PBR shading — pure metallic-roughness BRDF and normal map math
+#
+# The BRDF of glTF 2.0 appendix B:
+#   D  GGX (Trowbridge-Reitz) with alpha = roughness^2
+#   V  height-correlated Smith-GGX visibility. It already contains the
+#      1 / (4 NoL NoV) term, so specular = D * V * F.
+#   F  Schlick, F0 = 0.04 for dielectrics and base colour for metals
+#   diffuse = (1 - F) * (1 - metallic) * base / pi
+# All directions are unit vectors pointing away from the surface.
+#
+# Usage:
+#   val radiance = pbr_reflect(sample, normal, to_view, to_light).mul(light)
+
+use std.common.engine.math3d.{Vec3}
+use std.common.math.{MATH_PI}
+use std.common.math.math.{math_abs, math_clamp, math_max, math_sqrt}
+use std.nogc_async_mut.engine.component.mesh.{Vertex3D}
+use std.nogc_async_mut.engine.render.material_sampling3d.{LinearRgb, MaterialSample3D}
+
+# Below this perceptual roughness a point highlight is narrower than any pixel
+# and D approaches a division by zero.
+val _MIN_ROUGHNESS = 0.045
+val _MIN_ALPHA = 0.045 * 0.045
+# Keeps the visibility term finite for normals bent past the silhouette.
+val _MIN_N_DOT_V = 0.0001
+val _DIELECTRIC_F0 = 0.04
+# A uv triangle flatter than this, relative to its edges, has no usable
+# direction: single precision uvs already carry an error of about 1e-7.
+val _MIN_UV_SHAPE = 0.000001
+
+# ============================================================================
+# BRDF terms
+# ============================================================================
+
+fn ggx_alpha(roughness: f64) -> f64:
+    """Map perceptual roughness, clamped to [0.045, 1], to GGX alpha."""
+    val r = math_clamp(roughness, _MIN_ROUGHNESS, 1.0)
+    r * r
+
+fn ggx_distribution(n_dot_h: f64, alpha: f64) -> f64:
+    val a = math_max(alpha, _MIN_ALPHA)
+    val a2 = a * a
+    val d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0
+    a2 / (MATH_PI * d * d)
+
+fn smith_ggx_visibility(n_dot_l: f64, n_dot_v: f64, alpha: f64) -> f64:
+    val a = math_max(alpha, _MIN_ALPHA)
+    val a2 = a * a
+    val view = n_dot_l * math_sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2)
+    val light = n_dot_v * math_sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2)
+    0.5 / (view + light)
+
+fn schlick_fresnel(v_dot_h: f64, f0: LinearRgb) -> LinearRgb:
+    val m = 1.0 - math_clamp(v_dot_h, 0.0, 1.0)
+    f0.lerp(LinearRgb.gray(1.0), m * m * m * m * m)
+
+fn pbr_f0(base_color: LinearRgb, metallic: f64) -> LinearRgb:
+    """Reflectance at normal incidence."""
+    LinearRgb.gray(_DIELECTRIC_F0).lerp(base_color, math_clamp(metallic, 0.0, 1.0))
+
+fn pbr_diffuse_albedo(base_color: LinearRgb, metallic: f64) -> LinearRgb:
+    """Share of the base colour that scatters diffusely. Metals have none."""
+    base_color.scale(1.0 - math_clamp(metallic, 0.0, 1.0))
+
+fn pbr_reflect(surface: MaterialSample3D, normal: Vec3, to_view: Vec3, to_light: Vec3) -> LinearRgb:
+    """BRDF times NdotL: multiply by the light's irradiance for radiance."""
+    val n_dot_l = normal.dot(to_light)
+    if n_dot_l <= 0.0:
+        return LinearRgb.black()
+    val n_dot_v = math_max(normal.dot(to_view), _MIN_N_DOT_V)
+    val half_dir = to_light.add(to_view).normalize()
+    val alpha = ggx_alpha(surface.roughness)
+    val fresnel = schlick_fresnel(to_view.dot(half_dir), pbr_f0(surface.base_color, surface.metallic))
+    val lobe = ggx_distribution(math_clamp(normal.dot(half_dir), 0.0, 1.0), alpha) * smith_ggx_visibility(n_dot_l, n_dot_v, alpha)
+    val transmitted = LinearRgb.gray(1.0).add(fresnel.scale(-1.0))
+    val diffuse = pbr_diffuse_albedo(surface.base_color, surface.metallic).mul(transmitted).scale(1.0 / MATH_PI)
+    diffuse.add(fresnel.scale(lobe)).scale(n_dot_l)
+
+# ============================================================================
+# Tangent space
+# ============================================================================
+
+struct SurfaceTangent3D:
+    direction: Vec3
+    # +1 or -1: bitangent = cross(normal, tangent) * handedness. It is -1 where
+    # the texture is mirrored.
+    handedness: f64
+
+fn triangle_tangent(p0: Vec3, p1: Vec3, p2: Vec3, v0: Vertex3D, v1: Vertex3D, v2: Vertex3D, normal: Vec3) -> SurfaceTangent3D?:
+    """Tangent of one triangle from its positions and the uvs of its vertices.
+
+    The tangent follows +u. The bitangent follows the top of the image, which
+    is -v because v grows downward. None when the uvs span no area, up to
+    rounding.
+    """
+    val e1 = p1.sub(p0)
+    val e2 = p2.sub(p0)
+    val du1 = v1.uv_x - v0.uv_x
+    val dv1 = v1.uv_y - v0.uv_y
+    val du2 = v2.uv_x - v0.uv_x
+    val dv2 = v2.uv_y - v0.uv_y
+    val det = du1 * dv2 - du2 * dv1
+    # Relative, so that a small but well shaped uv triangle keeps its tangent.
+    if math_abs(det) <= _MIN_UV_SHAPE * (math_abs(du1 * dv2) + math_abs(du2 * dv1)):
+        return None
+    val along_u = e1.scale(dv2 / det).sub(e2.scale(dv1 / det))
+    val image_up = e1.scale(du2 / det).sub(e2.scale(du1 / det))
+    val side = normal.cross(along_u).dot(image_up)
+    Some(SurfaceTangent3D(direction: along_u.normalize(), handedness: if side < 0.0: -1.0 else: 1.0))
+
+fn perturb_normal(texel: LinearRgb, tangent: SurfaceTangent3D, normal: Vec3) -> Vec3:
+    """Bend a unit normal by a [0, 1] encoded tangent-space normal texel."""
+    # Gram-Schmidt: interpolated normals are not exactly perpendicular.
+    val t = tangent.direction.sub(normal.scale(normal.dot(tangent.direction))).normalize()
+    val b = normal.cross(t).scale(tangent.handedness)
+    val x = texel.r * 2.0 - 1.0
+    val y = texel.g * 2.0 - 1.0
+    val z = texel.b * 2.0 - 1.0
+    t.scale(x).add(b.scale(y)).add(normal.scale(z)).normalize()
+
+export SurfaceTangent3D, ggx_alpha, ggx_distribution, smith_ggx_visibility, schlick_fresnel
+export pbr_f0, pbr_diffuse_albedo, pbr_reflect, triangle_tangent, perturb_normal
