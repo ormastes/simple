@@ -71,6 +71,7 @@ use std.nogc_async_mut.gpu.placement_backends.staged_backend.{StagedPlacementBac
 use std.nogc_async_mut.gpu.placement_backends.planner.{make_deterministic_plan, request_signature}
 use std.nogc_async_mut.gpu.store.cas_store.{cas_store_digest}
 use std.nogc_async_mut.gpu.object_vm.descriptor_table.{
+    ObjectVmDescriptorTable,
     object_vm_table_empty,
     object_vm_define,
     object_vm_pin,
@@ -218,6 +219,59 @@ describe "queue, object_vm, placement, and cas bounds":
         val plan = make_deterministic_plan([], budget)
         expect(plan.estimated_cost.host_to_device_bytes).to_equal(0u64)
         expect(request_signature([], budget).contains("reqs=0")).to_equal(true)
+
+    it "rejects residency address space overflow without evicting resident objects":
+        step("Verify exhausted simulated address space fails immediately without eviction")
+        val d0 = object_vm_define(object_vm_table_empty(), 0, 4, 64, 1)
+        expect(d0.ok).to_equal(true)
+        val d1 = object_vm_define(d0.table, 4, 4, 128, 5)
+        expect(d1.ok).to_equal(true)
+        val t = d1.table
+        val ok_budget = PlacementBudget(
+            device_bytes: 4096, host_pinned_bytes: 0, host_hot_bytes: 0,
+            staging_bytes: 0, driver_queue_bytes: 0, manifest_cache_bytes: 0,
+            runtime_base_bytes: 0
+        )
+        val reqs = [object_vm_residency_request(d1.slot, d1.generation, 5)]
+
+        val normal = object_vm_plan_residency(t, ok_budget, reqs)
+        expect(normal.ok).to_equal(true)
+        expect(normal.admit_count).to_equal(1)
+        expect(normal.evict_count).to_equal(0)
+        expect(normal.device_bytes_used).to_equal(192)
+        expect(normal.table.tier[d1.slot]).to_equal(0)
+
+        val exhausted = ObjectVmDescriptorTable(
+            live: t.live, generation: t.generation, tier: t.tier, home_tier: t.home_tier,
+            byte_len: t.byte_len, device_address: t.device_address, lease_epoch: t.lease_epoch,
+            lease_count: t.lease_count, pinned: t.pinned, in_flight: t.in_flight,
+            retain_score: t.retain_score, next_epoch: t.next_epoch,
+            next_address: 9223372036854775807 - 64
+        )
+        val ovf = object_vm_plan_residency(exhausted, ok_budget, reqs)
+        expect(ovf.ok).to_equal(false)
+        expect(ovf.evict_count).to_equal(0)
+        expect(ovf.admit_count).to_equal(0)
+        expect(ovf.reject_count).to_equal(1)
+        expect(ovf.device_bytes_used).to_equal(64)
+        expect(ovf.table.tier[d0.slot]).to_equal(0)
+        expect(ovf.table.tier[d1.slot]).to_equal(4)
+        expect(ovf.decisions.len()).to_equal(1)
+        expect(ovf.decisions[0].reason.contains("object_vm_address_space_overflow")).to_equal(true)
+
+        val neg_table = ObjectVmDescriptorTable(
+            live: t.live, generation: t.generation, tier: t.tier, home_tier: t.home_tier,
+            byte_len: [64, -1], device_address: t.device_address, lease_epoch: t.lease_epoch,
+            lease_count: t.lease_count, pinned: t.pinned, in_flight: t.in_flight,
+            retain_score: t.retain_score, next_epoch: t.next_epoch,
+            next_address: t.next_address
+        )
+        val neg = object_vm_plan_residency(neg_table, ok_budget, reqs)
+        expect(neg.ok).to_equal(false)
+        expect(neg.evict_count).to_equal(0)
+        expect(neg.reject_count).to_equal(1)
+        expect(neg.table.tier[d0.slot]).to_equal(0)
+        expect(neg.decisions[0].reason.contains("object_vm_invalid_byte_len")).to_equal(true)
 
     it "prevents u64-to-i64 narrowing bypass in staged_backend acquire":
         step("Verify host_to_device_bytes > i64::MAX is rejected")
