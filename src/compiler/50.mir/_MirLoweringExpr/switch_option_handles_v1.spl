@@ -818,13 +818,26 @@ impl MirLowering:
         None
 
     me scalar_option_word_v1(local: LocalId, is_key: bool) -> LocalId:
-        """A scalar `T?` as the word of a place without a type (an untyped
-        parameter, the key of a dict): nil, or the tagged payload. The option
-        object holds the bare payload, which such a place reads as a tagged
-        word: a present 3 was nil there. An absent key stays the option
-        object, which no key equals; the nil word is also the number 3."""
-        if self.scalar_option_handle_type_v1(local).is_none():
+        """A scalar `T?` (or `text?` when `not is_key`) as the word of a place
+        without a type (an untyped parameter, the key of a dict): nil, or the
+        tagged payload. The option object holds the payload, which such a place
+        reads as a tagged word: a present 3 was nil there, and a `text?` Option
+        handle compared unequal to its text or to `nil`. An absent key stays
+        the option object, which no key equals; the nil word is also the number
+        3."""
+        val is_scalar_opt = self.scalar_option_handle_type_v1(local).is_some()
+        var is_text_opt = false
+        if not is_scalar_opt and not is_key:
+            if val held = self.find_local_hir_type(local.id):
+                match held.kind:
+                    case HirTypeKind.Optional(inner):
+                        if inner.kind == HirTypeKind.Str:
+                            is_text_opt = true
+                    case _: ()
+        if not is_scalar_opt and not is_text_opt:
             return local
+        if is_text_opt and self.is_decoded_text_option_local(local.id):
+            return self.box_decoded_text_option_v1(local)
         val absent = self.scalar_optional_is_none_v1(local)
         var b = self.builder
         val some_block = b.new_block(Some("option_word_some"))
@@ -834,7 +847,10 @@ impl MirLowering:
         b.terminate_if(mir_operand_copy(absent), none_block, some_block)
         b.switch_to_block(some_block)
         self.builder = b
-        val payload = self.box_runtime_value(self.option_scalar_payload_of(local))
+        val payload = if is_text_opt:
+            self.box_runtime_generic_argument_v1(self.option_text_value(self.option_payload_or_self(local), self.bootstrap_text_type()))
+        else:
+            self.box_runtime_value(self.option_scalar_payload_of(local))
         b = self.builder
         b.emit_copy(word, payload)
         b.terminate_goto(merge_block)
