@@ -1,0 +1,103 @@
+# @cover src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_core.rs
+# @cover src/compiler_rust/compiler/src/codegen/instr/body.rs
+# @req REQ-SSPEC-UNIT
+"""Prevention suite for `seed_narrow_return_value_not_wrapped_when_used_directly_2026-12-23`.
+
+Covers all six narrow integer return types (`i8`, `i16`, `i32`, `u8`, `u16`,
+`u32`), explicit `return` and implicit tail returns (including `if`/`else`
+tails), method returns, and optional narrow integer returns (`-> u8?`,
+`-> i32?`).
+"""
+use std.spec.{describe, it, expect}
+
+fn ret_i8_explicit(a: i64) -> i8:
+    return a + 1
+
+fn ret_i8_tail(a: i64) -> i8:
+    a + 1
+
+fn ret_i16_explicit(a: i64) -> i16:
+    return a + 1
+
+fn ret_i16_tail(a: i64) -> i16:
+    a + 1
+
+fn ret_i32_explicit(a: i64) -> i32:
+    return a * 2
+
+fn ret_i32_branch_tail(flag: bool, a: i64) -> i32:
+    if flag:
+        a * 2
+    else:
+        a * 3
+
+fn ret_u8_tail(a: i64) -> u8:
+    a + 1
+
+fn ret_u16_explicit(a: i64) -> u16:
+    return a + 1
+
+fn ret_u32_tail(a: i64) -> u32:
+    a + 1
+
+fn ret_opt_u8(ok: bool, a: i64) -> u8?:
+    if ok:
+        return a + 1
+    nil
+
+fn ret_opt_i32(ok: bool, a: i64) -> i32?:
+    if ok:
+        return a * 2
+    nil
+
+class NarrowHasher:
+    seed: i64
+
+    fn mix_i32(x: i64) -> i32:
+        (self.seed + x) * 2
+
+    fn mix_u8(x: i64) -> u8:
+        return self.seed + x
+
+fn take_i64(v: i64) -> i64:
+    v + 1
+
+describe "seed narrow integer return direct expression use (prevention)":
+    it "wraps i8, i16, i32, u8, u16, u32 across explicit and tail returns":
+        expect("{ret_i8_explicit(127)}").to_equal("-128")
+        expect("{ret_i8_tail(199)}").to_equal("-56")
+        expect((ret_i8_tail(199) as i64) + 1).to_equal(-55)
+
+        expect("{ret_i16_explicit(32767)}").to_equal("-32768")
+        expect("{ret_i16_tail(65535)}").to_equal("0")
+
+        expect("{ret_i32_explicit(4000000000)}").to_equal("-589934592")
+        expect("{ret_i32_branch_tail(true, 4000000000)}").to_equal("-589934592")
+        expect("{ret_i32_branch_tail(false, 1000000000)}").to_equal("-1294967296")
+
+        expect("{ret_u8_tail(299)}").to_equal("44")
+        expect("{ret_u8_tail(-2)}").to_equal("255")
+        expect("{ret_u16_explicit(65535)}").to_equal("0")
+        expect("{ret_u16_explicit(-2)}").to_equal("65535")
+        expect("{ret_u32_tail(4294967295)}").to_equal("0")
+        expect("{ret_u32_tail(-2)}").to_equal("4294967295")
+
+        expect(take_i64(ret_i32_explicit(4000000000) as i64)).to_equal(-589934591)
+        expect(take_i64(ret_u8_tail(299) as i64)).to_equal(45)
+
+    it "wraps narrow returns from class methods and optional narrow returns":
+        val h = NarrowHasher(seed: 100)
+        expect("{h.mix_i32(3999999900)}").to_equal("-589934592")
+        expect("{h.mix_u8(200)}").to_equal("44")
+
+        val ou_some = ret_opt_u8(true, 299)
+        val ou_nil = ret_opt_u8(false, 299)
+        expect(ou_some ?? 0u8).to_equal(44u8)
+        expect(ou_nil == nil).to_equal(true)
+
+        val oi_some = ret_opt_i32(true, 4000000000)
+        val oi_nil = ret_opt_i32(false, 4000000000)
+        expect(oi_some ?? 0i32).to_equal(-589934592i32)
+        expect(oi_nil == nil).to_equal(true)

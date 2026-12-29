@@ -1768,6 +1768,7 @@ impl Lowerer {
         // presence check). Combined with a `val` binding the intent is "bind v to
         // the unwrapped value", so unwrap one ExistsCheck layer to keep the
         // subject Option-typed. Same reasoning as the statement path.
+        let was_exists_check = matches!(condition, Expr::ExistsCheck(_));
         let condition_expr = match condition {
             Expr::ExistsCheck(inner) => inner.as_ref(),
             other => other,
@@ -1792,7 +1793,7 @@ impl Lowerer {
         // statement), so CLEAR rather than leave the previous arm's span in
         // place -- a stale location is worse than none.
         self.current_pattern_span = None;
-        let cond_hir = self.if_let_pattern_condition(subject_idx, subject_ty, pattern, ctx)?;
+        let cond_hir = self.if_let_pattern_condition(subject_idx, subject_ty, pattern, was_exists_check, ctx)?;
 
         // Register the bindings BEFORE lowering the then-branch: this is the step
         // whose absence caused the undeclared-global defect.
@@ -2486,45 +2487,7 @@ impl Lowerer {
                     });
                 }
 
-                // E-MATCH-LITERAL-KIND: refuse literal arm of another kind (or
-                // out-of-range narrow integer) over plain or optional subject.
-                crate::hir::lower::option_pattern_shape_diag::check_hir_match_literal_expr(
-                    lit_expr,
-                    subject_ty,
-                    &self.module.types,
-                    self.current_function_name.as_deref(),
-                )?;
-
-                // Check if subject or literal is a string type - use rt_string_eq for string comparison
-                // Also check CHAR and ANY since string indexing returns single-char strings
-                // and the literal may be a string (e.g., char literals like '(' are strings)
-                let is_string = subject_ty == TypeId::STRING
-                    || subject_ty == TypeId::CHAR
-                    || matches!(self.module.types.get(subject_ty), Some(HirType::String | HirType::Char))
-                    || lit_hir.ty == TypeId::STRING
-                    || lit_hir.ty == TypeId::CHAR
-                    || (subject_ty == TypeId::ANY && matches!(lit_hir.kind, HirExprKind::String(_)));
-
-                if is_string {
-                    // Use builtin string equality for string comparison
-                    Ok(HirExpr {
-                        kind: HirExprKind::BuiltinCall {
-                            name: "rt_string_eq".to_string(),
-                            args: vec![subject_ref, lit_hir],
-                        },
-                        ty: TypeId::BOOL,
-                    })
-                } else {
-                    // Use standard comparison for other types
-                    Ok(HirExpr {
-                        kind: HirExprKind::Binary {
-                            op: BinOp::Eq,
-                            left: Box::new(subject_ref),
-                            right: Box::new(lit_hir),
-                        },
-                        ty: TypeId::BOOL,
-                    })
-                }
+                self.lower_non_nil_literal_pattern_condition(subject_ref, subject_ty, lit_expr, lit_hir)
             }
             Pattern::Or(patterns) => {
                 // Any of the patterns match: p1 || p2 || p3 ...
@@ -2550,49 +2513,7 @@ impl Lowerer {
                 Ok(result)
             }
             Pattern::Range { start, end, inclusive } => {
-                crate::hir::lower::option_pattern_shape_diag::check_hir_match_literal_expr(
-                    start,
-                    subject_ty,
-                    &self.module.types,
-                    self.current_function_name.as_deref(),
-                )?;
-                crate::hir::lower::option_pattern_shape_diag::check_hir_match_literal_expr(
-                    end,
-                    subject_ty,
-                    &self.module.types,
-                    self.current_function_name.as_deref(),
-                )?;
-                // subject >= start && subject <= end (or < end if not inclusive)
-                let start_hir = self.lower_expr(start, ctx)?;
-                let end_hir = self.lower_expr(end, ctx)?;
-
-                let gte_start = HirExpr {
-                    kind: HirExprKind::Binary {
-                        op: BinOp::GtEq,
-                        left: Box::new(subject_ref.clone()),
-                        right: Box::new(start_hir),
-                    },
-                    ty: TypeId::BOOL,
-                };
-
-                let end_op = if *inclusive { BinOp::LtEq } else { BinOp::Lt };
-                let lte_end = HirExpr {
-                    kind: HirExprKind::Binary {
-                        op: end_op,
-                        left: Box::new(subject_ref),
-                        right: Box::new(end_hir),
-                    },
-                    ty: TypeId::BOOL,
-                };
-
-                Ok(HirExpr {
-                    kind: HirExprKind::Binary {
-                        op: BinOp::And,
-                        left: Box::new(gte_start),
-                        right: Box::new(lte_end),
-                    },
-                    ty: TypeId::BOOL,
-                })
+                self.lower_range_pattern_condition(subject_ref, subject_ty, start, end, *inclusive, ctx)
             }
             Pattern::Enum { name: pattern_enum, variant, .. } => {
                 crate::hir::lower::option_pattern_shape_diag::check_hir_match_pattern_literal_kind(
