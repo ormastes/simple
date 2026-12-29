@@ -698,7 +698,34 @@ impl MirLowering:
         var has_payload = false
         if payload_values.len() == 1:
             payload_local = lowered_payload_values[0]
+            if self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1() and not self.builder.current_block_has_explicit_terminator():
+                val lit_arg0: HirExpr = payload_values[0]
+                if val lit_trait_hir = self.find_local_hir_type(payload_local.id):
+                    if self.native_trait_owner_for_type(lit_trait_hir) != "" and self.local_hir_type_isolation_state(payload_local.id) != 1:
+                        val lit_trait_is_place = mir_expr_kind_may_alias_place(lit_arg0.kind) or self.local_is_symbol_bound(payload_local)
+                        if lit_trait_is_place and not self.m6_store_source_is_dead_movable_v1(lit_arg0):
+                            var lit_trait_src = payload_local
+                            val lit_trait_mir = self.local_mir_type_of(payload_local) ?? MirType.i64()
+                            match lit_trait_mir.kind:
+                                case MirTypeKind.Tuple(_): ()
+                                case _:
+                                    var b_ltcast = self.builder
+                                    lit_trait_src = b_ltcast.emit_bitcast(mir_operand_copy(payload_local), self.lower_type(lit_trait_hir))
+                                    self.builder = b_ltcast
+                                    self.copy_local_hir_type_metadata(payload_local.id, lit_trait_src.id)
+                            payload_local = self.copy_native_trait_object(lit_trait_src)
             val expected_u64 = self.expected_enum_u64_payload_target(expected_enum_hir, self.enum_bare_of(enum_key), variant)
+            if self.enum_bare_of(enum_key) == "Result":
+                if val expected_owner = expected_enum_hir:
+                    match expected_owner.kind:
+                        case HirTypeKind.Result(ok_inner, err_inner):
+                            val lit_res_slot = if variant == "Ok": Some(ok_inner) elif variant == "Err": Some(err_inner) else: None
+                            if val lit_trait_slot = lit_res_slot:
+                                if self.native_trait_owner_for_type(lit_trait_slot) != "":
+                                    val lit_arg_coerce: HirExpr = payload_values[0]
+                                    val copy_place = not self.m6_value_ownership_enabled_v1() and mir_expr_kind_may_alias_place(lit_arg_coerce.kind)
+                                    payload_local = self.coerce_native_trait_object(payload_local, lit_arg_coerce, lit_trait_slot, copy_place)
+                        case _: ()
             payload_local = self.box_enum_u64_payload_if_needed(payload_local, expected_u64)
             payload_local = self.bitcast_float_enum_payload(payload_local)
             has_payload = true
@@ -1036,6 +1063,21 @@ impl MirLowering:
                 if maybe_payload_local == None:
                     return self.builder.emit_const_int(0)
                 payload_local = maybe_payload_local.unwrap()
+            if self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1() and not self.builder.current_block_has_explicit_terminator():
+                if val trait_payload_hir = self.find_local_hir_type(payload_local.id):
+                    if self.native_trait_owner_for_type(trait_payload_hir) != "" and self.local_hir_type_isolation_state(payload_local.id) != 1:
+                        val trait_is_place = mir_expr_kind_may_alias_place(arg0_value.kind) or self.local_is_symbol_bound(payload_local)
+                        if trait_is_place and not self.m6_store_source_is_dead_movable_v1(arg0_value):
+                            var trait_src = payload_local
+                            val trait_mir = self.local_mir_type_of(payload_local) ?? MirType.i64()
+                            match trait_mir.kind:
+                                case MirTypeKind.Tuple(_): ()
+                                case _:
+                                    var b_tcast = self.builder
+                                    trait_src = b_tcast.emit_bitcast(mir_operand_copy(payload_local), self.lower_type(trait_payload_hir))
+                                    self.builder = b_tcast
+                                    self.copy_local_hir_type_metadata(payload_local.id, trait_src.id)
+                            payload_local = self.copy_native_trait_object(trait_src)
             # The payload of a scalar option or result is the plain word; of any
             # other one it is the word as it is.
             var scalar_slot: HirType? = None
@@ -1050,6 +1092,9 @@ impl MirLowering:
             if val slot_type = scalar_slot:
                 if hir_type_is_plain_scalar(slot_type) and self.local_is_list_element_word_v1(payload_local):
                     payload_local = self.decode_erased_word_v1(payload_local, self.lower_type(slot_type), true)
+                elif self.enum_bare_of(enum_name) == "Result" and self.native_trait_owner_for_type(slot_type) != "":
+                    val copy_place = not self.m6_value_ownership_enabled_v1() and mir_expr_kind_may_alias_place(arg0_value.kind)
+                    payload_local = self.coerce_native_trait_object(payload_local, arg0_value, slot_type, copy_place)
             if self.enum_bare_of(enum_name) == "Option" and variant == "Some":
                 option_payload_type = self.explicit_some_payload_hir_type(payload_local, arg0_value)
                 if self.option_payload_is_any_v1(option_payload_type) and not self.local_is_list_element_word_v1(payload_local):
@@ -1144,16 +1189,21 @@ impl MirLowering:
                             case HirTypeKind.Named(owner, _):
                                 # Retain concrete nominal owners (including
                                 # generic structs like `Some(Box(item: Stat(..)))`)
+                                # and trait objects (`Some(s)` with `s: Trait`)
                                 # when the owner symbol is proven in the table.
                                 if owner.id >= 0 and self.symbols.symbols.has(owner.id):
                                     val declaration: HirSymbol = self.symbols.symbols[owner.id]
                                     match declaration.kind:
-                                        case SymbolKind.Struct | SymbolKind.Class | SymbolKind.Enum:
+                                        case SymbolKind.Struct | SymbolKind.Class | SymbolKind.Enum | SymbolKind.Trait:
                                             self.remember_local_hir_type(tagged.id, HirType(
                                                 kind: HirTypeKind.Optional(inner_type), span: args[0].span
                                             ), 2, 0)
                                         case _: ()
                                     self.remember_some_record_payload_owner(tagged.id, inner_type)
+                            case HirTypeKind.DynTrait(_):
+                                self.remember_local_hir_type(tagged.id, HirType(
+                                    kind: HirTypeKind.Optional(inner_type), span: args[0].span
+                                ), 2, 0)
                             case _: ()
             elif bare_enum_name != "Result":
                 # Avoid both Option<SymbolId> and Option<HirSymbol> transport on
