@@ -1,0 +1,328 @@
+# Unit specs for hardening fixes in common contracts part 1:
+# security, storage, os, execution, and container.
+
+use std.spec.*
+use std.common.contracts.security.authority_v1.{
+    RealmId, PrincipalId, DeviceId, SessionId,
+    AuditDurabilityObligation, CredentialLeaseV1, ExecutionPermitV1
+}
+use std.common.contracts.security.authority_descriptor_v1.{AuthorityDescriptorV1}
+use std.common.contracts.security.ssh_cert_v1.{SshCertificateV1, SshCertificateClassV1}
+use std.common.contracts.storage.workspace_storage_v1.{
+    WorkspaceStorageRequestV1, workspace_storage_request_valid_v1
+}
+use std.common.contracts.os.server_data_media_v1.{
+    ServerDataImageIdentityV1, SERVER_DATA_ROLE_V1, SERVER_DATA_SERIAL_V1,
+    SERVER_DATA_SECTOR_SIZE_V1, SERVER_DATA_MIN_BLOCKS_V1,
+    server_data_identity_sector_v1, validate_server_data_identity_sector_v1
+}
+use std.common.contracts.execution.simpleos_capability_v1.{
+    protocol_capability_manifest_v1_new, protocol_capability_manifest_v1_with_probe,
+    protocol_capability_manifest_v1_validate, ProtocolCapabilityError,
+    MAX_CAPABILITY_TEXT_BYTES
+}
+use std.common.contracts.execution.simpleos_server_v1.{
+    ServerLifecycleState, server_lifecycle_v1_default,
+    MAX_SERVER_ID_BYTES, MAX_SERVER_RESULT_KIND_BYTES, ServerResultFrame
+}
+use std.common.contracts.execution.simpleos_executable_v1.{ManifestTarget}
+use std.common.contracts.execution.simpleos_executable_admission_v1.{
+    ExecutableAdmissionV1, ExecutableAdmissionDecisionV1,
+    executable_admission_validate, executable_admission_max_identity_chars
+}
+use std.common.contracts.execution.simpleos_primary_tool_receipt_v1.{
+    SimpleOsPrimaryToolReceiptV1, SimpleOsPrimaryToolReceiptError,
+    SIMPLEOS_PRIMARY_TOOL_RECEIPT_V1, simpleos_primary_tool_receipt_canonical_body_v1,
+    simpleos_primary_tool_receipt_verify_v1, simpleos_primary_tool_receipt_owner_v1,
+    simpleos_primary_tool_receipt_admit_v1
+}
+use std.common.contracts.execution.simpleos_target_v1.{SIMPLEOS_TARGET_V1_X86_64_TRIPLE}
+use std.common.contracts.container.agent_workspace_manifest_v1.{agent_workspace_object_path_v1}
+use std.common.contracts.container.endpoint_policy_v1.{LogicalCidrV1, logical_cidr_size_v1}
+use std.common.contracts.container.host_capability_sdn_v1.{parse_container_host_capability_sdn_v1}
+use std.common.contracts.container.linux_fresh_workload_inspect_v2.{linux_fresh_workload_inspect_fields_v2}
+use std.common.contracts.container.linux_fresh_workspace_inspect_v3.{linux_fresh_workspace_inspect_fields_v3}
+use std.common.contracts.container.pure_backend_v1.{
+    PureContainerEvidenceV1, PureContainerProbeDigestV1,
+    pure_container_evidence_with_read_confinement_v1
+}
+use std.common.contracts.container.capability_report_v1.{ContainerCapabilityFlagV1}
+use std.common.contracts.container.primary_connection_attempt_v3.{
+    ContainerPrimaryConnectionAttemptEvidenceV3,
+    container_primary_connection_attempt_encode_v3
+}
+
+fn _repeat_text(ch: text, count: i64) -> text:
+    var out = ""
+    var i = 0
+    while i < count:
+        out = out + ch
+        i = i + 1
+    out
+
+fn _valid_digest() -> text:
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+fn _valid_authority(issuer_url: text, realm_value: text) -> AuthorityDescriptorV1:
+    AuthorityDescriptorV1(
+        realm: RealmId(value: realm_value),
+        issuer_url: issuer_url,
+        tls_ca_pem: "pem",
+        policy_verify_pubkey_hex: "11",
+        ssh_user_ca_pubkey_hex: "22",
+        ssh_host_ca_pubkey_hex: "33",
+        oidc_verify_pubkey_hex: "44",
+        trust_mgmt_pubkey_hex: "55",
+        version: 1,
+        valid_from_sec: 10,
+        valid_until_sec: 100
+    )
+
+fn _storage_req(parent: text) -> WorkspaceStorageRequestV1:
+    WorkspaceStorageRequestV1(
+        kind: "linux-xfs-project-v1",
+        protected_parent: parent,
+        leaf_name: "work",
+        expected_pool_id: "pool-1",
+        expected_workspace_id: "ws-1",
+        quota_id: 42,
+        hard_bytes: 65536,
+        policy_digest: _valid_digest()
+    )
+
+fn _tool_receipt(path: text, receipt_id: text, nonce: text) -> SimpleOsPrimaryToolReceiptV1:
+    val draft = SimpleOsPrimaryToolReceiptV1(
+        schema_version: SIMPLEOS_PRIMARY_TOOL_RECEIPT_V1,
+        tool_name: "grep",
+        canonical_path: path,
+        artifact_digest: _valid_digest(),
+        target_triple: SIMPLEOS_TARGET_V1_X86_64_TRIPLE,
+        filesystem: "FAT32",
+        behavior_id: "grep-bounded-line-search-v1",
+        receipt_id: receipt_id,
+        key_id: "release-key-1",
+        issued_unix_us: 100,
+        expires_unix_us: 200,
+        nonce: nonce,
+        payload: [],
+        signature: []
+    )
+    SimpleOsPrimaryToolReceiptV1(
+        schema_version: draft.schema_version,
+        tool_name: draft.tool_name,
+        canonical_path: draft.canonical_path,
+        artifact_digest: draft.artifact_digest,
+        target_triple: draft.target_triple,
+        filesystem: draft.filesystem,
+        behavior_id: draft.behavior_id,
+        receipt_id: draft.receipt_id,
+        key_id: draft.key_id,
+        issued_unix_us: draft.issued_unix_us,
+        expires_unix_us: draft.expires_unix_us,
+        nonce: draft.nonce,
+        payload: simpleos_primary_tool_receipt_canonical_body_v1(draft),
+        signature: []
+    )
+
+describe "common contracts part 1 hardening":
+    describe "security contracts":
+        it "rejects empty-host, whitespace, and control chars in AuthorityDescriptorV1":
+            expect(_valid_authority("https://auth.example.com", "realm-1").is_valid_at(50)).to_equal(true)
+            expect(_valid_authority("https://", "realm-1").is_valid_at(50)).to_equal(false)
+            expect(_valid_authority("https:///path", "realm-1").is_valid_at(50)).to_equal(false)
+            expect(_valid_authority("https://?q=1", "realm-1").is_valid_at(50)).to_equal(false)
+            expect(_valid_authority("https://:443", "realm-1").is_valid_at(50)).to_equal(false)
+            expect(_valid_authority("https://@evil", "realm-1").is_valid_at(50)).to_equal(false)
+            expect(_valid_authority("https://auth.example.com\r\nX: y", "realm-1").is_valid_at(50)).to_equal(false)
+            expect(_valid_authority("https://auth.example.com", "realm\n1").is_valid_at(50)).to_equal(false)
+
+        it "rejects empty purpose, operation, or resource in leases and permits":
+            val lease = CredentialLeaseV1(
+                lease_id: "l1", session_id: SessionId(value: "s1"),
+                session_generation: 1, target: "t", purpose: "",
+                audience: "a", scope: "sc", expires_at_ms: 100
+            )
+            expect(lease.is_valid_at(50, 1, "")).to_equal(false)
+
+            val permit = ExecutionPermitV1(
+                permit_id: "p1", operation: "", resource: "",
+                principal: PrincipalId(value: "u1"),
+                session_id: SessionId(value: "s1"),
+                session_generation: 1, policy_revision: 1,
+                expires_at_ms: 100, durability: AuditDurabilityObligation.Buffered
+            )
+            expect(permit.is_valid_at(50, 1, 1, "", "")).to_equal(false)
+
+        it "rejects empty CA pubkey and empty principal in SshCertificateV1":
+            val cert = SshCertificateV1(
+                serial: 1, cert_class: SshCertificateClassV1.UserInteractive,
+                key_id: "k1", subject_pubkey_hex: "aa", ca_pubkey_hex: "",
+                principals: [""], allow_pty: false,
+                allow_port_forwarding: false, allow_agent_forwarding: false,
+                valid_after_sec: 10, valid_before_sec: 100,
+                parent_session_id: SessionId(value: "s1"),
+                parent_session_generation: 1,
+                principal_owner: PrincipalId(value: "u1"),
+                signature_hex: "sig"
+            )
+            expect(cert.covers_principal("")).to_equal(false)
+            expect(cert.is_valid_at(50, "", "")).to_equal(false)
+
+    describe "storage and os contracts":
+        it "rejects path traversal and backslashes in linux workspace protected_parent":
+            expect(workspace_storage_request_valid_v1(_storage_req("/srv/workspaces"))).to_equal(true)
+            expect(workspace_storage_request_valid_v1(_storage_req("/srv/../etc"))).to_equal(false)
+            expect(workspace_storage_request_valid_v1(_storage_req("/srv/./workspaces"))).to_equal(false)
+            expect(workspace_storage_request_valid_v1(_storage_req("/srv//workspaces"))).to_equal(false)
+            expect(workspace_storage_request_valid_v1(_storage_req("/srv\\workspaces"))).to_equal(false)
+
+        it "round-trips and rejects non-canonical server data identity sectors":
+            val id = ServerDataImageIdentityV1(
+                role: SERVER_DATA_ROLE_V1, serial: SERVER_DATA_SERIAL_V1,
+                uuid_hi: 1u64, uuid_lo: 2u64,
+                sector_size: SERVER_DATA_SECTOR_SIZE_V1,
+                block_count: SERVER_DATA_MIN_BLOCKS_V1,
+                empty_root_generation: 1u64
+            )
+            val sector = server_data_identity_sector_v1(id)
+            expect(sector.is_ok()).to_equal(true)
+            match sector:
+                case Ok(bytes):
+                    expect(validate_server_data_identity_sector_v1(bytes).accepted).to_equal(true)
+                    var bad = bytes
+                    bad[0] = 0u8
+                    expect(validate_server_data_identity_sector_v1(bad).accepted).to_equal(false)
+                case Err(_):
+                    expect(false).to_equal(true)
+
+    describe "execution contracts":
+        it "rejects whitespace-padded oversized capability text":
+            val padded = _repeat_text(" ", MAX_CAPABILITY_TEXT_BYTES) + "tls"
+            var manifest = protocol_capability_manifest_v1_new(padded, "http/1.1", "tcp+tls")
+            manifest.tls_versions = ["TLS-1.2"]
+            manifest.alpn = ["http/1.1"]
+            manifest.auth_methods = ["server-certificate"]
+            manifest.algorithms = ["AES-128-GCM-SHA256"]
+            manifest.operations = ["request"]
+            manifest = protocol_capability_manifest_v1_with_probe(manifest, "p1", "e1", true, true)
+            match protocol_capability_manifest_v1_validate(manifest):
+                case Err(err): expect(err).to_equal(ProtocolCapabilityError.MissingProfile)
+                case Ok(_): expect(false).to_equal(true)
+
+        it "rejects padded/control server identities and avoids mutating terminal_code on failed fail/cancel":
+            val padded_id = _repeat_text(" ", MAX_SERVER_ID_BYTES) + "svc"
+            var bad_srv = server_lifecycle_v1_default(padded_id)
+            expect(bad_srv.validate(0).is_err()).to_equal(true)
+            var ctrl_srv = server_lifecycle_v1_default("svc\n1")
+            expect(ctrl_srv.validate(0).is_err()).to_equal(true)
+
+            var server = server_lifecycle_v1_default("ok-svc")
+            expect(server.validate(0).is_ok()).to_equal(true)
+            expect(server.bind("tcp:127.0.0.1:80", 1).is_ok()).to_equal(true)
+            expect(server.mark_ready("p", "e", 2).is_ok()).to_equal(true)
+            expect(server.admit_worker(3).is_ok()).to_equal(true)
+            expect(server.fail("boom", 3).is_err()).to_equal(true)
+            expect(server.terminal_code).to_equal("")
+            expect(server.cancel(3).is_err()).to_equal(true)
+            expect(server.terminal_code).to_equal("")
+            expect(server.fail("bad\ncode", 3).is_err()).to_equal(true)
+            val bad_kind = ServerResultFrame(
+                generation: 3, worker_id: 0, sequence: 1,
+                payload_bytes: 1, result_kind: _repeat_text(" ", MAX_SERVER_RESULT_KIND_BYTES) + "k"
+            )
+            expect(server.accept_result(bad_kind).is_err()).to_equal(true)
+
+        it "rejects control chars and whitespace padding in executable admission identity":
+            val adm = ExecutableAdmissionV1(
+                schema_version: 1,
+                admission_id: _repeat_text(" ", executable_admission_max_identity_chars()) + "id",
+                decision: ExecutableAdmissionDecisionV1.Admitted,
+                rejection_reason: "",
+                image_hash: _valid_digest(),
+                manifest_hash: _valid_digest(),
+                kernel_hash: _valid_digest(),
+                trust_root_hash: _valid_digest(),
+                trust_epoch: 1u64,
+                target: ManifestTarget(os: "simpleos", arch: "x86_64", abi: "sysv"),
+                firmware_profile: "LimineBios",
+                compiler_identity: "simple-1",
+                source_identity: "src-1",
+                config_identity: "cfg-1",
+                mount_id: 1u64, mount_generation: 1u64,
+                file_id: 1u64, file_generation: 1u64,
+                effective_capabilities: 0u32
+            )
+            expect(executable_admission_validate(adm).ok).to_equal(false)
+
+        it "rejects traversal paths and unsafe replay keys in primary tool receipts":
+            val trav = _tool_receipt("/usr/bin/../sbin/grep", "r1", "n1")
+            expect(simpleos_primary_tool_receipt_verify_v1(trav, "release-key-1", [], 150).is_err()).to_equal(true)
+            val bad_id = _tool_receipt("/usr/bin/grep", "r1\nbad", "n1")
+            val owner = simpleos_primary_tool_receipt_owner_v1()
+            val admitted = simpleos_primary_tool_receipt_admit_v1(owner, bad_id, "release-key-1", [], 150)
+            expect(admitted.ok).to_equal(false)
+            expect(admitted.error).to_equal(SimpleOsPrimaryToolReceiptError.InvalidIdentity)
+
+    describe "container contracts":
+        it "rejects unknown hash formats in agent_workspace_object_path_v1":
+            val path = "repo/objects/aa/" + _repeat_text("b", 62)
+            expect(agent_workspace_object_path_v1(path, "sha256")).to_equal(true)
+            expect(agent_workspace_object_path_v1(path, "md5")).to_equal(false)
+            expect(agent_workspace_object_path_v1(path, "")).to_equal(false)
+
+        it "bounds logical_cidr_size_v1 against out-of-range prefixes":
+            expect(logical_cidr_size_v1(LogicalCidrV1(base: 0, prefix_len: 24))).to_equal(256)
+            expect(logical_cidr_size_v1(LogicalCidrV1(base: 0, prefix_len: -10))).to_equal(0)
+            expect(logical_cidr_size_v1(LogicalCidrV1(base: 0, prefix_len: 33))).to_equal(0)
+
+        it "rejects truncated host capability SDN field lines without slice panic":
+            val bad = "container_host_capability |field, value|\n" +
+                "    \"schema\", \"\n" +
+                "    \"host_os\", \"linux\"\n" +
+                "    \"guest_os\", \"linux\"\n" +
+                "    \"provider_id\", \"p\"\n" +
+                "    \"isolation_class\", \"native-container\"\n" +
+                "    \"client_privilege\", \"user\"\n" +
+                "    \"admin_setup\", \"false\"\n" +
+                "    \"launch_capable\", \"true\"\n" +
+                "    \"reason\", \"ok\"\n"
+            expect(parse_container_host_capability_sdn_v1(bad).is_err()).to_equal(true)
+
+        it "rejects unmatched closing delimiters in inspect JSON preflight":
+            expect(linux_fresh_workload_inspect_fields_v2("}{{{{{}}}}}").is_err()).to_equal(true)
+            expect(linux_fresh_workspace_inspect_fields_v3("]{{{{}}}}").is_err()).to_equal(true)
+
+        it "does not fabricate an evidence revision when adding read confinement to empty base evidence":
+            val base = PureContainerEvidenceV1(
+                host_os: "linux", host_arch: "x86_64", guest_abi: "sysv",
+                root_view_kind: "hardlink-lower-split-upper",
+                memory_cap_enforced: ContainerCapabilityFlagV1(false),
+                write_confinement_observed: ContainerCapabilityFlagV1(false),
+                base_fully_linked: ContainerCapabilityFlagV1(false),
+                launch_observed: ContainerCapabilityFlagV1(false),
+                cleanup_observed: ContainerCapabilityFlagV1(false),
+                roots_digest: "", evidence_revision: "",
+                read_confinement_observed: ContainerCapabilityFlagV1(false)
+            )
+            val updated = pure_container_evidence_with_read_confinement_v1(
+                base, ContainerCapabilityFlagV1(true), PureContainerProbeDigestV1("probe-1"))
+            expect(updated.read_confinement_observed.value).to_equal(false)
+            expect(updated.evidence_revision).to_equal("")
+
+        it "validates pipe-closed primary connection attempts without unwrap":
+            val ok_ev = ContainerPrimaryConnectionAttemptEvidenceV3(
+                request_digest: _valid_digest(),
+                consumption_digest: _valid_digest(),
+                disposition: "pipe-closed",
+                pipe_slot: Some(0),
+                pipe_generation: Some(1)
+            )
+            expect(container_primary_connection_attempt_encode_v3(ok_ev).is_ok()).to_equal(true)
+            val bad_ev = ContainerPrimaryConnectionAttemptEvidenceV3(
+                request_digest: _valid_digest(),
+                consumption_digest: _valid_digest(),
+                disposition: "pipe-closed",
+                pipe_slot: Some(-1),
+                pipe_generation: Some(1)
+            )
+            expect(container_primary_connection_attempt_encode_v3(bad_ev).is_err()).to_equal(true)
