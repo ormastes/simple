@@ -273,7 +273,7 @@ pub fn load_scene(path: text) -> Result<Scene3, text>:
                 fov_deg = f
             else:
                 return Err("{path}: scene.camera.fov_deg must be a number")
-    if (fov_deg < 10.0 or fov_deg > 170.0):
+    if not (fov_deg >= 10.0 and fov_deg <= 170.0):
         return Err("{path}: scene.camera.fov_deg must be in 10..170 (got {fov_deg})")
     var items: [SdnValue] = []
     if val Some(nodes_v) = sc.get("nodes"):
@@ -317,6 +317,8 @@ pub fn scene_camera(scene: Scene3) -> Camera3:
 
 # Draws `parts` as given. A selected part is drawn in its complement colour.
 pub fn draw_parts(parts: [Part3], cam: Camera3, background: u32, shaded: bool, selected: text, w: i64, h: i64, backend_name: text) -> ([u32], text, text):
+    if w <= 0 or h <= 0:
+        return ([], "", "invalid viewport dimensions: {w}x{h}")
     val requested = backend_name.trim().lower()
     var e = Engine3D.create_with_backend(w as i32, h as i32, requested)
     if (requested == "directx" or requested == "d3d11" or requested == "dx11" or requested == "dx") and e.backend_name() != "directx3d":
@@ -364,14 +366,43 @@ pub class Shown3:
     whole: Bounds3
     state: ViewState
 
+fn _parse_pos_int(s: text) -> i64?:
+    if s.len() == 0:
+        return None
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < s.len():
+        val d = match s[i:i + 1]:
+            case "0": 0
+            case "1": 1
+            case "2": 2
+            case "3": 3
+            case "4": 4
+            case "5": 5
+            case "6": 6
+            case "7": 7
+            case "8": 8
+            case "9": 9
+            case _: -1
+        if d < 0:
+            return None
+        if acc > (9223372036854775807 - d) / 10:
+            return None
+        acc = acc * 10 + d
+        i = i + 1
+    Some(acc)
+
 # Meshes are shaded, since their triangles would run together; boxes are not.
-pub fn show_scene(scene: Scene3, state: ViewState) -> Shown3:
+pub fn show_scene(scene: Scene3, state: ViewState) -> Result<Shown3, text>:
     val parts = scene_parts(scene)
-    var shown = state
-    for n in scene.nodes:
-        if n.shape == "mesh":
-            shown.shaded = true
-    Shown3(scene: scene, parts: parts, whole: bounds_of(parts).unwrap(), state: shown)
+    val box = bounds_of(parts)
+    if val Some(whole) = box:
+        var shown = state
+        for n in scene.nodes:
+            if n.shape == "mesh":
+                shown.shaded = true
+        return Ok(Shown3(scene: scene, parts: parts, whole: whole, state: shown))
+    Err("scene has no geometry")
 
 pub fn point_text(v: Vec3) -> text:
     "({v.x}, {v.y}, {v.z})"
@@ -379,9 +410,10 @@ pub fn point_text(v: Vec3) -> text:
 pub fn shown_camera(s: Shown3, w: i64, h: i64) -> Camera3:
     if not s.state.orbiting:
         return scene_camera(s.scene)
+    val aspect = if w > 0 and h > 0: (w as f64) / (h as f64) else: 1.0
     # Fits what is shown, before the cut, so that a moving cut keeps the view.
     val uncut = ViewState(orbit: s.state.orbit, orbiting: true, shaded: false, cuts: [], hidden: s.state.hidden, only: s.state.only, selected: "")
-    orbit_camera(bounds_of(shown_parts(uncut, s.parts)) ?? s.whole, s.state.orbit, s.scene.fov_deg, (w as f64) / (h as f64))
+    orbit_camera(bounds_of(shown_parts(uncut, s.parts)) ?? s.whole, s.state.orbit, s.scene.fov_deg, aspect)
 
 pub fn draw_shown(s: Shown3, w: i64, h: i64, backend_name: text) -> ([u32], text, text):
     draw_parts(shown_parts(s.state, s.parts), shown_camera(s, w, h), s.scene.background, s.state.shaded, s.state.selected, w, h, backend_name)
@@ -400,13 +432,16 @@ pub fn pick_shown(s: Shown3, w: i64, h: i64, x: i64, y: i64) -> (text, text):
 pub fn step_view(s: Shown3, action: text, w: i64, h: i64) -> Result<text, text>:
     if action.starts_with("pick:"):
         val sides = action.replace("pick:", "").split(",")
-        val x = if sides.len() == 2: sides[0].parse_i64() else: None
-        val y = if sides.len() == 2: sides[1].parse_i64() else: None
-        if (x ?? -1) < 0 or (y ?? -1) < 0:
+        if sides.len() != 2:
             return Err("pick needs X,Y pixels, got \"{action}\"")
-        val hit = pick_shown(s, w, h, x.unwrap(), y.unwrap())
-        s.state.selected = hit.0
-        return Ok(hit.1)
+        val x = _parse_pos_int(sides[0])
+        val y = _parse_pos_int(sides[1])
+        if val Some(px) = x:
+            if val Some(py) = y:
+                val hit = pick_shown(s, w, h, px, py)
+                s.state.selected = hit.0
+                return Ok(hit.1)
+        return Err("pick needs X,Y pixels, got \"{action}\"")
     val done = apply_view_action(s.state, action, s.whole)
     if val Err(e) = done:
         return Err(e)
