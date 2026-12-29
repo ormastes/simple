@@ -158,6 +158,8 @@ there. `src/app/office/` here is a frozen copy.
   `platform/mobile/tauri`, descriptor `packages/simple-office/mobile.sdn`.
 - Release build: `spm app pack --release` runs the shell's `scripts/package.shs`
   (`src/app/package/mobile_cli.spl`, `_package_shell_project`).
+- Store accounts and publishing: the
+  [app-store-publish skill](../../../../.claude/skills/app-store-publish.md).
 - Update notice: `src/office/pocket/store_update.spl` links SPM's coordinator;
   `build-engine.shs` stages those four files from this repository, so a change
   to `src/app/spm/updates/{types,policy,state_store,coordinator}.spl` or
