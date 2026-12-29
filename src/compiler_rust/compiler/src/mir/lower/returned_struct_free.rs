@@ -2283,6 +2283,7 @@ pub(crate) fn compute_struct_return_releases(
                                         | "rt_unwrap_or_self"
                                         | "rt_unwrap_or_trap"
                                         | "rt_unwrap_or_value"
+                                        | "rt_unwrap_or_else"
                                 )
                         )
                         || matches!(
@@ -2290,7 +2291,7 @@ pub(crate) fn compute_struct_return_releases(
                             HirExprKind::MethodCall { method, .. }
                                 if matches!(
                                     method.as_str(),
-                                    "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "first" | "last" | "get" | "at"
+                                    "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "unwrap_or_else" | "first" | "last" | "get" | "at"
                                 )
                         ))
                         && *let_ty == v.ty

@@ -145,6 +145,8 @@ fn qualified_runtime_arity(method: &str, rt_name: &str) -> Option<usize> {
         | "rt_index_set"
         | "rt_enum_check_discriminant"
         | "rt_struct_check_type"
+        | "rt_unwrap_or_value"
+        | "rt_unwrap_or_else"
         | "lib__common__string_core__str_repeat" => Some(2),
         "rt_enum_check_variant" | "rt_try_is_absent" => Some(3),
         _ if matches!(method, "slice" | "substring") => Some(2),
@@ -2270,6 +2272,7 @@ impl LlvmBackend {
             // would abort on the very receiver it exists to read.
             "unwrap" => Some("rt_unwrap_or_trap"),
             "unwrap_or" => Some("rt_unwrap_or_value"),
+            "unwrap_or_else" => Some("rt_unwrap_or_else"),
             "unwrap_err" => Some("rt_enum_payload"),
             _ => None,
         }
@@ -2538,6 +2541,7 @@ impl LlvmBackend {
                 // would abort on the very receiver it exists to read.
                 "unwrap" => Some("rt_unwrap_or_trap"),
                 "unwrap_or" => Some("rt_unwrap_or_value"),
+                "unwrap_or_else" => Some("rt_unwrap_or_else"),
                 "unwrap_err" => Some("rt_enum_payload"),
                 "is_none" => Some("rt_is_none"),
                 "is_some" => Some("rt_is_some"),

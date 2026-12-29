@@ -43,7 +43,7 @@ pub(crate) use class_instantiation::{instantiate_class, instantiate_class_with_d
 pub(crate) use function_exec::{
     captured_env_with_live_globals, exec_function, exec_function_with_captured_env,
     exec_function_with_values, exec_function_with_values_and_captured_env, exec_function_with_values_and_self, exec_ufcs_function_with_values,
-    exec_function_with_values_and_writeback, evaluate_arguments_with_places,
+    exec_function_with_values_and_writeback, evaluate_arguments_with_places, evaluate_arguments_with_places_for_candidates,
     execute_function_body, write_back_borrow_arguments, mark_nodes_locals, publish_and_repoint, publish_before_block_clone, publish_live_bound_globals, refresh_live_bound_globals,
     sync_live_bound_globals, sync_owned_captured_globals,
 };

@@ -25,7 +25,7 @@ pub(crate) use core::{
     captured_env_with_live_globals,
     exec_function,
     exec_function_with_captured_env, exec_function_with_values,
-    exec_function_with_values_and_self, exec_function_with_values_and_writeback, evaluate_arguments_with_places, exec_ufcs_function_with_values, exec_lambda, write_back_borrow_arguments, execute_function_body,
+    exec_function_with_values_and_self, exec_function_with_values_and_writeback, evaluate_arguments_with_places, evaluate_arguments_with_places_for_candidates, exec_ufcs_function_with_values, exec_lambda, write_back_borrow_arguments, execute_function_body,
     instantiate_class, instantiate_class_with_def, noinit_named_type_default, publish_and_repoint, publish_before_block_clone,
     publish_live_bound_globals, refresh_live_bound_globals, sync_live_bound_globals, sync_owned_captured_globals,
     ProceedContext, IN_NEW_METHOD,
@@ -1658,7 +1658,7 @@ fn presence_selection_values(args: &[Argument], values: &[Value]) -> Option<Vec<
         args.iter()
             .zip(values)
             .map(|(arg, value)| match (&arg.value, value) {
-                (Expr::ExistsCheck(_), Value::Bool(_)) => value.clone(),
+                (Expr::ExistsCheck(_), Value::Bool(_)) => Value::Bool(true),
                 (Expr::ExistsCheck(_), Value::Nil) => Value::Bool(false),
                 (Expr::ExistsCheck(_), _) => Value::Bool(true),
                 _ => value.clone(),

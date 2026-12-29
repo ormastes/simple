@@ -1034,6 +1034,9 @@ pub(crate) fn try_exec_fast_fn(
     let mut raw_values = Vec::with_capacity(args.len());
     let mut all_scalar = true;
     for (i, arg) in args.iter().enumerate() {
+        let expected_ty = (root_compiled.params[i] == FastParamTy::Bool)
+            .then(|| simple_parser::ast::Type::Simple("bool".to_string()));
+        let _arg_expected_target = crate::interpreter::push_expected_target_type(expected_ty);
         let val = evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?;
         if all_scalar {
             if let Some(fv) = FastVal::from_value(&val, root_compiled.params[i]) {

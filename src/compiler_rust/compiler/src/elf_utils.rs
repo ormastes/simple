@@ -760,6 +760,7 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_enum_id" => simple_runtime::rt_enum_id as *const () as usize,
         "rt_enum_discriminant" => simple_runtime::rt_enum_discriminant as *const () as usize,
         "rt_enum_payload" => simple_runtime::rt_enum_payload as *const () as usize,
+        "rt_unwrap_or_else" => value::rt_unwrap_or_else as *const () as usize,
         "rt_enum_box_free" => simple_runtime::rt_enum_box_free as *const () as usize,
         "rt_option_release_local" => simple_runtime::rt_option_release_local as *const () as usize,
         "rt_enum_release_fresh" => simple_runtime::rt_enum_release_fresh as *const () as usize,

@@ -370,6 +370,81 @@ fn test_unwrap_or_value_checks_enum_identity_and_typed_controls() {
 }
 
 #[test]
+fn test_unwrap_or_else_lazy_option_result_and_user_enum() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    static ZERO_CALLS: AtomicI64 = AtomicI64::new(0);
+    static ONE_CALLS: AtomicI64 = AtomicI64::new(0);
+
+    extern "C" fn fallback_zero(closure: RuntimeValue) -> RuntimeValue {
+        ZERO_CALLS.fetch_add(1, Ordering::SeqCst);
+        let cap = super::rt_closure_get_capture(closure, 0);
+        RuntimeValue::from_int(cap.as_int() + 10)
+    }
+    extern "C" fn fallback_one(closure: RuntimeValue, err: RuntimeValue) -> RuntimeValue {
+        ONE_CALLS.fetch_add(1, Ordering::SeqCst);
+        let cap = super::rt_closure_get_capture(closure, 0);
+        RuntimeValue::from_int(cap.as_int() + err.as_int())
+    }
+
+    ZERO_CALLS.store(0, Ordering::SeqCst);
+    ONE_CALLS.store(0, Ordering::SeqCst);
+
+    let zero_closure = super::rt_closure_new(fallback_zero as *const u8, 1);
+    super::rt_closure_set_capture(zero_closure, 0, RuntimeValue::from_int(5));
+
+    let one_closure = super::rt_closure_new(fallback_one as *const u8, 1);
+    super::rt_closure_set_capture(one_closure, 0, RuntimeValue::from_int(100));
+
+    // Flat-nullable present payloads (including 0 and false) return unchanged without calling closure.
+    let zero_int = RuntimeValue::from_int(0);
+    let false_bool = RuntimeValue::from_bool(false);
+    assert_eq!(super::rt_unwrap_or_else(zero_int, zero_closure), zero_int);
+    assert_eq!(super::rt_unwrap_or_else(false_bool, zero_closure), false_bool);
+    assert_eq!(ZERO_CALLS.load(Ordering::SeqCst), 0);
+
+    // Absent flat nil invokes 0-arg closure with its capture.
+    assert_eq!(super::rt_unwrap_or_else(RuntimeValue::NIL, zero_closure).as_int(), 15);
+    assert_eq!(ZERO_CALLS.load(Ordering::SeqCst), 1);
+
+    // Boxed Option Some/None (both hashed and ordinal discriminants).
+    let some_disc = super::hash_variant_discriminant("Some");
+    let none_disc = super::hash_variant_discriminant("None");
+    let payload = RuntimeValue::from_int(42);
+    for (some, none) in [
+        (
+            rt_enum_new(super::OPTION_ENUM_ID, some_disc, payload),
+            rt_enum_new(super::OPTION_ENUM_ID, none_disc, RuntimeValue::NIL),
+        ),
+        (
+            rt_enum_new(super::OPTION_ENUM_ID, 0, payload),
+            rt_enum_new(super::OPTION_ENUM_ID, 1, RuntimeValue::NIL),
+        ),
+    ] {
+        let before = ZERO_CALLS.load(Ordering::SeqCst);
+        assert_eq!(super::rt_unwrap_or_else(some, zero_closure), payload);
+        assert_eq!(ZERO_CALLS.load(Ordering::SeqCst), before, "Some must not invoke closure");
+        assert_eq!(super::rt_unwrap_or_else(none, zero_closure).as_int(), 15);
+        assert_eq!(ZERO_CALLS.load(Ordering::SeqCst), before + 1);
+    }
+
+    // Boxed Result Ok/Err: Ok is lazy, Err passes error payload to 1-arg closure.
+    let ok_disc = super::hash_variant_discriminant("Ok");
+    let err_disc = super::hash_variant_discriminant("Err");
+    let result_ok = rt_enum_new(super::RESULT_ENUM_ID, ok_disc, payload);
+    let result_err = rt_enum_new(super::RESULT_ENUM_ID, err_disc, RuntimeValue::from_int(7));
+    assert_eq!(super::rt_unwrap_or_else(result_ok, one_closure), payload);
+    assert_eq!(ONE_CALLS.load(Ordering::SeqCst), 0, "Ok must not invoke closure");
+    assert_eq!(super::rt_unwrap_or_else(result_err, one_closure).as_int(), 107);
+    assert_eq!(ONE_CALLS.load(Ordering::SeqCst), 1);
+
+    // Arbitrary user enum stays opaque and never invokes closure.
+    let user_err = rt_enum_new(77, err_disc, payload);
+    assert_eq!(super::rt_unwrap_or_else(user_err, one_closure), user_err);
+    assert_eq!(ONE_CALLS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn test_option_probes_reject_forged_heap_handles_without_dereference() {
     // Flat optional payloads are not necessarily tagged RuntimeValues. Values
     // congruent to one modulo eight therefore look heap-shaped even though

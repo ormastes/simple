@@ -3983,6 +3983,62 @@ pub(crate) fn evaluate_arguments_with_places(
     Ok((values, places))
 }
 
+pub(crate) fn evaluate_arguments_with_places_for_candidates(
+    args: &[Argument],
+    candidates: &[&FunctionDef],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<(Vec<Value>, Vec<Option<crate::interpreter::place::Place>>), CompileError> {
+    if candidates.is_empty() || args.iter().any(|a| matches!(a.value, Expr::Spread(_))) {
+        return evaluate_arguments_with_places(args, env, functions, classes, enums, impl_methods);
+    }
+    let named_params: std::collections::HashSet<&str> = args.iter().filter_map(|a| a.name.as_deref()).collect();
+    let mut values = Vec::with_capacity(args.len());
+    let mut places = Vec::with_capacity(args.len());
+    let mut positional_idx = 0usize;
+    for arg in args {
+        let mut expected_bool = true;
+        for cand in candidates {
+            let params_to_bind: Vec<&simple_parser::ast::Parameter> = cand
+                .params
+                .iter()
+                .filter(|p| p.name != "self")
+                .collect();
+            let param = if let Some(name) = &arg.name {
+                params_to_bind.iter().copied().find(|p| &p.name == name)
+            } else {
+                params_to_bind
+                    .iter()
+                    .filter(|p| !named_params.contains(p.name.as_str()))
+                    .nth(positional_idx)
+                    .copied()
+            };
+            let is_bool = param.and_then(|p| p.ty.as_ref()).is_some_and(|ty| {
+                matches!(
+                    crate::interpreter::resolve_declared_type_alias(ty),
+                    Type::Simple(ref n) if n == "bool"
+                )
+            });
+            if !is_bool {
+                expected_bool = false;
+                break;
+            }
+        }
+        if arg.name.is_none() {
+            positional_idx += 1;
+        }
+        let target = expected_bool.then(|| Type::Simple("bool".to_string()));
+        let _guard = crate::interpreter::push_expected_target_type(target);
+        let (value, place) = evaluate_argument_with_place(&arg.value, env, functions, classes, enums, impl_methods)?;
+        values.push(value);
+        places.push(place);
+    }
+    Ok((values, places))
+}
+
 // Bug #19 fix: write back mutable-container parameters to caller's bindings.
 //
 // When a function is called with a simple identifier argument (e.g., `f(a)`)

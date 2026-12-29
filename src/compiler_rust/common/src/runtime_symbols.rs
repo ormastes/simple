@@ -2503,6 +2503,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_unwrap_or_trap",
     "rt_expect_or_trap",
     "rt_unwrap_or_value",
+    "rt_unwrap_or_else",
     // 2026-08-11: these three are EMITTED by codegen (instr/mod.rs UnboxInt,
     // the native struct-receiver guard, and dict insert) and DEFINED in the
     // runtime, but were never listed here. `runtime/build.rs` generates

@@ -293,7 +293,7 @@ pub use objects::{
     rt_box_flat_bool_option_for_any,
     rt_box_flat_f64_option_for_any,
     rt_box_tagged_option_for_any,
-    rt_unwrap_or_self, rt_unwrap_or_trap, rt_unwrap_or_value, rt_expect_or_trap, rt_heap_ref_wellformed,
+    rt_unwrap_or_self, rt_unwrap_or_trap, rt_unwrap_or_value, rt_unwrap_or_else, rt_expect_or_trap, rt_heap_ref_wellformed,
 };
 
 // Re-export unique pointer SFFI functions

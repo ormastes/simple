@@ -327,7 +327,46 @@ impl Lowerer {
 
         let qualified_name = format!("{}.{}", class_name, method);
 
-        let mut args_hir = self.lower_call_args(args, ctx)?;
+        // Propagate `TypeId::BOOL` target type to static-method arguments whose
+        // declared parameter is non-optional `bool` so `C.sm(f.?)` lowers `.?`
+        // as the presence predicate (`rt_is_present`) rather than the `T?` payload.
+        // Bug: seed_presence_test_of_false_or_zero_in_bool_slot_2026-12-24.
+        let static_bool_targets: Option<Vec<bool>> = if !args.iter().any(|a| matches!(a.value, ast::Expr::Spread(_))) {
+            let bare_owner = class_name.split('<').next().unwrap_or(class_name);
+            let bare_owner = bare_owner.rsplit('.').next().unwrap_or(bare_owner);
+            let bare_key = format!("{bare_owner}.{method}");
+            let matched_key = if self.method_param_type_names.contains_key(&qualified_name) {
+                Some(qualified_name.as_str())
+            } else if self.method_param_type_names.contains_key(&bare_key) {
+                Some(bare_key.as_str())
+            } else {
+                None
+            };
+            matched_key.and_then(|key| {
+                let type_names = self.method_param_type_names.get(key)?;
+                let opt_slots = self.method_param_optional_slots.get(key).map(|v| v.as_slice());
+                let param_names = self.method_param_names.get(key).map(|v| v.as_slice());
+                Self::bool_arg_targets_from_rows(args, type_names, opt_slots, param_names)
+            })
+        } else {
+            None
+        };
+        let mut args_hir = if let Some(bool_targets) = static_bool_targets {
+            let mut out = Vec::with_capacity(args.len());
+            for (i, arg) in args.iter().enumerate() {
+                if bool_targets[i] {
+                    let saved = std::mem::replace(&mut self.expected_target_type, Some(TypeId::BOOL));
+                    let res = self.lower_expr(&arg.value, ctx);
+                    self.expected_target_type = saved;
+                    out.push(res?);
+                } else {
+                    out.push(self.lower_expr(&arg.value, ctx)?);
+                }
+            }
+            out
+        } else {
+            self.lower_call_args(args, ctx)?
+        };
         // `[u8]` into a word-array parameter of a declared-`static` method.
         if args_hir.iter().any(|a| self.array_argument_needs_slot_check(a))
             && args
