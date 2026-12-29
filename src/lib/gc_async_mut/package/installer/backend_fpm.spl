@@ -15,8 +15,42 @@ use lib.gc_async_mut.package.installer.types (InstallerConfig, InstallerResult, 
 use lib.gc_async_mut.package.installer.staging (create_staging_dir, clean_staging_dir)
 
 
+fn _has_ctl_or_nul(s: text) -> bool:
+    s.contains("\0") or s.contains("\r") or s.contains("\n")
+
+fn _is_safe_fpm_segment(s: text) -> bool:
+    if s == "" or s.starts_with("-") or _has_ctl_or_nul(s):
+        return false
+    if s.contains("/") or s.contains("\\") or s.contains(".."):
+        return false
+    true
+
+fn _validate_fpm_config(config: InstallerConfig) -> Result<bool, text>:
+    if not _is_safe_fpm_segment(config.package_name):
+        return Err("Invalid package_name for FPM build")
+    if not _is_safe_fpm_segment(config.version):
+        return Err("Invalid version for FPM build")
+    if not _is_safe_fpm_segment(config.architecture):
+        return Err("Invalid architecture for FPM build")
+    if (_has_ctl_or_nul(config.description) or _has_ctl_or_nul(config.maintainer) or
+            _has_ctl_or_nul(config.homepage) or _has_ctl_or_nul(config.license) or
+            _has_ctl_or_nul(config.output_dir)):
+        return Err("FPM metadata or output_dir contains forbidden control characters")
+    if config.output_dir == "" or config.output_dir.starts_with("-"):
+        return Err("Invalid output_dir for FPM build")
+    Ok(true)
+
 fn build_with_fpm(config: InstallerConfig, platform: InstallerPlatform) -> InstallerResult:
     """Build a package using FPM for the given platform."""
+
+    val cfg_ok = _validate_fpm_config(config)
+    if cfg_ok.is_err():
+        return InstallerResult(
+            platform: platform,
+            success: false,
+            output_path: "",
+            message: cfg_ok.err()
+        )
 
     # Verify FPM type is valid for this platform
     val fpm_type = platform.fpm_type()
@@ -30,7 +64,7 @@ fn build_with_fpm(config: InstallerConfig, platform: InstallerPlatform) -> Insta
 
     val target_type = match fpm_type:
         Some(value): value
-        nil: ""
+        None: ""
 
     # Create staging directory
     val staging_result = create_staging_dir(config, platform)
@@ -45,7 +79,14 @@ fn build_with_fpm(config: InstallerConfig, platform: InstallerPlatform) -> Insta
     val staging_path = staging_result.ok()
 
     # Ensure output directory exists
-    dir_create(config.output_dir, recursive: true)
+    if not dir_create(config.output_dir, recursive: true):
+        clean_staging_dir(config, platform)
+        return InstallerResult(
+            platform: platform,
+            success: false,
+            output_path: "",
+            message: "Failed to create output directory: {config.output_dir}"
+        )
 
     # Build FPM command arguments
     var args = [

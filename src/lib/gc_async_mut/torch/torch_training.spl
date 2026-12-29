@@ -91,6 +91,24 @@ class CrossEntropyLoss:
         Tensor.from_handle(loss_handle)
 
 
+fn _train_free_if_valid(h: i64):
+    if h > 0:
+        unsafe(capabilities: [ffi]):
+            rt_torch_torchtensor_free(h)
+
+fn _train_pow_f64(base: f64, exp: i64) -> f64:
+    if exp <= 0:
+        return 1.0
+    var result = 1.0
+    var cur = base
+    var e = exp
+    while e > 0:
+        if (e % 2) == 1:
+            result = result * cur
+        cur = cur * cur
+        e = e / 2
+    result
+
 # ============================================================================
 # Optimizers
 # ============================================================================
@@ -135,10 +153,13 @@ class SGD:
         var i = 0
         while i < self.parameters.len():
             val param = self.parameters[i]
+            if param.handle <= 0 or i >= self.velocities.len():
+                i = i + 1
+                continue
             # Get gradient via SFFI
             val grad_handle = unsafe(capabilities: [ffi]):
                 rt_torch_autograd_grad(param.handle)
-            if grad_handle != 0:
+            if grad_handle > 0:
                 # velocity = momentum * velocity + lr * grad
                 val v_scaled = unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_mul_scalar(self.velocities[i].handle, self.momentum)
@@ -146,19 +167,15 @@ class SGD:
                     rt_torch_torchtensor_mul_scalar(grad_handle, self.lr)
                 val v_new_handle = unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_add(v_scaled, g_scaled)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(v_scaled)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(g_scaled)
+                _train_free_if_valid(v_scaled)
+                _train_free_if_valid(g_scaled)
                 # Update stored velocity
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(self.velocities[i].handle)
+                _train_free_if_valid(self.velocities[i].handle)
                 self.velocities[i] = Tensor.from_handle(v_new_handle)
                 # param = param - velocity
                 val new_param = unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_sub(param.handle, v_new_handle)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(param.handle)
+                _train_free_if_valid(param.handle)
                 self.parameters[i] = Tensor.from_handle(new_param)
             i = i + 1
 
@@ -222,12 +239,20 @@ class Adam:
         """
         self.t = self.t + 1
 
+        val raw_bc1 = 1.0 - _train_pow_f64(self.beta1 * 1.0, self.t)
+        val raw_bc2 = 1.0 - _train_pow_f64(self.beta2 * 1.0, self.t)
+        val bc1 = if raw_bc1 > 0.0: raw_bc1 else: 1.0
+        val bc2 = if raw_bc2 > 0.0: raw_bc2 else: 1.0
+
         var i = 0
         while i < self.parameters.len():
             val param = self.parameters[i]
+            if param.handle <= 0 or i >= self.m.len() or i >= self.v.len():
+                i = i + 1
+                continue
             val grad_handle = unsafe(capabilities: [ffi]):
                 rt_torch_autograd_grad(param.handle)
-            if grad_handle != 0:
+            if grad_handle > 0:
                 # m = beta1 * m + (1 - beta1) * grad
                 val m_old_scaled = unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_mul_scalar(self.m[i].handle, self.beta1)
@@ -235,12 +260,9 @@ class Adam:
                     rt_torch_torchtensor_mul_scalar(grad_handle, 1 - self.beta1)
                 val m_new = unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_add(m_old_scaled, g_scaled)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(m_old_scaled)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(g_scaled)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(self.m[i].handle)
+                _train_free_if_valid(m_old_scaled)
+                _train_free_if_valid(g_scaled)
+                _train_free_if_valid(self.m[i].handle)
                 self.m[i] = Tensor.from_handle(m_new)
 
                 # v = beta2 * v + (1 - beta2) * grad^2
@@ -252,28 +274,17 @@ class Adam:
                     rt_torch_torchtensor_mul_scalar(grad_sq, 1 - self.beta2)
                 val v_new = unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_add(v_old_scaled, g2_scaled)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(v_old_scaled)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(grad_sq)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(g2_scaled)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(self.v[i].handle)
+                _train_free_if_valid(v_old_scaled)
+                _train_free_if_valid(grad_sq)
+                _train_free_if_valid(g2_scaled)
+                _train_free_if_valid(self.v[i].handle)
                 self.v[i] = Tensor.from_handle(v_new)
 
                 # Bias correction: m_hat = m / (1 - beta1^t), v_hat = v / (1 - beta2^t)
-                var beta1_t = 1.0
-                var beta2_t = 1.0
-                var k = 0
-                while k < self.t:
-                    beta1_t = beta1_t * self.beta1
-                    beta2_t = beta2_t * self.beta2
-                    k = k + 1
                 val m_hat = unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_mul_scalar(m_new, 1.0 / (1.0 - beta1_t))
+                    rt_torch_torchtensor_mul_scalar(m_new, 1.0 / bc1)
                 val v_hat = unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_mul_scalar(v_new, 1.0 / (1.0 - beta2_t))
+                    rt_torch_torchtensor_mul_scalar(v_new, 1.0 / bc2)
 
                 # param = param - lr * m_hat / (sqrt(v_hat) + eps)
                 val v_sqrt = unsafe(capabilities: [ffi]):
@@ -287,20 +298,13 @@ class Adam:
                 val new_param = unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_sub(param.handle, update_scaled)
 
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(m_hat)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(v_hat)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(v_sqrt)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(denom)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(update)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(update_scaled)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(param.handle)
+                _train_free_if_valid(m_hat)
+                _train_free_if_valid(v_hat)
+                _train_free_if_valid(v_sqrt)
+                _train_free_if_valid(denom)
+                _train_free_if_valid(update)
+                _train_free_if_valid(update_scaled)
+                _train_free_if_valid(param.handle)
                 self.parameters[i] = Tensor.from_handle(new_param)
             i = i + 1
 
@@ -353,9 +357,12 @@ class RMSprop:
         var i = 0
         while i < self.parameters.len():
             val param = self.parameters[i]
+            if param.handle <= 0 or i >= self.v.len():
+                i = i + 1
+                continue
             val grad_handle = unsafe(capabilities: [ffi]):
                 rt_torch_autograd_grad(param.handle)
-            if grad_handle != 0:
+            if grad_handle > 0:
                 # v = alpha * v + (1 - alpha) * grad^2
                 val v_old_scaled = unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_mul_scalar(self.v[i].handle, self.alpha)
@@ -365,14 +372,10 @@ class RMSprop:
                     rt_torch_torchtensor_mul_scalar(grad_sq, 1 - self.alpha)
                 val v_new = unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_add(v_old_scaled, g2_scaled)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(v_old_scaled)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(grad_sq)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(g2_scaled)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(self.v[i].handle)
+                _train_free_if_valid(v_old_scaled)
+                _train_free_if_valid(grad_sq)
+                _train_free_if_valid(g2_scaled)
+                _train_free_if_valid(self.v[i].handle)
                 self.v[i] = Tensor.from_handle(v_new)
 
                 # param = param - lr * grad / (sqrt(v) + eps)
@@ -387,16 +390,11 @@ class RMSprop:
                 val new_param = unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_sub(param.handle, update_scaled)
 
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(v_sqrt)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(denom)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(update)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(update_scaled)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(param.handle)
+                _train_free_if_valid(v_sqrt)
+                _train_free_if_valid(denom)
+                _train_free_if_valid(update)
+                _train_free_if_valid(update_scaled)
+                _train_free_if_valid(param.handle)
                 self.parameters[i] = Tensor.from_handle(new_param)
             i = i + 1
 
@@ -434,17 +432,21 @@ class Stream:
 
     fn drop():
         """Automatically free memory when object goes out of scope."""
-        if self.owns_handle:
+        if self.owns_handle and self.handle > 0:
             unsafe(capabilities: [ffi]):
                 rt_torch_torchstream_free(self.handle)
 
     fn synchronize():
         """Synchronize stream (wait for all operations to complete)."""
+        if self.handle <= 0:
+            return
         unsafe(capabilities: [ffi]):
             rt_torch_torchstream_sync(self.handle)
 
     fn query() -> bool:
         """Check if all operations in stream have completed."""
+        if self.handle <= 0:
+            return false
         unsafe(capabilities: [ffi]):
             rt_torch_torchstream_query(self.handle)
 

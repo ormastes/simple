@@ -19,15 +19,20 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
 }
 use std.common.ui.glyph_bitmap_5x7.{glyph_index_for_char_code, glyph_row_bits}
 
+val _SOFTWARE_MAX_FRAMEBUFFER_PIXELS: i64 = 16777216
+
 fn _native_safe_wm_pixels(req: WebRenderRequest, full_html: text) -> [u32]:
     val width = req.viewport_w
     val height = req.viewport_h
     if width <= 0 or height <= 0:
         return []
+    val pixel_count = width.to_i64() * height.to_i64()
+    if pixel_count <= 0 or pixel_count > _SOFTWARE_MAX_FRAMEBUFFER_PIXELS:
+        return []
     val background = 0xFF182230u32
     val foreground = 0xFFE5E7EBu32
     val accent = 0xFF60A5FAu32
-    var pixels: [u32] = [background; width * height]
+    var pixels: [u32] = [background; pixel_count.to_i32()]
     var x: i32 = 10
     var y: i32 = 10
     var i = 0
@@ -141,6 +146,7 @@ class WebRenderPixelArtifactCache:
     # hit — the same silent failure one layer up.
     cached_presentable: bool
     cached_present_decision: text
+    cached_is_fallback: bool
     hit_count: i32
     store_count: i32
 
@@ -155,12 +161,16 @@ impl WebRenderPixelArtifactCache:
             cached_material_fallback: WebRenderMaterialFallbackProvenance.none(),
             cached_presentable: true,
             cached_present_decision: "software-oracle:presented:full-frame:reason=budget-complete",
+            cached_is_fallback: false,
             hit_count: 0,
             store_count: 0
         )
 
     me html_request_to_pixel_artifact(req: WebRenderRequest, full_html: text) -> WebRenderArtifact:
-        if req.viewport_w == self.width and req.viewport_h == self.height and self.last_html == full_html and self.cached_pixels.len() == self.width * self.height:
+        val expected_len = if self.width > 0 and self.height > 0: self.width.to_i64() * self.height.to_i64() else: -1
+        if (not self.cached_is_fallback and req.viewport_w == self.width and
+                req.viewport_h == self.height and self.last_html == full_html and
+                expected_len >= 0 and self.cached_pixels.len() == expected_len):
             self.hit_count = self.hit_count + 1
         else:
             self.width = req.viewport_w
@@ -171,6 +181,7 @@ impl WebRenderPixelArtifactCache:
             self.cached_material_fallback = result.material_fallback
             self.cached_presentable = simple_web_layout_software_pixels_presentable(result)
             self.cached_present_decision = simple_web_layout_software_present_decision(result)
+            self.cached_is_fallback = false
             self.store_count = self.store_count + 1
         val base = web_render_artifact_with_material_fallback(
             web_render_pixel_artifact(req.with_pixel_output(), self.cached_pixels),
@@ -192,13 +203,17 @@ impl WebRenderPixelArtifactCache:
     # it exists for, not wired in as a default.
     me request_to_native_safe_pixel_artifact(req: WebRenderRequest) -> WebRenderArtifact:
         val full_html = web_render_full_html(req)
-        if req.viewport_w == self.width and req.viewport_h == self.height and self.last_html == full_html and self.cached_pixels.len() == self.width * self.height:
+        val expected_len = if self.width > 0 and self.height > 0: self.width.to_i64() * self.height.to_i64() else: -1
+        if (self.cached_is_fallback and req.viewport_w == self.width and
+                req.viewport_h == self.height and self.last_html == full_html and
+                expected_len >= 0 and self.cached_pixels.len() == expected_len):
             self.hit_count = self.hit_count + 1
         else:
             self.width = req.viewport_w
             self.height = req.viewport_h
             self.last_html = full_html
             self.cached_pixels = _native_safe_wm_pixels(req, full_html)
+            self.cached_is_fallback = true
             self.store_count = self.store_count + 1
         _native_safe_fallback_provenance(web_render_pixel_artifact(req.with_pixel_output(), self.cached_pixels))
 
