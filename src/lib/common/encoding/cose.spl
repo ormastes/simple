@@ -169,9 +169,10 @@ fn _read_message(cose_bytes: [i64], tag: i64, alg: i64) -> ([i64], [i64], [i64],
     val bad: ([i64], [i64], [i64], i64) = ([], [], [], COSE_ERR_BAD_STRUCTURE)
     var offset = 0
     if cbor_is_tagged(cose_bytes, 0):
-        if not cbor_head_is_shortest(cose_bytes, 0) or cbor_decode_tag(cose_bytes, 0).0 != tag:
+        val tag_dec = cbor_decode_tag(cose_bytes, 0)
+        if not cbor_head_is_shortest(cose_bytes, 0) or tag_dec.0 != tag:
             return bad
-        offset = cbor_decode_tag(cose_bytes, 0).1
+        offset = tag_dec.1
 
     val array = cbor_decode_array_header(cose_bytes, offset)
     if array.0 != 4 or not cbor_head_is_shortest(cose_bytes, offset):
@@ -196,7 +197,7 @@ fn _read_message(cose_bytes: [i64], tag: i64, alg: i64) -> ([i64], [i64], [i64],
     offset = offset + payload.1
 
     val proof = _read_shortest_bytes(cose_bytes, offset)
-    if proof.1 == 0 or offset + proof.1 != cose_bytes.len():
+    if proof.1 == 0 or cose_bytes.len() - offset != proof.1:
         return bad
     (protected_header.0, payload.0, proof.0, _protected_header_error(protected_header.0, alg))
 
@@ -210,17 +211,25 @@ fn _protected_header_error(header: [i64], alg: i64) -> i64:
     if not cbor_is_map(header, 0) or cbor_item_size_within(header, 0, COSE_HEADER_LEVELS, true) != header.len():
         return COSE_ERR_BAD_STRUCTURE
     val pairs = cbor_decode_map_header(header, 0)
+    if pairs.2 <= 0:
+        return COSE_ERR_BAD_STRUCTURE
     var offset = pairs.2
     # In the shortest form equal labels and values have equal bytes.
     var values: Dict<text, [i64]> = {}
     for _ in 0..pairs.0:
         if not (cbor_is_unsigned_int(header, offset) or cbor_is_negative_int(header, offset) or cbor_is_text_string(header, offset)):
             return COSE_ERR_BAD_STRUCTURE
-        val value_at = offset + cbor_item_size_within(header, offset, COSE_HEADER_LEVELS, true)
+        val key_size = cbor_item_size_within(header, offset, COSE_HEADER_LEVELS, true)
+        if key_size <= 0:
+            return COSE_ERR_BAD_STRUCTURE
+        val value_at = offset + key_size
         val label = "{header[offset:value_at]}"
         if values.contains_key(label):
             return COSE_ERR_BAD_STRUCTURE
-        offset = value_at + cbor_item_size_within(header, value_at, COSE_HEADER_LEVELS, true)
+        val val_size = cbor_item_size_within(header, value_at, COSE_HEADER_LEVELS, true)
+        if val_size <= 0:
+            return COSE_ERR_BAD_STRUCTURE
+        offset = value_at + val_size
         values[label] = header[value_at:offset]
     # "crit" lists labels that the reader must understand; this one knows none
     # but the algorithm (RFC 9052 section 3.1).
@@ -293,6 +302,8 @@ fn cose_sign1_verify(cose_bytes: [i64], public_key: [u8]) -> ([i64], i64):
     val (protected_header, payload_bytes, sig_bytes, err) = _read_message(cose_bytes, COSE_TAG_SIGN1, COSE_ALG_EDDSA)
     if err != COSE_OK:
         return ([], err)
+    if sig_bytes.len() != 64:
+        return ([], COSE_ERR_BAD_SIGNATURE)
     val protected_bstr = cbor_encode_bytes(protected_header)
 
     # Rebuild Sig_structure and verify
