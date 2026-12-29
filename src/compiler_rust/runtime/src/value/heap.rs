@@ -1012,12 +1012,14 @@ pub fn clear_heap_allocation_registry() {
 /// Live heap HEADER bytes currently registered (excludes container backing
 /// buffers — see the accounting comment above).
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_heap_live_bytes() -> i64 {
     heap_counter_sum(|stripe| &stripe.live_bytes) as i64
 }
 
 /// High-water mark of `rt_heap_live_bytes` for this process.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_heap_peak_bytes() -> i64 {
     heap_refresh_peak();
     HEAP_PEAK_BYTES.load(Ordering::Relaxed) as i64
@@ -1273,6 +1275,7 @@ pub fn note_aux_free(kind: u8, bytes: u64) {
 /// Live container backing-buffer bytes across all kinds (excludes header
 /// bytes — see `rt_heap_live_bytes` for those).
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_heap_aux_live_bytes() -> i64 {
     AUX_LIVE_BYTES.load(Ordering::Relaxed) as i64
 }

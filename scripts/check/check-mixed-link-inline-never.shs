@@ -1,0 +1,275 @@
+#!/bin/sh
+# check-mixed-link-inline-never.shs
+# Guard: every C-owned `rt_*` symbol exported from `src/compiler_rust/runtime/src/value/`
+# that is also called internally by non-test Rust runtime code must carry `#[inline(never)]`.
+# Otherwise `--release` builds can inline the Rust implementation into its Rust caller,
+# bypassing the C runtime owner in mixed links (where C and Rust object layouts differ).
+#
+# Exit codes:
+#   0 = all audited C-owned value/ rt_* functions carry #[inline(never)] (and no duplicates)
+#   1 = one or more missing or duplicate #[inline(never)] attributes
+#   2 = environment/script error (nothing was checked)
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+py=${PYTHON3:-}
+if [ -z "$py" ]; then
+    for cand in python3 python; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            py=$cand
+            break
+        fi
+    done
+fi
+if [ -z "$py" ]; then
+    echo "ERROR - nothing was checked (no python3 interpreter found)" >&2
+    exit 2
+fi
+
+exec "$py" - "$root" <<'PY'
+import glob
+import os
+import re
+import sys
+
+root = sys.argv[1]
+c_runtime_dir = os.path.join(root, "src", "runtime")
+rs_runtime_dir = os.path.join(root, "src", "compiler_rust", "runtime", "src")
+rs_value_dir = os.path.join(rs_runtime_dir, "value")
+
+if not os.path.isdir(c_runtime_dir) or not os.path.isdir(rs_value_dir):
+    sys.stderr.write("ERROR - nothing was checked (missing src/runtime or src/compiler_rust/runtime/src/value)\n")
+    sys.exit(2)
+
+
+def strip_c_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
+
+
+def collect_c_defs() -> dict[str, set[str]]:
+    defs: dict[str, set[str]] = {}
+    c_fn_re = re.compile(
+        r"(?:^|\n)([ \t]*(?!static\b|extern\b|typedef\b|#)[^\n;{}]*?\b(rt_[A-Za-z0-9_]+)\s*\([^;{}]*?\)\s*\{)",
+        re.S,
+    )
+    bad_prefix_re = re.compile(r"[=;()]|\b(return|if|else|while|for|switch|case|inline)\b")
+    for pat in ("*.c", "*.h"):
+        for path in sorted(glob.glob(os.path.join(c_runtime_dir, pat))):
+            rel = os.path.relpath(path, root).replace(os.sep, "/")
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                txt = strip_c_comments(fh.read())
+            for m in c_fn_re.finditer(txt):
+                head = m.group(1)
+                name = m.group(2)
+                prefix = head[: head.index(name)]
+                if bad_prefix_re.search(prefix):
+                    continue
+                defs.setdefault(name, set()).add(rel)
+    return defs
+
+
+def strip_rust_comments_and_strings(src: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c == "/" and i + 1 < n and src[i + 1] == "/":
+            while i < n and src[i] != "\n":
+                i += 1
+        elif c == "/" and i + 1 < n and src[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+        elif c == "r" and i + 1 < n and src[i + 1] in ('"', "#"):
+            j = i + 1
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                j += 1
+                end_seq = '"' + "#" * hashes
+                idx = src.find(end_seq, j)
+                if idx == -1:
+                    out.append("\n" * src[j:].count("\n"))
+                    i = n
+                else:
+                    out.append('""' + "\n" * src[j:idx].count("\n"))
+                    i = idx + len(end_seq)
+            else:
+                out.append(c)
+                i += 1
+        elif c == '"':
+            i += 1
+            while i < n and src[i] != '"':
+                if src[i] == "\\":
+                    i += 2
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            i += 1
+            out.append('""')
+        elif c == "'" and i + 2 < n and src[i + 2] == "'" and src[i + 1] != "\\":
+            out.append("''")
+            i += 3
+        elif c == "'" and i + 3 < n and src[i + 1] == "\\" and src[i + 3] == "'":
+            out.append("''")
+            i += 4
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+c_defs = collect_c_defs()
+
+all_rs_files: list[str] = []
+for dirpath, _, filenames in os.walk(rs_runtime_dir):
+    for fn in filenames:
+        if fn.endswith(".rs"):
+            all_rs_files.append(os.path.join(dirpath, fn))
+all_rs_files.sort()
+
+fn_sig_re = re.compile(r'^\s*pub\s+(?:unsafe\s+)?extern\s+"C(?:-unwind)?"\s+fn\s+([A-Za-z0-9_]+)\b')
+export_name_re = re.compile(r'export_name\s*=\s*"(rt_[A-Za-z0-9_]+)"')
+cfg_test_re = re.compile(r"^#\[cfg\((?:test\)|all\(test\b)")
+
+# symbol -> list of (relpath, line_no, inline_never_count, rust_fn_name)
+rust_val_defs: dict[str, list[tuple[str, int, int, str]]] = {}
+def_locations: set[tuple[str, int]] = set()
+duplicate_attrs: list[tuple[str, str, int, int]] = []
+
+for rf in all_rs_files:
+    rel = os.path.relpath(rf, root).replace(os.sep, "/")
+    if rel.endswith("_tests.rs") or "/tests/" in rel:
+        continue
+    with open(rf, "r", encoding="utf-8", errors="replace") as fh:
+        lines = fh.readlines()
+    for i, line in enumerate(lines):
+        m = fn_sig_re.match(line)
+        if not m:
+            continue
+        fn_name = m.group(1)
+        def_locations.add((rel, i + 1))
+        if not rel.startswith("src/compiler_rust/runtime/src/value/"):
+            continue
+        inline_never_count = 0
+        has_no_mangle = False
+        exported_name = None
+        j = i - 1
+        while j >= 0:
+            s = lines[j].strip()
+            if s.startswith("#[") or (s.endswith("]") and "#" in s):
+                if "inline(never)" in s:
+                    inline_never_count += 1
+                if "no_mangle" in s:
+                    has_no_mangle = True
+                em = export_name_re.search(s)
+                if em:
+                    exported_name = em.group(1)
+                j -= 1
+            elif s == "" or s.startswith("//"):
+                j -= 1
+            else:
+                break
+        sym = exported_name if exported_name else (fn_name if (has_no_mangle and fn_name.startswith("rt_")) else None)
+        if sym:
+            rust_val_defs.setdefault(sym, []).append((rel, i + 1, inline_never_count, fn_name))
+            if inline_never_count > 1:
+                duplicate_attrs.append((sym, rel, i + 1, inline_never_count))
+
+rust_fn_to_sym = {
+    fn_name: sym
+    for sym, entries in rust_val_defs.items()
+    for _, _, _, fn_name in entries
+}
+
+call_sites: dict[str, list[tuple[str, int]]] = {}
+call_token_re = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+decl_skip_re = re.compile(r'^\s*(?:pub\s+)?(?:unsafe\s+)?(?:extern\s+""\s+)?fn\s+')
+
+for rf in all_rs_files:
+    rel = os.path.relpath(rf, root).replace(os.sep, "/")
+    if rel.endswith("_tests.rs") or "/tests/" in rel:
+        continue
+    with open(rf, "r", encoding="utf-8", errors="replace") as fh:
+        raw = fh.read()
+    clean = strip_rust_comments_and_strings(raw)
+    lines = clean.splitlines()
+    pending_cfg_test = False
+    skip_depth = None
+    brace_depth = 0
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if skip_depth is None and cfg_test_re.match(s):
+            pending_cfg_test = True
+        open_b = line.count("{")
+        close_b = line.count("}")
+        if pending_cfg_test:
+            if open_b > 0:
+                skip_depth = brace_depth
+                pending_cfg_test = False
+            elif s.endswith(";"):
+                pending_cfg_test = False
+                continue
+        if skip_depth is not None:
+            brace_depth += open_b - close_b
+            if brace_depth <= skip_depth:
+                skip_depth = None
+            continue
+        brace_depth += open_b - close_b
+        if (rel, i + 1) in def_locations:
+            continue
+        if decl_skip_re.match(line):
+            continue
+        for m in call_token_re.finditer(line):
+            tok = m.group(1)
+            if tok in rust_fn_to_sym:
+                call_sites.setdefault(rust_fn_to_sym[tok], []).append((rel, i + 1))
+
+checked = 0
+missing: list[tuple[str, str, int, list[str], tuple[str, int]]] = []
+for sym in sorted(rust_val_defs):
+    if sym not in c_defs:
+        continue
+    calls = call_sites.get(sym, [])
+    if not calls:
+        continue
+    for rel, ln, in_cnt, _ in rust_val_defs[sym]:
+        checked += 1
+        if in_cnt == 0:
+            missing.append((sym, rel, ln, sorted(c_defs[sym]), calls[0]))
+
+if duplicate_attrs or missing:
+    for sym, rel, ln, cnt in duplicate_attrs:
+        print(f"DUPLICATE #[inline(never)] ({cnt}x): {sym} at {rel}:{ln}")
+    for sym, rel, ln, c_owners, first_caller in missing:
+        print(
+            f"MISSING #[inline(never)]: {sym} at {rel}:{ln} "
+            f"(C owner: {', '.join(c_owners)}; caller: {first_caller[0]}:{first_caller[1]})"
+        )
+    print(
+        f"FAIL - check-mixed-link-inline-never: {len(missing)} missing, "
+        f"{len(duplicate_attrs)} duplicate out of {checked} C-owned internally-called value/ rt_* functions"
+    )
+    sys.exit(1)
+
+print(
+    f"PASS - check-mixed-link-inline-never: {checked} C-owned value/ rt_* functions "
+    f"called internally by Rust all carry #[inline(never)]"
+)
+PY

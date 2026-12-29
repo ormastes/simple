@@ -68,6 +68,7 @@ pub extern "C" fn rt_value_nil() -> RuntimeValue {
     RuntimeValue::NIL
 }
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_value_as_int(mut v: RuntimeValue) -> i64 {
     extern "C" {
         fn rt_struct_receiver_valid(receiver: i64, byte_offset: i64, access_width: i64) -> i8;
@@ -182,6 +183,7 @@ pub extern "C" fn rt_value_as_int_wide(mut v: RuntimeValue) -> i64 {
 /// Safe on ANY input, including a raw untagged i64.
 /// Bug: doc/08_tracking/bug/int61_bit_truncation_jit_scalars_and_native_container_boxing_2026-08-09.md
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_value_unbox_int(mut v: RuntimeValue) -> i64 {
     for _ in 0..32 {
         let Some((uid, inner)) = v.as_heap_unit() else {

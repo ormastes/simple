@@ -664,6 +664,7 @@ pub extern "C" fn rt_dns_lookup(hostname: crate::value::RuntimeValue) -> crate::
 
 /// Resolve with an explicit budget in ms; a budget <= 0 answers empty without resolving.
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_dns_lookup_timeout_ms(hostname: crate::value::RuntimeValue, timeout_ms: i64) -> crate::value::RuntimeValue {
     if timeout_ms <= 0 {
         return crate::value::collections::rt_string_new(std::ptr::null(), 0);

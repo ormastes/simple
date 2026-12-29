@@ -143,6 +143,7 @@ fn channel_state(value: RuntimeValue) -> Option<(Arc<RuntimeChannelState>, u64)>
 /// - `0` (`CHANNEL_SEND_CLOSED`): closed, disconnected, or invalid channel handle
 /// - `3` (`CHANNEL_SEND_UNSUPPORTED_TRANSFER`): non-transferable value refused before enqueue
 #[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_channel_send_checked(channel: RuntimeValue, value: RuntimeValue) -> i64 {
     let Some((state, _)) = channel_state(channel) else {
         return CHANNEL_SEND_CLOSED;
