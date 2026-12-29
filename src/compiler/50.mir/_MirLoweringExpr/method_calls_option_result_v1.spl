@@ -1527,14 +1527,45 @@ impl MirLowering:
         var result_is_dict = false
         var result_is_tuple = false
         var result_is_optional = false
+        var result_is_named = false
+        var result_is_enum = false
         var is_nil_projection = false
         if val proj_probe = default_expr:
             match proj_probe.kind:
-                case HirExprKind.NilLit: is_nil_projection = true
+                case HirExprKind.NilLit:
+                    if proj_probe.has_type_ and proj_probe.type_.kind == HirTypeKind.Unit:
+                        is_nil_projection = true
                 case _: ()
-        match payload_type.kind:
+        # Unwrap transparent unit/newtype structs to their underlying MIR carrier
+        # while retaining payload_type for fallback checks and result metadata.
+        var carrier_payload_type = payload_type
+        var is_unit_wrapper = false
+        var unit_struct_name = ""
+        if not is_nil_projection:
+            match payload_type.kind:
+                case HirTypeKind.Named(unit_sym, _):
+                    if val present_u = self.symbols.get_symbol_raw(unit_sym.id):
+                        val u_sym: HirSymbol = present_u
+                        if u_sym.id.id == unit_sym.id and u_sym.kind == SymbolKind.Struct:
+                            val u_layout = self.struct_symbol_layout_v1(unit_sym)
+                            if self.layout_is_unit_v1(u_layout):
+                                carrier_payload_type = self.unwrap_unit_hir_type_v1(payload_type)
+                                unit_struct_name = u_layout
+                                is_unit_wrapper = true
+                            else:
+                                val u_kind_opt: HirTypeKind? = match self.lower_type(payload_type).kind:
+                                    case MirTypeKind.Bool: Some(HirTypeKind.Bool)
+                                    case MirTypeKind.I64: Some(HirTypeKind.Int(64, true))
+                                    case MirTypeKind.F64: Some(HirTypeKind.Float(64))
+                                    case _: None
+                                if val u_kind = u_kind_opt:
+                                    carrier_payload_type = HirType(kind: u_kind, span: payload_type.span)
+                                    unit_struct_name = self.struct_value_provenance_key(u_sym)
+                                    is_unit_wrapper = true
+                case _: ()
+        match carrier_payload_type.kind:
             case HirTypeKind.Optional(inner):
-                if (default_expr == None or is_nil_projection) and self.result_optional_inner_supported(inner):
+                if self.result_optional_inner_supported(inner):
                     # rt_enum_payload returns the existing Option handle or
                     # nil sentinel verbatim. Presence and inner decoding stay
                     # with the Optional owner; never rebox or decode this word.
@@ -1543,15 +1574,15 @@ impl MirLowering:
             case HirTypeKind.Tuple(tuple_elems):
                 if tuple_elems.len() == 0:
                     supported = true
-                elif default_expr == None:
+                elif is_nil_projection:
+                    if self.result_try_tuple_payload_type(carrier_payload_type) != None:
+                        supported = true
+                else:
                     # Same admitted tuple shapes as `r?` (decode_result_tuple_payload):
                     # nested tuples, proven enum owners and collections too.
-                    if val tuple_type = self.result_try_tuple_payload_type(payload_type):
+                    if val tuple_type = self.result_try_tuple_payload_type(carrier_payload_type):
                         result_type = tuple_type
                         result_is_tuple = true
-                        supported = true
-                elif is_nil_projection:
-                    if self.result_try_tuple_payload_type(payload_type) != None:
                         supported = true
             case HirTypeKind.Bool:
                 result_type = MirType.bool()
@@ -1580,11 +1611,10 @@ impl MirLowering:
             case HirTypeKind.Dict(_, _):
                 if is_nil_projection:
                     supported = true
-                elif default_expr == None:
-                    # The boxed Result already owns a tagged dictionary
-                    # handle. Preserve that word and its declared key/value
-                    # types; do not allocate, clone, or decode it as an int.
-                    result_type = self.lower_type(payload_type)
+                else:
+                    # Preserve tagged dict handle and declared K/V types;
+                    # unwrap_or defaults are validated on the mismatch edge.
+                    result_type = self.lower_type(carrier_payload_type)
                     result_is_dict = true
                     supported = true
             case HirTypeKind.Int(int_bits, int_signed):
@@ -1600,7 +1630,7 @@ impl MirLowering:
                         case HirExprKind.NilLit: int_nil_fallback = true
                         case _: ()
                 if (int_bits == 64 and int_signed) or not int_nil_fallback:
-                    result_type = self.lower_type(payload_type)
+                    result_type = self.lower_type(carrier_payload_type)
                     supported = true
             case HirTypeKind.Float(bits):
                 if bits == 64:
@@ -1611,24 +1641,36 @@ impl MirLowering:
                 is_text = true
                 supported = true
             case HirTypeKind.Named(symbol, _):
-                if default_expr == None or is_nil_projection:
-                    if val present_type_symbol = self.symbols.get_symbol_raw(symbol.id):
-                        val type_symbol: HirSymbol = present_type_symbol
-                        # A table key alone does not prove the payload owner.
-                        # Reject stale/remapped entries before reading the receiver.
-                        if type_symbol.id.id == symbol.id:
-                            match type_symbol.kind:
-                                case SymbolKind.Struct:
-                                    result_struct_name = self.struct_value_provenance_key(type_symbol)
+                if val present_type_symbol = self.symbols.get_symbol_raw(symbol.id):
+                    val type_symbol: HirSymbol = present_type_symbol
+                    # A table key alone does not prove the payload owner.
+                    # Reject stale/remapped entries before reading the receiver.
+                    if type_symbol.id.id == symbol.id:
+                        match type_symbol.kind:
+                            case SymbolKind.Struct:
+                                result_struct_name = self.struct_value_provenance_key(type_symbol)
+                                result_is_named = not is_nil_projection
+                                supported = true
+                            case SymbolKind.Class:
+                                result_struct_name = mir_class_identity_raw(self.symbols, symbol.id)
+                                result_is_named = not is_nil_projection
+                                supported = true
+                            case SymbolKind.Enum:
+                                result_is_named = not is_nil_projection
+                                result_is_enum = not is_nil_projection
+                                supported = true
+                            case SymbolKind.TypeAlias:
+                                if default_expr == None or is_nil_projection:
                                     supported = true
-                                case SymbolKind.Class:
-                                    result_struct_name = mir_class_identity_raw(self.symbols, symbol.id)
-                                    supported = true
-                                case SymbolKind.Enum | SymbolKind.TypeAlias:
-                                    supported = true
-                                case _: ()
-                    else:
-                        supported = true
+                                else:
+                                    match self.lower_type(carrier_payload_type).kind:
+                                        case MirTypeKind.Struct(_):
+                                            result_is_named = true
+                                            supported = true
+                                        case _: ()
+                            case _: ()
+                elif default_expr == None or is_nil_projection:
+                    supported = true
             # Result payloads are boxed runtime values.  Keeping the carrier
             # as i64 lets `Result<Result<T, E>, F>.ok` use the same
             # discriminant/payload path as scalar projections.
@@ -1637,7 +1679,7 @@ impl MirLowering:
             case _: ()
         if not supported:
             val operation = if unwrap_err: "unwrap_err" else: "unwrap"
-            self.error_fatal("unsupported Result {operation} payload type: {self.result_tuple_rejected_element(payload_type)}", Some(receiver.span))
+            self.error_fatal("unsupported Result {operation} payload type: {self.result_tuple_rejected_element(carrier_payload_type)}", Some(receiver.span))
             var b_bad = self.builder
             val bad = b_bad.emit_const_int(0)
             self.builder = b_bad
@@ -1674,7 +1716,7 @@ impl MirLowering:
         if val payload_local = payload_res:
             payload_value = payload_local
         payload_value = self.enum_payload_value(payload_value, result_type)
-        match payload_type.kind:
+        match carrier_payload_type.kind:
             case HirTypeKind.Int(_, _):
                 val decoded_type = self.local_mir_type_of(payload_value) ?? MirType.unit()
                 if decoded_type.kind != result_type.kind:
@@ -1702,12 +1744,11 @@ impl MirLowering:
         var b_err = self.builder
         b_err.switch_to_block(mismatch_block)
         self.builder = b_err
+        var fallback_local_id = LocalId(id: -1)
         if default_expr != None:
             val fallback_expr = default_expr ?? HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: receiver.span), span: receiver.span)
-            var fallback = if result_is_array:
-                # Element context comes from the declared payload, so `[]`
-                # lowers as the same runtime array handle the Ok word carries.
-                self.lower_declared_enum_payload_expression(payload_type, fallback_expr)
+            var fallback = if not is_unit_wrapper and (result_is_array or result_is_dict or (result_is_optional and not is_nil_projection)):
+                self.lower_declared_enum_payload_expression(carrier_payload_type, fallback_expr)
             elif payload_type.kind == HirTypeKind.Char and not is_nil_projection:
                 # Lower char literals / 1-char text defaults to i32 code points
                 # instead of truncating a text heap pointer to Char.
@@ -1715,10 +1756,54 @@ impl MirLowering:
             else:
                 self.lower_expr(fallback_expr)
             val fallback_terminated = self.builder.current_block_has_explicit_terminator()
-            if result_is_array and not fallback_terminated and not self.local_is_runtime_array(fallback):
-                self.error_fatal("Result unwrap_or array default is not a runtime array handle", Some(fallback_expr.span))
-            if is_text and not fallback_terminated and self.is_runtime_value_local(fallback.id):
-                fallback = self.decode_runtime_value(fallback, result_type)
+            if not fallback_terminated:
+                fallback_local_id = fallback
+                if is_unit_wrapper:
+                    if fallback_expr.kind == HirExprKind.NilLit:
+                        self.error_fatal("Result unwrap_or nominal default cannot be nil; use an optional payload or a concrete default", Some(fallback_expr.span))
+                    elif not self.enum_payload_local_compatible(payload_type, fallback_expr, fallback):
+                        self.error_fatal("Result unwrap_or nominal default does not match declared payload type", Some(fallback_expr.span))
+                    elif result_is_optional and not self.option_value_locals.contains(fallback.id):
+                        fallback = self.ensure_option_handle(fallback, carrier_payload_type)
+                        fallback_local_id = fallback
+                else:
+                    if result_is_array and not self.local_is_runtime_array(fallback):
+                        self.error_fatal("Result unwrap_or array default is not a runtime array handle", Some(fallback_expr.span))
+                    if result_is_dict:
+                        if not self.local_is_runtime_dict(fallback):
+                            self.error_fatal("Result unwrap_or dict default is not a runtime dict handle", Some(fallback_expr.span))
+                        elif val actual_dict_hir = self.find_local_hir_type(fallback.id):
+                            var unwrapped_dict_hir = actual_dict_hir
+                            match unwrapped_dict_hir.kind:
+                                case HirTypeKind.Ref(ref_inner, _): unwrapped_dict_hir = ref_inner
+                                case _: ()
+                            match unwrapped_dict_hir.kind:
+                                case HirTypeKind.Dict(_, _):
+                                    if not enum_payload_types_alias_compatible(carrier_payload_type, unwrapped_dict_hir, self.symbols):
+                                        self.error_fatal("Result unwrap_or dict default does not match declared dict payload", Some(fallback_expr.span))
+                                case _: ()
+                    if result_is_tuple and not self.optional_tuple_fallback_matches(carrier_payload_type, fallback_expr, fallback):
+                        self.error_fatal("Result unwrap_or tuple default does not match declared tuple payload", Some(fallback_expr.span))
+                    if result_is_optional and not is_nil_projection:
+                        val opt_is_absent = self.nil_locals.contains(fallback.id) or self.option_none_locals.contains(fallback.id) or self.enum_payload_is_builtin_none(fallback_expr)
+                        var opt_compatible = opt_is_absent or self.enum_payload_local_compatible(carrier_payload_type, fallback_expr, fallback)
+                        if not opt_compatible:
+                            match carrier_payload_type.kind:
+                                case HirTypeKind.Optional(opt_inner):
+                                    opt_compatible = self.enum_payload_local_compatible(opt_inner, fallback_expr, fallback)
+                                case _: ()
+                        if not opt_compatible:
+                            self.error_fatal("Result unwrap_or optional default does not match declared optional payload", Some(fallback_expr.span))
+                        else:
+                            fallback = self.ensure_option_handle(fallback, carrier_payload_type)
+                            fallback_local_id = fallback
+                    if result_is_named:
+                        if fallback_expr.kind == HirExprKind.NilLit:
+                            self.error_fatal("Result unwrap_or nominal default cannot be nil; use an optional payload or a concrete default", Some(fallback_expr.span))
+                        elif not self.enum_payload_local_compatible(payload_type, fallback_expr, fallback):
+                            self.error_fatal("Result unwrap_or nominal default does not match declared payload type", Some(fallback_expr.span))
+                if is_text and self.is_runtime_value_local(fallback.id):
+                    fallback = self.decode_runtime_value(fallback, result_type)
             if fallback_terminated:
                 # `r ?? return x`: this edge never reaches the merge.
                 b_err = self.builder
@@ -1727,7 +1812,7 @@ impl MirLowering:
                 b_err.emit_const(result_local, MirConstValue.Bool(false), MirType.bool())
                 b_err.terminate_goto(merge_block)
             else:
-                match payload_type.kind:
+                match carrier_payload_type.kind:
                     case HirTypeKind.Int(_, _) | HirTypeKind.Char:
                         # Same declared width on both merge edges as the Ok cast.
                         # Signed i64 keeps its historic plain copy (incl. the
@@ -1784,7 +1869,7 @@ impl MirLowering:
         if result_is_array:
             self.runtime_array_locals[result_local.id] = true
             self.mark_runtime_value_local(result_local.id)
-            match payload_type.kind:
+            match carrier_payload_type.kind:
                 case HirTypeKind.Array(element, _):
                     self.runtime_elem_value_type[result_local.id] = self.lower_type(element)
                 case _: ()
@@ -1795,8 +1880,38 @@ impl MirLowering:
                 case MirTypeKind.Dict(_, value_type):
                     self.runtime_elem_value_type[result_local.id] = value_type
                 case _: ()
+            match carrier_payload_type.kind:
+                case HirTypeKind.Dict(_, value_hir):
+                    val dict_val_owner = self.result_try_tuple_nominal_owner(value_hir, true)
+                    if dict_val_owner != "":
+                        self.array_element_struct_syms[result_local.id] = dict_val_owner
+                case _: ()
+        if result_is_enum:
+            match carrier_payload_type.kind:
+                case HirTypeKind.Named(enum_sym, _):
+                    if self.enum_constructor_symbol_owner(enum_sym) != "":
+                        self.mark_runtime_value_local(result_local.id)
+                case _: ()
+        if is_unit_wrapper and unit_struct_name != "":
+            result_struct_name = unit_struct_name
+            if self.hir_type_is_plain_scalar_or_unit_v1(carrier_payload_type):
+                self.static_scalar_locals[result_local.id] = true
+        elif result_struct_name == "" and result_is_named and not result_is_enum and fallback_local_id.id >= 0 and self.struct_value_syms.contains(fallback_local_id.id):
+            result_struct_name = self.struct_value_syms[fallback_local_id.id]
         if result_struct_name != "":
             self.struct_value_syms[result_local.id] = result_struct_name
+        if self.generic_instance_field_types.has(payload_value.id):
+            self.generic_instance_field_types[result_local.id] = self.generic_instance_field_types[payload_value.id]
+        elif self.generic_instance_field_types.has(receiver_local.id):
+            self.generic_instance_field_types[result_local.id] = self.generic_instance_field_types[receiver_local.id]
+        elif fallback_local_id.id >= 0 and self.generic_instance_field_types.has(fallback_local_id.id):
+            self.generic_instance_field_types[result_local.id] = self.generic_instance_field_types[fallback_local_id.id]
+        if self.generic_instance_field_struct_names.has(payload_value.id):
+            self.generic_instance_field_struct_names[result_local.id] = self.generic_instance_field_struct_names[payload_value.id]
+        elif self.generic_instance_field_struct_names.has(receiver_local.id):
+            self.generic_instance_field_struct_names[result_local.id] = self.generic_instance_field_struct_names[receiver_local.id]
+        elif fallback_local_id.id >= 0 and self.generic_instance_field_struct_names.has(fallback_local_id.id):
+            self.generic_instance_field_struct_names[result_local.id] = self.generic_instance_field_struct_names[fallback_local_id.id]
         result_local
 
     me lower_result_projection(receiver: HirExpr, payload_type: HirType, project_err: bool) -> LocalId:
