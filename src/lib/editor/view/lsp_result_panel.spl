@@ -161,11 +161,15 @@ fn _lsp_result_selected_from_json(kind: text, json: text) -> i64:
         return _lsp_json_i64_after(json, "\"activeSignature\"", 0)
     0
 
+val MAX_LSP_RESULT_ROWS: i64 = 5000
+val MAX_LSP_RESULT_DEPTH: i64 = 64
+
 fn _lsp_location_rows_from_json(json: text) -> [LspResultRow]:
     var rows: [LspResultRow] = []
+    val n = json.byte_len()
     var cursor = 0
-    while cursor < json.len():
-        val scan = json.slice(cursor, json.byte_len())
+    while cursor < n and rows.len() < MAX_LSP_RESULT_ROWS:
+        val scan = json.slice(cursor, n)
         val uri_key = scan.index_of("\"uri\"")
         if uri_key < 0:
             return rows
@@ -180,9 +184,10 @@ fn _lsp_location_rows_from_json(json: text) -> [LspResultRow]:
 
 fn _lsp_symbol_rows_from_json(json: text) -> [LspResultRow]:
     var rows: [LspResultRow] = []
+    val n = json.byte_len()
     var cursor = 0
-    while cursor < json.len():
-        val scan = json.slice(cursor, json.byte_len())
+    while cursor < n and rows.len() < MAX_LSP_RESULT_ROWS:
+        val scan = json.slice(cursor, n)
         val name_key = scan.index_of("\"name\"")
         if name_key < 0:
             return rows
@@ -200,9 +205,10 @@ fn _lsp_symbol_rows_from_json(json: text) -> [LspResultRow]:
 
 fn _lsp_code_lens_rows_from_json(json: text) -> [LspResultRow]:
     var rows: [LspResultRow] = []
+    val n = json.byte_len()
     var cursor = 0
-    while cursor < json.len():
-        val scan = json.slice(cursor, json.byte_len())
+    while cursor < n and rows.len() < MAX_LSP_RESULT_ROWS:
+        val scan = json.slice(cursor, n)
         val command_key = scan.index_of("\"command\"")
         if command_key < 0:
             return rows
@@ -217,15 +223,19 @@ fn _lsp_code_lens_rows_from_json(json: text) -> [LspResultRow]:
         rows.push(LspResultRow(icon: "lens", label: title, detail: detail, path: "", line: line, col: col, command_name: command, command_payload: arg, depth: 0, expanded: false))
         # The Command object nests its own "command" key, so advancing by the
         # key length alone re-enters this lens and emits a duplicate empty row.
-        cursor = _lsp_json_object_end_at(json, start + 9)
+        val next_cursor = _lsp_json_object_end_at(json, start + 9)
+        if next_cursor <= cursor:
+            return rows
+        cursor = next_cursor
     rows
 
 fn _lsp_selection_range_rows_from_json(json: text) -> [LspResultRow]:
     var rows: [LspResultRow] = []
+    val n = json.byte_len()
     var cursor = 0
     var depth = 0
-    while cursor < json.len():
-        val scan = json.slice(cursor, json.byte_len())
+    while cursor < n and rows.len() < MAX_LSP_RESULT_ROWS:
+        val scan = json.slice(cursor, n)
         val range_rel = scan.index_of("\"range\"")
         if range_rel < 0:
             return rows
@@ -244,9 +254,10 @@ fn _lsp_selection_range_rows_from_json(json: text) -> [LspResultRow]:
 fn _lsp_signature_rows_from_json(json: text) -> [LspResultRow]:
     var rows: [LspResultRow] = []
     val active_parameter = _lsp_json_i64_after(json, "\"activeParameter\"", 0)
+    val n = json.byte_len()
     var cursor = 0
-    while cursor < json.len():
-        val scan = json.slice(cursor, json.byte_len())
+    while cursor < n and rows.len() < MAX_LSP_RESULT_ROWS:
+        val scan = json.slice(cursor, n)
         val label_rel = scan.index_of("\"label\"")
         if label_rel < 0:
             return rows
@@ -268,7 +279,7 @@ fn _lsp_signature_parameter(label: text, index: i64) -> text:
     var fallback = ""
     var i = open + 1
     while i <= close:
-        if i == close or label[i:i + 1] == ",":
+        if i == close or label.slice(i, i + 1) == ",":
             fallback = label.slice(start, i).trim()
             if current == index:
                 return fallback
@@ -279,9 +290,10 @@ fn _lsp_signature_parameter(label: text, index: i64) -> text:
 
 fn _lsp_folding_rows_from_json(json: text) -> [LspResultRow]:
     var rows: [LspResultRow] = []
+    val n = json.byte_len()
     var cursor = 0
-    while cursor < json.len():
-        val scan = json.slice(cursor, json.byte_len())
+    while cursor < n and rows.len() < MAX_LSP_RESULT_ROWS:
+        val scan = json.slice(cursor, n)
         val rel = scan.index_of("\"startLine\"")
         if rel < 0:
             return rows
@@ -295,9 +307,10 @@ fn _lsp_folding_rows_from_json(json: text) -> [LspResultRow]:
 
 fn _lsp_document_link_rows_from_json(json: text) -> [LspResultRow]:
     var rows: [LspResultRow] = []
+    val n = json.byte_len()
     var cursor = 0
-    while cursor < json.len():
-        val scan = json.slice(cursor, json.byte_len())
+    while cursor < n and rows.len() < MAX_LSP_RESULT_ROWS:
+        val scan = json.slice(cursor, n)
         val rel = scan.index_of("\"target\"")
         if rel < 0:
             return rows
@@ -539,6 +552,8 @@ fn _lsp_json_arguments_values_after(json: text, start: i64) -> [text]:
             i = i + value.byte_len() + 2
         elif json.slice(i, i + 1) == "{":
             val object_json = _lsp_json_balanced_object_at(json, i)
+            if object_json.byte_len() == 0:
+                return values
             values.push(object_json)
             i = i + object_json.byte_len()
         else:
@@ -675,15 +690,16 @@ fn _lsp_json_string_array_value(json: text, key: text, index: i64) -> text:
     val array_start = _lsp_json_array_start_after(json, rel)
     if array_start < 0:
         return index.to_text()
+    val n = json.byte_len()
     var i = array_start + 1
     var current = 0
-    while i < json.len() and json[i:i + 1] != "]":
-        if json[i:i + 1] == "\"":
+    while i < n and json.byte_at(i) != 93:
+        if json.byte_at(i) == 34:
             val value = _lsp_json_string_at(json, i)
             if current == index:
                 return value
             current = current + 1
-            i = i + value.len() + 2
+            i = i + value.byte_len() + 2
         else:
             i = i + 1
     index.to_text()
@@ -817,8 +833,9 @@ pub fn lsp_result_panel_render(panel: LspResultPanel, height: i64) -> [text]:
         else:
             collapsed_depth = -1
             var indent = ""
+            val max_depth = if r.depth > MAX_LSP_RESULT_DEPTH: MAX_LSP_RESULT_DEPTH else: r.depth
             var d = 0
-            while d < r.depth:
+            while d < max_depth:
                 indent = indent + "  "
                 d = d + 1
             val marker = if i == panel.selected then "> " else: "  "

@@ -34,6 +34,8 @@ struct LspCompletedResponse:
     error_text: text
     raw_json: text
 
+val LSP_CLIENT_QUEUE_MAX: i64 = 1024
+
 class LspClient:
     config: LspClientConfig
     transport: StdioTransport
@@ -222,6 +224,8 @@ impl LspClient:
         responses
 
     me _send_request(method: text, params_json: text) -> LspResponse:
+        if me.pending_requests.len() >= LSP_CLIENT_QUEUE_MAX:
+            return LspResponse(id: -1, ok: false, result_json: "", error_text: "lsp_pending_queue_full")
         val id = me.next_id
         me.next_id = me.next_id + 1
         val id_str = str(id)
@@ -239,6 +243,9 @@ impl LspClient:
             return false
         var transport = me.transport
         transport.send_buffer.push(lsp_frame_message(json))
+        if transport.send_buffer.len() > LSP_CLIENT_QUEUE_MAX:
+            val drop = transport.send_buffer.len() - LSP_CLIENT_QUEUE_MAX
+            transport.send_buffer = transport.send_buffer.slice(drop, transport.send_buffer.len())
         me.transport = transport
         true
 
@@ -268,6 +275,9 @@ impl LspClient:
         me.pending_requests = new_pending
         val response = lsp_response_from_json(json)
         me.completed_responses.push(LspCompletedResponse(method: method, id: response.id, ok: response.ok, result_json: response.result_json, error_text: response.error_text, raw_json: json))
+        if me.completed_responses.len() > LSP_CLIENT_QUEUE_MAX:
+            val drop = me.completed_responses.len() - LSP_CLIENT_QUEUE_MAX
+            me.completed_responses = me.completed_responses.slice(drop, me.completed_responses.len())
 
     me _make_request(method: text, params_json: text) -> LspRequest:
         val id = me.next_id
@@ -285,12 +295,12 @@ struct LspPendingRequest:
     method: text
 
 fn lsp_jsonrpc_request(id: text, method: text, params: text) -> text:
-    "{\"jsonrpc\": \"2.0\", \"id\": " + id + ", \"method\": \"" + method + "\", \"params\": " + params + "}"
+    "{\"jsonrpc\": \"2.0\", \"id\": " + id + ", \"method\": \"" + _lsp_escape(method) + "\", \"params\": " + params + "}"
 
 fn lsp_jsonrpc_notification(method: text, params: text) -> text:
     if params == "":
-        return "{\"jsonrpc\": \"2.0\", \"method\": \"" + method + "\"}"
-    "{\"jsonrpc\": \"2.0\", \"method\": \"" + method + "\", \"params\": " + params + "}"
+        return "{\"jsonrpc\": \"2.0\", \"method\": \"" + _lsp_escape(method) + "\"}"
+    "{\"jsonrpc\": \"2.0\", \"method\": \"" + _lsp_escape(method) + "\", \"params\": " + params + "}"
 
 fn lsp_response_from_json(json: text) -> LspResponse:
     val id = lsp_parse_response_id(json)
@@ -300,18 +310,47 @@ fn lsp_response_from_json(json: text) -> LspResponse:
     val result = lsp_parse_response_result(json)
     LspResponse(id: id, ok: true, result_json: result, error_text: "")
 
+fn _lsp_hex_nibble(n: i64) -> text:
+    val digits = "0123456789abcdef"
+    digits.slice(n, n + 1)
+
 fn _lsp_escape(s: text) -> text:
     # PERF: parts-array + single join — `result = result + piece` re-copies
     # the whole payload per character, O(n^2) on didOpen-style whole-document
     # strings.
     var parts: [text] = []
-    for ch in s.chars():
-        if ch == "\"":
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val cb = s.byte_at(i)
+        var e = i + 1
+        if cb >= 240:
+            e = i + 4
+        elif cb >= 224:
+            e = i + 3
+        elif cb >= 192:
+            e = i + 2
+        if e > n:
+            e = n
+        if cb == 34:
             parts.push("\\\"")
-        elif ch == "\\":
+        elif cb == 92:
             parts.push("\\\\")
-        elif ch == "\n":
+        elif cb == 8:
+            parts.push("\\b")
+        elif cb == 12:
+            parts.push("\\f")
+        elif cb == 10:
             parts.push("\\n")
+        elif cb == 13:
+            parts.push("\\r")
+        elif cb == 9:
+            parts.push("\\t")
+        elif cb >= 0 and cb < 32:
+            val hi = cb / 16
+            val lo = cb % 16
+            parts.push("\\u00" + _lsp_hex_nibble(hi) + _lsp_hex_nibble(lo))
         else:
-            parts.push(ch)
+            parts.push(s.slice(i, e))
+        i = e
     parts.join("")
