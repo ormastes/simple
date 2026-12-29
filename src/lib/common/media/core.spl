@@ -70,9 +70,22 @@ impl RationalTimebase:
         Ok(RationalTimebase(num: num, den: den))
 
     pub fn ticks_to_micros(ticks: i64) -> i64:
-        if self.den <= 0:
+        if self.den <= 0 or self.num <= 0:
             return 0
-        (ticks * self.num * 1000000) / self.den
+        val max_i64: i64 = 9223372036854775807
+        val q = ticks / self.den
+        val r = ticks % self.den
+        val scale = 1000000
+        val abs_q = if q < 0: -q else: q
+        if self.num > max_i64 / scale:
+            return if ticks < 0: -max_i64 else: max_i64
+        val num_us = self.num * scale
+        if abs_q > max_i64 / num_us:
+            return if ticks < 0: -max_i64 else: max_i64
+        val whole = q * num_us
+        val abs_r = if r < 0: -r else: r
+        val frac = if abs_r > max_i64 / num_us: (r / self.den) * num_us else: (r * num_us) / self.den
+        whole + frac
 
 pub struct ResourceBudget:
     """Explicit trust-boundary limits validated before allocation."""
@@ -204,9 +217,9 @@ pub struct DispatchDecision:
     reason: text
 
 pub fn estimate_cpu_latency_us(payload_bytes: i64, params: DispatchCostParams) -> f64:
-    val b = payload_bytes as f64
+    val b = if payload_bytes > 0: payload_bytes as f64 else: 0.0
     var rate = params.cpu_bytes_per_us
-    if rate <= 0.0:
+    if not (rate > 0.0 and rate < 1.0e308):
         rate = 1.0
     params.cpu_queue_us + (b / rate) + params.cpu_postprocess_us
 
@@ -217,22 +230,22 @@ pub fn estimate_gpu_latency_us(
     output_residency: Residency,
     params: DispatchCostParams
 ) -> f64:
-    val in_b = payload_bytes as f64
-    val out_b = output_bytes as f64
+    val in_b = if payload_bytes > 0: payload_bytes as f64 else: 0.0
+    val out_b = if output_bytes > 0: output_bytes as f64 else: 0.0
     var upload_us = 0.0
     match input_residency:
         case Residency.Device(_): upload_us = 0.0
         case _:
-            if params.gpu_h2d_bytes_per_us > 0.0:
+            if params.gpu_h2d_bytes_per_us > 0.0 and params.gpu_h2d_bytes_per_us < 1.0e308:
                 upload_us = in_b / params.gpu_h2d_bytes_per_us
     var download_us = 0.0
     match output_residency:
         case Residency.Device(_): download_us = 0.0
         case _:
-            if params.gpu_d2h_bytes_per_us > 0.0:
+            if params.gpu_d2h_bytes_per_us > 0.0 and params.gpu_d2h_bytes_per_us < 1.0e308:
                 download_us = out_b / params.gpu_d2h_bytes_per_us
     var compute_us = 0.0
-    if params.gpu_compute_bytes_per_us > 0.0:
+    if params.gpu_compute_bytes_per_us > 0.0 and params.gpu_compute_bytes_per_us < 1.0e308:
         compute_us = in_b / params.gpu_compute_bytes_per_us
     params.gpu_queue_us + upload_us + params.gpu_launch_us + compute_us + params.gpu_sync_us + download_us
 

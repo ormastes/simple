@@ -53,7 +53,10 @@ fn _parse_int_slice(data: [u8], start: i64, end_excl: i64) -> Result<i64, CodecE
         val c = data[i] as i64
         if c < 48 or c > 57:
             return Err(CodecError.InvalidHeader("y4m: invalid digit in header"))
-        v = v * 10 + (c - 48)
+        val d = c - 48
+        if v > (9223372036854775807 - d) / 10:
+            return Err(CodecError.InvalidHeader("y4m: integer overflow in header"))
+        v = v * 10 + d
         i = i + 1
     Ok(v)
 
@@ -105,9 +108,9 @@ pub fn encode_y4m(stream: Y4mStream) -> Result<[u8], CodecError>:
             return Err(CodecError.InvalidHeader("y4m: frame {f} dimensions mismatch"))
         if fr.y_stride < stream.width or fr.uv_stride < cw:
             return Err(CodecError.InvalidHeader("y4m: frame {f} stride smaller than width"))
-        if fr.y_plane.len() < fr.y_stride * (stream.height - 1) + stream.width:
+        if fr.y_plane.len() < stream.width or (stream.height > 1 and fr.y_stride > (fr.y_plane.len() - stream.width) / (stream.height - 1)):
             return Err(CodecError.TruncatedInput("y4m: frame {f} Y plane truncated"))
-        if fr.u_plane.len() < fr.uv_stride * (ch - 1) + cw or fr.v_plane.len() < fr.uv_stride * (ch - 1) + cw:
+        if fr.u_plane.len() < cw or (ch > 1 and fr.uv_stride > (fr.u_plane.len() - cw) / (ch - 1)) or fr.v_plane.len() < cw or (ch > 1 and fr.uv_stride > (fr.v_plane.len() - cw) / (ch - 1)):
             return Err(CodecError.TruncatedInput("y4m: frame {f} UV plane truncated"))
 
         out = _append_ascii_bytes(out, "FRAME\n")
@@ -224,6 +227,8 @@ pub fn decode_y4m_bounded(data: [u8], budget: ResourceBudget) -> Result<Y4mStrea
     val (cw, ch) = chroma_dimensions(width, height, format)
     val y_bytes = width * height
     val uv_bytes = cw * ch
+    if uv_bytes > (9223372036854775807 - y_bytes) / 2:
+        return Err(CodecError.ResourceLimitExceeded("y4m: frame byte size overflow"))
     val frame_bytes = y_bytes + uv_bytes * 2
 
     var frames: [VideoFrame] = []
@@ -244,7 +249,7 @@ pub fn decode_y4m_bounded(data: [u8], budget: ResourceBudget) -> Result<Y4mStrea
         if line_end < 0:
             return Err(CodecError.TruncatedInput("y4m: unterminated FRAME header"))
         pos = line_end + 1
-        if pos + frame_bytes > data.len():
+        if frame_bytes > data.len() - pos:
             return Err(CodecError.TruncatedInput("y4m: frame {frame_idx} payload truncated"))
 
         var yp: [u8] = [0u8; y_bytes]

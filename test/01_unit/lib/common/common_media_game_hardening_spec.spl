@@ -1,0 +1,221 @@
+# Hardening unit spec for src/lib/common/{game,media,audio,video,drawing,layout,animation,tile,color}
+
+use std.spec.{describe, it, expect}
+use std.common.audio.rf64.{decode_rf64_pcm_bounded}
+use std.common.audio.aiff.{encode_ieee80_sample_rate, decode_ieee80_sample_rate}
+use std.common.audio.flac.{decode_flac_bounded}
+use std.common.audio.flac_bits.{FlacBitReader}
+use std.common.audio.wav_encode.{encode_wav_pcm16}
+use std.common.video.y4m.{decode_y4m_bounded}
+use std.common.video.kernels.{sad_block, satd_4x4, interpolate_halfpel, motion_search_diamond}
+use std.common.media.core.{RationalTimebase, ResourceBudget, DispatchCostParams, estimate_cpu_latency_us}
+use std.common.media.pixel.{PixelFormat, ColorMatrix, ColorRange, VideoFrame, argb_to_yuv444p, video_frame_to_argb, chroma_dimensions}
+use std.common.media.dsp.{mdct_sine_window, resample_windowed_sinc, matrix_mix_frame, soft_peak_limiter}
+use std.common.media.timecode.{Timecode, timecode_from_frame, timecode_to_frame}
+use std.common.media.container.{ebml_decode_vint, bmff_encode_box}
+use std.common.media.bench.{BenchSample, ParityVerdict, evaluate_parity}
+use std.common.media.tempo_map.{tempo_change_bpm_ratio}
+use std.common.media.hls_rendition.{read_attributes}
+use std.common.game.web_shell.{GameWebShellBridge, GameUiCommand}
+use std.common.game.picking.{PickTarget2D, PickTarget3D, PickBackendKind, PickRequestMeta, SpatialPicker}
+use std.common.game.save_slot.{SaveState, encode_save_state_sdn, decode_save_state_sdn}
+use std.common.game.schema_sdn.{parse_game_manifest_sdn, parse_scene_sdn}
+use std.common.game.replay_diagnostics.{PerfTelemetryWindow}
+use std.common.game.mechanics.{ProgressionGraph, EncounterDirector, EncounterPhase}
+use std.common.game.actions.{InputContext, action_frame_from_controller, action_frame_from_touch}
+use std.common.game.units.{Revision, Points, AngleRange}
+use std.common.game.ids.{SceneAssetId, ObjectId}
+use std.common.animation.spring.{SpringConfig, SpringAnimation, spring_step}
+use std.common.animation.timing.{cubic_bezier_at}
+use std.common.color.convert.{int_to_hex}
+use std.common.color.css.{parse_css_color}
+use std.common.color.lab_xyz.{CieXyz, cie_xyz_to_lab, linear_channel_to_srgb, plan_packed_8k_surface}
+use std.common.color.types.{Color}
+use std.common.drawing.document.{DrawingLayer}
+use std.common.drawing.vector.{Matrix3x3}
+use std.common.drawing.vector_shapes.{DrawCanvas, DrawShape, empty_canvas, add_shape, canvas_to_svg}
+use std.common.layout.constraint_space.{ConstraintSpace, ui_constraint_space_pixels}
+use std.common.layout.table_grid.{TableCellSpec, resolve_table_grid}
+use std.common.layout.text_metrics.{truncate_to_cells, fit_to_cells}
+use std.common.tile.stile_typed_verifier_v1.{TileDimSpec, TileBufferSpec, TileMemorySpace, TileKernelSpec, verify_tile_kernel_v1}
+
+fn _nan() -> f64:
+    0.0 / 0.0
+
+describe "common audio & video hardening":
+    it "rejects negative budgets and bounds IEEE-80 decoding":
+        expect(decode_rf64_pcm_bounded([], -1).is_err()).to_equal(true)
+        expect(decode_flac_bounded([], -1).is_err()).to_equal(true)
+        expect(decode_ieee80_sample_rate([0u8, 0u8], 0)).to_equal(0)
+        expect(decode_ieee80_sample_rate([0u8; 10], -1)).to_equal(0)
+        val enc = encode_ieee80_sample_rate(48000)
+        expect(decode_ieee80_sample_rate(enc, 0)).to_equal(48000)
+        val big = encode_ieee80_sample_rate(3000000000)
+        expect(big.len()).to_equal(10)
+
+    it "rejects zero signed bit width and handles NaN PCM16 encode":
+        var br = FlacBitReader.new([0u8, 0u8], 0)
+        expect(br.read_signed(0).is_err()).to_equal(true)
+        val wav = encode_wav_pcm16([(_nan() as f32), 0.5], 44100, 1)
+        expect(wav.len()).to_equal(48)
+        expect(wav[44]).to_equal(0u8)
+        expect(wav[45]).to_equal(0u8)
+
+    it "rejects y4m header integer overflow and guards video kernels":
+        val hdr = "YUV4MPEG2 W99999999999999999999999 H4 C420\n".bytes()
+        val budget = ResourceBudget.default_budget()
+        expect(decode_y4m_bounded(hdr, budget).is_err()).to_equal(true)
+        expect(sad_block([1u8, 2u8], 4, [1u8, 2u8], 4, 4, 4)).to_equal(0)
+        expect(satd_4x4([1u8], 1, [1u8], 1)).to_equal(0)
+        expect(interpolate_halfpel([1u8], 4, 4, 4, 0, 0, true, false)).to_equal(0u8)
+        val mv = motion_search_diamond([0u8], 1, [0u8], 4, 4, 4, 0, 0, 4, 4, 2)
+        expect(mv.cost).to_equal(0)
+
+describe "common media hardening":
+    it "guards pixel dimension/stride math and timebase overflow":
+        val tb = RationalTimebase.new(1, 1000).unwrap()
+        val micros = tb.ticks_to_micros(9000000000000000)
+        expect(micros).to_be_greater_than(0)
+        val (cw, ch) = chroma_dimensions(0, 10, PixelFormat.Yuv420p)
+        expect(cw).to_equal(0)
+        expect(ch).to_equal(0)
+        expect(argb_to_yuv444p([0u32], 4, 4, ColorMatrix.BT601, ColorRange.Limited, 0, tb).is_err()).to_equal(true)
+        val bad_frame = VideoFrame(
+            width: 2, height: 2, format: PixelFormat.Yuv420p,
+            matrix: ColorMatrix.BT601, range: ColorRange.Limited,
+            y_stride: 9000000000000000000, uv_stride: 1,
+            y_plane: [0u8; 4], u_plane: [0u8; 1], v_plane: [0u8; 1],
+            pts: 0, dts: 0, timebase: tb
+        )
+        expect(video_frame_to_argb(bad_frame, ResourceBudget.default_budget()).is_err()).to_equal(true)
+        val dp = DispatchCostParams(
+            cpu_queue_us: 1.0, cpu_postprocess_us: 1.0, cpu_bytes_per_us: _nan(),
+            gpu_queue_us: 1.0, gpu_launch_us: 1.0, gpu_sync_us: 1.0,
+            gpu_h2d_bytes_per_us: 1.0, gpu_d2h_bytes_per_us: 1.0, gpu_compute_bytes_per_us: 1.0,
+            min_gpu_payload_bytes: 1024, gpu_speedup_margin: 0.9
+        )
+        expect(estimate_cpu_latency_us(10, dp)).to_equal(12.0)
+
+    it "guards dsp, timecode, container, bench, tempo_map, and hls_rendition":
+        expect(mdct_sine_window(-5).len()).to_equal(0)
+        expect(resample_windowed_sinc([0.0, 1.0], 1, 1000000000, 4).is_err()).to_equal(true)
+        expect(matrix_mix_frame([], 2, []).is_err()).to_equal(true)
+        val lim = soft_peak_limiter([_nan(), 0.25], 1.0)
+        expect(lim[0]).to_equal(0.0)
+        expect(lim[1]).to_equal(0.25)
+        expect(timecode_from_frame(0, 90000, 1001, true).is_err()).to_equal(true)
+        val huge_tc = Timecode(hours: 9000000000000000000, minutes: 0, seconds: 0, frames: 0, drop_frame: false)
+        expect(timecode_to_frame(huge_tc, 30, 1).is_err()).to_equal(true)
+        expect(ebml_decode_vint([0xFFu8], 0).is_err()).to_equal(true)
+        expect(bmff_encode_box("a\nb\tc", [], false).is_err()).to_equal(true)
+        val tc_ratio = tempo_change_bpm_ratio(0, 1, 1000000000000000)
+        expect(tc_ratio.uspq_num).to_equal(0)
+        expect(read_attributes("BANDWIDTH=1000,CODECS=\"avc1\t\"").is_err()).to_equal(true)
+        val bad_s = BenchSample(
+            codec_id: "x", dataset_id: "d", input_bytes: 100, compressed_bytes: 50,
+            encode_us: _nan(), decode_us: 10.0, quality_psnr_db: 40.0, exact_match: true
+        )
+        val good_s = BenchSample(
+            codec_id: "y", dataset_id: "d", input_bytes: 100, compressed_bytes: 50,
+            encode_us: 10.0, decode_us: 10.0, quality_psnr_db: 40.0, exact_match: true
+        )
+        expect(evaluate_parity(bad_s, good_s, true)).to_equal(ParityVerdict.InvalidComparison)
+
+describe "common game hardening":
+    it "escapes HTML in web shell and normalizes negative FocusPrev":
+        var bridge = GameWebShellBridge.new("w1", "g1", "<script>alert(1)</script>")
+        bridge.set_error("bad \"err\" & 'x'")
+        val html = bridge.render_shell_html()
+        expect(html).to_contain("&lt;script&gt;alert(1)&lt;/script&gt;")
+        expect(html).to_contain("bad &quot;err&quot; &amp; &#39;x&#39;")
+        bridge.view_model.focused_index = -1
+        expect(bridge.dispatch_command(GameUiCommand.FocusPrev)).to_equal(true)
+        expect(bridge.view_model.focused_index >= 0).to_equal(true)
+
+    it "rejects NaN coordinates in picking, actions, and angle ranges":
+        var picker = SpatialPicker.new(false)
+        val t2 = [PickTarget2D(
+            target_id: "t1", entity_gen: 1, layer_z: 1, x: 0.0, y: 0.0, w: 10.0, h: 10.0,
+            has_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: 0.0, clip_h: 0.0,
+            pass_through: false, occluder: false, mask_bits: 1
+        )]
+        val t3 = [PickTarget3D(
+            target_id: "b1", entity_gen: 1, min_x: 0.0, min_y: 0.0, min_z: 0.0,
+            max_x: 10.0, max_y: 10.0, max_z: 10.0, pass_through: false, occluder: false,
+            mask_bits: 1, floor_level: 0
+        )]
+        val meta = PickRequestMeta(epoch: 1, window_id: "w1", slot_id: "s1", event_seq: 1, mask_bits: 1)
+        val r2 = picker.pick_2d(meta, PickBackendKind.CpuScalar, false, t2, [], _nan(), 5.0, "click", "gameplay")
+        expect(r2.hit).to_equal(false)
+        val r3 = picker.pick_3d(meta, PickBackendKind.CpuScalar, false, t3, [], 5.0, 5.0, 5.0, _nan(), 0.0, 0.0, 100.0, 0, "click", "gameplay")
+        expect(r3.hit).to_equal(false)
+        val af_c = action_frame_from_controller(_nan(), 2.5, false, false, false, false, InputContext.Gameplay)
+        expect(af_c.move_x).to_equal(0.0)
+        expect(af_c.move_y).to_equal(1.0)
+        val af_t = action_frame_from_touch(_nan(), -3.0, false, false, false, false, InputContext.Gameplay)
+        expect(af_t.move_x).to_equal(0.0)
+        expect(af_t.move_y).to_equal(-1.0)
+        val ar = AngleRange.degrees(-10.0, 10.0)
+        expect(ar.clamp_deg(_nan())).to_equal(-10.0)
+
+    it "hardens save_slot, schema_sdn, replay_diagnostics, and mechanics":
+        val st = SaveState.create(Revision.of(2), SceneAssetId.of("s1\nline"), ObjectId.literal("cp\t1"), Points.of(10), ["a\rb"])
+        val enc = encode_save_state_sdn(st)
+        expect(enc).to_contain("\\n")
+        expect(enc).to_contain("\\r")
+        expect(enc).to_contain("\\t")
+        val bad_ver = "save:\n  schema_version: \"one\"\n  revision: 1\n"
+        expect(decode_save_state_sdn("slot.sdn", bad_ver).is_err()).to_equal(true)
+        val neg_rev = "save:\n  schema_version: 1\n  revision: -3\n"
+        expect(decode_save_state_sdn("slot.sdn", neg_rev).is_err()).to_equal(true)
+        val bad_hz = "game:\n  schema_version: 1\n  dimension: 2\n  startup_scene: \"s.sdn\"\n  fixed_step_hz: 999999\n"
+        expect(parse_game_manifest_sdn("game.sdn", bad_hz).is_err()).to_equal(true)
+        val cyc_scene = "scene:\n  schema_version: 1\n  objects:\n    sp:\n      prefab: \"Spawn2D\"\n      position: [0.0, 0.0]\n    a:\n      prefab: \"Sprite2D\"\n      position: [0.0, 0.0]\n      parent: \"b\"\n    b:\n      prefab: \"Sprite2D\"\n      position: [0.0, 0.0]\n      parent: \"a\"\n"
+        expect(parse_scene_sdn("scene.sdn", cyc_scene, 2).is_err()).to_equal(true)
+        val tw = PerfTelemetryWindow.new()
+        expect(tw.to_sdn_report("t\n\"1\"")).to_contain("t\\n\\\"1\\\"")
+        var pg = ProgressionGraph.new(1)
+        pg.add_gate("g1", "r1", "r2", false, "f1")
+        pg.restore_gates_state("g1=1;")
+        expect(pg.encode_gates_state()).to_contain("g1=1;")
+        var ed = EncounterDirector.create(10, 10, 10)
+        ed.set_phase(EncounterPhase.Active)
+        expect(ed.commit_target_hit(-5, false)).to_equal(false)
+
+describe "common animation, color, drawing, layout & tile hardening":
+    it "guards NaN/Inf in spring, timing, and color utilities":
+        val cfg = SpringConfig.from_response(_nan(), _nan())
+        expect(cfg.stiffness).to_be_greater_than(0.0)
+        val anim = SpringAnimation.create(cfg, 0.0, 1.0)
+        val stepped = spring_step(anim, _nan())
+        expect(stepped.current).to_equal(0.0)
+        expect(cubic_bezier_at(_nan(), 0.25, 0.1, 0.25, 1.0)).to_equal(0.0)
+        expect(int_to_hex(-1)).to_equal("FF")
+        expect(parse_css_color("x".repeat(300)).is_none()).to_equal(true)
+        expect(linear_channel_to_srgb(_nan())).to_equal(0)
+        val lab = cie_xyz_to_lab(CieXyz(x: 50.0, y: 50.0, z: 50.0, white_point: "D65"), CieXyz(x: 0.0, y: 0.0, z: 0.0, white_point: "D65"))
+        expect(lab.l == lab.l).to_equal(true)
+        val plan = plan_packed_8k_surface(-10, 10)
+        expect(plan.framebuffer_bytes).to_equal(0)
+        val c = Color(r: 256, g: 1, b: 2, a: 3)
+        expect(c.to_argb_u32()).to_equal(0x03000102u32)
+
+    it "guards drawing layer caps, matrix invert NaN, layout overflows, and tile verifier":
+        val layer = DrawingLayer.create(1, "big", 65535, 65535)
+        expect(layer.pixels.len()).to_equal(0)
+        expect(layer.with_mask(Some([128])).mask_alpha(-1)).to_equal(0)
+        val nan_mat = Matrix3x3(m00: _nan(), m01: 0.0, m02: 0.0, m10: 0.0, m11: 1.0, m12: 0.0, m20: 0.0, m21: 0.0, m22: 1.0)
+        expect(nan_mat.invert().is_none()).to_equal(true)
+        val cv = add_shape(empty_canvas(10, 10), DrawShape.Rect(x: 0, y: 0, w: 5, h: 5, fill: "red"))
+        expect(canvas_to_svg(cv)).to_contain("<rect ")
+        val cs = ui_constraint_space_pixels(100, 100, 2000)
+        expect(cs.scale_dim(2000000)).to_equal(4000000)
+        val grid = resolve_table_grid([TableCellSpec(row: 0, col: 0, colspan: 1, rowspan: 1, min_width: 10.0, max_width: 20.0, content_height: 10.0)], 10000, 1, 100.0, 0.0, true)
+        expect(grid.col_widths.len()).to_equal(4096)
+        expect(grid.cell_width(0, 1000000000) > 0.0).to_equal(true)
+        expect(truncate_to_cells("hello", 3)).to_equal("hel")
+        expect(fit_to_cells("hi", 5)).to_equal("hi   ")
+        val dims = TileDimSpec(thread_x: 1000000000, thread_y: 1000000000, thread_z: 1000000000, block_x: 1, block_y: 1, block_z: 1, tile_rows: 1, tile_cols: 1, tile_depth: 1)
+        expect(dims.threads_per_block()).to_equal(9223372036854775807)
+        val buf = TileBufferSpec.new("s", TileMemorySpace.Shared, 4, 10000000000, 10000000000, -4, 4, true, "")
+        expect(buf.byte_size()).to_equal(9223372036854775807)

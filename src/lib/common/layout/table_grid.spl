@@ -164,36 +164,39 @@ pub fn resolve_table_grid(
         one instead of the live lane's equal split.
       - When even the minimums do not fit, the minimums are used and the table
         overflows, rather than being shrunk below its content's minimum."""
-    val gaps_w = border_spacing * ((num_cols + 1) as f64)
+    val max_dim: i64 = 4096
+    val safe_cols = if num_cols <= 0: 0 elif num_cols > max_dim: max_dim else: num_cols
+    val safe_rows = if num_rows <= 0: 0 elif num_rows > max_dim: max_dim else: num_rows
+    val gaps_w = border_spacing * ((safe_cols + 1) as f64)
     var usable = available_width - gaps_w
     if usable < 0.0:
         usable = 0.0
 
-    var widths = _blank_widths(num_cols)
-    if num_cols > 0:
+    var widths = _blank_widths(safe_cols)
+    if safe_cols > 0:
         if fixed_layout:
-            val each = usable / (num_cols as f64)
+            val each = usable / (safe_cols as f64)
             var i: i64 = 0
-            while i < num_cols:
+            while i < safe_cols:
                 widths[i as i32] = each
                 i = i + 1
         else:
-            val mins = column_min_widths(cells, num_cols)
-            val maxs = column_max_widths(cells, num_cols)
+            val mins = column_min_widths(cells, safe_cols)
+            val maxs = column_max_widths(cells, safe_cols)
             val total_min = _sum(mins)
             val total_max = _sum(maxs)
             if total_max <= usable:
                 # Everything fits: preferred widths, surplus shared equally.
-                val surplus = (usable - total_max) / (num_cols as f64)
+                val surplus = (usable - total_max) / (safe_cols as f64)
                 var i: i64 = 0
-                while i < num_cols:
+                while i < safe_cols:
                     widths[i as i32] = maxs[i as i32] + surplus
                     i = i + 1
             else:
                 if total_min >= usable:
                     # Not even the minimums fit — use them and overflow.
                     var i2: i64 = 0
-                    while i2 < num_cols:
+                    while i2 < safe_cols:
                         widths[i2 as i32] = mins[i2 as i32]
                         i2 = i2 + 1
                 else:
@@ -201,7 +204,7 @@ pub fn resolve_table_grid(
                     val demand = total_max - total_min
                     val spare = usable - total_min
                     var i3: i64 = 0
-                    while i3 < num_cols:
+                    while i3 < safe_cols:
                         val want = maxs[i3 as i32] - mins[i3 as i32]
                         val share = if demand > 0.0: spare * (want / demand) else: 0.0
                         widths[i3 as i32] = mins[i3 as i32] + share
@@ -213,7 +216,7 @@ pub fn resolve_table_grid(
             var s: i64 = 0
             while s < cells.len():
                 val c = cells[s as i32]
-                if c.colspan > 1 and c.col >= 0 and c.col + c.colspan <= num_cols:
+                if c.colspan > 1 and c.col >= 0 and c.col < safe_cols and c.colspan <= safe_cols - c.col:
                     var span_w = border_spacing * ((c.colspan - 1) as f64)
                     var k: i64 = 0
                     while k < c.colspan:
@@ -229,11 +232,11 @@ pub fn resolve_table_grid(
 
     # Row heights: the tallest 1-row cell in each row. Rowspan cells are not
     # redistributed (documented gap at the top of this file).
-    var heights = _blank_widths(num_rows)
+    var heights = _blank_widths(safe_rows)
     var j: i64 = 0
     while j < cells.len():
         val c = cells[j as i32]
-        if c.rowspan <= 1 and c.row >= 0 and c.row < num_rows:
+        if c.rowspan <= 1 and c.row >= 0 and c.row < safe_rows:
             if c.content_height > heights[c.row as i32]:
                 heights[c.row as i32] = c.content_height
         j = j + 1
@@ -242,7 +245,7 @@ pub fn resolve_table_grid(
     var col_x: [f64] = []
     var x = border_spacing
     var ci: i64 = 0
-    while ci < num_cols:
+    while ci < safe_cols:
         col_x.push(x)
         x = x + widths[ci as i32] + border_spacing
         ci = ci + 1
@@ -250,7 +253,7 @@ pub fn resolve_table_grid(
     var row_y: [f64] = []
     var y = border_spacing
     var ri: i64 = 0
-    while ri < num_rows:
+    while ri < safe_rows:
         row_y.push(y)
         y = y + heights[ri as i32] + border_spacing
         ri = ri + 1
@@ -280,27 +283,48 @@ impl TableGrid:
     fn cell_width(col: i64, colspan: i64) -> f64:
         """Width of a cell, including the `border_spacing` it swallows when it
         spans more than one column."""
+        val n = self.col_widths.len()
+        if colspan <= 0 or col >= n or n == 0:
+            return 0.0
+        val start = if col < 0: 0 else: col
+        val max_k = if col < 0: colspan else: n - col
+        val end_k = if colspan < max_k: colspan else: max_k
         var w: f64 = 0.0
-        var k: i64 = 0
-        while k < colspan:
-            val c = col + k
-            if c >= 0 and c < self.col_widths.len():
-                w = w + self.col_widths[c as i32]
-                if k > 0 and c > 0:
-                    # The gap between column c-1 and c is inside this cell.
-                    w = w + (self.col_x[c as i32] - (self.col_x[(c - 1) as i32] + self.col_widths[(c - 1) as i32]))
-            k = k + 1
+        var c = start
+        var limit = n
+        if col >= 0 and end_k < n - col:
+            limit = col + end_k
+        elif col < 0:
+            val rem = colspan + col
+            if rem <= 0:
+                return 0.0
+            limit = if rem < n: rem else: n
+        while c < limit:
+            w = w + self.col_widths[c as i32]
+            if c > start and c > 0:
+                w = w + (self.col_x[c as i32] - (self.col_x[(c - 1) as i32] + self.col_widths[(c - 1) as i32]))
+            c = c + 1
         w
 
     fn cell_height(row: i64, rowspan: i64) -> f64:
         """Height of a cell, including the spacing it swallows across rows."""
+        val n = self.row_heights.len()
+        if rowspan <= 0 or row >= n or n == 0:
+            return 0.0
+        val start = if row < 0: 0 else: row
+        var limit = n
+        if row >= 0 and rowspan < n - row:
+            limit = row + rowspan
+        elif row < 0:
+            val rem = rowspan + row
+            if rem <= 0:
+                return 0.0
+            limit = if rem < n: rem else: n
         var h: f64 = 0.0
-        var k: i64 = 0
-        while k < rowspan:
-            val r = row + k
-            if r >= 0 and r < self.row_heights.len():
-                h = h + self.row_heights[r as i32]
-                if k > 0 and r > 0:
-                    h = h + (self.row_y[r as i32] - (self.row_y[(r - 1) as i32] + self.row_heights[(r - 1) as i32]))
-            k = k + 1
+        var r = start
+        while r < limit:
+            h = h + self.row_heights[r as i32]
+            if r > start and r > 0:
+                h = h + (self.row_y[r as i32] - (self.row_y[(r - 1) as i32] + self.row_heights[(r - 1) as i32]))
+            r = r + 1
         h
