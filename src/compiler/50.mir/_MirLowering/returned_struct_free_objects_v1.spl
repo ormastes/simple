@@ -1823,6 +1823,143 @@ impl MirLowering:
                 false
             case _: false
 
+    fn m6_fn_param_borrowed_v1(body: HirBlock, target_id: i64, fn_borrowing: Dict<text, [bool]>, depth: i64) -> bool:
+        """True when function-typed parameter `target_id` is only invoked
+        directly (`f(...)`), forwarded positionally to a proven-borrowing
+        function parameter in `fn_borrowing`, or captured by a lambda passed
+        directly as a positional argument to a proven-borrowing parameter whose
+        body also borrows `target_id` (fail-closed on return, store, alias,
+        capture, cast, or unknown call)."""
+        var work: [HirNode] = hir_children_of_block(body)
+        var wi = 0
+        while wi < work.len():
+            val node = work[wi]
+            wi = wi + 1
+            var descend = true
+            match node:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Let(sym, _, _):
+                            if sym.id == target_id:
+                                return false
+                        case HirStmtKind.Assign(target, _, _):
+                            if rsf_bare_symbol_v1(target) == target_id:
+                                return false
+                        case _: ()
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                            if sym.id == target_id:
+                                return false
+                        case HirExprKind.Call(callee, args, type_args):
+                            if rsf_bare_symbol_v1(callee) == target_id:
+                                descend = false
+                                for a in args:
+                                    work.push(HirNode.Expr(a.value))
+                            elif type_args.len() == 0:
+                                val link = self.rsf_direct_callee_link_v1(callee).replace("::", ".")
+                                if link != "" and fn_borrowing.has(link):
+                                    val bflags: [bool] = fn_borrowing[link]
+                                    var any_named = false
+                                    for a in args:
+                                        if a.has_name:
+                                            any_named = true
+                                            break
+                                    if not any_named and args.len() == bflags.len():
+                                        descend = false
+                                        work.push(HirNode.Expr(callee))
+                                        var ai = 0
+                                        while ai < args.len():
+                                            val arg_e = args[ai].value
+                                            if bflags[ai]:
+                                                if rsf_bare_symbol_v1(arg_e) == target_id:
+                                                    ()
+                                                else:
+                                                    var lam_ok = false
+                                                    match arg_e.kind:
+                                                        case HirExprKind.Lambda(lparams, lbody, _):
+                                                            if depth < 4:
+                                                                var lp_ok = true
+                                                                for lp in lparams:
+                                                                    if lp.symbol.id == target_id or lp.has_default:
+                                                                        lp_ok = false
+                                                                        break
+                                                                if lp_ok and self.m6_fn_param_borrowed_v1(rsf_expr_to_block_v1(lbody), target_id, fn_borrowing, depth + 1):
+                                                                    lam_ok = true
+                                                        case _: ()
+                                                    if not lam_ok:
+                                                        work.push(HirNode.Expr(arg_e))
+                                            else:
+                                                work.push(HirNode.Expr(arg_e))
+                                            ai = ai + 1
+                        case HirExprKind.MethodCall(recv, _, args, resolution):
+                            var mlink = ""
+                            var moff: i64 = 0
+                            match resolution:
+                                case InstanceMethod(_, method_id):
+                                    mlink = self.rsf_method_link_norm_v1(method_id)
+                                    moff = 1
+                                case StaticMethod(_, method_id):
+                                    mlink = self.rsf_method_link_norm_v1(method_id)
+                                    moff = 0
+                                case _: ()
+                            if mlink != "" and fn_borrowing.has(mlink):
+                                val bflags: [bool] = fn_borrowing[mlink]
+                                var any_named = false
+                                for a in args:
+                                    if a.has_name:
+                                        any_named = true
+                                        break
+                                if not any_named and args.len() + moff == bflags.len():
+                                    descend = false
+                                    work.push(HirNode.Expr(recv))
+                                    var ai = 0
+                                    while ai < args.len():
+                                        val arg_e = args[ai].value
+                                        val pi = ai + moff
+                                        if pi < bflags.len() and bflags[pi]:
+                                            if rsf_bare_symbol_v1(arg_e) == target_id:
+                                                ()
+                                            else:
+                                                var lam_ok = false
+                                                match arg_e.kind:
+                                                    case HirExprKind.Lambda(lparams, lbody, _):
+                                                        if depth < 4:
+                                                            var lp_ok = true
+                                                            for lp in lparams:
+                                                                if lp.symbol.id == target_id or lp.has_default:
+                                                                    lp_ok = false
+                                                                    break
+                                                            if lp_ok and self.m6_fn_param_borrowed_v1(rsf_expr_to_block_v1(lbody), target_id, fn_borrowing, depth + 1):
+                                                                lam_ok = true
+                                                    case _: ()
+                                                if not lam_ok:
+                                                    work.push(HirNode.Expr(arg_e))
+                                        else:
+                                            work.push(HirNode.Expr(arg_e))
+                                        ai = ai + 1
+                        case HirExprKind.For(vsym, _, _, _):
+                            if vsym.id == target_id:
+                                return false
+                        case HirExprKind.Lambda(_, _, _):
+                            if rsf_mentioned_v1(node, target_id):
+                                return false
+                            descend = false
+                        case HirExprKind.Cast(_, _) | HirExprKind.As(_, _):
+                            if rsf_mentioned_v1(node, target_id):
+                                return false
+                        case HirExprKind.Await(_) | HirExprKind.Yield(_) | HirExprKind.CustomBlock(_, _) | HirExprKind.InlineAsm(_) | HirExprKind.InlineAsmMatch(_) | HirExprKind.LossBlock(_) | HirExprKind.NogradBlock(_):
+                            return false
+                        case HirExprKind.UnsafeBlock(_) | HirExprKind.ConvertCall(_, _) | HirExprKind.With(_, _) | HirExprKind.Comprehension(_, _, _) | HirExprKind.HostGpuLane(_, _, _, _):
+                            if rsf_mentioned_v1(node, target_id):
+                                return false
+                        case _: ()
+                case _: ()
+            if descend:
+                for child in hir_children_of(node):
+                    work.push(child)
+        true
+
     me compute_m6_extra_summaries_v1(module: HirModule):
         """Module-wide summaries consumed solely by post-MIR M6 drop insertion:
         - `m6_borrowing_params`: per-callable non-escaping struct/unit/class params
@@ -1908,6 +2045,53 @@ impl MirLowering:
                 pi = pi + 1
             if any_true:
                 self.m6_borrowing_params[link_name] = flags
+
+        # 1b. Non-escaping function-typed (`fn(...) -> ...`) parameter flags (least-fixpoint).
+        var fn_borrowing: Dict<text, [bool]> = {}
+        var grew_fn = true
+        var pass_fn = 0
+        while grew_fn and pass_fn < 4:
+            grew_fn = false
+            pass_fn = pass_fn + 1
+            ei = 0
+            while ei < eligible.len():
+                val fn_def: HirFunction = eligible[ei]
+                val link_name = eligible_links[ei]
+                ei = ei + 1
+                if bad_links.has(link_name):
+                    continue
+                val prev_flags: [bool] = fn_borrowing.get(link_name) ?? []
+                var next_flags: [bool] = []
+                var updated = false
+                var pi = 0
+                while pi < fn_def.params.len():
+                    val param: HirParam = fn_def.params[pi]
+                    var is_fb = if pi < prev_flags.len(): prev_flags[pi] else: false
+                    if not is_fb and not param.is_mutable and not param.has_default:
+                        var is_fn_ty = false
+                        match param.type_.kind:
+                            case HirTypeKind.Function(_, _, _): is_fn_ty = true
+                            case _: ()
+                        if is_fn_ty and self.m6_fn_param_borrowed_v1(fn_def.body, param.symbol.id, fn_borrowing, 0):
+                            is_fb = true
+                            updated = true
+                    next_flags.push(is_fb)
+                    pi = pi + 1
+                if updated:
+                    fn_borrowing[link_name] = next_flags
+                    grew_fn = true
+        for flink in fn_borrowing.keys():
+            val fflags: [bool] = fn_borrowing[flink]
+            var merged: [bool] = self.m6_borrowing_params.get(flink) ?? []
+            var fi2 = 0
+            while fi2 < fflags.len():
+                if fi2 < merged.len():
+                    if fflags[fi2]:
+                        merged[fi2] = true
+                else:
+                    merged.push(fflags[fi2])
+                fi2 = fi2 + 1
+            self.m6_borrowing_params[flink] = merged
 
         # 2. Fresh struct / unit returns (including operator methods & forwarding wrappers, 2-pass fixpoint).
         var fresh_su: Dict<text, bool> = {}
