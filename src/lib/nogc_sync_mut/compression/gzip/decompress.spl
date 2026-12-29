@@ -4,7 +4,9 @@ use std.nogc_sync_mut.compression.gzip.header.{
     gzip_header_parse_at, gzip_header_size, gzip_footer_parse, gzip_footer_validate,
     gzip_header_parse_at_bytes, gzip_footer_parse_bytes, gzip_footer_validate_bytes
 }
-use std.nogc_sync_mut.compression.gzip.inflate.{inflate_member, inflate_member_bounded, InflateOut}
+use std.nogc_sync_mut.compression.gzip.inflate.{inflate_member_bounded, InflateOut}
+
+val GZIP_MAX_DECOMPRESSED_BYTES: i64 = 256 * 1024 * 1024
 
 # The package profile admits exactly one gzip member. Enforce its expanded
 # size while decoding rather than trusting the untrusted trailer's ISIZE.
@@ -41,13 +43,24 @@ pub fn gzip_decompress(data: [u8]) -> [u8]?:
     var pos = 0
     while pos < data.len():
         val header_info = gzip_header_parse_at(data, pos)?
-        val body = inflate_member(data, gzip_header_size(header_info))?
+        val body_start = gzip_header_size(header_info)
+        if body_start < pos + 10 or body_start > data.len() - 8:
+            return None
+        val remaining_budget = GZIP_MAX_DECOMPRESSED_BYTES - result.len()
+        if remaining_budget < 0:
+            return None
+        val body = inflate_member_bounded(data, body_start, remaining_budget)?
         val member = body.output
+        if body.end < body_start or body.end > data.len() - 8:
+            return None
         # A missing (truncated) trailer follows the same nil failure path.
         val footer_info = gzip_footer_parse(data, body.end)?
         if not gzip_footer_validate(footer_info, member, member.len()):
             return None
         for b in member:
             result.push(b)
-        pos = body.end + 8
+        val next_pos = body.end + 8
+        if next_pos <= pos:
+            return None
+        pos = next_pos
     return result

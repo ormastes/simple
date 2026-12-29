@@ -72,43 +72,81 @@ fn _b64_decode_to_u8(b64_text: text) -> [u8]:
         count = count + 1
     result
 
-fn _find_begin_marker(text_content: text, start_pos: i64) -> i64:
+# Bounds to prevent resource exhaustion and label injection
+val _PEM_MAX_INPUT_BYTES: i64 = 16777216
+val _PEM_MAX_BLOCKS: i64 = 1024
+val _PEM_MAX_LABEL_BYTES: i64 = 64
+
+fn _is_valid_pem_label(label: text) -> bool:
+    """Validate a PEM encapsulation label per RFC 7468 §2."""
+    val n = label.byte_len()
+    if n < 1 or n > _PEM_MAX_LABEL_BYTES:
+        return false
+    var idx: i64 = 0
+    for byte in label.bytes():
+        val code = byte.to_i64()
+        if code < 32 or code > 126:
+            return false
+        if (idx == 0 or idx == n - 1) and (code == 32 or code == 45):
+            return false
+        idx = idx + 1
+    true
+
+fn _pem_find_bytes(haystack: [u8], needle: [u8], start_pos: i64, end_pos: i64) -> i64:
+    """Find `needle` within `haystack[start_pos..end_pos]` in linear scan."""
+    val nlen = needle.len() as i64
+    if nlen == 0:
+        return start_pos
+    val limit = end_pos - nlen
+    var i: i64 = start_pos
+    while i <= limit:
+        if haystack[i] == needle[0]:
+            var j: i64 = 1
+            var matched = true
+            while j < nlen:
+                if haystack[i + j] != needle[j]:
+                    matched = false
+                    break
+                j = j + 1
+            if matched:
+                return i
+        i = i + 1
+    -1
+
+fn _find_begin_marker(haystack: [u8], begin_needle: [u8], start_pos: i64) -> i64:
     """Find the next '-----BEGIN ' marker starting from start_pos.
 
-    Returns the index or -1 if not found.
+    Returns the byte index or -1 if not found.
     """
-    val marker = "-----BEGIN "
-    val sub = text_content.substring(start_pos, text_content.byte_len())
-    val idx = sub.index_of(marker)
-    if idx < 0:
-        return -1
-    start_pos + idx
+    _pem_find_bytes(haystack, begin_needle, start_pos, haystack.len() as i64)
 
-fn _extract_label(text_content: text, begin_pos: i64) -> text:
-    """Extract the label from a BEGIN marker line.
+fn _extract_label(text_content: text, haystack: [u8], dashes_needle: [u8], begin_pos: i64) -> text:
+    """Extract and validate the label from a BEGIN marker line.
 
     Given '-----BEGIN CERTIFICATE-----', returns 'CERTIFICATE'.
+    Returns "" if missing, overlong, or containing invalid label characters.
     """
-    val prefix = "-----BEGIN "
-    val suffix = "-----"
-    val after_prefix = begin_pos + prefix.byte_len()
-    val rest = text_content.substring(after_prefix, text_content.byte_len())
-    val suffix_pos = rest.index_of(suffix)
-    if suffix_pos < 0:
+    val after_prefix: i64 = begin_pos + 11
+    val total = haystack.len() as i64
+    val max_end = if after_prefix + _PEM_MAX_LABEL_BYTES + 5 < total:
+        after_prefix + _PEM_MAX_LABEL_BYTES + 5
+    else:
+        total
+    val suffix_pos = _pem_find_bytes(haystack, dashes_needle, after_prefix, max_end)
+    if suffix_pos <= after_prefix:
         return ""
-    rest.substring(0, suffix_pos)
+    val label = text_content.substring(after_prefix, suffix_pos)
+    if not _is_valid_pem_label(label):
+        return ""
+    label
 
-fn _find_end_marker(text_content: text, label: text, start_pos: i64) -> i64:
+fn _find_end_marker(haystack: [u8], label: text, start_pos: i64) -> i64:
     """Find the matching END marker for a given label.
 
-    Returns the index or -1 if not found.
+    Returns the byte index or -1 if not found.
     """
     val marker = "-----END " + label + "-----"
-    val sub = text_content.substring(start_pos, text_content.byte_len())
-    val idx = sub.index_of(marker)
-    if idx < 0:
-        return -1
-    start_pos + idx
+    _pem_find_bytes(haystack, marker.bytes(), start_pos, haystack.len() as i64)
 
 # ============================================================================
 # Public API
@@ -126,33 +164,36 @@ fn parse_pem(pem_text: text) -> [PemBlock]:
             print(block.label)        # "CERTIFICATE"
             print(block.der_bytes.len())  # DER byte count
     """
+    val total_len = pem_text.byte_len()
+    if total_len == 0 or total_len > _PEM_MAX_INPUT_BYTES:
+        return []
+    val haystack = pem_text.bytes()
+    val begin_needle = "-----BEGIN ".bytes()
+    val dashes_needle = "-----".bytes()
     var blocks: [PemBlock] = []
     var pos: i64 = 0
-    val total_len = pem_text.byte_len()
 
-    while pos < total_len:
-        val begin_pos = _find_begin_marker(pem_text, pos)
+    while pos < total_len and (blocks.len() as i64) < _PEM_MAX_BLOCKS:
+        val begin_pos = _find_begin_marker(haystack, begin_needle, pos)
         if begin_pos < 0:
             break
 
-        val label = _extract_label(pem_text, begin_pos)
+        val label = _extract_label(pem_text, haystack, dashes_needle, begin_pos)
         if label == "":
             break
 
-        val header_line = "-----BEGIN " + label + "-----"
-        val body_start = begin_pos + header_line.byte_len()
+        val body_start: i64 = begin_pos + 11 + label.byte_len() + 5
 
-        val end_pos = _find_end_marker(pem_text, label, body_start)
+        val end_pos = _find_end_marker(haystack, label, body_start)
         if end_pos < 0:
             break
 
         val b64_body = pem_text.substring(body_start, end_pos)
         val der = _b64_decode_to_u8(b64_body)
 
-        val footer_line = "-----END " + label + "-----"
         blocks.push(PemBlock(label: label, der_bytes: der))
 
-        pos = end_pos + footer_line.byte_len()
+        pos = end_pos + 9 + label.byte_len() + 5
 
     blocks
 
@@ -203,5 +244,7 @@ fn is_pem(text_content: text) -> bool:
         is_pem("-----BEGIN CERTIFICATE-----\\n...")  # true
         is_pem("not pem data")                       # false
     """
+    if text_content.byte_len() > _PEM_MAX_INPUT_BYTES:
+        return false
     val idx = text_content.index_of("-----BEGIN ")
     idx >= 0

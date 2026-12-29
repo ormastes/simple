@@ -24,7 +24,7 @@ use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope,
 use compiler.backend.interpreter_binop.{interp_mixed_order, interp_repeat_text, interp_u64_order}
 use compiler.backend.interpreter_optional.{interp_goes_to_optional_place, interp_is_accessor_call, interp_is_option, interp_mark_opens_element, interp_open_accessor, interp_open_number, interp_open_operand, interp_open_scalar, interp_present_inner, interp_read_accessor, interp_read_option, interp_absent, interp_hir_type_name, enum_pattern_takes_present_v1}
 use compiler.hir.presence_tested_symbols_v1.{hir_option_method_name_v1}
-use compiler.backend.interpreter_places.{INTERP_DICT_KEY_ROOT, interp_pinned_index_key_expr, interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind, interp_end_element_base, interp_is_last_call, interp_untyped_sources, interp_type_is_concrete, interp_type_has_unsigned_int, interp_type_needs_format_type}
+use compiler.backend.interpreter_places.{INTERP_DICT_KEY_ROOT, _interp_clone_dict_entries, _interp_dict_with, _interp_dict_without, interp_peek_object_handle, interp_peek_object_field_container, interp_pinned_index_key_expr, interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind, interp_end_element_base, interp_is_last_call, interp_untyped_sources, interp_type_is_concrete, interp_type_has_unsigned_int, interp_type_needs_format_type}
 use compiler.backend.interpreter_place_args.{interp_pure_or_lit_arg}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
 use std.common.encoding.external_text.{bytes_to_text_checked}
@@ -1714,19 +1714,50 @@ impl InterpreterBackendImpl:
                 return Ok(Value.Nil)
             case _: ()
         # interp_push_receiver_name, read inline (no HirExpr entry copy per
-        # discarded statement).
+        # discarded statement). Also detects discarded `obj.f.push(v)` and
+        # discarded plain-var `d.set(k, v)` / `d.insert(k, v)`.
         var push_name = ""
+        var field_push_handle: i64 = -1
+        var field_push_name = ""
+        var dict_set_name = ""
         match expr.kind:
             case HirExprKind.MethodCall(precv, pmname, pmargs, pres):
-                if (pmname == "push" or pmname == "append") and pmargs.len() == 1:
-                    match pres:
-                        case MethodResolution.Unresolved:
+                match pres:
+                    case MethodResolution.Unresolved:
+                        if (pmname == "push" or pmname == "append") and pmargs.len() == 1:
+                            val pdisc = interp_enum_discriminant_raw(precv.kind)
+                            if pdisc == 21232742 or pdisc == 14:  # hash("Field") | native index
+                                match precv.kind:
+                                    case HirExprKind.Field(pbase, pfname, _):
+                                        val ph = interp_peek_object_handle(pbase, ctx)
+                                        if ph >= 0:
+                                            field_push_handle = ph
+                                            field_push_name = pfname
+                                    case _: ()
+                            else:
+                                match precv.kind:
+                                    case HirExprKind.NamedVar(_, prn): push_name = prn
+                                    case HirExprKind.Var(prs): push_name = resolve_sym_name(prs, ctx)
+                                    case _: ()
+                        elif (pmname == "set" or pmname == "insert") and pmargs.len() == 2:
                             match precv.kind:
-                                case HirExprKind.NamedVar(_, prn): push_name = prn
-                                case HirExprKind.Var(prs): push_name = resolve_sym_name(prs, ctx)
+                                case HirExprKind.NamedVar(_, drn): dict_set_name = drn
+                                case HirExprKind.Var(drs): dict_set_name = resolve_sym_name(drs, ctx)
                                 case _: ()
-                        case _: ()
+                    case _: ()
             case _: ()
+        if field_push_handle >= 0 and field_push_name != "":
+            ctx.env.set_field_push_keep(field_push_handle, field_push_name)
+            val fres = self.eval_expr(expr, ctx)
+            ctx.env.clear_field_push_keep()
+            ctx.env.store.clear_lent_field()
+            return fres
+        if dict_set_name != "":
+            ctx.env.set_dict_keep(dict_set_name)
+            val dres = self.eval_expr(expr, ctx)
+            ctx.env.set_dict_keep("")
+            ctx.env.store.clear_lent_field()
+            return dres
         if push_name == "":
             # A discarded call whose callee ended in a push onto a transferred
             # `mut` parameter (`add(xs, v)` with `fn add(mut xs, v): xs.push(v)`)
@@ -1737,6 +1768,7 @@ impl InterpreterBackendImpl:
             val tail_name = interp_lent_tail_take(expr.span)
             if tail_name != "":
                 ctx.env.reown_pushed_array(tail_name)
+            ctx.env.store.clear_lent_field()
             return call_res
         ctx.env.set_push_keep(push_name)
         val res = self.eval_expr(expr, ctx)
@@ -1744,6 +1776,7 @@ impl InterpreterBackendImpl:
         # The statement discarded the pushed array: no later reader may treat
         # it as a returned (lent) value.
         ctx.env.take_lent_array()
+        ctx.env.store.clear_lent_field()
         res
 
     fn eval_builtin_method(receiver_in: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span, bracket_slice: bool) -> Result<Value, BackendError>:
@@ -1752,13 +1785,24 @@ impl InterpreterBackendImpl:
         # mutating builtins) reuse its value.
         var receiver: HirExpr = receiver_in
         if interp_copyout_pin_candidate(receiver_in):
-            receiver = self.copyout_prepin_expr(receiver_in, ctx)?
-        # `name.push(v)` on a plain array variable keeps value semantics without
-        # copying per push (eval_named_array_push).
-        # The receiver's plain variable name, read inline (no HirExpr entry
-        # copy) and only for the four methods below.
+            val saved_fkh = ctx.env.field_push_keep_handle
+            val saved_fkn = ctx.env.field_push_keep_name
+            if saved_fkh >= 0:
+                ctx.env.clear_field_push_keep()
+            val prepin_res = self.copyout_prepin_expr(receiver_in, ctx)
+            if saved_fkh >= 0:
+                ctx.env.set_field_push_keep(saved_fkh, saved_fkn)
+            receiver = prepin_res?
+        # `name.push(v)` on a plain array variable and `obj.f.push(v)` on a
+        # class (`Value.Object`) array field keep value semantics without
+        # copying per push (`eval_named_array_push` / `eval_object_field_push`).
+        # Plain-var `Dict.set`/`insert`/`remove` and non-escaping `Array`/`Dict`
+        # queries (`len`/`is_empty`/`has`/`contains_key`/`contains`/`get`) also
+        # peek without revoking container ownership.
+        val is_dict_peek_query = method_name == "has" or method_name == "contains_key" or method_name == "contains" or method_name == "get"
+        val is_dict_mut_method = method_name == "set" or method_name == "insert" or method_name == "remove"
         var fast_recv_name = ""
-        if is_array_fast_binding_peek_method(method_name):
+        if is_array_fast_binding_peek_method(method_name) or is_dict_peek_query or is_dict_mut_method:
             match receiver.kind:
                 case HirExprKind.NamedVar(_, frn): fast_recv_name = frn
                 case HirExprKind.Var(frs): fast_recv_name = resolve_sym_name(frs, ctx)
@@ -1768,9 +1812,24 @@ impl InterpreterBackendImpl:
             if push_name != "" and push_name != "self":
                 if val pushed = self.eval_named_array_push(push_name, args[0].value, ctx, span)?:
                     return Ok(pushed)
-        # `name.len()` / `name.is_empty()` read the binding without forgetting
-        # its ownership: the array does not escape, so a later push or index
-        # store still writes in place.
+            elif push_name == "":
+                val rdisc = interp_enum_discriminant_raw(receiver.kind)
+                if rdisc == 21232742 or rdisc == 14:  # hash("Field") | native index
+                    match receiver.kind:
+                        case HirExprKind.Field(fbase, fname, _):
+                            if val fpushed = self.eval_object_field_push(receiver, fbase, fname, args[0].value, ctx, span)?:
+                                return Ok(fpushed)
+                        case _: ()
+        if args.len() == 2 and (method_name == "set" or method_name == "insert"):
+            if fast_recv_name != "" and fast_recv_name != "self":
+                if val dset = self.eval_named_dict_set(fast_recv_name, args[0].value, args[1].value, ctx, span)?:
+                    return Ok(dset)
+        if args.len() == 1 and method_name == "remove":
+            if fast_recv_name != "" and fast_recv_name != "self":
+                if val drem = self.eval_named_dict_remove(fast_recv_name, args[0].value, ctx, span)?:
+                    return Ok(drem)
+        # Non-escaping zero-arg `len()` / `is_empty()` peek for plain vars and
+        # `Value.Object` container fields.
         if args.len() == 0 and not ctx.strict_mem and is_array_zero_arg_peek_method(method_name):
             val len_name = fast_recv_name
             if len_name != "":
@@ -1778,7 +1837,85 @@ impl InterpreterBackendImpl:
                     case Value.Array(len_elems):
                         if is_array_length_method(method_name): return Ok(backend_value_int_v1(len_elems.len()))
                         return Ok(backend_value_bool_v1(len_elems.len() == 0))
+                    case Value.Dict(len_entries):
+                        if method_name == "len": return Ok(backend_value_int_v1(len_entries.len()))
+                        if method_name == "is_empty": return Ok(backend_value_bool_v1(len_entries.len() == 0))
                     case _: ()
+            elif val fcontainer = interp_peek_object_field_container(receiver, ctx):
+                match fcontainer:
+                    case Value.Array(len_elems):
+                        if is_array_length_method(method_name): return Ok(backend_value_int_v1(len_elems.len()))
+                        return Ok(backend_value_bool_v1(len_elems.len() == 0))
+                    case Value.Dict(len_entries):
+                        if method_name == "len": return Ok(backend_value_int_v1(len_entries.len()))
+                        if method_name == "is_empty": return Ok(backend_value_bool_v1(len_entries.len() == 0))
+                    case _: ()
+        # Non-escaping `Dict` query peek (`has` / `contains_key` / `contains` /
+        # `get`) for plain vars and `Value.Object` dict fields. Re-peeks after
+        # non-pure argument evaluation (Decision 49) and never falls through
+        # after evaluating arguments.
+        if not ctx.strict_mem and is_dict_peek_query and ((args.len() == 1) or (method_name == "get" and args.len() == 2)):
+            var peek_dict_v: Value = Value.Nil
+            if fast_recv_name != "":
+                peek_dict_v = ctx.env.resolve_binding_peek(fast_recv_name).value ?? Value.Nil
+            elif val fcontainer = interp_peek_object_field_container(receiver, ctx):
+                peek_dict_v = fcontainer
+            match peek_dict_v:
+                case Value.Dict(_):
+                    val arg0_pure = interp_pure_or_lit_arg(args[0].value)
+                    val arg1_pure = args.len() < 2 or interp_pure_or_lit_arg(args[1].value)
+                    val pk_arg = self.eval_expr(args[0].value, ctx)?
+                    var pdef_arg: Value = Value.Nil
+                    if args.len() == 2:
+                        pdef_arg = self.eval_expr(args[1].value, ctx)?
+                    var post_dict_v = peek_dict_v
+                    if not (arg0_pure and arg1_pure):
+                        if fast_recv_name != "":
+                            post_dict_v = ctx.env.resolve_binding_peek(fast_recv_name).value ?? Value.Nil
+                        elif val fcontainer2 = interp_peek_object_field_container(receiver, ctx):
+                            post_dict_v = fcontainer2
+                        else:
+                            post_dict_v = Value.Nil
+                    match post_dict_v:
+                        case Value.Dict(peek_entries):
+                            val pk_opt: text? = backend_dict_key_encode_v1(pk_arg)
+                            if pk_opt.is_some():
+                                val pkey: text = pk_opt.unwrap()
+                                if method_name == "get":
+                                    val phit: Value? = peek_entries.get(pkey)
+                                    if args.len() == 1:
+                                        if phit.is_some():
+                                            return Ok(interp_read_option(phit.unwrap()))
+                                        return Ok(backend_value_option_v1(None))
+                                    if phit.is_some():
+                                        return Ok(phit.unwrap())
+                                    return Ok(pdef_arg)
+                                return Ok(backend_value_bool_v1(peek_entries.has(pkey)))
+                            if interp_absent(pk_arg):
+                                return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
+                            var fallback_a: [Value] = [pk_arg]
+                            if args.len() == 2:
+                                fallback_a.push(pdef_arg)
+                            # Revoke container ownership before handing the
+                            # peeked Dict to a UFCS free function, which may
+                            # capture or retain an alias to it.
+                            if fast_recv_name != "":
+                                ctx.env.forget_owned_dict(fast_recv_name)
+                            else:
+                                val ufcs_rdisc = interp_enum_discriminant_raw(receiver.kind)
+                                if ufcs_rdisc == 21232742 or ufcs_rdisc == 14:  # hash("Field") | native index
+                                    match receiver.kind:
+                                        case HirExprKind.Field(uf_base, uf_name, _):
+                                            val fh = interp_peek_object_handle(uf_base, ctx)
+                                            if fh >= 0:
+                                                val _ = ctx.env.store.get_field(fh, uf_name)
+                                        case _: ()
+                            if val ufcs_res = self.try_eval_unresolved_ufcs_free_fn_v1(receiver, post_dict_v, method_name, args, fallback_a, None, [], ctx, span):
+                                return ufcs_res
+                            return Err(BackendError.type_error("dict key must be text, int, struct, or tuple", Some(span)))
+                        case _:
+                            return Err(BackendError.type_error("dict receiver was rebound to a non-dict during argument evaluation", Some(span)))
+                case _: ()
         ctx.env.set_last_return_value_type(None)
         val raw_recv = self.eval_expr(receiver, ctx)?
         val recv_ret_vty = ctx.env.take_last_return_value_type()
@@ -1881,6 +2018,8 @@ impl InterpreterBackendImpl:
                     case _: ()
             um_i = um_i + 1
         val um_kept = self.xfer_release(um_xfer, ctx)
+        if ctx.env.store.lent_field_handle >= 0:
+            ctx.env.store.clear_lent_field()
         val um_mutating = _interp_method_is_mutating_v1(method_name)
         recv = self.receiver_after_args_checked(receiver, recv, args, um_xfer, um_mutating, ctx)?
         match recv:
@@ -3722,6 +3861,114 @@ impl InterpreterBackendImpl:
                 Ok(Some(grown))
             case _:
                 Err(BackendError.type_error("{name}.push: the argument rebound {name} to a non-array", Some(span)))
+
+    fn eval_object_field_push(receiver: HirExpr, fbase: HirExpr, fname: text, item_expr: HirExpr, ctx: EvalContext, span: Span) -> Result<Value?, BackendError>:
+        """`obj.f.push(v)` on a `Value.Object` array field. Evaluates `item_expr`
+        BEFORE checking `owns_field` so any side-effecting read of `obj.f` inside
+        `item_expr` revokes ownership first. Leaves `Value.Struct` and arbitrary
+        side-effecting base expressions untouched (returns `Ok(None)` without
+        evaluating `item_expr`)."""
+        val init_handle = interp_peek_object_handle(fbase, ctx)
+        val keep = ctx.env.take_field_push_keep(init_handle, fname)
+        if init_handle < 0:
+            return Ok(None)
+        match ctx.env.store.peek_field(init_handle, fname) ?? Value.Nil:
+            case Value.Array(_): ()
+            case _: return Ok(None)
+        var item = self.eval_expr(item_expr, ctx)?
+        if ctx.env.store.lent_field_handle >= 0:
+            ctx.env.store.clear_lent_field()
+        item = self.value_for_list(receiver, item_expr, item, ctx, span)?
+        val now_handle = interp_peek_object_handle(fbase, ctx)
+        if now_handle < 0:
+            return Err(BackendError.type_error("{fname}.push: the argument rebound the receiver object", Some(span)))
+        val owned = ctx.env.store.owns_field(now_handle, fname)
+        match ctx.env.store.peek_field(now_handle, fname) ?? Value.Nil:
+            case Value.Array(elems):
+                val grown = backend_value_array_v1(_interp_push_value(elems, item, owned))
+                if keep and now_handle == init_handle:
+                    ctx.env.store.set_owned_field(now_handle, fname, grown)
+                else:
+                    ctx.env.store.set_field(now_handle, fname, grown)
+                    ctx.env.store.set_lent_field(now_handle, fname, span.start, span.end, span.line, span.col)
+                Ok(Some(grown))
+            case _:
+                Err(BackendError.type_error("{fname}.push: the argument rebound field {fname} to a non-array", Some(span)))
+
+    fn eval_named_dict_set(name: text, key_expr: HirExpr, val_expr: HirExpr, ctx: EvalContext, span: Span) -> Result<Value?, BackendError>:
+        """`d.set(k, v)` / `d.insert(k, v)` on a plain Dict variable. Evaluates
+        key and value BEFORE checking `owns_dict`. Keeps ownership only when the
+        statement discards the returned Dict (`Environment.dict_keep`)."""
+        val keep = ctx.env.take_dict_keep(name)
+        if ctx.strict_mem and ctx.env.is_uninit(name):
+            return Ok(None)
+        match ctx.env.resolve_binding_peek(name).value ?? Value.Nil:
+            case Value.Dict(_): ()
+            case _: return Ok(None)
+        val k_val = self.eval_expr(key_expr, ctx)?
+        val v_val = self.eval_expr(val_expr, ctx)?
+        val sk_opt: text? = backend_dict_key_encode_v1(k_val)
+        if sk_opt.is_none():
+            if interp_absent(k_val):
+                return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
+            return Err(BackendError.type_error("dict key must be text, int, struct, or tuple", Some(span)))
+        val sk: text = sk_opt.unwrap()
+        val now: ResolvedBinding = ctx.env.resolve_binding_peek(name)
+        val owned = ctx.env.owns_dict(name, now.scope_index)
+        match now.value ?? Value.Nil:
+            case Value.Dict(entries):
+                val de: Dict<text, Value> = entries
+                val updated = if owned:
+                    _interp_dict_with(de, sk, v_val)
+                else:
+                    var cloned = _interp_clone_dict_entries(de)
+                    cloned[sk] = v_val
+                    cloned
+                val new_dict = Value.Dict(updated)
+                if keep:
+                    ctx.env.store_owned_dict_binding(now.scope_index, name, new_dict)
+                else:
+                    ctx.env.store_binding(now.scope_index, name, new_dict)
+                Ok(Some(new_dict))
+            case _:
+                Err(BackendError.type_error("{name}.set: the argument rebound {name} to a non-dict", Some(span)))
+
+    fn eval_named_dict_remove(name: text, key_expr: HirExpr, ctx: EvalContext, span: Span) -> Result<Value?, BackendError>:
+        """`d.remove(k)` on a plain Dict variable. Returns `Option(old)`, so
+        the Dict never escapes via the return value."""
+        if ctx.strict_mem and ctx.env.is_uninit(name):
+            return Ok(None)
+        match ctx.env.resolve_binding_peek(name).value ?? Value.Nil:
+            case Value.Dict(_): ()
+            case _: return Ok(None)
+        val k_val = self.eval_expr(key_expr, ctx)?
+        val rk_opt: text? = backend_dict_key_encode_v1(k_val)
+        if rk_opt.is_none():
+            if interp_absent(k_val):
+                return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
+            return Err(BackendError.type_error("dict key must be text, int, struct, or tuple", Some(span)))
+        val rkey: text = rk_opt.unwrap()
+        val now: ResolvedBinding = ctx.env.resolve_binding_peek(name)
+        val owned = ctx.env.owns_dict(name, now.scope_index)
+        match now.value ?? Value.Nil:
+            case Value.Dict(entries):
+                val de: Dict<text, Value> = entries
+                val old: Value? = de.get(rkey)
+                if old.is_none():
+                    return Ok(Some(backend_value_option_v1(None)))
+                val updated = if owned:
+                    _interp_dict_without(de, rkey)
+                else:
+                    var kept: Dict<text, Value> = {}
+                    for k2 in de.keys():
+                        if k2 != rkey:
+                            val kv: Value? = de.get(k2)
+                            kept[k2] = kv.unwrap()
+                    kept
+                ctx.env.store_owned_dict_binding(now.scope_index, name, Value.Dict(updated))
+                Ok(Some(backend_value_option_v1(old)))
+            case _:
+                Err(BackendError.type_error("{name}.remove: the argument rebound {name} to a non-dict", Some(span)))
 
     fn write_back(target: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
         """Store a mutated value back into the variable or place a mutating method was called on."""

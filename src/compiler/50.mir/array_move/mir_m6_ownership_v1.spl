@@ -1114,6 +1114,7 @@ fn mir_m6_drop_insertion_v1(
     var option_variant_of: Dict<i64, i64> = {}
     var option_enum_id_of: Dict<i64, i64> = {}
     var closure_fn_ptrs: Dict<i64, i64> = {}
+    var closure_lifted_fn: Dict<i64, text> = {}
     var trait_vtable_locals: Dict<i64, bool> = {}
     var get_field_src: Dict<i64, i64> = {}
     var get_field_idx: Dict<i64, i64> = {}
@@ -1538,9 +1539,15 @@ fn mir_m6_drop_insertion_v1(
                             cand_order.push(did)
                         elif not is_rt and m6_op_local(callee_op) < 0 and cname.starts_with("__simple_trait_copy_"):
                             trait_copy_calls[did] = true
-                        elif is_rt and (cname == "rt_closure_new" or cname == "rt_core_closure_new_native_i64_0_v1"):
+                        elif is_rt and (cname == "rt_closure_new" or cname == "rt_core_closure_new_native_i64_0_v1" or cname == "rt_closure_new_text_borrow"):
                             cand_kind[did] = M6_DROP_CLOSURE
-                            cand_order.push(did)
+                            if not cand_in_order.contains(did):
+                                cand_in_order[did] = true
+                                cand_order.push(did)
+                            if args.len() >= 1:
+                                val lifted_n = m6_op_callee_name(args[0])
+                                if lifted_n != "":
+                                    closure_lifted_fn[did] = lifted_n
                         elif is_rt and cname == "rt_enum_new" and args.len() == 3 and call_arg0 >= 0:
                             cand_kind[did] = M6_DROP_OPTION_BOX
                             cand_order.push(did)
@@ -2349,9 +2356,29 @@ fn mir_m6_drop_insertion_v1(
                 elif kind == M6_DROP_CLOSURE:
                     if u.is_call_indirect_callee:
                         ()
+                    elif not u.is_runtime and m6_is_borrowing_arg(borrowing_params, u.callee, u.arg_pos):
+                        ()
+                    elif not u.is_runtime and u.arg_pos == 0 and u.callee != "" and closure_lifted_fn.contains(root) and u.callee == closure_lifted_fn[root]:
+                        ()
+                    elif not u.is_runtime and u.callee == "" and u.arg_pos == 0:
+                        val ckey = "{u.block_id}:{u.index}"
+                        if call_indirect_site_info.contains(ckey) and not call_indirect_arg0_repeated.contains(ckey):
+                            val ci = call_indirect_site_info[ckey]
+                            val ci_pid = ci.0
+                            val ci_a0 = ci.3
+                            if ci_a0 == cur and closure_fn_ptrs.contains(ci_pid) and m6_peel_alias_root_any_uses(closure_fn_ptrs[ci_pid], alias_src_of, def_count) == root:
+                                ()
+                            else:
+                                ok = false
+                                break
+                        else:
+                            ok = false
+                            break
                     elif u.is_runtime and (u.callee == "rt_closure_set_capture" or u.callee == "rt_closure_func_ptr" or u.callee == "rt_closure_get_capture") and u.arg_pos == 0:
                         if u.callee == "rt_closure_func_ptr" and u.def_id >= 0:
                             for fpu in uses.get(u.def_id) ?? []:
+                                if fpu.block_id == home and fpu.index <= home_def_idx:
+                                    home_use_before_def = true
                                 if fpu.block_id != home or fpu.index <= u.index:
                                     all_same_block = false
                                 elif fpu.index > last_idx:
@@ -2359,7 +2386,11 @@ fn mir_m6_drop_insertion_v1(
                                 val fpm = use_max_idx.get(fpu.block_id) ?? -1
                                 if fpu.index > fpm:
                                     use_max_idx[fpu.block_id] = fpu.index
-                                if not fpu.is_call_indirect_callee:
+                                if fpu.is_term:
+                                    term_use_blocks[fpu.block_id] = true
+                                    ok = false
+                                    break
+                                if not fpu.is_call_indirect_callee and not fpu.is_pure_scalar_op:
                                     ok = false
                                     break
                     else:

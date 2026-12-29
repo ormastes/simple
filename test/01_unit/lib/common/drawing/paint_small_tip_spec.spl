@@ -1,0 +1,86 @@
+"""
+## Purpose and audience
+Round brush tips too small to reach a pixel centre. Audience: engineers who
+change the rasterizer or map pen pressure to tip size.
+## Operator workflow
+bin/simple test test/01_unit/lib/common/drawing/paint_small_tip_spec.spl
+## Compatibility and limitations
+Below a radius of sqrt(1/2) the tip paints the one pixel its centre lies in,
+with the tip's area as coverage. It does not split a tip over neighbouring
+pixels. A tip below 1/255 of a pixel area still paints nothing.
+## Verification guidance and troubleshooting
+A stamp truncates coverage: 50.07 becomes 50. If the pixel-centre and the
+pixel-corner scenario differ, the tip is testing pixel centres again.
+"""
+
+use std.spec
+use std.spec.step
+use std.common.drawing.document.{DrawingDocument}
+use std.nogc_sync_mut.drawing.brush.{BrushConfig, BrushTip}
+use std.nogc_sync_mut.drawing.rasterizer.{stamp_round, stamp_square}
+use std.nogc_sync_mut.drawing.tool_app.{DrawingToolApp}
+
+# "x,y:alpha" of every stamped pixel on a 16x16 canvas.
+fn stamped(cx: f64, cy: f64, radius: f64, hardness: f64) -> text:
+    var out = ""
+    for packed in stamp_round(cx, cy, radius, hardness, 1.0, 255, 16, 16):
+        val index = packed / 256
+        out = out + "{index % 16},{index / 16}:{packed % 256} "
+    out
+
+describe "paint small round tip":
+    it "paints its area wherever it sits in the pixel":
+        step("Stamp radius 0.25 at a centre, a corner and off centre")
+        # oracle: pi * 0.25^2 * 255 = 50.07
+        expect(stamped(4.5, 4.5, 0.25, 1.0)).to_equal("4,4:50 ")
+        expect(stamped(4.0, 4.0, 0.25, 1.0)).to_equal("4,4:50 ")
+        expect(stamped(4.9, 4.2, 0.25, 1.0)).to_equal("4,4:50 ")
+
+    it "grows to a full pixel and never beyond":
+        step("Stamp radius 0.5 and 0.7")
+        # oracle: pi * 0.5^2 * 255 = 200.28 ; pi * 0.7^2 = 1.54, capped at 1
+        expect(stamped(4.0, 4.0, 0.5, 1.0)).to_equal("4,4:200 ")
+        expect(stamped(4.0, 4.0, 0.7, 1.0)).to_equal("4,4:255 ")
+
+    it "gives a soft tip less coverage than a hard one":
+        step("Stamp radius 0.25 with hardness 0")
+        # oracle: a cone holds a third of the cylinder, 50.07 / 3 = 16.69
+        expect(stamped(4.5, 4.5, 0.25, 0.0)).to_equal("4,4:16 ")
+
+    it "keeps the pixel-centre rule for larger tips":
+        step("Stamp radius 0.75 at a corner")
+        # oracle: four centres at distance sqrt(0.5) = 0.7071
+        expect(stamped(4.0, 4.0, 0.75, 1.0)).to_equal("3,3:255 4,3:255 3,4:255 4,4:255 ")
+
+    it "paints nothing off the canvas or below 1/255 of a pixel":
+        step("Stamp just outside each edge, then a radius of 0.01")
+        expect(stamped(-0.4, 4.5, 0.25, 1.0)).to_equal("")
+        expect(stamped(4.5, -0.4, 0.25, 1.0)).to_equal("")
+        expect(stamped(16.0, 4.5, 0.25, 1.0)).to_equal("")
+        # oracle: pi * 0.01^2 * 255 = 0.08
+        expect(stamped(4.5, 4.5, 0.01, 1.0)).to_equal("")
+
+    it "indexes pixels beyond the 32-bit range":
+        step("Stamp pixel (65000,65000) of a 65535x65535 canvas with each tip")
+        # oracle: (65000 * 65535 + 65000) * 256 + 255
+        val far = 1090519040255
+        expect(stamp_round(65000.5, 65000.5, 0.6, 1.0, 1.0, 255, 65535, 65535)).to_equal([far])
+        expect(stamp_square(65000.5, 65000.5, 0.5, 1.0, 255, 65535, 65535)).to_equal([far])
+        # radius 0.75 reaches this one centre only
+        expect(stamp_round(65000.5, 65000.5, 0.75, 1.0, 1.0, 255, 65535, 65535)).to_equal([far])
+
+    it "draws a gap-free thin line":
+        step("Drag a round tip of half a pixel along pixel corners")
+        val app = DrawingToolApp.from_document(DrawingDocument.create(16, 16))
+        app.brush_config = BrushConfig(size: 0.5, hardness: 1.0, opacity: 1.0, spacing: 1.0, color: 255,
+            tip: BrushTip.Round, pressure_size: false, pressure_opacity: false)
+        app.begin_stroke(2.0, 3.0, 1.0)
+        app.continue_stroke(5.0, 3.0, 1.0)
+        app.end_stroke()
+        var painted = ""
+        var index = 0
+        for word in app.document.layers[0].pixels:
+            if word != 0:
+                painted = painted + "{index % 16},{index / 16}:{word} "
+            index = index + 1
+        expect(painted).to_equal("2,3:50 3,3:50 4,3:50 5,3:50 ")

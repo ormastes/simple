@@ -1,0 +1,57 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention spec: unwrapped place bindings (`var s = h.s!`, `val s = h.s!`, `var ys = h.xs!`) stay isolated
+
+Complements `unwrap_place_alias_copy_native_spec.spl` for
+`native_struct_or_list_bound_from_unwrapped_place_aliases_it_2026-12-24`:
+commit `c612fb0a47e` introduced `init_is_postfix_unwrap`, which skipped
+`maybe_copy_struct_value` whenever `let_init.kind` was `HirExprKind.Unwrap(_)`
+even though `mir_expr_kind_may_alias_place` already classifies `Unwrap(place)`
+as aliasing. Verifies `var s = h.s!`, `val s = h.s!`, and `var ys = h.xs!`
+remain isolated from `h` under native LLVM codegen.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val source_prevention = """
+struct Small:
+    n: i64
+class Holder:
+    s: Small?
+    xs: [i64]?
+fn make_opt(k: i64) -> Small?:
+    Some(Small(n: k))
+pub fn check_var_struct(k: i64) -> i64:
+    val h = Holder(s: Some(Small(n: k + 2)), xs: Some([k, 5]))
+    var s = h.s!
+    s.n = s.n + 100
+    s.n * 1000 + h.s!.n
+pub fn check_val_struct_after_replace(k: i64) -> i64:
+    var h = Holder(s: Some(Small(n: k + 3)), xs: Some([k, 5]))
+    val s = h.s!
+    h.s = Some(Small(n: k + 50))
+    s.n * 1000 + h.s!.n
+pub fn check_var_list(k: i64) -> i64:
+    val h = Holder(s: Some(Small(n: k + 2)), xs: Some([k, 5]))
+    var ys = h.xs!
+    ys[0] = 77
+    ys[0] * 1000 + h.xs![0]
+pub fn check_non_place_unwrap(k: i64) -> i64:
+    var t = make_opt(k + 10)!
+    t.n = t.n + 1
+    t.n
+fn main():
+    print "{check_var_struct(1)} {check_val_struct_after_replace(1)} {check_var_list(1)} {check_non_place_unwrap(1)}"
+"""
+
+describe "Unwrapped place local copy prevention, native":
+    if host_os() != "linux":
+        skip("isolates var/val struct and var list bound with postfix !", "the link line uses Linux linker flags")
+    else:
+        it "isolates var s = h.s!, val s = h.s!, var ys = h.xs!, and non-place unwrap":
+            step("Compile and run postfix unwrap isolation checks natively")
+            expect(native_program_output(source_prevention, "unwrap_place_alias_copy_prevention")).to_equal("103003 4051 77001 12\n")

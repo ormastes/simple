@@ -332,6 +332,9 @@ fn drop_row(store: SdnDatabase, table_name: text, key: text):
             pass_do_nothing("table vanished; nothing to drop")
 
 fn restore_undo(store: SdnDatabase, undo: [UndoEntry]):
+    # Batch newly-inserted keys to drop per table so rollback rebuilds each
+    # affected table once (O(N)) rather than once per row (O(N^2)).
+    var drops: Dict<text, Dict<text, bool>> = {}
     for entry in undo:
         val typed: UndoEntry = entry
         if typed.existed:
@@ -346,7 +349,22 @@ fn restore_undo(store: SdnDatabase, undo: [UndoEntry]):
                 nil:
                     pass_do_nothing("table vanished; nothing to restore")
         else:
-            drop_row(store, typed.table, typed.key)
+            var table_drops: Dict<text, bool> = if drops.contains_key(typed.table): drops[typed.table] else: {}
+            table_drops[typed.key] = true
+            drops[typed.table] = table_drops
+    for (table_name, keys) in drops:
+        match store.get_table(table_name):
+            Some(table):
+                val typed: SdnTable = table
+                var rebuilt = SdnTable.new(typed.name, typed.columns)
+                for row in typed.rows:
+                    val typed_row: SdnRow = row
+                    val row_id = typed_row.get("id") ?? ""
+                    if not keys.contains_key(row_id):
+                        rebuilt.add_row(typed_row)
+                store.set_table(table_name, rebuilt)
+            None:
+                pass_do_nothing("table vanished; nothing to drop")
 
 # ============================================================================
 # The mid-persist crash model

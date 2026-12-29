@@ -592,14 +592,17 @@ impl MirLowering:
                     fi = fi + 1
                     if val fn_def = fn_opt:
                         val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name).replace("::", ".")
+                        val norm_link = link_name.replace("-", "_")
                         if not mod_seen_local.has(link_name):
                             mod_seen_local[link_name] = true
                             mod_links.push(link_name)
-                        if pass_idx == 0 and seen_links.has(link_name):
+                        if pass_idx == 0 and (seen_links.has(link_name) or seen_links.has(norm_link)):
                             self.xmod_literal_lend_bad[link_name] = true
+                            self.xmod_literal_lend_bad[norm_link] = true
                 if xmod.mock_decls.len() > 0:
                     for link_name in mod_links:
                         self.xmod_literal_lend_bad[link_name] = true
+                        self.xmod_literal_lend_bad[link_name.replace("-", "_")] = true
                 else:
                     self.compute_entry_copy_params_v1(xmod)
                     self.compute_literal_lend_params_v1(xmod)
@@ -607,6 +610,7 @@ impl MirLowering:
                         if not self.xmod_literal_lend_bad.has(link_name) and self.literal_lend_params.has(link_name):
                             self.xmod_literal_lend_params[link_name] = self.literal_lend_params[link_name]
                     if pass_idx == 1:
+                        self.rsf_record_rc3_readonly_self_lends_v1(xmod, true)
                         var xbad_names: Dict<text, bool> = {}
                         var xbad_links: Dict<text, bool> = {}
                         var xcand_layouts: Dict<text, text> = {}
@@ -688,6 +692,7 @@ impl MirLowering:
                 if pass_idx == 0:
                     for link_name in mod_links:
                         seen_links[link_name] = true
+                        seen_links[link_name.replace("-", "_")] = true
             pass_idx = pass_idx + 1
         self.prescan_owned_struct_array_fields_v1(modules)
         self.symbols = saved_symbols
@@ -927,6 +932,7 @@ impl MirLowering:
                     if larr[lpos] != "":
                         self.fresh_rc_tuple_returns["#lend#{lkey}#{lpos}"] = 1
                     lpos = lpos + 1
+            self.rsf_record_rc3_readonly_self_lends_v1(module, false)
             for xmeta_k in self.xmod_fresh_rc_tuple_returns.keys():
                 if xmeta_k.starts_with("#"):
                     self.fresh_rc_tuple_returns[xmeta_k] = self.xmod_fresh_rc_tuple_returns[xmeta_k]
@@ -1363,6 +1369,69 @@ impl MirLowering:
         if self.nogc_strict and hir_type_is_short_candidate(param.type_):
             return false
         struct_param_read_only_leaf_v1(fn_def.body, param.symbol.id, self.symbols)
+
+    fn rsf_self_is_rc3_leaf_borrow_v1(fn_def: HirFunction) -> bool:
+        """RC=3 read-only leaf borrow for instance method `self` (class or struct):
+        non-`me`, non-`mut`, non-`async` instance method whose body only reads
+        scalar/text/array fields through `self` and runs no user code."""
+        if not self.rsf_method_shape_eligible_v1(fn_def):
+            return false
+        if fn_def.is_mutable or fn_def.is_async:
+            return false
+        for p in fn_def.params:
+            if p.is_mutable:
+                return false
+        if self.nogc_strict and hir_type_is_short_candidate(fn_def.params[0].type_):
+            return false
+        struct_param_read_only_leaf_v1(fn_def.body, fn_def.params[0].symbol.id, self.symbols)
+
+    me rsf_record_rc3_readonly_self_lends_v1(module: HirModule, into_xmod: bool):
+        """Record `#lend#<link>#0 -> 1` for RC=3 when every co-compiled
+        definition with the same normalized link name (`::` -> `.`, `-` -> `_`)
+        is an eligible instance method satisfying `rsf_self_is_rc3_leaf_borrow_v1`."""
+        val fn_values: [HirFunction] = module.functions.values()
+        var defs_by_norm: Dict<text, [HirFunction]> = {}
+        var raw_by_norm: Dict<text, text> = {}
+        var norm_order: [text] = []
+        var bad_links: Dict<text, bool> = {}
+        var fi = 0
+        while fi < fn_values.len():
+            val fn_opt: HirFunction? = fn_values[fi]
+            fi = fi + 1
+            if val fn_def = fn_opt:
+                val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name).replace("::", ".")
+                val norm_link = link_name.replace("-", "_")
+                if not fn_def.is_method or fn_def.is_static:
+                    bad_links[norm_link] = true
+                    continue
+                if not rsf_instance_method_name_eligible_v1(fn_def.name) or self.global_symbol_ids.contains(fn_def.symbol.id) or self.xmod_literal_lend_bad.has(link_name) or self.xmod_literal_lend_bad.has(norm_link):
+                    bad_links[norm_link] = true
+                    continue
+                if raw_by_norm.has(norm_link) and raw_by_norm[norm_link] != link_name:
+                    bad_links[norm_link] = true
+                    continue
+                if not defs_by_norm.has(norm_link):
+                    norm_order.push(norm_link)
+                    raw_by_norm[norm_link] = link_name
+                    defs_by_norm[norm_link] = []
+                var defs_here = defs_by_norm[norm_link]
+                defs_here.push(fn_def)
+                defs_by_norm[norm_link] = defs_here
+        for norm_link in norm_order:
+            if bad_links.has(norm_link):
+                continue
+            val defs = defs_by_norm[norm_link]
+            var all_ok = defs.len() > 0
+            for d in defs:
+                if not self.rsf_self_is_rc3_leaf_borrow_v1(d):
+                    all_ok = false
+            if all_ok:
+                val raw_link = raw_by_norm[norm_link]
+                val key = "#lend#{raw_link}#0"
+                if into_xmod:
+                    self.xmod_fresh_rc_tuple_returns[key] = 1
+                else:
+                    self.fresh_rc_tuple_returns[key] = 1
 
     me compute_literal_lend_params_v1(module: HirModule):
         """Positions a literal-bound struct local may be lent to without escaping (seed `literal_lend_params`):

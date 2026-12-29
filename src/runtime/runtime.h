@@ -3128,6 +3128,16 @@ int64_t  rt_dns_lookup_timeout_ms(int64_t hostname_value, int64_t timeout_ms);
 int64_t  rt_dns_lookup_start(int64_t hostname_value);
 int64_t  rt_dns_lookup_poll(int64_t handle);
 bool     rt_dns_lookup_cancel(int64_t handle);
+int64_t  rt_browser_http_job_start(int64_t scheme, int64_t host, int64_t port,
+                                   int64_t request, int64_t timeout_ms);
+int64_t  rt_browser_http_job_start_public_limited(int64_t scheme, int64_t host, int64_t port,
+                                                  int64_t request, int64_t timeout_ms,
+                                                  int64_t max_response_bytes);
+int64_t  rt_browser_http_job_poll(int64_t handle);
+int64_t  rt_browser_http_job_take_response(int64_t handle);
+int64_t  rt_browser_http_job_take_error(int64_t handle);
+bool     rt_browser_http_job_cancel(int64_t handle);
+bool     rt_browser_http_job_free(int64_t handle);
 int64_t  rt_host_gpu_queue_emit_payload(int64_t lane_code, int64_t kind_code, int64_t payload_size,
                                         int64_t backend_handle, int64_t payload_hash);
 char*    rt_coverage_dump_sdn_cstr(void);

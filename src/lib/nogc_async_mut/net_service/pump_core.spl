@@ -41,6 +41,24 @@ val PUMP_MAX_CONNECT_MS: i64 = 1000
 # conn_id = serial * PUMP_SLOT_SPAN + slot. The serial is never reused, so an
 # id of an ended connection matches nothing.
 val PUMP_SLOT_SPAN: i64 = 65536
+val PUMP_MAX_I64: i64 = 9223372036854775807
+val PUMP_MAX_PEER_BYTES: i64 = 256
+val PUMP_MAX_PRINCIPAL_BYTES: i64 = 256
+val PUMP_MAX_REASON_BYTES: i64 = 512
+
+fn _pump_sat_add(a: i64, b: i64) -> i64:
+    if b <= 0:
+        return a
+    if a > PUMP_MAX_I64 - b:
+        return PUMP_MAX_I64
+    a + b
+
+fn _pump_sat_mul(a: i64, b: i64) -> i64:
+    if a <= 0 or b <= 0:
+        return 0
+    if a > PUMP_MAX_I64 / b:
+        return PUMP_MAX_I64
+    a * b
 
 # One per slot, reused by every connection that gets the slot.
 class PumpConn:
@@ -107,20 +125,32 @@ class PumpConn:
     # place: a text field would leave its old value allocated on every change.
     me set_peer(value: text):
         self._wipe_peer()
-        for byte in value.bytes():
-            self.peer.push(byte)
+        val pbytes = value.bytes()
+        val plen = if pbytes.len() > PUMP_MAX_PEER_BYTES: PUMP_MAX_PEER_BYTES else: pbytes.len()
+        var i = 0
+        while i < plen:
+            self.peer.push(pbytes[i])
+            i = i + 1
         for byte in peer_limit_key(value).bytes():
             self.host.push(byte)
 
     me set_principal(value: text):
         self._wipe_principal()
-        for byte in value.bytes():
-            self.principal.push(byte)
+        val pbytes = value.bytes()
+        val plen = if pbytes.len() > PUMP_MAX_PRINCIPAL_BYTES: PUMP_MAX_PRINCIPAL_BYTES else: pbytes.len()
+        var i = 0
+        while i < plen:
+            self.principal.push(pbytes[i])
+            i = i + 1
 
     me set_reason(value: text):
         self._wipe_reason()
-        for byte in value.bytes():
-            self.reason.push(byte)
+        val rbytes = value.bytes()
+        val rlen = if rbytes.len() > PUMP_MAX_REASON_BYTES: PUMP_MAX_REASON_BYTES else: rbytes.len()
+        var i = 0
+        while i < rlen:
+            self.reason.push(rbytes[i])
+            i = i + 1
 
     me _wipe_peer():
         if self.peer.len() > 0:
@@ -668,9 +698,9 @@ class PumpCore:
             return 1
         var at = 0
         if not conn.established:
-            at = conn.opened_ms + self.limits.preauth_deadline_ms + conn.login_extra_ms
+            at = _pump_sat_add(_pump_sat_add(conn.opened_ms, self.limits.preauth_deadline_ms), conn.login_extra_ms)
         elif conn.children == 0:
-            at = conn.activity_ms + self._idle_ms(i)
+            at = _pump_sat_add(conn.activity_ms, self._idle_ms(i))
         if conn.deadline_ms > 0 and (at == 0 or conn.deadline_ms < at):
             at = conn.deadline_ms
         at
@@ -709,7 +739,7 @@ class PumpCore:
             self._touch(i)
             if self.conns[i].closing:
                 self.finish(conn_id, self.conns[i].reason_text(), now_ms)
-            elif not self.conns[i].established and due_ms >= self.conns[i].opened_ms + self.limits.preauth_deadline_ms + self.conns[i].login_extra_ms:
+            elif not self.conns[i].established and due_ms >= _pump_sat_add(_pump_sat_add(self.conns[i].opened_ms, self.limits.preauth_deadline_ms), self.conns[i].login_extra_ms):
                 # The answer to its check may be ready and not yet looked at.
                 # That is so only while a worker has the check, so this wait
                 # ends with it: at most 2 x deadline_ms and one round. A check
@@ -717,7 +747,7 @@ class PumpCore:
                 if not self.passwords.all_seen and self.passwords.is_checking(conn_id):
                     continue
                 self._expire(conn_id, SvcDeadline.Login, "preauth_deadline", now_ms)
-            elif self.conns[i].established and self.conns[i].children == 0 and due_ms >= self.conns[i].activity_ms + self._idle_ms(i):
+            elif self.conns[i].established and self.conns[i].children == 0 and due_ms >= _pump_sat_add(self.conns[i].activity_ms, self._idle_ms(i)):
                 self._expire(conn_id, SvcDeadline.Idle, "idle_timeout", now_ms)
             else:
                 # A wake leaves the session's own deadline in place.
@@ -810,8 +840,9 @@ class PumpCore:
                 case SvcAction.LoginDelay(ms):
                     # At most a minute each and max_auth_attempts minutes in all.
                     val step = if ms < 0: 0 elif ms > 60000: 60000 else: ms
-                    val bound = self.limits.max_auth_attempts * 60000
-                    conn.login_extra_ms = if conn.login_extra_ms + step > bound: bound else: conn.login_extra_ms + step
+                    val bound = _pump_sat_mul(self.limits.max_auth_attempts, 60000)
+                    val next_extra = _pump_sat_add(conn.login_extra_ms, step)
+                    conn.login_extra_ms = if next_extra > bound: bound else: next_extra
                 case SvcAction.IdleTimeout(ms):
                     conn.idle_ms = if ms > 0: ms else: 0
                 case SvcAction.ReceiveSize(bytes):
@@ -822,7 +853,8 @@ class PumpCore:
                     conn.activity_ms = now_ms
                     self._audit_login(conn_id, conn.peer_addr(), principal, "ok", "")
                 case SvcAction.AuthFailed(principal):
-                    conn.auth_failures = conn.auth_failures + 1
+                    if conn.auth_failures < PUMP_MAX_I64:
+                        conn.auth_failures = conn.auth_failures + 1
                     self._audit_login(conn_id, conn.peer_addr(), principal, "denied", "attempt {conn.auth_failures}")
                     if conn.auth_failures >= self.limits.max_auth_attempts:
                         self._close_soon(conn_id, "max_auth_attempts", now_ms)
@@ -842,7 +874,7 @@ class PumpCore:
         var conn = self.conns[i]
         conn.closing = true
         conn.set_reason(reason)
-        conn.close_by_ms = now_ms + PUMP_CLOSE_GRACE_MS
+        conn.close_by_ms = _pump_sat_add(now_ms, PUMP_CLOSE_GRACE_MS)
 
     # Hands input to the session and enforces the frame bound.
     me _deliver(conn_id: i64, data: [u8], now_ms: i64):
@@ -912,9 +944,11 @@ class PumpCore:
         if second != self.denial_second:
             self.denial_second = second
             self.denials = 0
-        self.denials = self.denials + 1
+        if self.denials < PUMP_MAX_I64:
+            self.denials = self.denials + 1
         if self.denials > PUMP_DENIALS_PER_SECOND:
-            self.suppressed = self.suppressed + 1
+            if self.suppressed < PUMP_MAX_I64:
+                self.suppressed = self.suppressed + 1
             return
         var detail = reason
         if self.suppressed > 0:

@@ -210,6 +210,8 @@ fn _page_number_le32(page_no: i64) -> [u8]:
 # this pattern means a plaintext SQLite header (or a plaintext-header cipher
 # variant) reached the page codec.
 fn _has_plaintext_sqlite_magic(page: [u8]) -> bool:
+    if page.len() < 16:
+        return false
     val magic = [0x53, 0x51, 0x4C, 0x69, 0x74, 0x65, 0x20, 0x66,
                  0x6F, 0x72, 0x6D, 0x61, 0x74, 0x20, 0x33, 0x00]
     var i = 0
@@ -411,7 +413,7 @@ fn sqlcipher4_decode_page(page_no: i64, page: [u8], aes_key32: [u8], hmac_key32:
             # binds the ciphertext to the HMAC key, not the AES key) and is
             # caught here for page 1.
             if page_no == 1:
-                if body[0] != 0x10 or body[1] != 0x00:
+                if body.len() < 2 or body[0] != 0x10 or body[1] != 0x00:
                     _zeroize_i64(body)
                     return Err(Sqlcipher4Error.CorruptPage(detail: "page 1 decrypted body lacks the 4096 page-size field"))
             # Reassemble the 4016-byte virtual page body.
@@ -490,6 +492,11 @@ fn sqlcipher4_page_open_key(secret_ref: text, file_salt: [u8]) -> Result<CodecSe
         case Err(e):
             Err(_key_session_error(e))
         case Ok(session):
+            if (file_salt.len() != SQLCIPHER4_PAGE1_SALT_BYTES or
+                    session.page_key.len() != SQLCIPHER4_CIPHER_KEY_BYTES or
+                    session.hmac_key.len() != SQLCIPHER4_HMAC_KEY_BYTES):
+                val _closed = session.close()
+                return Err(Sqlcipher4Error.CorruptPage(detail: "derived key session has unexpected material length"))
             var material: [u8] = []
             var i = 0
             while i < file_salt.len():
@@ -507,6 +514,9 @@ fn sqlcipher4_page_open_key(secret_ref: text, file_salt: [u8]) -> Result<CodecSe
             if not session.close():
                 _zeroize_u8(material)
                 return Err(Sqlcipher4Error.CorruptPage(detail: "derived key cleanup verification failed"))
+            if material.len() != SQLCIPHER4_SESSION_MATERIAL_BYTES:
+                _zeroize_u8(material)
+                return Err(Sqlcipher4Error.CorruptPage(detail: "packed session material has unexpected length"))
             Ok(CodecSessionV1(
                 codec_id: SQLCIPHER4_PAGE_CODEC_ID,
                 open: true,

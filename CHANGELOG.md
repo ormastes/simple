@@ -1,3 +1,12 @@
+## [1.0.2] - 2026-12-29
+Second patch release of the **1.0 line**, superseding immutable tag `v1.0.1` (`edfb855b2ad0`).
+
+### Fixed
+- **Tier-1 Release CI (`PR #21842`, `PR #21863`):** Lowered `linux-aarch64` `selfhost_threads` (`2 -> 1`) and added Linux swap provisioning before `prevc_linux` to resolve Tier-1 OOM kills; landed Windows x86_64 release-build fix.
+- **Pure-Simple core-C browser HTTP jobs (`PR #22001`):** Implemented all 7 `rt_browser_http_job_*` symbols in `src/runtime/runtime_core_host_services.c` (+ `src/runtime/runtime.h`) with POSIX + Win32 parity so `HostedWebContentSession` / `web_render_file_gui.spl` links cleanly on `core-c-bootstrap` without Rust archives.
+- **Carbon-first MCP publication (`PR #22003`):** Updated `.github/workflows/publish.yml` to package `simple_mcp_server` and `simple_lsp_mcp_server` as verified Carbon `.spk` archives, publish them to GHCR via `oras`, attach them to GitHub Releases, and treat npm publish as optional when `NPM_TOKEN` is unset.
+- **Essential bug closures:** Closed `mcp_native_source_form_gaps_2026_10_11` (`PR #21893`), `declared_return_type_not_enforced_2026-08-09` (`PR #21960`, confirmed zero `[E-RETURN-TYPE]`/`[W-RETURN-TYPE]` hits in fresh Stage-2 bootstrap), and Wave 1/Wave 2 compiler/runtime fixes.
+
 ## [1.0.1] - 2026-12-28
 First patch release of the **1.0 line**, superseding immutable tag `v1.0.0` (`23f7f3dfa5ac`).
 

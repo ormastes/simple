@@ -1,11 +1,12 @@
-# Publish all MCP server npm packages
-# Triggers on published stable releases (e.g., v1.0.0) or manual dispatch
+# Publish all MCP server packages via Carbon (.spk + GHCR OCI + GitHub Release)
+# and optionally publish npm packages when NPM_TOKEN is configured.
+# Triggers on published stable releases (e.g., v1.0.2) or manual dispatch.
 #
 # Publishes 2 packages:
-#   @simple-lang/mcp-server         (simple-mcp)
-#   @simple-lang/lsp-mcp-server     (simple-lsp-mcp)
+#   simple-mcp-server       (@simple-lang/mcp-server)
+#   simple-lsp-mcp-server   (@simple-lang/lsp-mcp-server)
 
-name: Publish npm Packages
+name: Publish MCP Packages (Carbon & Optional npm)
 
 on:
   release:
@@ -13,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to publish (e.g., 1.0.0). Leave empty to use release/tag version.'
+        description: 'Version to publish (e.g., 1.0.2). Leave empty to use release/tag version.'
         required: false
         type: string
       packages:
@@ -32,7 +33,7 @@ concurrency:
 
 permissions:
   packages: write
-  contents: read
+  contents: write
 
 jobs:
   publish:
@@ -50,9 +51,15 @@ jobs:
           - name: mcp
             dir: tools/mcp-registry
             pkg: "@simple-lang/mcp-server"
+            carbon_pkg: simple-mcp-server
+            native_bin: simple_mcp_server
+            entry: src/app/mcp/main.spl
           - name: lsp-mcp
             dir: tools/lsp-mcp-registry
             pkg: "@simple-lang/lsp-mcp-server"
+            carbon_pkg: simple-lsp-mcp-server
+            native_bin: simple_lsp_mcp_server
+            entry: src/app/simple_lsp_mcp/main.spl
 
     steps:
       - uses: actions/checkout@v4
@@ -123,9 +130,98 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: sh scripts/check-mcp-release-assets.shs "${{ matrix.dir }}"
 
-      - name: Publish to npm
+      - name: Package Carbon .spk archive
+        if: steps.check.outputs.should_publish == 'true'
+        id: carbon_pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          CARBON_PKG="${{ matrix.carbon_pkg }}"
+          NATIVE_BIN="${{ matrix.native_bin }}"
+          STAGE_NAME="${CARBON_PKG}-${VERSION}-linux-x86_64"
+          SPK_FILE="${STAGE_NAME}.spk"
+          OUT_DIR="${RUNNER_TEMP}/carbon-mcp-${{ matrix.name }}"
+          rm -rf "${OUT_DIR}"
+          mkdir -p "${OUT_DIR}/${STAGE_NAME}/bin"
+          cp "${{ matrix.dir }}/native/${NATIVE_BIN}" "${OUT_DIR}/${STAGE_NAME}/bin/${NATIVE_BIN}"
+          chmod 755 "${OUT_DIR}/${STAGE_NAME}/bin/${NATIVE_BIN}"
+          cp "${{ matrix.dir }}/server.json" "${OUT_DIR}/${STAGE_NAME}/server.json"
+          cp "${{ matrix.dir }}/README.md" "${OUT_DIR}/${STAGE_NAME}/README.md"
+          cp LICENSE "${OUT_DIR}/${STAGE_NAME}/LICENSE"
+          cat > "${OUT_DIR}/${STAGE_NAME}/carbon-package.sdn" <<EOF
+          schema: "simple.carbon-mcp-package/v1"
+          name: "${CARBON_PKG}"
+          version: "${VERSION}"
+          platform: "linux-x86_64"
+          binary: "bin/${NATIVE_BIN}"
+          entry: "${{ matrix.entry }}"
+          EOF
+          cat > "${OUT_DIR}/${STAGE_NAME}/simple.sdn" <<EOF
+          package:
+            name: "${CARBON_PKG}"
+            version: "${VERSION}"
+            license: "Apache-2.0"
+          EOF
+          bash scripts/check_release_payload.shs --dir "${OUT_DIR}/${STAGE_NAME}"
+          tar czf "${OUT_DIR}/${SPK_FILE}" -C "${OUT_DIR}" "${STAGE_NAME}"
+          bash scripts/check_release_payload.shs --tar "${OUT_DIR}/${SPK_FILE}"
+          (cd "${OUT_DIR}" && sha256sum "${SPK_FILE}" > "${SPK_FILE}.sha256")
+          echo "out_dir=${OUT_DIR}" >> "$GITHUB_OUTPUT"
+          echo "spk_file=${SPK_FILE}" >> "$GITHUB_OUTPUT"
+          ls -lh "${OUT_DIR}/${SPK_FILE}" "${OUT_DIR}/${SPK_FILE}.sha256"
+
+      - name: Install oras CLI
+        if: steps.check.outputs.should_publish == 'true'
+        run: |
+          curl -fsSLO https://github.com/oras-project/oras/releases/download/v1.2.0/oras_1.2.0_linux_amd64.tar.gz
+          tar xzf oras_1.2.0_linux_amd64.tar.gz
+          sudo mv oras /usr/local/bin/
+
+      - name: Publish Carbon .spk to GHCR
+        if: steps.check.outputs.should_publish == 'true'
+        env:
+          GHCR_AUTH: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          OWNER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          CARBON_PKG="${{ matrix.carbon_pkg }}"
+          SPK_PATH="${{ steps.carbon_pack.outputs.out_dir }}/${{ steps.carbon_pack.outputs.spk_file }}"
+          oras login ghcr.io --username "${{ github.actor }}" --password "${GHCR_AUTH}"
+          oras push "ghcr.io/${OWNER}/${CARBON_PKG}:${VERSION}" \
+            "${SPK_PATH}:application/vnd.simple.package.v1+tar" \
+            --artifact-type "application/vnd.simple.package.v1"
+          oras push "ghcr.io/${OWNER}/${CARBON_PKG}:latest" \
+            "${SPK_PATH}:application/vnd.simple.package.v1+tar" \
+            --artifact-type "application/vnd.simple.package.v1"
+          echo "Published Carbon package ghcr.io/${OWNER}/${CARBON_PKG}:${VERSION}"
+
+      - name: Attach Carbon .spk to GitHub Release
+        if: steps.check.outputs.should_publish == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="v${{ steps.version.outputs.version }}"
+          OUT_DIR="${{ steps.carbon_pack.outputs.out_dir }}"
+          SPK_FILE="${{ steps.carbon_pack.outputs.spk_file }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${OUT_DIR}/${SPK_FILE}" "${OUT_DIR}/${SPK_FILE}.sha256" --clobber
+            echo "Attached ${SPK_FILE} and ${SPK_FILE}.sha256 to ${TAG}"
+          else
+            echo "::notice::GitHub Release ${TAG} not found; skipped release asset attachment (Carbon GHCR push succeeded)."
+          fi
+
+      - name: Publish to npm (optional, when NPM_TOKEN is set)
         if: steps.check.outputs.should_publish == 'true'
         working-directory: ${{ matrix.dir }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public
+          NPM_TOKEN_SET: ${{ secrets.NPM_TOKEN != '' }}
+        run: |
+          if [ "${NPM_TOKEN_SET}" = "true" ]; then
+            npm publish --access public
+          else
+            echo "::notice::NPM_TOKEN is not set; skipped npm publish for ${{ matrix.pkg }} (Carbon/GHCR publication succeeded)."
+          fi

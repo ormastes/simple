@@ -6,7 +6,7 @@ wiring pointer input or a canvas view to `DrawingToolApp`.
 bin/simple test test/01_unit/lib/common/drawing/paint_stroke_spec.spl
 ## Compatibility and limitations
 Brush, pencil and eraser paint; the shape, fill and text tools are refused with
-a typed error. Strokes are not clipped to the selection.
+a typed error. The selection contract is in paint_selection_spec.spl.
 ## Verification guidance and troubleshooting
 The colour under test is (200,100,50) with alpha 128, never grey and never
 opaque, so a swapped channel or a wrong alpha position changes the text. Every
@@ -17,7 +17,7 @@ A stamp turns opacity 0.5 into coverage 127 (127.5 truncated).
 use std.spec
 use std.spec.step
 use std.common.drawing.document.{DrawingDocument, DrawingLayer}
-use std.common.drawing.paint_edit.{PaintError, PaintHistory, LayerChange}
+use std.common.drawing.paint_edit.{PaintError, PaintHistory, LayerChange, PaintEdit, PixelPatch}
 use std.nogc_sync_mut.drawing.brush.{BrushConfig, BrushTip}
 use std.nogc_sync_mut.drawing.rasterizer.{StampPoint, interpolate_points}
 use std.nogc_sync_mut.drawing.tool_app.{DrawingToolApp, DrawingTool}
@@ -53,7 +53,7 @@ fn changed(app: DrawingToolApp, word: i64) -> i64:
             count = count + 1
     count
 
-fn line(app: DrawingToolApp, x0: f64, y0: f64, x1: f64, y1: f64):
+fn line(mut app: DrawingToolApp, x0: f64, y0: f64, x1: f64, y1: f64):
     expect(app.begin_stroke(x0, y0, 1.0).is_ok()).to_equal(true)
     expect(app.continue_stroke(x1, y1, 1.0).is_ok()).to_equal(true)
     expect(app.end_stroke().is_ok()).to_equal(true)
@@ -210,6 +210,25 @@ describe "paint stroke: refusals":
         app.set_tool(DrawingTool.FillTool)
         expect(failure(app.begin_stroke(1.5, 1.5, 1.0))).to_equal("tool cannot paint: Fill")
 
+    it "refuses a brush whose colour, opacity or hardness is out of range":
+        step("Offer each bad value to a stroke and to a fill")
+        val nan = 0.0 / 0.0
+        val app = app_on(0)
+        for color in [-1, 4294967296]:
+            app.brush_config = dot(color, 1.0)
+            expect(failure(app.begin_stroke(3.5, 3.5, 1.0))).to_equal("invalid value: brush color")
+            expect(failure(app.fill_selection())).to_equal("invalid value: brush color")
+        for opacity in [-0.1, 1.5, nan]:
+            app.brush_config = dot(OCHRE, opacity)
+            expect(failure(app.begin_stroke(3.5, 3.5, 1.0))).to_equal("invalid value: brush opacity")
+            expect(failure(app.fill_selection())).to_equal("invalid value: brush opacity")
+        for hardness in [-0.1, 1.5, nan]:
+            app.brush_config = BrushConfig(size: 4.0, hardness: hardness, opacity: 1.0, spacing: 1.0, color: OCHRE,
+                tip: BrushTip.Round, pressure_size: false, pressure_opacity: false)
+            expect(failure(app.begin_stroke(3.5, 3.5, 1.0))).to_equal("invalid value: brush hardness")
+        expect(app.is_drawing).to_equal(false)
+        expect(changed(app, 0)).to_equal(0)
+
 describe "paint stroke: cancel, undo and redo":
     it "cancel restores every pixel and records nothing":
         step("Cancel a stroke that had already painted")
@@ -285,6 +304,30 @@ describe "paint stroke: cancel, undo and redo":
         expect(changed(small, 0)).to_equal(4)
         expect(small.history.can_undo()).to_equal(false)
         expect(small.history.used_bytes).to_equal(0)
+
+    it "forgets the older entries too when one edit exceeds the budget":
+        step("Paint one pixel, then more than the budget holds")
+        val app = app_on(0)
+        app.history = PaintHistory.with_budget(100)
+        line(app, 1.5, 1.5, 1.5, 1.5)
+        expect(app.history.can_undo()).to_equal(true)
+        # Undoing the first stroke alone would leave a state that never existed.
+        line(app, 1.5, 1.5, 4.5, 1.5)
+        expect(app.history.can_undo()).to_equal(false)
+        expect(app.history.used_bytes).to_equal(0)
+
+    it "refuses a history entry that does not fit the document":
+        step("Undo a negative index, an index past the end and a short value list")
+        for bad in [
+            PixelPatch(layer_id: 0, indices: [-1], before: [7], after: [7]),
+            PixelPatch(layer_id: 0, indices: [256], before: [7], after: [7]),
+            PixelPatch(layer_id: 0, indices: [3, 4], before: [7], after: [7])
+        ]:
+            val app = app_on(0)
+            app.history.record("Bad", PaintEdit.Pixels(bad))
+            expect(failure(app.undo())).to_equal("invalid value: history does not fit the document")
+            expect(changed(app, 0)).to_equal(0)
+            expect(app.history.can_undo()).to_equal(true)
 
     it "undoes layer property changes in order with strokes":
         step("Stroke, mask, fade, then undo all three")

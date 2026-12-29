@@ -27,6 +27,8 @@ pub enum KeptPut:
 # order. A write that does not fit and a read past the end set `failed`; reads
 # then return zero, false or empty, so a form needs no checks of its own and
 # may read bytes from a disk.
+val _KEPT_ZERO_BLOCK_BYTES: i64 = 1024
+
 pub class KeptBytes:
     buf: [u8]
     at: i64
@@ -36,22 +38,31 @@ pub class KeptBytes:
     writable: bool       # false for a window that was opened to read: a write then fails
 
     static fn with_size(size: i64) -> KeptBytes:
+        val safe_size = if size < 0: 0 else: size
         # push gives the packed one-byte-per-element array, see byte_fifo.spl
         var buf: [u8] = []
-        var i = 0
-        while i < size:
+        while buf.len() < safe_size and buf.len() < _KEPT_ZERO_BLOCK_BYTES:
             buf.push(0u8)
-            i = i + 1
-        KeptBytes(buf: buf, at: 0, limit: size, failed: false, newer: false, writable: true)
+        val block = buf[0:buf.len()]
+        while safe_size - buf.len() >= _KEPT_ZERO_BLOCK_BYTES:
+            buf.extend(block)
+        if buf.len() < safe_size:
+            buf.extend(block[0:safe_size - buf.len()])
+        KeptBytes(buf: buf, at: 0, limit: safe_size, failed: false, newer: false, writable: true)
 
     static fn over(stored: [u8]) -> KeptBytes:
         KeptBytes(buf: stored, at: 0, limit: stored.len(), failed: false, newer: false, writable: false)
 
     # A window to read.
     me open(start: i64, size: i64):
-        self.at = start
-        self.limit = start + size
-        self.failed = false
+        if start < 0 or size < 0 or start > self.buf.len() or size > self.buf.len() - start:
+            self.at = 0
+            self.limit = 0
+            self.failed = true
+        else:
+            self.at = start
+            self.limit = start + size
+            self.failed = false
         self.newer = false
         self.writable = false
 
@@ -87,7 +98,7 @@ pub class KeptBytes:
         val high = self.take_byte()
         val found = high * 256 + self.take_byte()
         val stored = self.take_byte()
-        if found != type_tag or stored != version:
+        if not self.failed and (found != type_tag or stored != version):
             self.newer = found == type_tag and stored > version
             self.failed = true
 

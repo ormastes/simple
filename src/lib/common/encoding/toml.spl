@@ -75,19 +75,19 @@ fn _toml_parse_string(s: text, pos: i64) -> [text]:
         return r
     var i = pos + 1
     var run_start = i
-    var result = ""
+    var parts: [text] = []
     var done = false
     while (i < slen and not done):
         val c = _toml_char_at(s, i)
         if c == 34:
             # closing quote: flush clean UTF-8 byte span intact
             if i > run_start:
-                result = result + s.slice(run_start, i)
+                parts.push(s.slice(run_start, i))
             done = true
         elif c == 92:
             # backslash escape: flush preceding clean UTF-8 byte span first
             if i > run_start:
-                result = result + s.slice(run_start, i)
+                parts.push(s.slice(run_start, i))
             val next_i = i + 1
             if next_i >= slen:
                 var r: [text] = []
@@ -97,23 +97,23 @@ fn _toml_parse_string(s: text, pos: i64) -> [text]:
                 return r
             val nc = _toml_char_at(s, next_i)
             if nc == 110:
-                result = result + "\n"
+                parts.push("\n")
                 i = next_i + 1
                 run_start = i
             elif nc == 116:
-                result = result + "\t"
+                parts.push("\t")
                 i = next_i + 1
                 run_start = i
             elif nc == 34:
-                result = result + "\""
+                parts.push("\"")
                 i = next_i + 1
                 run_start = i
             elif nc == 92:
-                result = result + "\\"
+                parts.push("\\")
                 i = next_i + 1
                 run_start = i
             elif nc < 128:
-                result = result + s.slice(next_i, next_i + 1)
+                parts.push(s.slice(next_i, next_i + 1))
                 i = next_i + 1
                 run_start = i
             else:
@@ -129,7 +129,7 @@ fn _toml_parse_string(s: text, pos: i64) -> [text]:
         return r
     var r: [text] = []
     r.push("ok")
-    r.push(result)
+    r.push(parts.join(""))
     r.push((i + 1).to_string())
     r
 
@@ -397,16 +397,14 @@ fn _toml_make_entry(full_key: text, type_tag: text, raw_val: text) -> [text]:
 
 fn _toml_pack_array_items(ar: [text]) -> text:
     # ar[0] == "ok", ar[1..n-2] are items, ar[n-2]=="end", ar[n-1]==new_pos
-    var packed = ""
+    var parts: [text] = []
     val alen = ar.len()
-    # items from index 1 up to but not including "end" marker
+    val stop = alen - 2
     var i = 1
-    while (i < alen and ar[i] != "end"):
-        if packed.byte_len() > 0:
-            packed = packed + ","
-        packed = packed + ar[i]
+    while i < stop:
+        parts.push(ar[i])
         i = i + 1
-    packed
+    parts.join(",")
 
 fn _toml_split_lines(content: text) -> [text]:
     var lines: [text] = []
@@ -508,8 +506,10 @@ fn toml_parse(content: text) -> [[text]]:
                     found_close = true
                 else:
                     close = close + 1
-            if found_close:
-                current_section = line.slice(1, close).trim()
+            if found_close and _toml_value_tail_ok(line, close + 1):
+                val sect = line.slice(1, close).trim()
+                if sect.byte_len() > 0:
+                    current_section = sect
             li = li + 1
         else:
             # key = value line
@@ -523,6 +523,9 @@ fn toml_parse(content: text) -> [[text]]:
                     eq_pos = eq_pos + 1
             if found_eq:
                 val key_part = line.slice(0, eq_pos).trim()
+                if key_part.byte_len() == 0:
+                    li = li + 1
+                    continue
                 val val_part = line.slice(eq_pos + 1, llen)
                 # Determine full key
                 var full_key = ""

@@ -819,6 +819,53 @@ impl<'a> MirLowerer<'a> {
         )
     }
 
+    /// Recognizes the full `LetIn(s, subject, If(rt_is_present(s), rt_unwrap_or_self(s), Nil))`
+    /// shape emitted by HIR's `lower_exists_check` (`x.?` in value position) when
+    /// the result type is a value struct.
+    ///
+    /// Restricts `then_branch` to `rt_unwrap_or_self(Local(local_idx))` so
+    /// `Result` and float-option wrappers are excluded.
+    pub(super) fn exists_check_value_struct_subject<'e>(&self, expr: &'e HirExpr) -> Option<&'e HirExpr> {
+        let HirExprKind::LetIn {
+            local_idx,
+            value,
+            body,
+        } = &expr.kind
+        else {
+            return None;
+        };
+        if !self.copies_as_value_struct(expr.ty) {
+            return None;
+        }
+        let is_exact_exists_if = matches!(
+            &body.kind,
+            HirExprKind::If {
+                condition,
+                then_branch,
+                else_branch: Some(else_branch),
+            } if matches!(else_branch.kind, HirExprKind::Nil)
+                && matches!(
+                    &condition.kind,
+                    HirExprKind::BuiltinCall { name, args }
+                        if name == "rt_is_present"
+                            && matches!(
+                                args.as_slice(),
+                                [arg] if matches!(arg.kind, HirExprKind::Local(idx) if idx == *local_idx)
+                            )
+                )
+                && matches!(
+                    &then_branch.kind,
+                    HirExprKind::BuiltinCall { name, args }
+                        if name == "rt_unwrap_or_self"
+                            && matches!(
+                                args.as_slice(),
+                                [arg] if matches!(arg.kind, HirExprKind::Local(idx) if idx == *local_idx)
+                            )
+                )
+        );
+        is_exact_exists_if.then_some(value.as_ref())
+    }
+
     /// `None`: `expr` gives only nil, or no value at all.
     fn first_value_is_plain(&self, expr: &HirExpr) -> Option<bool> {
         fn tail(this: &MirLowerer<'_>, stmts: &[HirStmt]) -> Option<bool> {

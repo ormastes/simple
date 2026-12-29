@@ -48,7 +48,10 @@ use std.common.crypto.hmac.{hmac_sha256_bytes}
 val THROTTLE_FIRST_DELAY_MS: i64 = 1000
 val THROTTLE_NAME_DELAY_MAX_MS: i64 = 4000
 val THROTTLE_MAX_ENTRIES: i64 = 4096
+val THROTTLE_CAPACITY_MAX: i64 = 16000
 val THROTTLE_KNOWN_ADDRESSES: i64 = 8
+val THROTTLE_MAX_I64: i64 = 9223372036854775807
+val THROTTLE_ZERO_BLOCK_BYTES: i64 = 1024
 
 # One row: key hash 16, kind 1, known count 1, 6 unused, then four numbers of
 # 8 bytes (failures, first failure, last use, locked until) and 8 address
@@ -105,12 +108,16 @@ pub class AuthThrottle:
     static fn with_secret(max_failures: i64, window_ms: i64, lock_ms: i64, secret: [u8]) -> AuthThrottle:
         AuthThrottle.with_rows(max_failures, window_ms, lock_ms, secret, THROTTLE_MAX_ENTRIES)
 
-    # `capacity` rows, at most 16000 (tests use small tables).
+    # `capacity` rows, clamped to 1..16000 (tests use small tables).
     static fn with_rows(max_failures: i64, window_ms: i64, lock_ms: i64, secret: [u8], capacity: i64) -> AuthThrottle:
-        val cells = capacity * 4
-        val rows = _zeros(HEADER_BYTES + capacity * ROW_BYTES)
+        val safe_max = if max_failures < 1: 1 else: max_failures
+        val safe_window = if window_ms < 1: 1 else: window_ms
+        val safe_lock = if lock_ms < 1: 1 else: lock_ms
+        val safe_cap = if capacity < 1: 1 elif capacity > THROTTLE_CAPACITY_MAX: THROTTLE_CAPACITY_MAX else: capacity
+        val cells = safe_cap * 4
+        val rows = _zeros(HEADER_BYTES + safe_cap * ROW_BYTES)
         val index = _zeros(cells * 2)
-        var made = AuthThrottle(max_failures: max_failures, window_ms: window_ms, lock_ms: lock_ms, capacity: capacity,
+        var made = AuthThrottle(max_failures: safe_max, window_ms: safe_window, lock_ms: safe_lock, capacity: safe_cap,
             secret: secret, rows: rows, index: index, cells: cells, used: 0, left_cells: 0, next_free: 0, strict_until_ms: 0, strict_next_ms: 0, owned_path: "")
         val head = HEADER.bytes()
         val mark = made._key(3, "state file")
@@ -133,6 +140,8 @@ pub class AuthThrottle:
 
     fn _get(row: i64, at: i64) -> i64:
         val base = (HEADER_BYTES + row * ROW_BYTES) + at
+        if self.rows[base + 7].to_i64() >= 128:
+            return -1
         var value = 0
         var k = 7
         while k >= 0:
@@ -142,7 +151,7 @@ pub class AuthThrottle:
 
     me _put(row: i64, at: i64, value: i64):
         val base = (HEADER_BYTES + row * ROW_BYTES) + at
-        var rest = value
+        var rest = if value < 0: 0 else: value
         var k = 0
         while k < 8:
             self.rows[base + k] = (rest % 256).to_u8()
@@ -262,13 +271,20 @@ pub class AuthThrottle:
         val locked = self._get(row, AT_LOCKED)
         if locked > 0 and self._kind(row) == KIND_ADDRESS:
             return now_ms >= locked
-        self._get(row, AT_FAILURES) == 0 or now_ms - self._get(row, AT_FIRST) >= self.window_ms
+        if self._get(row, AT_FAILURES) == 0:
+            return true
+        val first = self._get(row, AT_FIRST)
+        if first < 0 or now_ms < first:
+            return false
+        now_ms - first >= self.window_ms
 
     fn _doubled_wait(row: i64, bound: i64) -> i64:
         val failures = self._get(row, AT_FAILURES)
-        var wait = THROTTLE_FIRST_DELAY_MS
+        var wait = if THROTTLE_FIRST_DELAY_MS > bound: bound else: THROTTLE_FIRST_DELAY_MS
         var n = 1
         while n < failures and wait < bound:
+            if wait > bound / 2:
+                return bound
             wait = wait * 2
             n = n + 1
         if wait > bound: bound else: wait
@@ -312,16 +328,16 @@ pub class AuthThrottle:
     fn delay_ms(client_key: text, account: text, now_ms: i64) -> i64:
         val address_key = self._key(KIND_ADDRESS, client_key)
         val a = self._find(address_key)
-        var by_address = if a < 0 and now_ms < self.strict_until_ms: self.strict_next_ms - now_ms else: 0
+        var by_address = if a < 0 and now_ms < self.strict_until_ms: _wait_until(self.strict_next_ms, now_ms) else: 0
         if a >= 0:
             if self._locked(a, now_ms):
                 return -1
             if not self._failures_over(a, now_ms):
-                by_address = self._get(a, AT_LAST) + self._doubled_wait(a, self.lock_ms) - now_ms
+                by_address = _wait_until(_sat_add(self._get(a, AT_LAST), self._doubled_wait(a, self.lock_ms)), now_ms)
         var by_name = 0
         val n = self._find(self._key(KIND_NAME, account))
         if n >= 0 and not self._failures_over(n, now_ms) and not self._knows(n, address_key):
-            by_name = self._name_free_at(n) - now_ms
+            by_name = _wait_until(self._name_free_at(n), now_ms)
         val wait = if by_address > by_name: by_address else: by_name
         if wait > 0: wait else: 0
 
@@ -329,7 +345,7 @@ pub class AuthThrottle:
     # know: one delay after its last failure, and after the check reserved by
     # the last grant (kept in the field that holds the lock of an address).
     fn _name_free_at(n: i64) -> i64:
-        val after_failure = self._get(n, AT_LAST) + self._doubled_wait(n, THROTTLE_NAME_DELAY_MAX_MS)
+        val after_failure = _sat_add(self._get(n, AT_LAST), self._doubled_wait(n, THROTTLE_NAME_DELAY_MAX_MS))
         val reserved = self._get(n, AT_LOCKED)
         if reserved > after_failure: reserved else: after_failure
 
@@ -346,21 +362,21 @@ pub class AuthThrottle:
             if self._locked(a, now_ms):
                 return -1
             if not self._failures_over(a, now_ms):
-                val by_address = self._get(a, AT_LAST) + self._doubled_wait(a, self.lock_ms) - now_ms
+                val by_address = _wait_until(_sat_add(self._get(a, AT_LAST), self._doubled_wait(a, self.lock_ms)), now_ms)
                 if by_address > 0:
                     return by_address
         val shared = a < 0 and now_ms < self.strict_until_ms
         if shared and now_ms < self.strict_next_ms:
-            return self.strict_next_ms - now_ms
+            return _wait_until(self.strict_next_ms, now_ms)
         val n = self._find(self._key(KIND_NAME, account))
         val free = n < 0 or self._failures_over(n, now_ms) or self._knows(n, address_key)
         if not free and now_ms < self._name_free_at(n):
-            return self._name_free_at(n) - now_ms
+            return _wait_until(self._name_free_at(n), now_ms)
         if shared:
-            self.strict_next_ms = now_ms + THROTTLE_FIRST_DELAY_MS
+            self.strict_next_ms = _sat_add(now_ms, THROTTLE_FIRST_DELAY_MS)
         if free:
             return 0
-        self._put(n, AT_LOCKED, now_ms + self._doubled_wait(n, THROTTLE_NAME_DELAY_MAX_MS))
+        self._put(n, AT_LOCKED, _sat_add(now_ms, self._doubled_wait(n, THROTTLE_NAME_DELAY_MAX_MS)))
         self._set_holder(n, address_key)
         0
 
@@ -433,9 +449,12 @@ pub class AuthThrottle:
     me _address_failed(address_key: [u8], now_ms: i64):
         val a = self._failed(address_key, KIND_ADDRESS, now_ms)
         if a >= 0 and self._get(a, AT_FAILURES) >= self.max_failures and self._get(a, AT_LOCKED) == 0:
-            self._put(a, AT_LOCKED, now_ms + self.lock_ms)
-            if self.locked_rows() > self.capacity * 3 / 4:
-                self._release(self._first_lock_to_end())
+            self._put(a, AT_LOCKED, _sat_add(now_ms, self.lock_ms))
+            val max_locked = if self.capacity * 3 / 4 < 1: 1 else: self.capacity * 3 / 4
+            if self.locked_rows() > max_locked:
+                val victim = self._first_lock_to_end()
+                if victim >= 0:
+                    self._release(victim)
 
     me _failed(key: [u8], kind: i64, now_ms: i64) -> i64:
         var row = self._find(key)
@@ -477,8 +496,11 @@ pub class AuthThrottle:
             k = k + 1
         if was < THROTTLE_KNOWN_ADDRESSES:
             self.rows[(HEADER_BYTES + row * ROW_BYTES) + AT_KNOWN] = (was + 1).to_u8()
-        if was == 0 and self.known_rows() > self.capacity * 3 / 4:
-            self._release(self._oldest_known(row))
+        val max_known = if self.capacity * 3 / 4 < 1: 1 else: self.capacity * 3 / 4
+        if was == 0 and self.known_rows() > max_known:
+            val victim = self._oldest_known(row)
+            if victim >= 0:
+                self._release(victim)
 
     fn _first_lock_to_end() -> i64:
         var found = -1
@@ -569,7 +591,7 @@ pub class AuthThrottle:
                 self._release(row)
             row = row + 1
         self.next_free = 0
-        self.strict_until_ms = now_ms + self.window_ms
+        self.strict_until_ms = _sat_add(now_ms, self.window_ms)
         self.strict_next_ms = now_ms
         if data.len() < HEADER_BYTES:
             return -1
@@ -600,7 +622,7 @@ pub class AuthThrottle:
                     # A clock that went back (a restart without the time of
                     # day) must not drop a lock: times in the future are cut
                     # to what this clock could have written.
-                    val bound = now_ms + (if kind == KIND_NAME: THROTTLE_NAME_DELAY_MAX_MS else: self.lock_ms)
+                    val bound = _sat_add(now_ms, if kind == KIND_NAME: THROTTLE_NAME_DELAY_MAX_MS else: self.lock_ms)
                     if self._get(row, AT_LOCKED) > bound:
                         self._put(row, AT_LOCKED, bound)
                     if self._get(row, AT_LAST) > now_ms:
@@ -674,19 +696,42 @@ pub class AuthThrottle:
         file_delete(path + ".tmp")
         if not file_exists(path):
             return 0
-        val data = file_read_bytes_at(path, 0, file_size(path))
+        val fsize = file_size(path)
+        val max_read = self.rows.len() + 1
+        val read_len = if fsize < 0: -1 elif fsize > max_read: max_read else: fsize
+        val data = if read_len < 0: None else: file_read_bytes_at(path, 0, read_len)
         if data.is_none():
-            self.strict_until_ms = now_ms + self.window_ms
+            self.strict_until_ms = _sat_add(now_ms, self.window_ms)
             self.strict_next_ms = now_ms
         val taken = if data.is_none(): -1 else: self.import_bytes(data.unwrap(), now_ms)
         if taken < 0 and not file_rename(path, path + ".damaged"):
             return -2
         taken
 
+fn _sat_add(a: i64, b: i64) -> i64:
+    if b <= 0:
+        return a
+    if a > THROTTLE_MAX_I64 - b:
+        return THROTTLE_MAX_I64
+    a + b
+
+fn _wait_until(until_ms: i64, now_ms: i64) -> i64:
+    if until_ms <= now_ms:
+        return 0
+    if now_ms < 0 and until_ms > THROTTLE_MAX_I64 + now_ms:
+        return THROTTLE_MAX_I64
+    until_ms - now_ms
+
 fn _zeros(count: i64) -> [u8]:
+    val size = if count < 0: 0 else: count
     var out: [u8] = []
-    while out.len() < count:
+    while out.len() < size and out.len() < THROTTLE_ZERO_BLOCK_BYTES:
         out.push(0u8)
+    val block = out[0:out.len()]
+    while size - out.len() >= THROTTLE_ZERO_BLOCK_BYTES:
+        out.extend(block)
+    if out.len() < size:
+        out.extend(block[0:size - out.len()])
     out
 
 export AuthThrottle, THROTTLE_MAX_ENTRIES, THROTTLE_NAME_DELAY_MAX_MS

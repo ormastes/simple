@@ -16,6 +16,7 @@ use compiler.backend.objects.{RefRecord}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
 use compiler.backend.interpreter_calls.{interp_type_identity, interp_symbol_type_identity, interp_copyout_pin_candidate, interp_note_val_struct_replacement, interp_has_vs_frames_v1, interp_method_key, interp_value_type_identity, interp_builds_wide_elements, interp_float_place, interp_holds_float, interp_narrow_init, interp_narrow_to_slot, interp_may_need_narrowing, interp_scalar_result_mismatch_v1, interp_scalar_type_name_v1, interp_check_scalar_place_v1, interp_subst_hir_type, interp_subst_env_type, interp_unify_type_params, interp_build_type_bindings_from_args, interp_bindings_have_narrow}
+use compiler.backend.interpreter_place_args.{interp_pure_or_lit_arg}
 use compiler.backend.spy_hir_interp_hook_v1.{spy_hir_family_enabled_v1, spy_hir_record_bounds_fault_v1}
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use std.nogc_sync_mut.io.process_ops.{eprint}
@@ -28,6 +29,7 @@ use compiler.backend.interpreter.{
     interp_block_tail_expr,
     interp_enum_discriminant_raw,
     interp_hir_expr_unsigned_ctx,
+    interp_is_field_push_on,
     interp_is_uninit_marker_init,
     interp_u64_to_text
 }
@@ -271,7 +273,7 @@ fn _interp_places_copy_values(xs: [Value]) -> [Value]:
         copy.push(x)
     copy
 
-fn _interp_clone_dict_entries(src: Dict<text, Value>) -> Dict<text, Value>:
+pub(package) fn _interp_clone_dict_entries(src: Dict<text, Value>) -> Dict<text, Value>:
     """Copy `src` into a fresh Dict handle so Stage-2 `rt_dict_set` does not
     mutate aliased caller/sibling `Value.Dict` containers in place."""
     var copy: Dict<text, Value> = {}
@@ -279,6 +281,20 @@ fn _interp_clone_dict_entries(src: Dict<text, Value>) -> Dict<text, Value>:
         val key: text = k
         copy[key] = src[key]
     copy
+
+pub(package) fn _interp_dict_with(mut de: Dict<text, Value>, k: text, v: Value) -> Dict<text, Value>:
+    """`de` with key `k` set to `v`. Natively a Dict parameter is a handle,
+    so this writes in place and returns the same Dict (no copy); under value
+    semantics it returns an updated copy. Only for a Dict the store path proved
+    no other holder can reach (`Environment.owns_dict` / `ObjectStore.owns_field`)."""
+    de[k] = v
+    de
+
+pub(package) fn _interp_dict_without(mut de: Dict<text, Value>, k: text) -> Dict<text, Value>:
+    """`de` with key `k` removed. Natively mutates in place; under value
+    semantics returns an updated copy. Only for uniquely-owned Dicts."""
+    de.remove(k)
+    de
 
 fn _interp_array_with(mut elems: [Value], idx: i64, value: Value) -> [Value]:
     """`elems` with slot `idx` set. Natively a parameter is the caller's array
@@ -294,6 +310,64 @@ fn _interp_plain_var_name(expr: HirExpr, ctx: EvalContext) -> text:
         case HirExprKind.NamedVar(_, name): name
         case HirExprKind.Var(sym): resolve_sym_name(sym, ctx)
         case _: ""
+
+# @allow(primitive_api) internal package-scoped interpreter object-handle peek
+pub(package) fn interp_peek_object_handle(expr: HirExpr, ctx: EvalContext) -> i64:
+    """Return the `ObjectStore` handle for a side-effect-free `obj` or `obj.sub`
+    expression resolving to `Value.Object`, else -1. Never calls `get_field`
+    or `resolve_binding` so container ownership marks stay intact."""
+    val base_name = _interp_plain_var_name(expr, ctx)
+    if base_name != "":
+        if ctx.strict_mem and ctx.env.is_uninit(base_name):
+            return -1
+        val peeked: Value = ctx.env.resolve_binding_peek(base_name).value ?? Value.Nil
+        match peeked:
+            case Value.Object(objv):
+                val ov: ObjectValue = objv
+                return ov.handle
+            case _: return -1
+    val disc = interp_enum_discriminant_raw(expr.kind)
+    if disc == 21232742 or disc == 14:  # hash("Field") | native index
+        match expr.kind:
+            case HirExprKind.Field(fbase, fname, _):
+                val parent_name = _interp_plain_var_name(fbase, ctx)
+                if parent_name != "":
+                    if ctx.strict_mem and ctx.env.is_uninit(parent_name):
+                        return -1
+                    val parent_v: Value = ctx.env.resolve_binding_peek(parent_name).value ?? Value.Nil
+                    match parent_v:
+                        case Value.Object(pov):
+                            val po: ObjectValue = pov
+                            if val sub_v = ctx.env.store.peek_field(po.handle, fname):
+                                match sub_v:
+                                    case Value.Object(sov):
+                                        val so: ObjectValue = sov
+                                        return so.handle
+                                    case _: ()
+                        case _: ()
+            case _: ()
+    -1
+
+pub(package) fn interp_peek_object_field_container(expr: HirExpr, ctx: EvalContext) -> Value?:
+    """Non-escaping peek of `obj.f` / `obj.sub.f` when it resolves to an Array
+    or Dict field on a `Value.Object`. Leaves `Value.Struct` and arbitrary
+    expressions untouched."""
+    if ctx.strict_mem:
+        return None
+    val disc = interp_enum_discriminant_raw(expr.kind)
+    if disc != 21232742 and disc != 14:  # hash("Field") | native index
+        return None
+    match expr.kind:
+        case HirExprKind.Field(fbase, fname, _):
+            val handle = interp_peek_object_handle(fbase, ctx)
+            if handle >= 0:
+                if val fv = ctx.env.store.peek_field(handle, fname):
+                    match fv:
+                        case Value.Array(_) | Value.Dict(_):
+                            return Some(fv)
+                        case _: ()
+            None
+        case _: None
 
 var _interp_str_seg_last_key: text = ""
 var _interp_str_seg_last_val: [text] = []
@@ -747,13 +821,22 @@ impl InterpreterBackendImpl:
                 case _: ""
         var raw_base_v: Value = Value.Nil
         var have_base = false
+        val key_is_pure = interp_pure_or_lit_arg(idx_key_e)
         if peek_name != "":
             val peeked: Value = ctx.env.resolve_binding_peek(peek_name).value ?? Value.Nil
             match peeked:
                 case Value.Array(_):
                     raw_base_v = peeked
                     have_base = true
+                case Value.Dict(_):
+                    if key_is_pure:
+                        raw_base_v = peeked
+                        have_base = true
                 case _: ()
+        elif not ctx.strict_mem and key_is_pure:
+            if val peeked_field = interp_peek_object_field_container(idx_base_e, ctx):
+                raw_base_v = peeked_field
+                have_base = true
         if not have_base:
             raw_base_v = self.eval_expr(idx_base_e, ctx)?
         val idx_base_v = match raw_base_v:
@@ -1241,6 +1324,8 @@ impl InterpreterBackendImpl:
                     case HirExprKind.Var(sym): resolve_sym_name(sym, ctx)
                     case _: ""
                 var early_key: Value? = None
+                var raw_container: Value = Value.Nil
+                var have_container = false
                 if store_name != "" and store_name != "self":
                     val ek = self.eval_expr(iexpr, ctx)?
                     early_key = match ek:
@@ -1274,7 +1359,141 @@ impl InterpreterBackendImpl:
                                                 return Ok(())
                                         case _: ()
                                 case _: ()
-                val raw_container = self.eval_expr(ib, ctx)?
+                    elif ctx.env.owns_dict(store_name, owned_binding.scope_index):
+                        if val owned_v = owned_binding.value:
+                            match owned_v:
+                                case Value.Dict(owned_entries):
+                                    val ok_opt: text? = backend_dict_key_encode_v1(early_key ?? Value.Nil)
+                                    if val ok_key = ok_opt:
+                                        val ode: Dict<text, Value> = owned_entries
+                                        var dict_scalar_op = not op.?
+                                        var cur_od: Value = Value.Nil
+                                        if op.?:
+                                            val cur_od_opt: Value? = ode.get(ok_key)
+                                            if cur_od_opt.is_none():
+                                                return Err(BackendError.runtime_error("no such key: {interp_dict_key_label(early_key ?? Value.Nil)}", Some(span)))
+                                            cur_od = cur_od_opt.unwrap()
+                                            dict_scalar_op = match cur_od:
+                                                case Value.Int(_):
+                                                    match value:
+                                                        case Value.Int(_): true
+                                                        case _: false
+                                                case _: false
+                                        if dict_scalar_op:
+                                            var owned_dval = value
+                                            if op.?:
+                                                owned_dval = self.apply_assign_op(op.unwrap(), cur_od, value, place, span, ctx)?
+                                            val owned_dict_updated = _interp_dict_with(ode, ok_key, owned_dval)
+                                            ctx.env.store_owned_dict_binding(owned_binding.scope_index, store_name, Value.Dict(owned_dict_updated))
+                                            return Ok(())
+                                case _: ()
+                else:
+                    # `obj.f[k] = v` on a class (`Value.Object`) instance:
+                    # evaluate the key BEFORE checking `owns_field` so any
+                    # side-effecting read of `obj.f` inside the key expression
+                    # revokes ownership first. `Value.Struct` stays on its
+                    # existing value-copy path below.
+                    val ib_disc = interp_enum_discriminant_raw(ib.kind)
+                    if ib_disc == 21232742 or ib_disc == 14:  # hash("Field") | native index
+                        match ib.kind:
+                            case HirExprKind.Field(fbase, fname, _):
+                                val raw_owner = self.eval_expr(fbase, ctx)?
+                                val deref_owner = match raw_owner:
+                                    case Value.Ref(_, _): self.deref_value(raw_owner, ctx)
+                                    case _: raw_owner
+                                val field_owner = interp_present_inner(deref_owner)
+                                match field_owner:
+                                    case Value.Object(objv):
+                                        val ov: ObjectValue = objv
+                                        val raw_fkey = self.eval_expr(iexpr, ctx)?
+                                        val fkey = match raw_fkey:
+                                            case Value.Ref(_, _): self.deref_value(raw_fkey, ctx)
+                                            case _: raw_fkey
+                                        val cur_field_opt = ctx.env.store.peek_field(ov.handle, fname)
+                                        if cur_field_opt.is_none():
+                                            return Err(BackendError.runtime_error("no such field: {fname}", Some(span)))
+                                        val cur_field_v = cur_field_opt.unwrap()
+                                        match cur_field_v:
+                                            case Value.Array(felems):
+                                                match fkey:
+                                                    case Value.Int(fi):
+                                                        val fn_len = felems.len()
+                                                        val fidx = if fi < 0: fn_len + fi else: fi
+                                                        if fidx < 0 or fidx >= fn_len:
+                                                            return Err(BackendError.runtime_error("array index out of bounds: index is {fi} but length is {fn_len}", Some(span)))
+                                                        val fscalar_op = match felems[fidx]:
+                                                            case Value.Int(_):
+                                                                match value:
+                                                                    case Value.Int(_): true
+                                                                    case _: false
+                                                            case _: false
+                                                        val field_owned = ctx.env.store.owns_field(ov.handle, fname)
+                                                        var fassigned: Value = value
+                                                        if op.?:
+                                                            fassigned = self.apply_assign_op(op.unwrap(), felems[fidx], value, place, span, ctx)?
+                                                        if field_owned and (not op.? or fscalar_op):
+                                                            val fupdated = _interp_array_with(felems, fidx, fassigned)
+                                                            ctx.env.store.set_owned_field(ov.handle, fname, backend_value_array_v1(fupdated))
+                                                            return Ok(())
+                                                        var fcloned: [Value] = _interp_places_copy_values(felems)
+                                                        fcloned[fidx] = fassigned
+                                                        ctx.env.store.set_owned_field(ov.handle, fname, backend_value_array_v1(fcloned))
+                                                        return Ok(())
+                                                    case _:
+                                                        return Err(BackendError.runtime_error("array index must be an integer", Some(span)))
+                                            case Value.Dict(fentries):
+                                                val fk_opt: text? = backend_dict_key_encode_v1(fkey)
+                                                match fk_opt:
+                                                    case Some(fk):
+                                                        val fde: Dict<text, Value> = fentries
+                                                        var fd_scalar_op = not op.?
+                                                        var cur_fd: Value = Value.Nil
+                                                        if op.?:
+                                                            val cur_fd_opt: Value? = fde.get(fk)
+                                                            if cur_fd_opt.is_none():
+                                                                return Err(BackendError.runtime_error("no such key: {interp_dict_key_label(fkey)}", Some(span)))
+                                                            cur_fd = cur_fd_opt.unwrap()
+                                                            fd_scalar_op = match cur_fd:
+                                                                case Value.Int(_):
+                                                                    match value:
+                                                                        case Value.Int(_): true
+                                                                        case _: false
+                                                                case _: false
+                                                        val field_owned = ctx.env.store.owns_field(ov.handle, fname)
+                                                        var fdval = value
+                                                        if op.?:
+                                                            fdval = self.apply_assign_op(op.unwrap(), cur_fd, value, place, span, ctx)?
+                                                        if field_owned and fd_scalar_op:
+                                                            val fdupdated = _interp_dict_with(fde, fk, fdval)
+                                                            ctx.env.store.set_owned_field(ov.handle, fname, Value.Dict(fdupdated))
+                                                            return Ok(())
+                                                        var fdcloned: Dict<text, Value> = _interp_clone_dict_entries(fde)
+                                                        fdcloned[fk] = fdval
+                                                        ctx.env.store.set_owned_field(ov.handle, fname, Value.Dict(fdcloned))
+                                                        return Ok(())
+                                                    case None:
+                                                        if interp_absent(fkey):
+                                                            return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
+                                                        return Err(BackendError.runtime_error("dict key must be text, int, struct, or tuple", Some(span)))
+                                            case Value.Ref(_, _):
+                                                val _ = ctx.env.store.get_field(ov.handle, fname)
+                                                raw_container = cur_field_v
+                                                early_key = Some(fkey)
+                                                have_container = true
+                                            case _:
+                                                return Err(BackendError.not_implemented("index assignment target must be an array or dict"))
+                                    case Value.Struct(_, sfields):
+                                        val sf: Dict<text, Value> = sfields
+                                        val sf_opt: Value? = sf.get(fname)
+                                        if sf_opt.is_none():
+                                            return Err(BackendError.runtime_error("no such field: {fname}", Some(span)))
+                                        raw_container = sf_opt.unwrap()
+                                        have_container = true
+                                    case _:
+                                        return Err(BackendError.runtime_error("field access on non-struct value", Some(ib.span)))
+                            case _: ()
+                if not have_container:
+                    raw_container = self.eval_expr(ib, ctx)?
                 var container_is_ref = false
                 val container = match raw_container:
                     case Value.Ref(_, _):
@@ -1335,7 +1554,16 @@ impl InterpreterBackendImpl:
                                 if container_is_ref and self.resolve_ref_id(raw_container) >= 0:
                                     self.write_ref_value(raw_container, new_dict, ctx, span)
                                 else:
-                                    self.store_place(ib, new_dict, ctx, span)
+                                    self.store_place(ib, new_dict, ctx, span)?
+                                    if store_name != "" and store_name != "self":
+                                        # `out` is a fresh copy only this binding holds.
+                                        val stored: ResolvedBinding = ctx.env.resolve_binding_peek(store_name)
+                                        if val stored_v = stored.value:
+                                            match stored_v:
+                                                case Value.Dict(_):
+                                                    ctx.env.mark_owned_dict(store_name, stored.scope_index)
+                                                case _: ()
+                                    Ok(())
                             case None:
                                 if interp_absent(key):
                                     Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
@@ -2719,7 +2947,10 @@ impl InterpreterBackendImpl:
                                 val combined = self.apply_assign_op(op.unwrap(), cur.unwrap(), new_value, target, span, ctx)?
                                 ctx.env.store.set_field(ov.handle, afld, combined)
                             else:
-                                ctx.env.store.set_field(ov.handle, afld, new_value)
+                                if ctx.env.store.is_lent_field(ov.handle, afld, value.span.start, value.span.end, value.span.line, value.span.col) and interp_is_field_push_on(value, afld):
+                                    ctx.env.store.set_owned_field(ov.handle, afld, new_value)
+                                else:
+                                    ctx.env.store.set_field(ov.handle, afld, new_value)
                             return Ok(())
                         case Value.Ref(_, _):
                             val inner = self.deref_value(base_v, ctx)
@@ -2733,7 +2964,10 @@ impl InterpreterBackendImpl:
                                         val combined = self.apply_assign_op(op.unwrap(), cur.unwrap(), new_value, target, span, ctx)?
                                         ctx.env.store.set_field(ov.handle, afld, combined)
                                     else:
-                                        ctx.env.store.set_field(ov.handle, afld, new_value)
+                                        if ctx.env.store.is_lent_field(ov.handle, afld, value.span.start, value.span.end, value.span.line, value.span.col) and interp_is_field_push_on(value, afld):
+                                            ctx.env.store.set_owned_field(ov.handle, afld, new_value)
+                                        else:
+                                            ctx.env.store.set_field(ov.handle, afld, new_value)
                                     return Ok(())
                                 case Value.Struct(stype, sfields):
                                     val sf: Dict<text, Value> = sfields

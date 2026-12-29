@@ -64,11 +64,34 @@ fn _json_text_array_json(obj: any, key: text) -> text:
         i = i + 1
     assistant_store_text_array_json(items)
 
+val MAX_IMPORT_JSON_BYTES: i64 = 16777216
+val MAX_IMPORT_SESSIONS: i64 = 1000
+val MAX_IMPORT_EVENTS: i64 = 50000
+
+fn _is_safe_session_id(session_id: text) -> bool:
+    val bs = session_id.bytes()
+    val n = bs.len()
+    if n == 0 or n > 128:
+        return false
+    if session_id == "." or session_id == ".." or session_id.contains(".."):
+        return false
+    var i = 0
+    while i < n:
+        val b = bs[i] as i64
+        val ok = ((b >= 65 and b <= 90)
+            or (b >= 97 and b <= 122)
+            or (b >= 48 and b <= 57)
+            or b == 45
+            or b == 95
+            or b == 46)
+        if not ok:
+            return false
+        i = i + 1
+    true
+
 fn _import_session_json(item: any, session_id: text) -> text:
-    val updated_at = _json_first_i64(item, "updated_at_ms", "updated_at")
-    val created_at = _json_first_i64(item, "created_at_ms", "created_at")
-    val session_without_tasks = _import_session_base_json(item, session_id, "[]", "[]", "[]")
-    val child_tasks = assistant_store_child_tasks_from_json_text(session_without_tasks.replace("\"child_tasks\":[]", "\"child_tasks\":" + _raw_array_json(item, "child_tasks")))
+    val tasks_wrapper = LB() + jp("child_tasks", _raw_array_json(item, "child_tasks")) + RB()
+    val child_tasks = assistant_store_child_tasks_from_json_text(tasks_wrapper)
     _import_session_base_json(
         item,
         session_id,
@@ -173,6 +196,8 @@ fn _import_error(root: text, message: text) -> AssistantDashboardImportResult:
     )
 
 pub fn assistant_dashboard_import_snapshot(root: text, snapshot_json: text) -> AssistantDashboardImportResult:
+    if snapshot_json.byte_len() > MAX_IMPORT_JSON_BYTES:
+        return _import_error(root, "snapshot json exceeds maximum size")
     val parsed = json_parse(snapshot_json)
     if parsed == nil:
         return _import_error(root, "invalid snapshot json")
@@ -182,12 +207,18 @@ pub fn assistant_dashboard_import_snapshot(root: text, snapshot_json: text) -> A
     val sessions_count = _json_array_count(parsed, "sessions")
     if sessions_count < 0:
         return _import_error(root, "sessions must be an array")
+    if sessions_count > MAX_IMPORT_SESSIONS:
+        return _import_error(root, "sessions exceeds maximum count")
     val timeline_count = _json_array_count(parsed, "timeline")
     if timeline_count < 0:
         return _import_error(root, "timeline must be an array")
+    if timeline_count > MAX_IMPORT_EVENTS:
+        return _import_error(root, "timeline exceeds maximum count")
     val notification_count = _json_array_count(parsed, "notifications")
     if notification_count < 0:
         return _import_error(root, "notifications must be an array")
+    if notification_count > MAX_IMPORT_EVENTS:
+        return _import_error(root, "notifications exceeds maximum count")
 
     assistant_store_ensure_dirs(root)
 
@@ -200,40 +231,16 @@ pub fn assistant_dashboard_import_snapshot(root: text, snapshot_json: text) -> A
             val session_id = _json_required_text(item, "session_id")
             val fallback_id = _json_required_text(item, "id")
             val resolved_id = if session_id != "": session_id else: fallback_id
-            if resolved_id != "":
+            if _is_safe_session_id(resolved_id):
                 if assistant_store_write_json(assistant_store_session_path(root, resolved_id), _import_session_json(item, resolved_id)):
                     imported_sessions = imported_sessions + 1
         i = i + 1
 
     val timeline = json_object_get(parsed, "timeline")
-    var imported_timeline: i64 = 0
-    var timeline_session_ids: [text] = []
-    i = 0
-    while i < timeline_count:
-        val item = json_array_get(timeline, i)
-        if item != nil and json_get_type(item) == "object":
-            val session_id = _json_required_text(item, "session_id")
-            if session_id != "":
-                timeline_session_ids = _append_unique_text(timeline_session_ids, session_id)
-        i = i + 1
-    for session_id in timeline_session_ids:
-        if assistant_store_write_json(assistant_store_timeline_path(root, session_id), _import_events_jsonl_for_session(timeline, timeline_count, session_id)):
-            imported_timeline = imported_timeline + _count_events_for_session(timeline, timeline_count, session_id)
+    val imported_timeline = _write_grouped_events(root, timeline, timeline_count, true)
 
     val notifications = json_object_get(parsed, "notifications")
-    var imported_notifications: i64 = 0
-    var notification_session_ids: [text] = []
-    i = 0
-    while i < notification_count:
-        val item = json_array_get(notifications, i)
-        if item != nil and json_get_type(item) == "object":
-            val session_id = _json_required_text(item, "session_id")
-            if session_id != "":
-                notification_session_ids = _append_unique_text(notification_session_ids, session_id)
-        i = i + 1
-    for session_id in notification_session_ids:
-        if assistant_store_write_json(assistant_store_notifications_path(root, session_id), _import_events_jsonl_for_session(notifications, notification_count, session_id)):
-            imported_notifications = imported_notifications + _count_events_for_session(notifications, notification_count, session_id)
+    val imported_notifications = _write_grouped_events(root, notifications, notification_count, false)
 
     AssistantDashboardImportResult(
         imported: imported_sessions > 0,
@@ -244,39 +251,31 @@ pub fn assistant_dashboard_import_snapshot(root: text, snapshot_json: text) -> A
         error: ""
     )
 
-fn _append_unique_text(items: [text], value: text) -> [text]:
-    for item in items:
-        if item == value:
-            return items
-    var out: [text] = []
-    for item in items:
-        out.push(item)
-    out.push(value)
-    out
-
-fn _import_events_jsonl_for_session(items: any, count: i64, session_id: text) -> text:
-    var lines: [text] = []
+fn _write_grouped_events(root: text, items: any, count: i64, is_timeline: bool) -> i64:
+    var grouped: Dict<text, [text]> = {}
+    var session_order: [text] = []
     var i: i64 = 0
     while i < count:
         val item = json_array_get(items, i)
         if item != nil and json_get_type(item) == "object":
-            if _json_required_text(item, "session_id") == session_id:
-                lines.push(_import_event_json(item, session_id))
+            val session_id = _json_required_text(item, "session_id")
+            if _is_safe_session_id(session_id):
+                val line = _import_event_json(item, session_id)
+                if grouped.contains_key(session_id):
+                    var existing = grouped[session_id]
+                    existing.push(line)
+                    grouped[session_id] = existing
+                else:
+                    grouped[session_id] = [line]
+                    session_order.push(session_id)
         i = i + 1
-    if lines.len() == 0:
-        return ""
-    lines.join("\n") + "\n"
-
-fn _count_events_for_session(items: any, count: i64, session_id: text) -> i64:
-    var matched: i64 = 0
-    var i: i64 = 0
-    while i < count:
-        val item = json_array_get(items, i)
-        if item != nil and json_get_type(item) == "object":
-            if _json_required_text(item, "session_id") == session_id:
-                matched = matched + 1
-        i = i + 1
-    matched
+    var total: i64 = 0
+    for session_id in session_order:
+        val lines = grouped[session_id]
+        val path = if is_timeline: assistant_store_timeline_path(root, session_id) else: assistant_store_notifications_path(root, session_id)
+        if assistant_store_write_json(path, lines.join("\n") + "\n"):
+            total = total + lines.len()
+    total
 
 export AssistantDashboardImportResult
 export assistant_dashboard_import_snapshot

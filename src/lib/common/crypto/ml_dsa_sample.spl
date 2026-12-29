@@ -117,6 +117,8 @@ fn _shake_squeeze(state_in: list, rate_bytes: i64, out_len: i64) -> list:
 
 # One-shot SHAKE-128: absorb `data`, squeeze `out_len` bytes.
 fn shake128(data: list, out_len: i64) -> list:
+    if out_len <= 0:
+        return []
     val rate = 168
     var state = _empty_state()
     var buffer = []
@@ -138,6 +140,8 @@ fn shake128(data: list, out_len: i64) -> list:
 
 # One-shot SHAKE-256: rate=136.
 fn shake256(data: list, out_len: i64) -> list:
+    if out_len <= 0:
+        return []
     val rate = 136
     var state = _empty_state()
     var buffer = []
@@ -207,6 +211,8 @@ fn rej_ntt_poly_from_seed(rho: list, r: i64, s: i64) -> list:
 # -----------------------------------------------------------------------------
 
 fn expand_a_with(rho: list, k: i64, l: i64) -> list:
+    if k <= 0 or l <= 0:
+        return []
     var rows = []
     var i = 0
     while i < k:
@@ -250,13 +256,17 @@ fn _eta_map_with(v: i64, eta: i64) -> i64:
             2 - (v % 5)
         else:
             99
-    else:
+    elif eta == 4:
         if v < 9:
             4 - (v % 9)
         else:
             99
+    else:
+        99
 
 fn rej_bounded_poly_from_seed_eta(rho_prime: list, idx: i64, eta: i64) -> list:
+    if eta != 2 and eta != 4:
+        return []
     # rho_prime is 64 bytes; idx ∈ [0, k+l).
     var seed = []
     var i = 0
@@ -279,12 +289,13 @@ fn rej_bounded_poly_from_seed_eta(rho_prime: list, idx: i64, eta: i64) -> list:
         val m1 = _eta_map_with(v1, eta)
         if m1 != 99 and coeffs.len() < 256:
             coeffs.push(m1)
-    while coeffs.len() < 256:
-        val extra = shake256(seed, 1024)
-        var ep = 0
-        while coeffs.len() < 256 and ep < extra.len():
-            val byte = extra[ep]
-            ep = ep + 1
+    # Extend the XOF stream and resume strictly from `pos` with a hard cap.
+    var extra_len = 1024
+    while coeffs.len() < 256 and extra_len <= 8192:
+        val extra = shake256(seed, extra_len)
+        while coeffs.len() < 256 and pos < extra.len():
+            val byte = extra[pos]
+            pos = pos + 1
             val v0 = byte & 0x0f
             val v1 = (byte >> 4) & 0x0f
             val m0 = _eta_map_with(v0, eta)
@@ -293,6 +304,7 @@ fn rej_bounded_poly_from_seed_eta(rho_prime: list, idx: i64, eta: i64) -> list:
             val m1 = _eta_map_with(v1, eta)
             if m1 != 99 and coeffs.len() < 256:
                 coeffs.push(m1)
+        extra_len = extra_len * 2
     coeffs
 
 fn rej_bounded_poly_from_seed(rho_prime: list, idx: i64) -> list:
@@ -304,6 +316,8 @@ fn rej_bounded_poly_from_seed(rho_prime: list, idx: i64) -> list:
 # -----------------------------------------------------------------------------
 
 fn expand_s_with(rho_prime: list, k: i64, l: i64, eta: i64) -> (list, list):
+    if k <= 0 or l <= 0 or (eta != 2 and eta != 4):
+        return ([], [])
     var s1 = []
     var i = 0
     while i < l:
@@ -340,6 +354,8 @@ fn _read_uint20(bytes: list, off: i64) -> i64:
     b0 | (b1 << 8) | (b2 << 16)
 
 fn expand_mask_poly_with(rho_prime: list, mu: i64, idx: i64, gamma1: i64) -> list:
+    if gamma1 != 131072 and gamma1 != 524288:
+        return []
     val q = ml_dsa_q()
     # Bit width: 18 for γ1=2^17 (ML-DSA-44), 20 for γ1=2^19 (ML-DSA-65/87).
     val bits = if gamma1 == 131072: 18 else: 20
@@ -354,6 +370,8 @@ fn expand_mask_poly_with(rho_prime: list, mu: i64, idx: i64, gamma1: i64) -> lis
     seed.push(tag & 0xff)
     seed.push((tag >> 8) & 0xff)
     val raw = shake256(seed, byte_len)
+    if raw.len() < byte_len:
+        return []
     var coeffs = []
     var bit_off = 0
     while coeffs.len() < 256:
@@ -414,6 +432,11 @@ fn simple_bit_pack(p: list, bitlen: i64) -> list:
     out
 
 fn simple_bit_unpack(bytes: list, bitlen: i64, count: i64) -> list:
+    if bitlen <= 0 or bitlen > 32 or count < 0:
+        return []
+    val needed = (count * bitlen + 7) / 8
+    if bytes.len() < needed:
+        return []
     var out = []
     var acc = 0
     var nbits = 0
@@ -442,6 +465,8 @@ fn bit_pack_signed(p: list, a: i64, bitlen: i64) -> list:
 
 fn bit_unpack_signed(bytes: list, a: i64, bitlen: i64, count: i64) -> list:
     val raw = simple_bit_unpack(bytes, bitlen, count)
+    if raw.len() != count:
+        return []
     var out = []
     var i = 0
     while i < count:
@@ -460,6 +485,8 @@ fn sample_in_ball(seed: list, tau: i64) -> list:
     while i < 256:
         c.push(0)
         i = i + 1
+    if tau < 0 or tau > 256:
+        return c
     val raw = shake256(seed, 8 + 256)   # 8 sign bytes + index bytes
     val sign_bytes = []
     var sb_idx = 0
@@ -540,6 +567,8 @@ fn pk_encode_87(rho: list, t1: list) -> list:
     pk_encode_with(rho, t1)
 
 fn pk_decode_with(bytes: list, k: i64) -> (list, list):
+    if (k != 4 and k != 6 and k != 8) or bytes.len() != pk_size_with(k):
+        return ([], [])
     var rho = []
     var i = 0
     while i < 32:

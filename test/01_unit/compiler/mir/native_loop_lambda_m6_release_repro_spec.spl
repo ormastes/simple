@@ -1,0 +1,108 @@
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Native loop lambda closure M6 release reproducer
+
+Reproducer for `lambda_made_in_loop_not_freed_natively_2026-12-25`:
+- `fn apb(f: fn(bool) -> i64) -> i64: f(true); fn lc(f: fn(any) -> i64) -> i64: apb(\\x: f(x));`
+  called in a 500,000-iteration loop must free the per-round capturing closure
+  via `rt_closure_unscoped` + `rt_closure_release_fresh`, keeping
+  `VmHWM < 16384 KiB` (instead of growing linearly by ~60 bytes/round).
+- Direct loop-allocated capturing lambdas (called directly, called multiple
+  times, or passed to transitive borrowing helpers) must also stay bounded
+  under `VmHWM < 16384 KiB`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Native loop lambda closure M6 release, repro":
+    if host_os() != "linux":
+        skip("keeps peak RSS bounded for loop-allocated capturing lambdas", "the link line uses Linux linker flags")
+    else:
+        it "frees per-round capturing closure in lc(kb) -> apb(\\x: f(x)) 500k loop":
+            step("Compile and run 500k lc(kb) loop and check VmHWM < 16384 KiB")
+            val src = r"""extern fn rt_process_hwm_kib() -> i64
+
+fn kb(x: any) -> i64:
+    if x: 1 else: 0
+
+fn apb(f: fn(bool) -> i64) -> i64:
+    f(true)
+
+fn lc(f: fn(any) -> i64) -> i64:
+    apb(\x: f(x))
+
+fn main() -> i64:
+    var sum = 0
+    var i = 0
+    while i < 500000:
+        sum = sum + lc(kb)
+        i = i + 1
+    val hwm = rt_process_hwm_kib()
+    val bounded = hwm > 0 and hwm < 16384
+    print "sum={sum} bounded={bounded} hwm={hwm}"
+    0
+"""
+            val out = native_program_output(src, "m6_loop_lambda_lc_repro")
+            expect(out.starts_with("sum=500000 bounded=true ")).to_equal(true)
+
+        it "frees direct and transitive-borrowing loop-allocated capturing lambdas in 500k loops":
+            step("Compile and run 500k direct-call and transitive-borrowing lambda loops and check VmHWM < 16384 KiB")
+            val src = r"""extern fn rt_process_hwm_kib() -> i64
+
+fn apply2(f: fn(i64) -> i64, x: i64) -> i64:
+    f(x)
+
+fn apply1(f: fn(i64) -> i64, x: i64) -> i64:
+    apply2(f, x)
+
+fn main() -> i64:
+    var sum = 0
+    var i = 0
+    while i < 500000:
+        val k = i % 7
+        val g: fn(i64) -> i64 = \x: x + k
+        val a = g(1) + g(2)
+        val b = apply1(\x: x + k, 3)
+        sum = sum + a + b
+        i = i + 1
+    val hwm = rt_process_hwm_kib()
+    val bounded = hwm > 0 and hwm < 16384
+    print "sum={sum} bounded={bounded} hwm={hwm}"
+    0
+"""
+            val out = native_program_output(src, "m6_loop_lambda_direct_trans_repro")
+            expect(out.starts_with("sum=7499982 bounded=true ")).to_equal(true)
+
+        it "frees both outer and inner capturing closures in nested lc(\\x: ...) and branch loops":
+            step("Compile and run 500k nested capturing lambda and branched closure loops and check VmHWM < 16384 KiB")
+            val src = r"""extern fn rt_process_hwm_kib() -> i64
+
+fn apb(f: fn(bool) -> i64) -> i64:
+    f(true)
+
+fn lc(f: fn(any) -> i64) -> i64:
+    apb(\x: f(x))
+
+fn main() -> i64:
+    var sum = 0
+    var i = 0
+    while i < 500000:
+        val k = i % 5
+        val outer: fn(any) -> i64 = \x: if x: k else: 0
+        if i % 2 == 0:
+            sum = sum + lc(outer)
+        else:
+            sum = sum + lc(outer) + 1
+        i = i + 1
+    val hwm = rt_process_hwm_kib()
+    val bounded = hwm > 0 and hwm < 16384
+    print "sum={sum} bounded={bounded} hwm={hwm}"
+    0
+"""
+            val out = native_program_output(src, "m6_loop_lambda_nested_branch_repro")
+            expect(out.starts_with("sum=1250000 bounded=true ")).to_equal(true)

@@ -83,21 +83,45 @@ fn is_known_method(method: text) -> bool:
 # Version-aware — a bare "contains close" check is wrong for 1.0.
 # ============================================================================
 
+fn _http1_has_control_or_crlf(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _http1_has_ws_or_control(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b <= 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
 fn should_keep_alive(version: text, connection_header: text) -> bool:
     var conn = ""
     if connection_header != nil:
         conn = connection_header.lower()
 
+    var has_close = false
+    var has_keep_alive = false
+    if conn != "":
+        for part in conn.split(","):
+            val tok = part.trim()
+            if tok == "close":
+                has_close = true
+            elif tok == "keep-alive":
+                has_keep_alive = true
+
     val is_http_11 = version == "HTTP/1.1"
-
     if is_http_11:
-        if conn.contains("close"):
-            return false
-        return true
-
-    if conn.contains("keep-alive"):
-        return true
-    return false
+        return not has_close
+    return has_keep_alive
 
 # Canonical Connection header value for a desired keep-alive decision.
 fn connection_header_value(keep_alive: bool) -> text:
@@ -209,21 +233,29 @@ fn encode_chunked(data: text) -> text:
 
 # Encode body + trailer headers (list of (name, value)) after the zero chunk.
 fn encode_chunked_with_trailers(data: text, trailers: list) -> text:
-    var result = ""
+    var parts: [text] = []
     val dlen = data.byte_len()
     if dlen > 0:
-        result = http1_to_hex(dlen)
-        result = result + "\r\n"
-        result = result + data
-        result = result + "\r\n"
-    result = result + "0\r\n"
+        parts.push(http1_to_hex(dlen))
+        parts.push("\r\n")
+        parts.push(data)
+        parts.push("\r\n")
+    parts.push("0\r\n")
     var i = 0
     while i < trailers.length():
         val tr = trailers[i]
-        result = result + tr[0] + ": " + tr[1] + "\r\n"
+        val tname = tr[0]
+        val tval = tr[1]
+        if (tname != "" and not _http1_has_ws_or_control(tname) and
+                http1_find_char(tname, ":") < 0 and
+                not _http1_has_control_or_crlf(tval)):
+            parts.push(tname)
+            parts.push(": ")
+            parts.push(tval)
+            parts.push("\r\n")
         i = i + 1
-    result = result + "\r\n"
-    return result
+    parts.push("\r\n")
+    return parts.join("")
 
 # Decode a chunked body to its payload. Ignores chunk extensions.
 # Err on any RFC 7230 §4.1 framing error -- see decode_chunked_with_trailers.
@@ -258,6 +290,8 @@ fn decode_chunked_with_trailers(encoded: text) -> Result<ChunkedBodyWithTrailers
             return Err("chunk size line not terminated by CRLF")
 
         var size_line = encoded.substring(pos, size_end)
+        if _http1_has_control_or_crlf(size_line):
+            return Err("invalid control character in chunk size line")
         val semi = http1_find_char(size_line, ";")
         if semi >= 0:
             size_line = size_line.substring(0, semi)
@@ -269,24 +303,35 @@ fn decode_chunked_with_trailers(encoded: text) -> Result<ChunkedBodyWithTrailers
 
         if chunk_size == 0:
             saw_last_chunk = true
+            var saw_trailer_end = false
             var tpos = size_end + 2
             while tpos < enc_len:
                 val tend = http1_index_of(encoded, "\r\n", tpos)
                 if tend < 0:
-                    break
+                    return Err("trailer section not terminated by CRLF")
                 val tline = encoded.substring(tpos, tend)
                 if tline == "":
+                    saw_trailer_end = true
                     break
+                if _http1_has_control_or_crlf(tline):
+                    return Err("invalid control character in trailer line")
+                if trailers.len() >= 100:
+                    return Err("too many trailer headers")
                 val cpos = http1_find_char(tline, ":")
-                if cpos >= 0:
-                    val tname = tline.substring(0, cpos)
-                    var vstart = cpos + 1
-                    val tline_len = tline.byte_len()
-                    if vstart < tline_len and tline.byte_at(vstart) == 32u8:
-                        vstart = vstart + 1
-                    val tval = tline.substring(vstart, tline_len)
-                    trailers = trailers.push((tname, tval))
+                if cpos <= 0:
+                    return Err("malformed trailer header line")
+                val tname = tline.substring(0, cpos)
+                if _http1_has_ws_or_control(tname):
+                    return Err("invalid trailer header name")
+                var vstart = cpos + 1
+                val tline_len = tline.byte_len()
+                if vstart < tline_len and tline.byte_at(vstart) == 32u8:
+                    vstart = vstart + 1
+                val tval = tline.substring(vstart, tline_len)
+                trailers = trailers.push((tname, tval))
                 tpos = tend + 2
+            if not saw_trailer_end:
+                return Err("trailer section missing terminating CRLF")
             break
 
         val data_start = size_end + 2
@@ -308,19 +353,14 @@ fn decode_chunked_with_trailers(encoded: text) -> Result<ChunkedBodyWithTrailers
 # RFC 7230 §4.1 chunk-size = 1*HEXDIG, where HEXDIG is RFC 5234 §B.1.
 # An empty token is not 1*HEXDIG and is therefore invalid.
 fn http1_is_hex_digits(s: text) -> bool:
-    if s.length() == 0:
+    val n = s.byte_len()
+    if n == 0:
         return false
-    val hexdig = "0123456789abcdefABCDEF"
     var i = 0
-    while i < s.length():
-        val ch = s[i]
-        var found = false
-        var j = 0
-        while j < hexdig.length():
-            if hexdig[j] == ch:
-                found = true
-            j = j + 1
-        if not found:
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        val ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+        if not ok:
             return false
         i = i + 1
     return true
@@ -344,31 +384,59 @@ fn scheme_default_port(scheme: text) -> i64:
 fn scheme_is_secure(scheme: text) -> bool:
     scheme.lower() == "https"
 
-# Split "host" or "host:port" into (host, port) using the scheme default
-# when no explicit port is present.
+fn _http1_parse_port(port_str: text) -> i64:
+    val n = port_str.byte_len()
+    if n == 0 or n > 5:
+        return -1
+    var acc: i64 = 0
+    var i = 0
+    while i < n:
+        val b = port_str.byte_at(i).to_i64()
+        if b < 48 or b > 57:
+            return -1
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    if acc < 1 or acc > 65535:
+        return -1
+    acc
+
+# Split "host" or "host:port" (including bracketed IPv6) into (host, port)
+# using the scheme default when no explicit port is present.
 fn resolve_authority(scheme: text, authority: text) -> (text, i64):
+    if authority.starts_with("["):
+        val close = http1_find_char(authority, "]")
+        if close < 0:
+            return ("", -1)
+        val host = authority.substring(0, close + 1)
+        val tail = authority.substring(close + 1, authority.byte_len())
+        if tail.byte_len() == 0:
+            return (host, scheme_default_port(scheme))
+        if not tail.starts_with(":"):
+            return ("", -1)
+        val p = _http1_parse_port(tail.substring(1, tail.byte_len()))
+        return (host, p)
     val colon = http1_find_char(authority, ":")
     if colon < 0:
         return (authority, scheme_default_port(scheme))
     val host = authority.substring(0, colon)
     val port_str = authority.substring(colon + 1, authority.byte_len())
     var port = scheme_default_port(scheme)
-    if port_str.length() > 0:
-        port = port_str.to_i64()
+    if port_str.byte_len() > 0:
+        port = _http1_parse_port(port_str)
     return (host, port)
 
 # Build the cleartext HTTP/1.1 request bytes an HTTPS client hands to the TLS
 # layer. The Host header carries the SNI host; framing is real and testable.
+# Returns "" if method, host, or path contains control/CRLF bytes.
 fn https_compose_request(method: text, host: text, path: text, keep_alive: bool) -> text:
-    var result = method
-    result = result + " "
-    result = result + path
-    result = result + " HTTP/1.1\r\nHost: "
-    result = result + host
-    result = result + "\r\nConnection: "
-    result = result + connection_header_value(keep_alive)
-    result = result + "\r\n\r\n"
-    return result
+    if (_http1_has_ws_or_control(method) or _http1_has_ws_or_control(path) or
+            _http1_has_control_or_crlf(host)):
+        return ""
+    var parts: [text] = [
+        method, " ", path, " HTTP/1.1\r\nHost: ", host,
+        "\r\nConnection: ", connection_header_value(keep_alive), "\r\n\r\n"
+    ]
+    return parts.join("")
 
 # ============================================================================
 # Exports

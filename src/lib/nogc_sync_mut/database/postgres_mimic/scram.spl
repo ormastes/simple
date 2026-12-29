@@ -10,6 +10,7 @@ use std.crypto.hmac.{hmac_sha256_bytes}
 use std.crypto.sha256.{sha256_bytes}
 use std.common.crypto.constant_time.{constant_time_compare_bytes}
 use std.common.base_encoding.base64.{base64_encode_bytes, base64_decode_bytes}
+use std.convert.{try_parse_int}
 
 const PG_SCRAM_ITERATIONS: i64 = 4096
 const PG_SCRAM_MECHANISM: text = "SCRAM-SHA-256"
@@ -34,13 +35,41 @@ fn pg_scram_make_verifier(password: text, salt: [u8]) -> text:
     "{PG_SCRAM_MECHANISM}$" + "{PG_SCRAM_ITERATIONS}:" + base64_encode_bytes(salt) + "$" +
         base64_encode_bytes(stored) + ":" + base64_encode_bytes(server)
 
+fn _scram_is_decimal(value: text) -> bool:
+    val bs = value.bytes()
+    if bs.len() == 0:
+        return false
+    for raw_b in bs:
+        val b = raw_b as i64
+        if b < 48 or b > 57:
+            return false
+    true
+
+fn _scram_valid_nonce(value: text) -> bool:
+    val bs = value.bytes()
+    if bs.len() == 0:
+        return false
+    for raw_b in bs:
+        val b = raw_b as i64
+        # RFC 5802 printable ASCII excluding comma (0x2C) and control/space bytes.
+        if b < 33 or b > 126 or b == 44:
+            return false
+    true
+
+fn _scram_wipe_u8(buf: [u8]):
+    var i = 0
+    while i < buf.len():
+        buf[i] = 0u8
+        i = i + 1
+
 fn pg_scram_parse_verifier(encoded: text) -> PgScramVerifier?:
     val parts = encoded.split("$")
     if parts.len() != 3 or parts[0] != PG_SCRAM_MECHANISM: return None
     val cost = parts[1].split(":")
     val keys = parts[2].split(":")
     if cost.len() != 2 or keys.len() != 2: return None
-    val iterations = cost[0].to_int() ?? 0
+    if not _scram_is_decimal(cost[0]): return None
+    val iterations = try_parse_int(cost[0]) ?? 0
     val stored = base64_decode_bytes(keys[0])
     val server = base64_decode_bytes(keys[1])
     if iterations < PG_SCRAM_ITERATIONS or base64_decode_bytes(cost[1]).len() == 0 or
@@ -60,6 +89,8 @@ fn pg_scram_parse_users(content: text) -> Result<Dict<text, PgScramVerifier>, te
         if line != "" and not line.starts_with("#"):
             val colon = line.index_of(":") ?? -1
             if colon < 1: return Err("line {number}: expected user:verifier")
+            val username = line.slice(0, colon)
+            if username.trim() == "": return Err("line {number}: empty username")
             val fields = line.slice(colon + 1, line.byte_len()).split(" ").filter(\w: w != "")
             if fields.len() > 2 or (fields.len() == 2 and fields[1] != "read-only"):
                 return Err("line {number}: only `read-only` may follow the verifier")
@@ -67,7 +98,7 @@ fn pg_scram_parse_users(content: text) -> Result<Dict<text, PgScramVerifier>, te
             if parsed.is_none(): return Err("line {number}: invalid SCRAM-SHA-256 verifier")
             var verifier = parsed.unwrap()
             verifier.read_only = fields.len() == 2
-            users[line.slice(0, colon)] = verifier
+            users[username] = verifier
     if users.len() == 0: return Err("no users")
     Ok(users)
 
@@ -90,14 +121,21 @@ class PgScramExchange:
             server_first: "", nonce: "")
 
     me first(message: text, server_nonce: text) -> Result<text, text>:
+        if self.nonce != "":
+            return Err("SCRAM client-first message already received")
+        if not _scram_valid_nonce(server_nonce):
+            return Err("invalid SCRAM server nonce")
         val parts = message.split(",")
         if parts.len() < 4 or (parts[0] != "n" and parts[0] != "y") or parts[1] != "":
             return Err("unsupported SCRAM channel binding or authorization identity")
         if not parts[2].starts_with("n=") or not parts[3].starts_with("r=") or parts[3].byte_len() < 3:
             return Err("malformed SCRAM client-first message")
+        val client_nonce = parts[3].slice(2, parts[3].byte_len())
+        if not _scram_valid_nonce(client_nonce):
+            return Err("malformed SCRAM client nonce")
         self.header = parts[0] + ",,"
         self.client_first_bare = message.slice(self.header.byte_len(), message.byte_len())
-        self.nonce = parts[3].slice(2, parts[3].byte_len()) + server_nonce
+        self.nonce = client_nonce + server_nonce
         self.server_first = "r={self.nonce},s={self.verifier.salt},i={self.verifier.iterations}"
         Ok(self.server_first)
 
@@ -116,7 +154,9 @@ class PgScramExchange:
         while i < 32:
             client_key.push((proof[i].to_i64() ^ signature[i].to_i64()).to_u8())
             i = i + 1
-        val matches = constant_time_compare_bytes(sha256_bytes(client_key), self.verifier.stored_key)
+        val candidate_stored = sha256_bytes(client_key)
+        _scram_wipe_u8(client_key)
+        val matches = constant_time_compare_bytes(candidate_stored, self.verifier.stored_key)
         if not matches or not self.known: return None
         Some("v=" + base64_encode_bytes(hmac_sha256_bytes(self.verifier.server_key, signed)))
 
