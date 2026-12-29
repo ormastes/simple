@@ -27,7 +27,17 @@ use std.gc_async_mut.slang.model_executor.model_loader.loader.{LoadResult, Loade
 #   a chunk file absent      -> ChunkOpenFailed
 # A build_tensor_pack inconsistency surfaces as ManifestInvalid via the streamed
 # path; a tensor/chunk shape mismatch surfaces as ChunkDataInvalid there.
+fn _is_safe_chunk_rel_path(rel: text) -> bool:
+    if rel == "" or rel.starts_with("/") or rel.contains("\0") or rel.contains("\\"):
+        return false
+    for part in rel.split("/"):
+        if part == ".." or part == "":
+            return false
+    true
+
 fn load_model_from_pack_fs(client: StdFsNvfsClient, pack_root: text, granule: i64) -> Result<LoadResult, LoaderError>:
+    if pack_root == "" or pack_root.contains("\0"):
+        return Err(LoaderError.PackRootNotFound)
     val manifest_path = pack_root + "/manifest.sdn"
     val mtext_r = client.read_text(manifest_path)
     if mtext_r.is_err():
@@ -40,7 +50,10 @@ fn load_model_from_pack_fs(client: StdFsNvfsClient, pack_root: text, granule: i6
     var chunk_data: [[u8]] = []
     var i = 0
     while i < m.chunks.len():
-        val chunk_path = pack_root + "/" + m.chunks[i].relative_path
+        val rel_path = m.chunks[i].relative_path
+        if not _is_safe_chunk_rel_path(rel_path):
+            return Err(LoaderError.ManifestInvalid)
+        val chunk_path = pack_root + "/" + rel_path
         val cb_r = client.read_bytes(chunk_path)
         if cb_r.is_err():
             return Err(LoaderError.ChunkOpenFailed)
