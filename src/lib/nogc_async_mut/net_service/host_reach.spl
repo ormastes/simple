@@ -1,0 +1,45 @@
+# net_service/host_reach.spl — is a host up, and a packet to wake it. For callers
+# that may block. client.spl can connect too, but it brings the TLS engine into
+# the program, and a default native build has no TLS functions
+# (doc/08_tracking/bug/native_default_link_has_no_tls_functions_2026-12-30.md).
+
+use std.nogc_sync_mut.io.host_dns.{host_dns_lookup}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+
+pub enum HostPort:
+    Open
+    Closed
+    # The name has no IPv4 address; the sockets take nothing else.
+    NoAddress
+
+@allow(primitive_api)  # Low-level TCP port probe; preserves port/timeout_ms contract for callers
+pub fn host_port_state(host: text, port: i64, timeout_ms: i64) -> HostPort:
+    """Connect to a port and close the connection again."""
+    for address in host_dns_lookup(host).split(","):
+        if address != "" and not address.contains(":"):
+            match TcpStream.connect_timeout("{address}:{port}", timeout_ms):
+                case Ok(connected):
+                    var stream = connected
+                    val _ = stream.close()
+                    return HostPort.Open
+                case Err(_):
+                    return HostPort.Closed
+    HostPort.NoAddress
+
+@allow(primitive_api)  # Low-level UDP broadcast helper; returns bool delivery result for WoL callers
+pub fn broadcast_datagram(packet: [u8], address: text) -> bool:
+    """Send one datagram to "ipv4:port", which may be a broadcast address. True
+    when the network took all of it."""
+    var socket = match UdpSocket.bind("0.0.0.0:0"):
+        case Ok(value): value
+        case Err(_): return false
+    var sent = false
+    if socket.set_broadcast(true).is_ok():
+        sent = match socket.send_to(packet, address):
+            case Ok(count): count == packet.len()
+            case Err(_): false
+    val _ = socket.close()
+    sent
+
+export HostPort, host_port_state, broadcast_datagram
