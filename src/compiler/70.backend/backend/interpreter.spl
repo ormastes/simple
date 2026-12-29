@@ -797,6 +797,8 @@ impl InterpreterBackendImpl:
                 val narrow_slot = has_declared_slot and self.check_narrow_slot(init, eff_let_type, ctx)?
                 if ctx.env.lent_array != "":
                     ctx.env.take_lent_array()
+                if ctx.env.store.lent_field_handle >= 0:
+                    ctx.env.store.clear_lent_field()
                 ctx.env.set_last_return_value_type(None)
                 var value = self.eval_let_init(symbol.id, eff_let_type, init, has_declared_slot, ctx)?
                 val init_ret_vty = ctx.env.take_last_return_value_type()
@@ -839,6 +841,10 @@ impl InterpreterBackendImpl:
                         ctx.env.reown_pushed_array(let_lent)
                     else:
                         ctx.env.forget_owned_array(let_lent)
+                if ctx.env.store.lent_field_handle >= 0:
+                    if let_name == "_" and ctx.env.store.is_lent_field_span(init.span.start, init.span.end, init.span.line, init.span.col) and interp_is_field_push_on(init, ctx.env.store.lent_field_name):
+                        ctx.env.store.mark_owned_field(ctx.env.store.lent_field_handle, ctx.env.store.lent_field_name)
+                    ctx.env.store.clear_lent_field()
                 var tracked_type: HirType? = if has_slot_type: Some(eff_let_type) else: interp_inferred_scalar_slot_type_v1(init, value)
                 if not has_slot_type and tracked_type.is_none():
                     tracked_type = self.infer_generic_slot_type_v1(init, value, ctx)
@@ -882,10 +888,14 @@ impl InterpreterBackendImpl:
             case HirStmtKind.Assign(target, op, value):
                 if ctx.env.lent_array != "":
                     ctx.env.take_lent_array()
+                if ctx.env.store.lent_field_handle >= 0:
+                    ctx.env.store.clear_lent_field()
                 self.exec_assign_stmt(target, op, value, stmt.span, ctx)?
                 val assign_lent = if ctx.env.lent_array != "": ctx.env.take_lent_array() else: ""
                 if assign_lent != "":
                     self.settle_lent_array(assign_lent, target, op, value, ctx)
+                if ctx.env.store.lent_field_handle >= 0:
+                    ctx.env.store.clear_lent_field()
                 if ctx.env.array_accessor != "":
                     ctx.env.take_array_accessor()
                 Ok(())
@@ -1362,6 +1372,27 @@ fn interp_block_tail_push_name(block: HirBlock, ctx: EvalContext) -> text:
 fn interp_is_push_on(e: HirExpr, name: text, ctx: EvalContext) -> bool:
     """`e` is `name.push(v)` / `name.append(v)` on the plain variable `name`."""
     name != "" and interp_push_receiver_name(e, ctx) == name
+
+# @allow(primitive_api) internal package-scoped interpreter field-push predicate
+pub(package) fn interp_is_field_push_on(e: HirExpr, field_name: text) -> bool:
+    """`e` is `<base>.<field_name>.push(v)` / `.append(v)` with Unresolved
+    resolution."""
+    if field_name == "":
+        return false
+    match e.kind:
+        case HirExprKind.MethodCall(recv, mname, margs, res):
+            if (mname == "push" or mname == "append") and margs.len() == 1:
+                match res:
+                    case MethodResolution.Unresolved:
+                        val rdisc = interp_enum_discriminant_raw(recv.kind)
+                        if rdisc == 21232742 or rdisc == 14:  # hash("Field") | native index
+                            match recv.kind:
+                                case HirExprKind.Field(_, fname, _):
+                                    return fname == field_name
+                                case _: ()
+                    case _: ()
+            false
+        case _: false
 
 fn interp_script_replayed_starts(module: HirModule, entry_fn: text, entry_idx: InterpModuleIndex) -> Dict<text, i64>:
     """Top-level `val`/`var` bindings replayed in synthetic script `main`

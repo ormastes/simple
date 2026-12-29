@@ -1,4 +1,5 @@
 use compiler.hir.hir_lowering.module_surface_selected_exports_v1.{module_surface_selected_exports_build_v1, module_surface_selected_exports_project_v1}
+use compiler.hir.hir_lowering.phase_memo_ownership.{HirPhaseMemoRoot, hir_phase_memo_promote_roots, hir_phase_memo_stage_msri_cache, hir_phase_memo_clear_msri_staging, hir_phase_memo_msri_scope_promoted}
 # Frozen registry indexes and import/export route projections.
 use compiler.common.source_root_resolution.{SOURCE_ROOT_STD_FAMILY_ORDER_V1}
 use compiler.common.library_mode_policy_v1.{library_mode_generic_import_v1, library_mode_import_key_v1}
@@ -309,14 +310,20 @@ pub(package) fn module_surface_registry_index(registry: ModuleSurfacesByName, na
     var scope_valid = true
     if _msri_session_id != 0u32 and cur_sess != _msri_session_id:
         scope_valid = false
-    if _msri_scope_id != 0 and _msri_scope_id != cur_scope:
-        scope_valid = false
+    if _msri_scope_id != 0:
+        if hir_phase_memo_msri_scope_promoted(_msri_scope_id):
+            _msri_scope_id = 0
+        elif _msri_scope_id != cur_scope:
+            hir_phase_memo_clear_msri_staging(_msri_scope_id)
+            scope_valid = false
     if not scope_valid:
         _msri_gen = -1
         _msri_len = -1
         _msri_surf_len = -1
         _msri_scope_id = 0
         _msri_session_id = 0u32
+        _msri_buckets = []
+        _msri_next = []
         _msri_mask = 0
 
     val first_hash = hash_text(registry.ordered_names[0])
@@ -348,12 +355,12 @@ pub(package) fn module_surface_registry_index(registry: ModuleSurfacesByName, na
         var buckets: [i64] = []
         var fill = 0
         while fill < bucket_count:
-            buckets = buckets.push(-1)
+            buckets.push(-1)
             fill = fill + 1
         var next: [i64] = []
         var fill_next = 0
         while fill_next < count:
-            next = next.push(-1)
+            next.push(-1)
             fill_next = fill_next + 1
         # Insert in reverse order so bucket heads preserve first-occurrence-wins
         # on duplicate entries in ordered_names.
@@ -368,10 +375,20 @@ pub(package) fn module_surface_registry_index(registry: ModuleSurfacesByName, na
         if sess_active:
             val _ended = _msri_session_alloc_end()
             new_sess_id = cur_sess
-        elif cur_sess != 0u32:
-            new_sess_id = cur_sess
+        elif scope_state == 2:
+            val msri_roots: [HirPhaseMemoRoot] = [
+                HirPhaseMemoRoot.Ints(buckets),
+                HirPhaseMemoRoot.Ints(next),
+            ]
+            if not hir_phase_memo_promote_roots(msri_roots):
+                new_scope_id = cur_scope
+            elif cur_sess != 0u32:
+                new_sess_id = cur_sess
         elif scope_state == 1:
             new_scope_id = cur_scope
+            hir_phase_memo_stage_msri_cache(cur_scope, buckets, next)
+        elif cur_sess != 0u32:
+            new_sess_id = cur_sess
         _msri_gen = registry.generation
         _msri_len = count
         _msri_surf_len = surf_len
