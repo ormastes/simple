@@ -4271,14 +4271,63 @@ impl HirLowering:
                 HirStmtKind.AsmAssert(spec)
 
             case StmtKind.With(items, body):
-                val hir_items = self.lower_hir_with_items(items)
-                val hir_body = self.lower_hir_block(body)
+                if items.len() == 1 and items[0].has_target and items[0].target == "__context_object__":
+                    val raw_ctx: Expr = items[0].context_expr
+                    var is_ident_ctx = false
+                    match raw_ctx.kind:
+                        case ExprKind.Ident(_): is_ident_ctx = true
+                        case _: ()
+                    if is_ident_ctx:
+                        self.context_receiver_stack.push(raw_ctx)
+                        val ctx_hir_body = self.lower_hir_block(body)
+                        val _ = self.context_receiver_stack.pop()
+                        val ctx_ty = if val v = ctx_hir_body.value: v.type_ else: HirType(kind: HirTypeKind.Unit, span: s.span)
+                        HirStmtKind.Expr(HirExpr(
+                            kind: HirExprKind.Block(ctx_hir_body),
+                            has_type_: ctx_hir_body.value.?,
+                            type_: ctx_ty,
+                            span: s.span
+                        ))
+                    else:
+                        val hir_ctx_init = self.lower_hir_expr(raw_ctx)
+                        val tmp_ctx_name = "__ctx_obj_" + self.symbols.next_symbol_id.to_text()
+                        self.symbols.push_scope(ScopeKind.Block)
+                        val tmp_ctx_sym = self.symbols.define(
+                            tmp_ctx_name, SymbolKind.Variable, Some(hir_ctx_init.type_),
+                            raw_ctx.span, Visibility.Private, true, None
+                        )
+                        val tmp_ctx_expr = Expr(kind: ExprKind.Ident(tmp_ctx_name), span: raw_ctx.span)
+                        self.context_receiver_stack.push(tmp_ctx_expr)
+                        val ctx_inner_body = self.lower_hir_block(body)
+                        val _ = self.context_receiver_stack.pop()
+                        self.symbols.pop_scope()
+                        var ctx_all_stmts: [HirStmt] = [HirStmt(
+                            kind: HirStmtKind.Let(tmp_ctx_sym, hir_ctx_init.type_, hir_ctx_init),
+                            span: raw_ctx.span
+                        )]
+                        for cs in ctx_inner_body.stmts:
+                            ctx_all_stmts.push(cs)
+                        val wrapped_ctx_block = HirBlock(
+                            stmts: ctx_all_stmts,
+                            value: ctx_inner_body.value,
+                            span: s.span
+                        )
+                        val ctx_ty2 = if val v = ctx_inner_body.value: v.type_ else: HirType(kind: HirTypeKind.Unit, span: s.span)
+                        HirStmtKind.Expr(HirExpr(
+                            kind: HirExprKind.Block(wrapped_ctx_block),
+                            has_type_: ctx_inner_body.value.?,
+                            type_: ctx_ty2,
+                            span: s.span
+                        ))
+                else:
+                    val hir_items = self.lower_hir_with_items(items)
+                    val hir_body = self.lower_hir_block(body)
 
-                HirStmtKind.Expr(HirExpr(
-                    kind: HirExprKind.With(hir_items, hir_body),
-                    has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: s.span),
-                    span: s.span
-                ))
+                    HirStmtKind.Expr(HirExpr(
+                        kind: HirExprKind.With(hir_items, hir_body),
+                        has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: s.span),
+                        span: s.span
+                    ))
 
             case StmtKind.TargetLater(config, body):
                 self.lower_hir_target_later_kind(config, body, s.span)

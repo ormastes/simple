@@ -76,7 +76,7 @@ use compiler.core.ast.{expr_get_arg_names, expr_call_args_set}
 use compiler.core.ast.{stmt_expr_stmt, stmt_val_decl, stmt_if_val_decl, stmt_lazy_val_decl, stmt_var_decl, stmt_assign_stmt}
 use compiler.core.ast.{stmt_get_expr, stmt_get_name, module_get_path}
 use compiler.core.ast_stmt.{stmt_i64_set}
-use compiler.core.ast.{stmt_return_stmt, stmt_if_stmt, stmt_if_stmt_with_single_else, stmt_for_stmt, stmt_while_stmt, stmt_block_stmt}
+use compiler.core.ast.{stmt_return_stmt, stmt_if_stmt, stmt_if_stmt_with_single_else, stmt_for_stmt, stmt_while_stmt, stmt_block_stmt, stmt_set_name, stmt_set_expr}
 use compiler.core.ast.{stmt_match_stmt, stmt_break_stmt, stmt_continue_stmt, stmt_break_labeled, stmt_continue_labeled, stmt_labeled_loop, STMT_LABELED_LOOP}
 use compiler.core.ast.{STMT_STATIC_FOR, stmt_static_for_stmt}
 use compiler.core.ast.{STMT_COMPTIME, stmt_comptime_block, decl_set_comptime}
@@ -176,6 +176,65 @@ fn parser_stmt_with_header_ahead() -> bool:
     lex_snapshot_rollback(snap)
     parser_tok_restore(tok_nums, tok_text)
     candidate
+
+# Contextual `context <object_expr>:` statement header probe (mirrors `with`
+# above). Leaves BDD `context "description":` / `context :sym:` and ordinary
+# variable/call forms (`context = ...`, `context.x`, `context(...)`,
+# `context[0]`) untouched for standard expression parsing.
+fn parser_stmt_context_header_ahead() -> bool:
+    val snap = lex_snapshot_save()
+    val (tok_nums, tok_text) = parser_tok_save()
+    parser_advance()  # skip the contextual `context`
+    val first_kind = par_kind_get()
+    var candidate = false
+    if first_kind != TOK_EOF and first_kind != TOK_ERROR and
+       first_kind != TOK_NEWLINE and first_kind != TOK_DEDENT and
+       first_kind != TOK_COLON and first_kind != TOK_ASSIGN and
+       first_kind != TOK_DOT and first_kind != TOK_LBRACKET and
+       first_kind != TOK_LPAREN and first_kind != TOK_STRING_LIT:
+        var depth: i64 = 0
+        var saw_assign_at_depth0 = false
+        var scanned: i64 = 0
+        val scan_limit = lex_source_len() + 1
+        while scanned <= scan_limit:
+            val kind = par_kind_get()
+            if kind == TOK_EOF or kind == TOK_ERROR:
+                break
+            if depth == 0:
+                if kind == TOK_ASSIGN:
+                    saw_assign_at_depth0 = true
+                if kind == TOK_COLON:
+                    if scanned > 0 and not saw_assign_at_depth0:
+                        parser_advance()
+                        if par_kind_get() == TOK_NEWLINE:
+                            candidate = true
+                    break
+                if kind == TOK_NEWLINE or kind == TOK_DEDENT or kind == TOK_SEMICOLON:
+                    break
+            if kind == TOK_LPAREN or kind == TOK_LBRACKET or kind == TOK_LBRACE:
+                depth = depth + 1
+            elif kind == TOK_RPAREN or kind == TOK_RBRACKET or kind == TOK_RBRACE:
+                if depth == 0:
+                    break
+                depth = depth - 1
+            parser_advance()
+            scanned = scanned + 1
+    lex_snapshot_rollback(snap)
+    parser_tok_restore(tok_nums, tok_text)
+    candidate
+
+fn parse_context_object_stmt() -> i64:
+    parser_advance()  # consume 'context'
+    val ctx_expr = parse_expr()
+    if par_kind_get() == TOK_COLON:
+        parser_advance()
+    else:
+        parser_error("expected ':' after context object expression")
+    val ctx_body = parse_block()
+    val ctx_stmt = stmt_block_stmt(ctx_body, 0)
+    stmt_set_name(ctx_stmt, "__context_object__")
+    stmt_set_expr(ctx_stmt, ctx_expr)
+    ctx_stmt
 
 # Statement-leading `discard <expr>` (soft keyword, like `with`): `discard`
 # followed on the same line by an expression. Assignments (`discard = 1`,
@@ -1723,6 +1782,9 @@ fn parse_statement_unlocated() -> i64:
         # the token stream untouched for ordinary identifier parsing.
         if ident_text == "with" and parser_stmt_with_header_ahead():
             return stmt_expr_stmt(parse_with_block_expr(), 0)
+
+        if ident_text == "context" and parser_stmt_context_header_ahead():
+            return parse_context_object_stmt()
 
     # `me NAME(...) [-> T]: body` in statement position (a class's methods
     # written at fn-body indent, e.g. semantics/resolve.spl) — same desugar
