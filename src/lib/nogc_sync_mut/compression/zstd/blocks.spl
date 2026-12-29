@@ -21,9 +21,11 @@ use std.nogc_sync_mut.compression.zstd.bit_reader.{
     zstd_rbr_init, zstd_rbr_read
 }
 use std.nogc_sync_mut.compression.zstd.frame.{
-    ZSTD_BLOCK_RAW, ZSTD_BLOCK_RLE, ZSTD_BLOCK_COMPRESSED,
+    ZSTD_BLOCK_RAW, ZSTD_BLOCK_RLE, ZSTD_BLOCK_COMPRESSED, ZSTD_MAX_BLOCK_SIZE,
     ZstdBlockHeader
 }
+
+val ZSTD_MAX_OUTPUT: i64 = 256 * 1024 * 1024
 use std.nogc_sync_mut.compression.zstd.huffman.{
     HuffTable, HuffEntry,
     huff_build_table, zstd_decode_huffman_literals
@@ -116,6 +118,8 @@ fn zstd_decode_raw_block(
     state: ZstdBlockState,
     r: ZstdBitReader
 ) -> Result<ZstdBlockResult, CompressionError>:
+    if block_size < 0 or block_size > ZSTD_MAX_BLOCK_SIZE or block_size > ZSTD_MAX_OUTPUT - state.output.len():
+        return Err(CompressionError.CorruptData("zstd raw block exceeds output limit"))
     val rb = zstd_br_read_bytes(r, block_size)?
     var new_output = state.output
     var i = 0
@@ -137,6 +141,8 @@ fn zstd_decode_rle_block(
     state: ZstdBlockState,
     r: ZstdBitReader
 ) -> Result<ZstdBlockResult, CompressionError>:
+    if block_size < 0 or block_size > ZSTD_MAX_BLOCK_SIZE or block_size > ZSTD_MAX_OUTPUT - state.output.len():
+        return Err(CompressionError.CorruptData("zstd rle block exceeds output limit"))
     val rb = zstd_br_read(r, 8)?
     val byte_val = rb.value
     var new_output = state.output
@@ -193,6 +199,8 @@ fn zstd_decode_compressed_block(
         if lit_block_type == 1:
             # RLE literals
             val regen_size = zstd_lit_raw_rle_size(hdr_byte, size_fmt, cur)?
+            if regen_size.value < 0 or regen_size.value > ZSTD_MAX_BLOCK_SIZE:
+                return Err(CompressionError.CorruptData("zstd RLE literals exceed block size limit"))
             val byr = zstd_br_read(regen_size.reader, 8)?
             cur = byr.reader
             val fill_byte = byr.value.to_u8()
@@ -247,6 +255,8 @@ fn zstd_decode_compressed_block(
     # 3. Execute sequences (or emit literals directly if none)
     # -----------------------------------------------------------------------
     if num_sequences == 0:
+        if literals.len() > ZSTD_MAX_OUTPUT - state.output.len():
+            return Err(CompressionError.CorruptData("zstd output exceeds maximum size cap"))
         var new_output = state.output
         var li = 0
         while li < literals.len():
@@ -273,6 +283,8 @@ fn zstd_decode_compressed_block(
     val mode_r = zstd_br_read(cur, 8)?
     cur = mode_r.reader
     val modes_byte = mode_r.value
+    if (modes_byte & 3) != 0:
+        return Err(CompressionError.CorruptData("zstd reserved symbol compression mode bits set"))
     val ll_mode = (modes_byte >> 6) & 3
     val of_mode = (modes_byte >> 4) & 3
     val ml_mode = (modes_byte >> 2) & 3
@@ -332,12 +344,18 @@ fn zstd_decode_compressed_block(
         val is_last = if seq_idx == num_sequences - 1: 1 else: 0
 
         # Decode current symbols from states (use intermediate var: chained access broken)
+        if ll_state < 0 or ll_state >= new_ll_table.entries.len() or
+                of_state < 0 or of_state >= new_of_table.entries.len() or
+                ml_state < 0 or ml_state >= new_ml_table.entries.len():
+            return Err(CompressionError.CorruptStream("zstd: FSE state out of bounds"))
         var ll_entry = new_ll_table.entries[ll_state]
         val ll_sym = ll_entry.symbol
         var of_entry = new_of_table.entries[of_state]
         val of_sym = of_entry.symbol
         var ml_entry = new_ml_table.entries[ml_state]
         val ml_sym = ml_entry.symbol
+        if ll_sym < 0 or ll_sym > 35 or ml_sym < 0 or ml_sym > 52 or of_sym < 0 or of_sym > 31:
+            return Err(CompressionError.CorruptStream("zstd: sequence symbol out of range"))
 
         # Read extra bits: OF first, then ML, then LL (RFC 8878 §3.1.1.3.2.1.2)
         val of_xb = zstd_of_extra_bits(of_sym)
@@ -404,20 +422,24 @@ fn zstd_decode_compressed_block(
         rep_offsets = new_rep
 
         # Copy literal_length bytes from literals
+        if literal_length < 0 or literal_length > literals.len() - lit_cursor:
+            return Err(CompressionError.CorruptStream("zstd: literal cursor overrun"))
+        if literal_length > ZSTD_MAX_OUTPUT - new_output.len():
+            return Err(CompressionError.CorruptStream("zstd: output exceeds maximum size cap"))
         var lli = 0
         while lli < literal_length:
-            if lit_cursor >= literals.len():
-                return Err(CompressionError.CorruptStream("zstd: literal cursor overrun"))
             new_output.push(literals[lit_cursor])
             lit_cursor = lit_cursor + 1
             lli = lli + 1
 
         # Copy match_length bytes from history (byte-by-byte to support overlap)
+        if match_length < 0 or match_length > ZSTD_MAX_OUTPUT - new_output.len():
+            return Err(CompressionError.CorruptStream("zstd: output exceeds maximum size cap"))
+        if actual_offset > new_output.len():
+            return Err(CompressionError.CorruptStream("zstd: match offset beyond output"))
         var mci = 0
         while mci < match_length:
             val src_pos = new_output.len() - actual_offset
-            if src_pos < 0:
-                return Err(CompressionError.CorruptStream("zstd: match offset beyond output"))
             new_output.push(new_output[src_pos])
             mci = mci + 1
 
@@ -438,6 +460,9 @@ fn zstd_decode_compressed_block(
         seq_idx = seq_idx + 1
 
     # Emit any trailing literals after the last sequence
+    val trailing_lits = literals.len() - lit_cursor
+    if trailing_lits > ZSTD_MAX_OUTPUT - new_output.len():
+        return Err(CompressionError.CorruptStream("zstd: output exceeds maximum size cap"))
     while lit_cursor < literals.len():
         new_output.push(literals[lit_cursor])
         lit_cursor = lit_cursor + 1

@@ -1,0 +1,253 @@
+use std.spec.*
+use std.common.crypto.crc32.{crc32}
+use std.nogc_sync_mut.archive.zip.{ZipFile, zip_entries, zip_extract, zip_extract_text, zip_write, zip_write_stored, zip_text_file}
+use std.nogc_sync_mut.archive.zip_reader.{ZipArchive}
+use std.nogc_sync_mut.archive.zip_writer.{ZipWriter}
+use std.nogc_sync_mut.compression.zlib.{zlib_compress, zlib_decompress, lz77_decompress}
+use std.nogc_sync_mut.compression.lz4.{rle_encode, rle_decode, rle_decode_bytes, adaptive_rle_decode, parse_int}
+use std.nogc_sync_mut.compression.snappy.{sort_strings, dict_add_pattern, mtf_encode}
+use std.nogc_sync_mut.compression.types.{build_huffman_tree, generate_huffman_codes}
+use std.nogc_sync_mut.compression.brotli.bit_reader.{brotli_bits_init, brotli_bits_read_bytes}
+use std.nogc_sync_mut.compression.brotli.decoder.{brotli_decode}
+use std.nogc_sync_mut.compression.brotli.encoder.{brotli_encode}
+use std.nogc_sync_mut.compression.zstd.bit_reader.{zstd_br_init, zstd_br_read_bytes, zstd_rbr_init, zstd_rbr_read}
+use std.nogc_sync_mut.compression.zstd.frame.{zstd_parse_block_header, zstd_parse_frame_header, zstd_skip_bytes}
+use std.nogc_sync_mut.compression.zstd.decoder.{zstd_decode}
+use std.nogc_sync_mut.compression.zstd.fse.{fse_build_table}
+use std.nogc_sync_mut.compression.zstd.huffman.{huff_build_table}
+use std.nogc_sync_mut.compression.gzip.header.{gzip_header_parse_at_bytes, gzip_footer_parse_bytes}
+use std.nogc_sync_mut.compression.gzip.inflate.{inflate_member}
+
+extern fn rt_file_delete(path: text) -> bool
+
+fn _push_le16(out: [u8], v: i64):
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+
+fn _push_le32(out: [u8], v: i64):
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+
+fn _raw_zip_with_entry(name_bytes: [u8], payload: [u8], method: i64, flags: i64, version_made_by: i64, ext_attrs: i64, declared_uncomp: i64, crc_override: i64?) -> [u8]:
+    val actual_crc = crc32(payload).to_i64()
+    val crc_val = crc_override ?? actual_crc
+    var out: [u8] = []
+    # Local file header
+    _push_le32(out, 0x04034b50)
+    _push_le16(out, 20)
+    _push_le16(out, flags)
+    _push_le16(out, method)
+    _push_le16(out, 0)
+    _push_le16(out, 0)
+    _push_le32(out, crc_val)
+    _push_le32(out, payload.len())
+    _push_le32(out, declared_uncomp)
+    _push_le16(out, name_bytes.len())
+    _push_le16(out, 0)
+    for b in name_bytes: out.push(b)
+    for b in payload: out.push(b)
+    val cd_start = out.len()
+    # Central directory header
+    _push_le32(out, 0x02014b50)
+    _push_le16(out, version_made_by)
+    _push_le16(out, 20)
+    _push_le16(out, flags)
+    _push_le16(out, method)
+    _push_le16(out, 0)
+    _push_le16(out, 0)
+    _push_le32(out, crc_val)
+    _push_le32(out, payload.len())
+    _push_le32(out, declared_uncomp)
+    _push_le16(out, name_bytes.len())
+    _push_le16(out, 0)
+    _push_le16(out, 0)
+    _push_le16(out, 0)
+    _push_le16(out, 0)
+    _push_le32(out, ext_attrs)
+    _push_le32(out, 0)
+    for b in name_bytes: out.push(b)
+    val cd_size = out.len() - cd_start
+    # EOCD
+    _push_le32(out, 0x06054b50)
+    _push_le16(out, 0)
+    _push_le16(out, 0)
+    _push_le16(out, 1)
+    _push_le16(out, 1)
+    _push_le32(out, cd_size)
+    _push_le32(out, cd_start)
+    _push_le16(out, 0)
+    out
+
+fn _text_bytes(s: text) -> [u8]:
+    s.bytes()
+
+describe "Compression and archive hardening":
+    describe "archive.zip":
+        it "round-trips valid stored and deflate archives including empty files":
+            val files: [ZipFile] = [
+                zip_text_file("dir/hello.txt", "hello world hello world hello world hello world"),
+                zip_text_file("empty.txt", "")
+            ]
+            val stored = zip_write_stored(files)
+            expect(zip_entries(stored).len()).to_equal(2)
+            expect(zip_extract_text(stored, "dir/hello.txt")).to_equal("hello world hello world hello world hello world")
+            expect(zip_extract_text(stored, "empty.txt")).to_equal("")
+
+            val deflated = zip_write(files)
+            expect(zip_entries(deflated).len()).to_equal(2)
+            expect(zip_extract_text(deflated, "dir/hello.txt")).to_equal("hello world hello world hello world hello world")
+            val empty_out = zip_extract(deflated, "empty.txt")
+            expect(empty_out.is_some()).to_equal(true)
+            expect((empty_out ?? [1u8]).len()).to_equal(0)
+
+        it "rejects zip-slip traversal, absolute, drive, backslash, and NUL entry names":
+            val payload = _text_bytes("x")
+            val bad_names: [text] = [
+                "../evil.txt",
+                "a/../../evil.txt",
+                "/etc/passwd",
+                "C:/evil.txt",
+                "a\\evil.txt",
+                ""
+            ]
+            for bad in bad_names:
+                val z = _raw_zip_with_entry(_text_bytes(bad), payload, 0, 0, 20, 0, payload.len(), None)
+                expect(zip_entries(z).len()).to_equal(0)
+                expect(zip_extract(z, bad).is_none()).to_equal(true)
+            val nul_name: [u8] = [97u8, 0u8, 98u8]
+            val z_nul = _raw_zip_with_entry(nul_name, payload, 0, 0, 20, 0, payload.len(), None)
+            expect(zip_entries(z_nul).len()).to_equal(0)
+
+        it "rejects Unix symlink entries and duplicate entry names":
+            val payload = _text_bytes("target")
+            val symlink_z = _raw_zip_with_entry(_text_bytes("link"), payload, 0, 0, 3 * 256, 0xa1ff * 65536, payload.len(), None)
+            expect(zip_entries(symlink_z).len()).to_equal(0)
+
+            val dup_z = zip_write_stored([zip_text_file("dup.txt", "a"), zip_text_file("dup.txt", "b")])
+            expect(zip_entries(dup_z).len()).to_equal(0)
+
+        it "rejects CRC mismatch, encrypted entries, oversized declared uncomp_size, and trailing EOCD mismatch":
+            val payload = _text_bytes("hello")
+            val bad_crc = _raw_zip_with_entry(_text_bytes("a.txt"), payload, 0, 0, 20, 0, payload.len(), Some(0xdeadbeef))
+            expect(zip_extract(bad_crc, "a.txt").is_none()).to_equal(true)
+
+            val encrypted = _raw_zip_with_entry(_text_bytes("a.txt"), payload, 0, 1, 20, 0, payload.len(), None)
+            expect(zip_extract(encrypted, "a.txt").is_none()).to_equal(true)
+
+            val bomb_meta = _raw_zip_with_entry(_text_bytes("bomb.bin"), payload, 8, 0, 20, 0, 100 * 1024 * 1024, None)
+            expect(zip_entries(bomb_meta).len()).to_equal(0)
+
+            var trailing = zip_write_stored([zip_text_file("ok.txt", "hi")])
+            trailing.push(0x41u8)
+            expect(zip_entries(trailing).len()).to_equal(0)
+
+        it "validates ZipWriter paths and decodes real filenames in ZipArchive":
+            var writer = ZipWriter.new()
+            expect(writer.add_file("../escape.txt", _text_bytes("bad")).is_err()).to_equal(true)
+            expect(writer.add_file("C:/escape.txt", _text_bytes("bad")).is_err()).to_equal(true)
+            expect(writer.add_file("", _text_bytes("bad")).is_err()).to_equal(true)
+            expect(writer.add_file("hi.txt", _text_bytes("hello")).is_ok()).to_equal(true)
+            val tmp_path = "/tmp/s16_zip_hardening_test.zip"
+            expect(writer.write(tmp_path).is_ok()).to_equal(true)
+            val opened = ZipArchive.open(tmp_path)
+            rt_file_delete(tmp_path)
+            expect(opened.is_ok()).to_equal(true)
+            val arch = opened.unwrap()
+            expect(arch.list_files()).to_equal(["hi.txt"])
+            val read_res = arch.read_file("hi.txt")
+            expect(read_res.is_ok()).to_equal(true)
+            expect(read_res.unwrap()).to_equal(_text_bytes("hello"))
+
+    describe "compression.zlib and lz4":
+        it "round-trips zlib and rejects invalid header flags and bad Adler-32":
+            val sample = _text_bytes("zlib hardening test payload payload payload")
+            val comp = zlib_compress(sample)
+            val decomp = zlib_decompress(comp)
+            expect(decomp.is_some()).to_equal(true)
+            expect(decomp ?? []).to_equal(sample)
+
+            # Invalid CINFO (> 7)
+            var bad_cinfo: [u8] = [0x88u8, 0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+            expect(zlib_decompress(bad_cinfo).is_none()).to_equal(true)
+
+            # Corrupted trailer
+            var bad_adler = comp
+            bad_adler[bad_adler.len() - 1] = bad_adler[bad_adler.len() - 1] ^ 0xffu8
+            expect(zlib_decompress(bad_adler).is_none()).to_equal(true)
+
+        it "decodes lz77 tokens without quadratic join and rejects non-positive offsets":
+            val tokens = [[0, 0, "a"], [0, 0, "b"], [2, 4, "c"], [0, 5, "d"], [-1, 3, "e"]]
+            expect(lz77_decompress(tokens)).to_equal("abababcde")
+
+        it "bounds parse_int and RLE decoding on huge or negative counts":
+            expect(parse_int("999999999999999999999999999999")).to_equal(64 * 1024 * 1024)
+            expect(rle_decode(rle_encode("aaabbbbcc"))).to_equal("aaabbbbcc")
+            expect(rle_decode_bytes([-5, 65, 3, 66])).to_equal([66, 66, 66])
+            expect(adaptive_rle_decode([["run", "x", -10], ["lit", "y", 2]])).to_equal("yy")
+
+    describe "compression.snappy and types":
+        it "sorts, updates dicts, moves to front, and builds huffman codes in place":
+            expect(sort_strings(["c", "a", "b"])).to_equal(["a", "b", "c"])
+            val d1 = dict_add_pattern([], "ab", 2)
+            val d2 = dict_add_pattern(d1, "ab", 2)
+            expect(d2[0][1]).to_equal(2)
+            expect(mtf_encode("cba")).to_equal([2, 2, 2])
+            val tree = build_huffman_tree([["a", 5], ["b", 2], ["c", 1]])
+            val codes = generate_huffman_codes(tree)
+            expect(codes.len()).to_equal(3)
+
+    describe "compression.brotli":
+        it "round-trips valid data and rejects negative read_bytes length":
+            val sample = _text_bytes("brotli hardening round trip repeated repeated repeated")
+            val enc = brotli_encode(sample)
+            val dec = brotli_decode(enc)
+            expect(dec.is_ok()).to_equal(true)
+            expect(dec.unwrap()).to_equal(sample)
+            val br = brotli_bits_init([0u8, 1u8])
+            expect(brotli_bits_read_bytes(br, -1).is_err()).to_equal(true)
+
+    describe "compression.zstd":
+        it "skips skippable frames larger than 4 bytes and rejects malformed headers/tables":
+            # Skippable frame magic 0x184D2A50, size 6, 6 payload bytes
+            val skip_frame: [u8] = [
+                0x50u8, 0x2au8, 0x4du8, 0x18u8,
+                6u8, 0u8, 0u8, 0u8,
+                1u8, 2u8, 3u8, 4u8, 5u8, 6u8
+            ]
+            val zdec = zstd_decode(skip_frame)
+            expect(zdec.is_ok()).to_equal(true)
+            expect(zdec.unwrap().len()).to_equal(0)
+
+            expect(zstd_skip_bytes(zstd_br_init([0u8, 1u8]), -1).is_err()).to_equal(true)
+            expect(zstd_br_read_bytes(zstd_br_init([0u8, 1u8]), -1).is_err()).to_equal(true)
+            val rbr = zstd_rbr_init([0x80u8]).unwrap()
+            expect(zstd_rbr_read(rbr, -1).is_err()).to_equal(true)
+
+            # Block header with block_size = 131073 (> 128 KiB limit)
+            val raw_hdr = (131073 << 3) | 1
+            val hdr_bytes: [u8] = [
+                (raw_hdr & 0xff).to_u8(),
+                ((raw_hdr >> 8) & 0xff).to_u8(),
+                ((raw_hdr >> 16) & 0xff).to_u8()
+            ]
+            expect(zstd_parse_block_header(zstd_br_init(hdr_bytes)).is_err()).to_equal(true)
+
+            # Window descriptor exceeding 128 MiB limit (exponent = 31)
+            expect(zstd_parse_frame_header(zstd_br_init([0x00u8, 0xf8u8])).is_err()).to_equal(true)
+
+            # Malformed FSE tables: wrong sum, oversized accuracy_log, and tail overflow
+            expect(fse_build_table([1, 1], 1, 5).is_err()).to_equal(true)
+            expect(fse_build_table([1], 0, 16).is_err()).to_equal(true)
+            expect(fse_build_table([-1, -1, -1, -1, 1], 4, 2).is_err()).to_equal(true)
+            expect(fse_build_table([-1, -1, -1, -1], 3, 2).is_ok()).to_equal(true)
+
+            # Huffman empty table
+            expect(huff_build_table([]).is_err()).to_equal(true)
+
+    describe "compression.gzip bounds":
+        it "rejects negative offsets and out-of-range inflate_member starts":
+            expect(gzip_header_parse_at_bytes([31u8, 139u8, 8u8, 0u8], -1).is_none()).to_equal(true)
+            expect(gzip_footer_parse_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], -1).is_none()).to_equal(true)
+            expect(inflate_member([0x03u8, 0x00u8], 2).is_none()).to_equal(true)

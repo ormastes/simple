@@ -4,7 +4,11 @@
 # LZ77 Token: (offset, length, next_char)
 # Example: (5, 3, 'x') means "copy 3 chars from 5 positions back, then add 'x'"
 
-use std.common.compress.deflate.{deflate_compress_sync_flush, deflate_decompress_eof}
+use std.common.compress.deflate.{deflate_compress_sync_flush}
+use std.nogc_sync_mut.compression.gzip.inflate.{inflate_bounded}
+
+val MAX_ZLIB_OUTPUT: i64 = 256 * 1024 * 1024
+val MAX_LZ77_OUTPUT: i64 = 64 * 1024 * 1024
 
 fn _zlib_adler32(data: [u8]) -> u32:
     var a: u32 = 1u32
@@ -35,7 +39,7 @@ fn zlib_decompress(data: [u8]) -> [u8]?:
         return None
     val cmf = data[0].to_u32()
     val flg = data[1].to_u32()
-    if (cmf & 0x0Fu32) != 8u32 or ((cmf << 8u32) + flg) % 31u32 != 0u32:
+    if (cmf & 0x0Fu32) != 8u32 or (cmf >> 4u32) > 7u32 or ((cmf << 8u32) + flg) % 31u32 != 0u32:
         return None
     if (flg & 0x20u32) != 0u32:
         return None
@@ -44,10 +48,7 @@ fn zlib_decompress(data: [u8]) -> [u8]?:
     while i < data.len() - 4:
         raw.push(data[i])
         i = i + 1
-    val decoded_result = deflate_decompress_eof(raw)
-    if decoded_result.is_err():
-        return None
-    val decoded = decoded_result.unwrap()
+    val decoded = inflate_bounded(raw, MAX_ZLIB_OUTPUT)?
     val expected = (data[data.len() - 4].to_u32() << 24u32) |
         (data[data.len() - 3].to_u32() << 16u32) |
         (data[data.len() - 2].to_u32() << 8u32) |
@@ -154,7 +155,9 @@ fn lz77_decompress(tokens):
     if tokens == nil:
         return nil
 
-    var parts: [text] = []
+    # Keep single characters in `chars` so backreference copies are O(1) instead
+    # of calling join("") over the entire output on every match token (O(N^2)).
+    var chars: [text] = []
     var i = 0
 
     loop:
@@ -166,29 +169,30 @@ fn lz77_decompress(tokens):
         val length = token[1]
         val next_char = token[2]
 
-        if length > 0:
-            # Copy from window - need current result to index back into it
-            val current = parts.join("")
-            val copy_start = current.length() - offset
+        if length > 0 and offset > 0:
+            val copy_start = chars.len() - offset
             var j = 0
 
             loop:
                 if j >= length:
                     break
+                if chars.len() >= MAX_LZ77_OUTPUT:
+                    break
 
                 val idx = copy_start + j
-                if idx >= 0:
-                    if idx < current.length():
-                        parts.push(current[idx])
+                if idx >= 0 and idx < chars.len():
+                    chars.push(chars[idx])
 
                 j = j + 1
 
         if next_char != "":
-            parts.push(next_char)
+            if chars.len() >= MAX_LZ77_OUTPUT:
+                break
+            chars.push(next_char)
 
         i = i + 1
 
-    return parts.join("")
+    return chars.join("")
 
 # Compress with custom window size
 fn lz77_compress_windowed(text, window_size, lookahead_size):
