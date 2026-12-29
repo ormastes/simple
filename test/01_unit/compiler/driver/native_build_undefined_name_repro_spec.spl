@@ -1,0 +1,86 @@
+"""
+# Native build undefined name reproducer
+
+Reproducer for seed_native_build_stubs_undefined_name_2026-12-24.
+The Rust seed's native build (`SIMPLE_NATIVE_BUILD_RUST=1`) previously linked a
+weak stub returning tagged nil (3) when a program called a name that no module
+defined or declared (`_sffi_env_get` in missing_export, or `missing_answer`
+imported from an owner module without it). Both must fail closed and name the
+undefined symbol without requiring `SIMPLE_NO_STUB_FALLBACK=1`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, file_exists, file_read, file_write, dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+
+fn make_work_dir(label: text) -> text:
+    val dir = "build/tmp/native_undef_repro_{label}_{getpid()}"
+    expect(dir_create_all(dir)).to_equal(true)
+    dir
+
+fn run_native_build(dir: text, extra_env: [text]) -> (text, i32, text):
+    val bin = env_get("SIMPLE_BINARY") ?? ""
+    expect(bin).to_not_equal("")
+    expect(file_exists(bin)).to_equal(true)
+    val out_bin = dir + "/probe"
+    var argv: [text] = [
+        "-u", "SIMPLE_NO_STUB_FALLBACK",
+        "-u", "SIMPLE_ALLOW_INTERNAL_STUBS",
+        "-u", "SIMPLE_BOOTSTRAP",
+        "SIMPLE_NATIVE_BUILD_RUST=1"
+    ]
+    for e in extra_env:
+        argv.push(e)
+    argv.push(bin)
+    argv.push("native-build")
+    argv.push("--entry")
+    argv.push(dir + "/main.spl")
+    argv.push("--entry-closure")
+    argv.push("--source")
+    argv.push("src/lib")
+    argv.push("--source")
+    argv.push(dir)
+    argv.push("--cache-dir")
+    argv.push(dir + "/cache")
+    argv.push("-o")
+    argv.push(out_bin)
+    val (out, err, code) = process_run_timeout("/usr/bin/env", argv, 300000)
+    ((out + err).replace("\r\n", "\n"), code, out_bin)
+
+describe "seed_native_build_stubs_undefined_name_2026-12-24 reproducer":
+    it "refuses test/fixtures/repro/vpclean_l3/missing_export and names _sffi_env_get":
+        val dir = make_work_dir("missing_export")
+        expect(file_write(
+            dir + "/main.spl",
+            file_read("test/fixtures/repro/vpclean_l3/missing_export/main.spl")
+        )).to_equal(true)
+        expect(file_write(
+            dir + "/owner.spl",
+            file_read("test/fixtures/repro/vpclean_l3/missing_export/owner.spl")
+        )).to_equal(true)
+        val (log, code, out_bin) = run_native_build(dir, [])
+        expect(code).to_not_equal(0)
+        expect(log).to_contain("_sffi_env_get")
+        expect(file_exists(out_bin)).to_equal(false)
+
+    it "refuses an imported missing_answer symbol both by default and under SIMPLE_BOOTSTRAP=1":
+        val dir = make_work_dir("missing_answer")
+        expect(file_write(dir + "/owner.spl", "pub fn present() -> i64:\n    7\n")).to_equal(true)
+        expect(file_write(
+            dir + "/asker.spl",
+            "use owner.{{missing_answer}}\npub fn ask() -> i64:\n    missing_answer(5)\n"
+        )).to_equal(true)
+        expect(file_write(
+            dir + "/main.spl",
+            "use asker.{{ask}}\nfn main() -> i64:\n    print \"answer {{ask()}}\"\n    0\n"
+        )).to_equal(true)
+        val (log_default, code_default, out_default) = run_native_build(dir, [])
+        expect(code_default).to_not_equal(0)
+        expect(log_default).to_contain("missing_answer")
+        expect(file_exists(out_default)).to_equal(false)
+
+        val (log_boot, code_boot, out_boot) = run_native_build(dir, ["SIMPLE_BOOTSTRAP=1"])
+        expect(code_boot).to_not_equal(0)
+        expect(log_boot).to_contain("missing_answer")
+        expect(file_exists(out_boot)).to_equal(false)
