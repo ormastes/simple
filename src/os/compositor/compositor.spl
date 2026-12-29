@@ -113,6 +113,13 @@ use os.compositor.pixel_content_store.{
     pixel_content_store_release,
     pixel_content_store_destroy,
 }
+use os.compositor.wm_display_transition.{WmPxCoord, WmPxExtent}
+use os.compositor.wm_gui_session_store.{
+    WM_GUI_MOD_ALT, WM_GUI_MOD_CTRL, WM_GUI_MOD_SHIFT, WM_GUI_MOD_SUPER,
+    WmGuiDispatchStatus, WmGuiKeyModifierMask, WmGuiSessionKey,
+    WmGuiSessionStore, WmGuiSlotIndex, WmGuiWheelDelta, WmGuiWindowId,
+    wm_gui_project_pointer
+}
 
 val WM_CONTENT_KIND_EMPTY: i32 = 0
 val WM_CONTENT_KIND_GUI_SESSION: i32 = 1
@@ -449,9 +456,7 @@ class Compositor:
     # shifted the build layout. Scalar counter writes/reads stay on proven
     # channels, and close decrements for return-to-baseline evidence.
     owned_surface_scalar_count: i64
-    gui_content_handles: [i64]
-    gui_content_trees: [UITree]
-    gui_content_focused_ids: [text]
+    gui_sessions: WmGuiSessionStore
     # One retained CPU engine per GUI-session window: a fresh engine per frame
     # leaked ~20 MB per window per frame under the seed JIT (re-loaded face).
     gui_content_engines: GuiContentEngineCache = GuiContentEngineCache.empty()
@@ -538,9 +543,7 @@ class Compositor:
             pending_fullscreen_sequence: 0,
             pending_fullscreen_release_sequence: 0,
             owned_surface_scalar_count: 0,
-            gui_content_handles: [],
-            gui_content_trees: [],
-            gui_content_focused_ids: [],
+            gui_sessions: WmGuiSessionStore.empty(),
             gui_content_engines: GuiContentEngineCache.empty(),
             desktop_clipboard_text: "",
             pixel_content_registry_addr: 0,
@@ -817,6 +820,7 @@ class Compositor:
             self.resize_start_h = 0
         if self.gui_pointer_capture_window_id == id:
             self.gui_pointer_capture_window_id = 0
+        self.gui_sessions.clear_capture_for_window(WmGuiWindowId(value: id.to_i64()))
         # Pending shell delivery is part of the same input ownership as drag,
         # resize, and GUI pointer capture. A minimized or destroyed surface
         # must not leave a queued event naming an id that no longer accepts
@@ -1292,36 +1296,7 @@ class Compositor:
             i = i + 1
 
     me _release_gui_content(handle: i64):
-        if handle <= 0:
-            return
-        # Validate the complete parallel-array invariant before resolving an
-        # index. Checking only the matched index would still partially mutate
-        # a registry with an extra or missing trailing tree/focus entry.
-        if (self.gui_content_handles.len() != self.gui_content_trees.len() or
-            self.gui_content_handles.len() !=
-                self.gui_content_focused_ids.len()):
-            return
-        var i = 0
-        var found = -1
-        # cpu-lane-loop-ok: linear lookup of one GUI content handle in the handle registry; bound is the live handle count
-        while i < self.gui_content_handles.len():
-            if self.gui_content_handles[i] == handle:
-                # Handles are unique owner-issued identities. A duplicate is
-                # corruption: removing only one leaves ambiguous authority,
-                # while removing both would guess which tree/focus owner was
-                # valid. Fail before mutating any of the three arrays.
-                if found >= 0:
-                    return
-                found = i
-            i = i + 1
-        if found < 0:
-            return
-        # These arrays are one owner-held, index-aligned registry. Stable
-        # in-place shifts preserve every surviving handle/tree/focus binding
-        # and avoid three replacement allocations and copies.
-        self.gui_content_handles.remove(found)
-        self.gui_content_trees.remove(found)
-        self.gui_content_focused_ids.remove(found)
+        val _rel = self.gui_sessions.release(WmGuiSessionKey(value: handle))
 
     me _release_pixel_content(handle: i64):
         if not pixel_content_store_release(
@@ -1431,25 +1406,13 @@ class Compositor:
         true
 
     me gui_content_index(handle: i64) -> i32:
-        var i = 0
-        # cpu-lane-loop-ok: handle-to-index lookup in the GUI content registry; bound is the live handle count
-        while i < self.gui_content_handles.len():
-            if self.gui_content_handles[i] == handle:
-                return i
-            i = i + 1
-        -1
+        self.gui_sessions.index_of(WmGuiSessionKey(value: handle)).value
 
     fn gui_content_tree(handle: i64) -> UITree?:
-        var i = 0
-        # cpu-lane-loop-ok: handle-to-tree lookup in the GUI content registry; bound is the live handle count
-        while i < self.gui_content_handles.len():
-            if self.gui_content_handles[i] == handle:
-                return Some(self.gui_content_trees[i])
-            i = i + 1
-        nil
+        self.gui_sessions.tree_for(WmGuiSessionKey(value: handle))
 
     fn gui_content_count() -> i64:
-        self.gui_content_handles.len()
+        self.gui_sessions.count().value
 
     me update_window_tree(id: u64, tree: UITree):
         val i = self.surface_index(id)
@@ -1457,24 +1420,13 @@ class Compositor:
             var surface = self.surfaces[i]
             if surface.content_kind == WM_CONTENT_KIND_PIXEL_SURFACE:
                 self._release_pixel_content(surface.content_handle)
-            var registry_index = -1
-            var scan = 0
-            # cpu-lane-loop-ok: handle lookup while rebinding a window UI tree; bound is the live handle count
-            while scan < self.gui_content_handles.len():
-                if self.gui_content_handles[scan] == surface.content_handle:
-                    registry_index = scan
-                scan = scan + 1
-            if registry_index >= 0:
-                self.gui_content_trees[registry_index] = tree
-                self.gui_content_focused_ids[registry_index] = ""
+            val existing_idx = self.gui_sessions.index_of(WmGuiSessionKey(value: surface.content_handle)).value
+            if existing_idx >= 0:
+                val _slot = self.gui_sessions.upsert_tree(WmGuiSessionKey(value: surface.content_handle), tree)
             else:
-                val handle = window_generation_handle(
-                    self.next_content_handle_index, 1
-                )
+                val handle = window_generation_handle(self.next_content_handle_index, 1)
                 self.next_content_handle_index = self.next_content_handle_index + 1
-                self.gui_content_handles.push(handle)
-                self.gui_content_trees.push(tree)
-                self.gui_content_focused_ids.push("")
+                val _slot = self.gui_sessions.upsert_tree(WmGuiSessionKey(value: handle), tree)
                 surface.content_handle = handle
             surface.content_kind = WM_CONTENT_KIND_GUI_SESSION
             surface.content_html = ""
@@ -1490,54 +1442,38 @@ class Compositor:
         button: text,
         kind: text
     ) -> bool:
-        var route_window_id = window_id
-        val captured = self.gui_pointer_capture_window_id > 0 and kind != "down"
-        if captured:
-            route_window_id = self.gui_pointer_capture_window_id
+        self.gui_sessions.pointer_capture_window_id = WmGuiWindowId(value: self.gui_pointer_capture_window_id.to_i64())
+        val route = self.gui_sessions.resolve_pointer_route(WmGuiWindowId(value: window_id.to_i64()), kind)
+        val route_window_id = route.target_window_id.value.to_i32()
         val surface_index = self.surface_index(route_window_id as u64)
         if surface_index < 0:
-            if kind == "up":
-                self.gui_pointer_capture_window_id = 0
+            self.gui_sessions.clear_capture_on_up(kind)
+            self.gui_pointer_capture_window_id = self.gui_sessions.pointer_capture_window_id.value.to_i32()
             return false
         var surface = self.surfaces[surface_index]
         if (surface.content_kind != WM_CONTENT_KIND_GUI_SESSION or
             not surface.visible or
             not wm_window_state_accepts_input(surface.state)):
-            if kind == "up":
-                self.gui_pointer_capture_window_id = 0
+            self.gui_sessions.clear_capture_on_up(kind)
+            self.gui_pointer_capture_window_id = self.gui_sessions.pointer_capture_window_id.value.to_i32()
             return false
-        val insets = shared_wm_content_insets(wm_window_title_band(self.screen_width))
-        val client_x = desktop_x - surface.x - insets.left
-        val client_y = desktop_y - surface.y - insets.top
-        val client_w = surface.width - insets.left - insets.right
-        val client_h = surface.height - insets.top - insets.bottom
-        val inside = (
-            client_x >= 0 and client_y >= 0 and
-            client_x < client_w and client_y < client_h
+        val point = wm_gui_project_pointer(
+            WmPxCoord(value: surface.x), WmPxCoord(value: surface.y),
+            WmPxExtent(value: surface.width), WmPxExtent(value: surface.height),
+            WmPxExtent(value: wm_window_title_band(self.screen_width)), WmPxExtent(value: 0),
+            WmPxCoord(value: desktop_x), WmPxCoord(value: desktop_y)
         )
-        if not inside and not captured:
-            if kind == "up":
-                self.gui_pointer_capture_window_id = 0
+        val status = self.gui_sessions.dispatch_pointer_at(
+            WmGuiSessionKey(value: surface.content_handle),
+            WmGuiWindowId(value: route_window_id.to_i64()),
+            point, route.capture_mode, button, kind
+        )
+        self.gui_pointer_capture_window_id = self.gui_sessions.pointer_capture_window_id.value.to_i32()
+        val handled = match status:
+            WmGuiDispatchStatus.Handled: true
+            WmGuiDispatchStatus.Ignored: false
+        if not handled:
             return false
-        val registry_index = self.gui_content_index(surface.content_handle)
-        if registry_index < 0:
-            if kind == "up":
-                self.gui_pointer_capture_window_id = 0
-            return false
-        var session = UISession.new(self.gui_content_trees[registry_index])
-        val focused_id = self.gui_content_focused_ids[registry_index]
-        if focused_id != "":
-            session.dispatch(UIEvent.FocusEvent(focused_id, "focus"))
-        session.dispatch(UIEvent.Resize(client_w, client_h))
-        session.dispatch(UIEvent.MouseEvent(
-            client_x.to_f64(), client_y.to_f64(), button, kind
-        ))
-        self.gui_content_trees[registry_index] = session.current_tree()
-        self.gui_content_focused_ids[registry_index] = session.focused_widget()
-        if kind == "down":
-            self.gui_pointer_capture_window_id = route_window_id
-        elif kind == "up":
-            self.gui_pointer_capture_window_id = 0
         surface.content_revision = surface.content_revision + 1
         surface.dirty = true
         self.surfaces[surface_index] = surface
@@ -1560,30 +1496,23 @@ class Compositor:
             not surface.visible or
             not wm_window_state_accepts_input(surface.state)):
             return false
-        val insets = shared_wm_content_insets(wm_window_title_band(self.screen_width))
-        val client_x = desktop_x - surface.x - insets.left
-        val client_y = desktop_y - surface.y - insets.top
-        val client_w = surface.width - insets.left - insets.right
-        val client_h = surface.height - insets.top - insets.bottom
-        if (client_x < 0 or client_y < 0 or
-            client_x >= client_w or client_y >= client_h):
+        val point = wm_gui_project_pointer(
+            WmPxCoord(value: surface.x), WmPxCoord(value: surface.y),
+            WmPxExtent(value: surface.width), WmPxExtent(value: surface.height),
+            WmPxExtent(value: wm_window_title_band(self.screen_width)), WmPxExtent(value: 0),
+            WmPxCoord(value: desktop_x), WmPxCoord(value: desktop_y)
+        )
+        val status = self.gui_sessions.dispatch_scroll_steps_at(
+            WmGuiSessionKey(value: surface.content_handle),
+            point,
+            WmGuiWheelDelta(value: wheel_delta),
+            WmPxExtent(value: WM_CONTENT_SCROLL_STEP_PX)
+        )
+        val handled = match status:
+            WmGuiDispatchStatus.Handled: true
+            WmGuiDispatchStatus.Ignored: false
+        if not handled:
             return false
-        val registry_index = self.gui_content_index(surface.content_handle)
-        if registry_index < 0:
-            return false
-        var session = UISession.new(self.gui_content_trees[registry_index])
-        val focused_id = self.gui_content_focused_ids[registry_index]
-        if focused_id != "":
-            session.dispatch(UIEvent.FocusEvent(focused_id, "focus"))
-        session.dispatch(UIEvent.Resize(client_w, client_h))
-        session.dispatch(UIEvent.ScrollEvent(
-            client_x.to_f64(),
-            client_y.to_f64(),
-            0.0,
-            (wheel_delta * WM_CONTENT_SCROLL_STEP_PX).to_f64()
-        ))
-        self.gui_content_trees[registry_index] = session.current_tree()
-        self.gui_content_focused_ids[registry_index] = session.focused_widget()
         surface.content_revision = surface.content_revision + 1
         surface.dirty = true
         self.surfaces[surface_index] = surface
@@ -1607,30 +1536,23 @@ class Compositor:
             not surface.visible or
             not wm_window_state_accepts_input(surface.state)):
             return false
-        val registry_index = self.gui_content_index(surface.content_handle)
-        if registry_index < 0:
+        self.gui_sessions.clipboard_text = self.desktop_clipboard_text
+        var mask: i32 = 0
+        if ctrl: mask = mask | WM_GUI_MOD_CTRL
+        if shift: mask = mask | WM_GUI_MOD_SHIFT
+        if alt: mask = mask | WM_GUI_MOD_ALT
+        if super_key: mask = mask | WM_GUI_MOD_SUPER
+        val status = self.gui_sessions.dispatch_key(
+            WmGuiSessionKey(value: surface.content_handle),
+            key,
+            WmGuiKeyModifierMask(value: mask)
+        )
+        self.desktop_clipboard_text = self.gui_sessions.clipboard_text
+        val handled = match status:
+            WmGuiDispatchStatus.Handled: true
+            WmGuiDispatchStatus.Ignored: false
+        if not handled:
             return false
-        var session = UISession.new(self.gui_content_trees[registry_index])
-        val focused_id = self.gui_content_focused_ids[registry_index]
-        if focused_id != "":
-            session.dispatch(UIEvent.FocusEvent(focused_id, "focus"))
-        if (ctrl and (key == "v" or key == "V") and
-            self.desktop_clipboard_text != ""):
-            session.clipboard.copy("text/plain", self.desktop_clipboard_text)
-        if key == "tab":
-            session.dispatch(if shift: UIEvent.FocusPrev else: UIEvent.FocusNext)
-        else:
-            session.dispatch_key_with_modifiers(
-                key, ctrl, shift, alt, super_key
-            )
-        if ctrl and (
-            key == "c" or key == "C" or key == "x" or key == "X"
-        ):
-            val copied = session.clipboard.paste()
-            if copied != nil:
-                self.desktop_clipboard_text = copied.data
-        self.gui_content_trees[registry_index] = session.current_tree()
-        self.gui_content_focused_ids[registry_index] = session.focused_widget()
         surface.content_revision = surface.content_revision + 1
         surface.dirty = true
         self.surfaces[surface_index] = surface
@@ -1648,16 +1570,15 @@ class Compositor:
             not surface.visible or
             not wm_window_state_accepts_input(surface.state)):
             return false
-        val registry_index = self.gui_content_index(surface.content_handle)
-        if registry_index < 0:
+        val status = self.gui_sessions.dispatch_text(
+            WmGuiSessionKey(value: surface.content_handle),
+            committed_text
+        )
+        val handled = match status:
+            WmGuiDispatchStatus.Handled: true
+            WmGuiDispatchStatus.Ignored: false
+        if not handled:
             return false
-        var session = UISession.new(self.gui_content_trees[registry_index])
-        val focused_id = self.gui_content_focused_ids[registry_index]
-        if focused_id != "":
-            session.dispatch(UIEvent.FocusEvent(focused_id, "focus"))
-        session.dispatch(UIEvent.CompositionCommit(committed_text))
-        self.gui_content_trees[registry_index] = session.current_tree()
-        self.gui_content_focused_ids[registry_index] = session.focused_widget()
         surface.content_revision = surface.content_revision + 1
         surface.dirty = true
         self.surfaces[surface_index] = surface
@@ -1671,17 +1592,7 @@ class Compositor:
         val surface = self.surfaces[surface_index]
         if surface.content_kind != WM_CONTENT_KIND_GUI_SESSION:
             return ""
-        val registry_index = self.gui_content_index(surface.content_handle)
-        if registry_index < 0:
-            return ""
-        var session = UISession.new(self.gui_content_trees[registry_index])
-        val focused_id = self.gui_content_focused_ids[registry_index]
-        if focused_id != "":
-            session.dispatch(UIEvent.FocusEvent(focused_id, "focus"))
-        val action = session.take_pending_action()
-        self.gui_content_trees[registry_index] = session.current_tree()
-        self.gui_content_focused_ids[registry_index] = session.focused_widget()
-        action
+        self.gui_sessions.take_pending_action(WmGuiSessionKey(value: surface.content_handle))
 
     me update_window_content(id: u64, content_html: text):
         """Retain authoritative text/HTML without coercing an opaque tree."""
@@ -2826,14 +2737,9 @@ class Compositor:
                             s.content_handle
                         )
                         if registry_index >= 0:
-                            var session = UISession.new(
-                                self.gui_content_trees[registry_index]
+                            var session = self.gui_sessions.build_session_at(
+                                WmGuiSlotIndex(value: registry_index)
                             )
-                            val focused_id = self.gui_content_focused_ids[registry_index]
-                            if focused_id != "":
-                                session.dispatch(UIEvent.FocusEvent(
-                                    focused_id, "focus"
-                                ))
                             val frame = self.gui_content_engines.render_selected(
                                 session, s.id.to_text(), "", 0, 0,
                                 content_w, content_h, 1,

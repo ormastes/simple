@@ -1,0 +1,195 @@
+# Pure SOSIX DesktopShell Runtime Service Provider Hub (v1).
+#
+# Canonical SOSIX boundary through which BOTH Host WM and SimpleOS WM execute
+# DesktopShell logging, monotonic clock queries, IPC queue change/send calls,
+# VFS text persistence (/SYS/TASKBAR.PIN, /THEME.CSS), and live VfsManager
+# resolution (Editor.open_file, FinderApp.tick).
+#
+# Freestanding safety discipline:
+#   - ZERO `os.kernel.*`, `os.services.vfs.{vfs_boot_state,vfs_init,vfs_write_ops}`,
+#     `os.userlib.*`, or `extern fn` imports.
+#   - Function-pointer callback slots initialized to pure freestanding defaults.
+
+use os.sosix.core.capability_ref.{
+    SosixCapabilityRef,
+    sosix_capability_ref_is_valid
+}
+use os.services.vfs.vfs.{VfsManager}
+
+pub val SOSIX_SHELL_ENOSYS_V1: i64 = -38
+
+var _sosix_shell_slot_v1: u32 = 1u32
+var _sosix_shell_gen_v1: u32 = 1u32
+
+fn _default_noop_log_v1(_msg: text):
+    ()
+
+fn _default_now_us_v1() -> u64:
+    0u64
+
+fn _default_deadline_us_v1(now_us: u64, delta_us: u64) -> u64:
+    now_us + delta_us
+
+fn _default_ipc_changes_v1() -> u64:
+    0u64
+
+fn _default_ipc_send_v1(_sys_nr: u64, _dst_port: u64, _src_port: u64, _data: [u8], _tag: u64) -> i64:
+    SOSIX_SHELL_ENOSYS_V1
+
+fn _default_vfs_read_v1(_path: text) -> text:
+    ""
+
+fn _default_vfs_write_v1(_path: text, _content: text) -> bool:
+    false
+
+fn _default_vfs_manager_v1() -> VfsManager:
+    VfsManager.new()
+
+var _shell_log_info_fn_v1: fn(text) = _default_noop_log_v1
+var _shell_log_warn_fn_v1: fn(text) = _default_noop_log_v1
+var _shell_log_error_fn_v1: fn(text) = _default_noop_log_v1
+var _shell_log_raw_fn_v1: fn(text) = _default_noop_log_v1
+var _shell_serial_fn_v1: fn(text) = _default_noop_log_v1
+var _shell_now_us_fn_v1: fn() -> u64 = _default_now_us_v1
+var _shell_deadline_us_fn_v1: fn(u64, u64) -> u64 = _default_deadline_us_v1
+var _shell_ipc_changes_fn_v1: fn() -> u64 = _default_ipc_changes_v1
+var _shell_ipc_send_fn_v1: fn(u64, u64, u64, [u8], u64) -> i64 = _default_ipc_send_v1
+var _shell_vfs_read_fn_v1: fn(text) -> text = _default_vfs_read_v1
+var _shell_vfs_write_fn_v1: fn(text, text) -> bool = _default_vfs_write_v1
+var _shell_vfs_manager_fn_v1: fn() -> VfsManager = _default_vfs_manager_v1
+
+pub fn sosix_wm_shell_runtime_service_cap_v1() -> SosixCapabilityRef:
+    SosixCapabilityRef(slot: _sosix_shell_slot_v1, generation: _sosix_shell_gen_v1)
+
+@allow(primitive_api)  # reason: low-level SOSIX shell runtime backend callback registration
+pub fn sosix_wm_shell_runtime_register_backend_v1(
+    service: SosixCapabilityRef,
+    log_info_fn: fn(text),
+    log_warn_fn: fn(text),
+    log_error_fn: fn(text),
+    log_raw_fn: fn(text),
+    serial_fn: fn(text),
+    now_us_fn: fn() -> u64,
+    deadline_us_fn: fn(u64, u64) -> u64,
+    ipc_changes_fn: fn() -> u64,
+    ipc_send_fn: fn(u64, u64, u64, [u8], u64) -> i64,
+    vfs_read_fn: fn(text) -> text,
+    vfs_write_fn: fn(text, text) -> bool,
+    vfs_manager_fn: fn() -> VfsManager
+):
+    if sosix_capability_ref_is_valid(service):
+        _sosix_shell_slot_v1 = service.slot
+        _sosix_shell_gen_v1 = service.generation
+    _shell_log_info_fn_v1 = log_info_fn
+    _shell_log_warn_fn_v1 = log_warn_fn
+    _shell_log_error_fn_v1 = log_error_fn
+    _shell_log_raw_fn_v1 = log_raw_fn
+    _shell_serial_fn_v1 = serial_fn
+    _shell_now_us_fn_v1 = now_us_fn
+    _shell_deadline_us_fn_v1 = deadline_us_fn
+    _shell_ipc_changes_fn_v1 = ipc_changes_fn
+    _shell_ipc_send_fn_v1 = ipc_send_fn
+    _shell_vfs_read_fn_v1 = vfs_read_fn
+    _shell_vfs_write_fn_v1 = vfs_write_fn
+    _shell_vfs_manager_fn_v1 = vfs_manager_fn
+
+pub fn sosix_wm_shell_register_logger_v1(info_fn: fn(text), raw_fn: fn(text), serial_fn: fn(text)):
+    _shell_log_info_fn_v1 = info_fn
+    _shell_log_warn_fn_v1 = info_fn
+    _shell_log_error_fn_v1 = info_fn
+    _shell_log_raw_fn_v1 = raw_fn
+    _shell_serial_fn_v1 = serial_fn
+
+@allow(primitive_api)  # reason: monotonic microsecond clock callbacks
+pub fn sosix_wm_shell_register_clock_v1(now_fn: fn() -> u64, deadline_fn: fn(u64, u64) -> u64):
+    _shell_now_us_fn_v1 = now_fn
+    _shell_deadline_us_fn_v1 = deadline_fn
+
+@allow(primitive_api)  # reason: scalar IPC queue generation counter callback
+pub fn sosix_wm_shell_register_ipc_changes_v1(changes_fn: fn() -> u64):
+    _shell_ipc_changes_fn_v1 = changes_fn
+
+@allow(primitive_api)  # reason: raw IPC port send callback wire parameters
+pub fn sosix_wm_shell_register_ipc_send_v1(send_fn: fn(u64, u64, u64, [u8], u64) -> i64):
+    _shell_ipc_send_fn_v1 = send_fn
+
+@allow(primitive_api)  # reason: VFS text persistence boolean write callback
+pub fn sosix_wm_shell_register_vfs_v1(read_fn: fn(text) -> text, write_fn: fn(text, text) -> bool):
+    _shell_vfs_read_fn_v1 = read_fn
+    _shell_vfs_write_fn_v1 = write_fn
+
+pub fn sosix_wm_shell_register_vfs_manager_v1(manager_fn: fn() -> VfsManager):
+    _shell_vfs_manager_fn_v1 = manager_fn
+
+pub fn sosix_wm_shell_reset_backend_v1():
+    _sosix_shell_slot_v1 = 1u32
+    _sosix_shell_gen_v1 = _sosix_shell_gen_v1 + 1u32
+    if _sosix_shell_gen_v1 == 0u32:
+        _sosix_shell_gen_v1 = 1u32
+    _shell_log_info_fn_v1 = _default_noop_log_v1
+    _shell_log_warn_fn_v1 = _default_noop_log_v1
+    _shell_log_error_fn_v1 = _default_noop_log_v1
+    _shell_log_raw_fn_v1 = _default_noop_log_v1
+    _shell_serial_fn_v1 = _default_noop_log_v1
+    _shell_now_us_fn_v1 = _default_now_us_v1
+    _shell_deadline_us_fn_v1 = _default_deadline_us_v1
+    _shell_ipc_changes_fn_v1 = _default_ipc_changes_v1
+    _shell_ipc_send_fn_v1 = _default_ipc_send_v1
+    _shell_vfs_read_fn_v1 = _default_vfs_read_v1
+    _shell_vfs_write_fn_v1 = _default_vfs_write_v1
+    _shell_vfs_manager_fn_v1 = _default_vfs_manager_v1
+
+pub fn sosix_wm_shell_log_info_v1(msg: text):
+    _shell_log_info_fn_v1(msg)
+
+pub fn sosix_wm_shell_log_warn_v1(msg: text):
+    _shell_log_warn_fn_v1(msg)
+
+pub fn sosix_wm_shell_log_error_v1(msg: text):
+    _shell_log_error_fn_v1(msg)
+
+pub fn sosix_wm_shell_log_raw_println_v1(msg: text):
+    _shell_log_raw_fn_v1(msg)
+
+pub fn sosix_wm_shell_serial_println_v1(msg: text):
+    _shell_serial_fn_v1(msg)
+
+@allow(primitive_api)  # reason: monotonic timestamp in microseconds
+pub fn sosix_wm_shell_monotonic_now_us_v1() -> u64:
+    _shell_now_us_fn_v1()
+
+@allow(primitive_api)  # reason: monotonic deadline calculation in microseconds
+pub fn sosix_wm_shell_monotonic_deadline_us_v1(now_us: u64, delta_us: u64) -> u64:
+    _shell_deadline_us_fn_v1(now_us, delta_us)
+
+@allow(primitive_api)  # reason: scalar IPC queue change counter
+pub fn sosix_wm_shell_ipc_queue_changes_v1() -> u64:
+    _shell_ipc_changes_fn_v1()
+
+@allow(primitive_api)  # reason: low-level IPC byte send wire parameters
+pub fn sosix_wm_shell_ipc_send_bytes_v1(sys_nr: u64, dst_port: u64, src_port: u64, data: [u8], tag: u64) -> i64:
+    _shell_ipc_send_fn_v1(sys_nr, dst_port, src_port, data, tag)
+
+pub fn sosix_wm_shell_vfs_read_text_v1(path: text) -> text:
+    _shell_vfs_read_fn_v1(path)
+
+@allow(primitive_api)  # reason: boolean VFS write persistence status
+pub fn sosix_wm_shell_vfs_write_text_v1(path: text, content: text) -> bool:
+    _shell_vfs_write_fn_v1(path, content)
+
+pub fn sosix_wm_shell_vfs_manager_v1() -> VfsManager:
+    _shell_vfs_manager_fn_v1()
+
+export SOSIX_SHELL_ENOSYS_V1
+export sosix_wm_shell_runtime_service_cap_v1
+export sosix_wm_shell_runtime_register_backend_v1
+export sosix_wm_shell_register_logger_v1, sosix_wm_shell_register_clock_v1
+export sosix_wm_shell_register_ipc_changes_v1, sosix_wm_shell_register_ipc_send_v1
+export sosix_wm_shell_register_vfs_v1, sosix_wm_shell_register_vfs_manager_v1
+export sosix_wm_shell_reset_backend_v1
+export sosix_wm_shell_log_info_v1, sosix_wm_shell_log_warn_v1, sosix_wm_shell_log_error_v1
+export sosix_wm_shell_log_raw_println_v1, sosix_wm_shell_serial_println_v1
+export sosix_wm_shell_monotonic_now_us_v1, sosix_wm_shell_monotonic_deadline_us_v1
+export sosix_wm_shell_ipc_queue_changes_v1, sosix_wm_shell_ipc_send_bytes_v1
+export sosix_wm_shell_vfs_read_text_v1, sosix_wm_shell_vfs_write_text_v1
+export sosix_wm_shell_vfs_manager_v1
