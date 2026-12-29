@@ -114,6 +114,11 @@ int64_t rt_child_set_pdeathsig(int32_t signo);
  * permission, or no arm for this host); callers treat 0 as "cannot verify". */
 int64_t rt_proc_start_time(int64_t pid);
 
+/* Alias of rt_proc_start_time owned here rather than runtime_process.c so the
+ * Rust runtime crate (build.rs compiles runtime_process_tree.c but excludes
+ * runtime_process.c) exports it on every platform without link-only stubs. */
+int64_t rt_process_start_identity(int64_t pid);
+
 #ifdef __cplusplus
 }
 #endif

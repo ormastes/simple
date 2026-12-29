@@ -545,12 +545,70 @@ fn u8_array_rejected_in_annotated_let_and_assignment() {
             ("literal", "fn f() -> i64:\n    val w: [i64] = [1, 2]\n    w[0]\n"),
             ("same", "fn f(b: [u8]) -> i64:\n    val w: [u8] = b\n    0\n"),
             ("words", "fn f(a: [i64]) -> i64:\n    var w: [i64] = [1]\n    w = a\n    w[0]\n"),
-            ("word into u8 slot", "fn f(a: [i64]) -> i64:\n    val w: [u8] = a\n    0\n"),
             ("map", "fn f(b: [u8]) -> i64:\n    val w: [i64] = b.map(\\x: x as i64)\n    w[0]\n"),
             ("untyped empty", "fn f(b: [u8]) -> i64:\n    var w = []\n    w = b\n    0\n"),
             ("inferred", "fn f(b: [u8]) -> i64:\n    val w = b\n    0\n"),
         ],
     );
+}
+
+#[test]
+fn primitive_array_invariance_rejects_all_element_crossings() {
+    let bad = [
+        ("i64 into u8", "fn f(a: [i64]) -> i64:\n    val w: [u8] = a\n    0\n", "[u8]", "[i64]"),
+        ("u8 into i64", "fn f(b: [u8]) -> i64:\n    val w: [i64] = b\n    0\n", "[i64]", "[u8]"),
+        ("i32 into u32", "fn f(a: [i32]) -> i64:\n    val w: [u32] = a\n    0\n", "[u32]", "[i32]"),
+        ("u32 into i32", "fn f(a: [u32]) -> i64:\n    val w: [i32] = a\n    0\n", "[i32]", "[u32]"),
+        ("f64 into i64", "fn f(a: [f64]) -> i64:\n    val w: [i64] = a\n    0\n", "[i64]", "[f64]"),
+        ("i64 into f64", "fn f(a: [i64]) -> i64:\n    val w: [f64] = a\n    0\n", "[f64]", "[i64]"),
+        ("f32 into f64", "fn f(a: [f32]) -> i64:\n    val w: [f64] = a\n    0\n", "[f64]", "[f32]"),
+        ("f64 into f32", "fn f(a: [f64]) -> i64:\n    val w: [f32] = a\n    0\n", "[f32]", "[f64]"),
+        ("i32 into i64", "fn f(a: [i32]) -> i64:\n    val w: [i64] = a\n    0\n", "[i64]", "[i32]"),
+        ("i64 into u64", "fn f(a: [i64]) -> i64:\n    val w: [u64] = a\n    0\n", "[u64]", "[i64]"),
+        ("u64 into i64", "fn f(a: [u64]) -> i64:\n    val w: [i64] = a\n    0\n", "[i64]", "[u64]"),
+        ("bool into i64", "fn f(a: [bool]) -> i64:\n    val w: [i64] = a\n    0\n", "[i64]", "[bool]"),
+        ("text into i64", "fn f(a: [text]) -> i64:\n    val w: [i64] = a\n    0\n", "[i64]", "[text]"),
+        ("i64 into text", "fn f(a: [i64]) -> i64:\n    val w: [text] = a\n    0\n", "[text]", "[i64]"),
+        ("param i32 into u32", "fn take(x: [u32]) -> i64:\n    0\n\nfn f(a: [i32]) -> i64:\n    take(a)\n", "[u32]", "[i32]"),
+        ("later param f64 into i64", "fn f(a: [f64]) -> i64:\n    take(a)\n\nfn take(x: [i64]) -> i64:\n    0\n", "[i64]", "[f64]"),
+        ("return i64 into f64", "fn f(a: [i64]) -> [f64]:\n    return a\n", "[f64]", "[i64]"),
+        ("field i32 into u32", "struct S:\n    xs: [u32]\n\nfn f(a: [i32]) -> S:\n    S(xs: a)\n", "[u32]", "[i32]"),
+        ("nested i32 into u32", "fn f(a: [i32]) -> i64:\n    val rows: [[u32]] = [a]\n    0\n", "[u32]", "[i32]"),
+        ("push i64 into u8 rows", "fn f(a: [i64]) -> i64:\n    var rows: [[u8]] = []\n    rows.push(a)\n    0\n", "[u8]", "[i64]"),
+        ("optional i32 into u32", "fn f(a: [i32]?) -> i64:\n    val w: [u32]? = a\n    0\n", "[u32]", "[i32]"),
+    ];
+    let good = [
+        ("untyped literal i64", "fn f() -> i64:\n    val w: [i64] = [1, 2]\n    0\n"),
+        ("untyped literal u8", "fn f() -> i64:\n    val w: [u8] = [1, 2]\n    0\n"),
+        ("untyped empty", "fn f() -> i64:\n    val w: [f64] = []\n    0\n"),
+        ("untyped fill", "fn f() -> i64:\n    val w: [u8] = [0; 4]\n    0\n"),
+        ("generic param", "fn gen<T>(xs: [T]) -> i64:\n    xs.len()\n\nfn f(a: [u8], b: [i32]) -> i64:\n    gen(a) + gen(b)\n"),
+        ("untyped list param", "fn take(xs: list) -> i64:\n    0\n\nfn f(a: [i32]) -> i64:\n    take(a)\n"),
+        ("widening single element", "fn f(b: u8) -> i64:\n    var xs: [i64] = []\n    xs.push(b)\n    0\n"),
+        ("explicit map", "fn f(a: [i32]) -> i64:\n    val w: [u32] = a.map(\\x: x as u32)\n    0\n"),
+    ];
+    let mut wrong = Vec::new();
+    for (label, src, want_ty, found_ty) in bad {
+        match parse_and_lower(src) {
+            Err(e) => {
+                let msg = format!("{e:?}");
+                if !msg.contains("error[E1003]")
+                    || !msg.contains("arrays do not convert element types")
+                    || !msg.contains(want_ty)
+                    || !msg.contains(found_ty)
+                {
+                    wrong.push(format!("{label}: expected E1003 {want_ty} vs {found_ty}, got {msg}"));
+                }
+            }
+            Ok(_) => wrong.push(format!("{label}: expected E1003, but it lowered")),
+        }
+    }
+    for (label, src) in good {
+        if let Err(e) = parse_and_lower(src) {
+            wrong.push(format!("{label}: must lower, got {e:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 /// Slot 2: a `[u8]` returned where a word array is declared, by `return`
