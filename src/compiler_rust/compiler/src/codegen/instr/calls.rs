@@ -4956,8 +4956,9 @@ pub(crate) fn adapt_args_to_signature_with_signedness(
                     adapted.push(builder.ins().ireduce(expected_ty, val));
                 }
             } else if actual_ty.is_int() && expected_ty.is_float() {
-                // Int to float conversion
-                adapted.push(builder.ins().fcvt_from_sint(expected_ty, val));
+                // Int to float conversion — honor unsigned VRegs (e.g. u64 > 2^63).
+                let signed = arg_signed.and_then(|s| s.get(i).copied()).flatten();
+                adapted.push(super::core::int_to_float(builder, val, expected_ty, signed));
             } else if actual_ty.is_float() && expected_ty.is_int() {
                 // Float to int: bitcast to preserve bits (for RuntimeValue tagging)
                 if actual_ty == types::F64 && expected_ty == types::I64 {

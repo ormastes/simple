@@ -295,8 +295,26 @@ fn run_tail_injections(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<(), CompileError> {
+    // Run every deferred block in LIFO order even if one exits early via `?`
+    // (`TryError`) or `return` (`ArmReturn` / `Control::Return`): earlier
+    // defers still execute once and the latest defer's exit value wins,
+    // matching `test/01_unit/compiler/mir/defer_question_mark_exit_spec.spl`.
+    // Hard runtime/type errors still propagate immediately.
+    let mut pending_exit: Option<CompileError> = None;
     for tail_block in tail_blocks {
-        exec_block(&tail_block, env, functions, classes, enums, impl_methods)?;
+        match exec_block(&tail_block, env, functions, classes, enums, impl_methods) {
+            Ok(Control::Return(val)) => {
+                pending_exit = Some(CompileError::ArmReturn(Box::new(val)));
+            }
+            Ok(_) => {}
+            Err(err @ (CompileError::TryError(_) | CompileError::ArmReturn(_))) => {
+                pending_exit = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if let Some(exit) = pending_exit {
+        return Err(exit);
     }
     Ok(())
 }
@@ -1053,4 +1071,69 @@ fn exec_block_fn_statements_body(
     }
 
     Ok((Control::Next, last_expr_value))
+}
+
+#[cfg(test)]
+mod defer_exit_tests {
+    use crate::interpreter::evaluate_module;
+    use simple_parser::Parser;
+
+    fn run_interp_main(src: &str) -> i32 {
+        let mut parser = Parser::new(src);
+        let module = parser.parse().expect("parse failed");
+        evaluate_module(&module.items).expect("interp failed")
+    }
+
+    #[test]
+    fn defer_question_mark_runs_earlier_defers_once_and_overrides_exit() {
+        let src = r#"
+var LOG = ""
+fn note(s: text) -> i64:
+    LOG = LOG + s
+    1
+fn bad(i: i64) -> Result<i64, text>:
+    note("g")
+    if i == 1:
+        return Err("e1")
+    if i == 2:
+        return Err("e2")
+    Ok(i)
+fn in_defer(i: i64) -> Result<i64, text>:
+    defer note("a")
+    defer:
+        note("b")
+        val z = bad(i)?
+        note("c")
+    Ok(5)
+fn override_body_err() -> Result<i64, text>:
+    defer note("a")
+    defer:
+        note("b")
+        val z = bad(2)?
+        note("c")
+    val k = bad(1)?
+    Ok(k)
+fn main() -> i64:
+    LOG = ""
+    val r0 = in_defer(0)
+    if not r0.is_ok() or LOG != "bgca":
+        return 1
+    LOG = ""
+    val r1 = in_defer(1)
+    if r1.is_ok() or LOG != "bga":
+        return 2
+    LOG = ""
+    val r2 = override_body_err()
+    if r2.is_ok() or LOG != "gbga":
+        return 3
+    match r2:
+        case Err(msg):
+            if msg != "e2":
+                return 4
+        case Ok(_):
+            return 5
+    0
+"#;
+        assert_eq!(run_interp_main(src), 0);
+    }
 }

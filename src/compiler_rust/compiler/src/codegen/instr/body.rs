@@ -1725,7 +1725,12 @@ pub fn compile_function_body<M: Module>(
                                 }
                             } else if val_type.is_int() && ret_ty.is_float() {
                                 // Int to float conversion for return value
-                                builder.ins().fcvt_from_sint(ret_ty, rv)
+                                let signed = match vreg_types.get(v).copied() {
+                                    Some(TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64) => Some(true),
+                                    Some(TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64) => Some(false),
+                                    _ => None,
+                                };
+                                super::core::int_to_float(&mut builder, rv, ret_ty, signed)
                             } else if val_type.is_float() && ret_ty == types::I64 {
                                 // Uniform tagged-i64 ABI slot: preserve the float's
                                 // BITS (promote f32 first), matching how callers
