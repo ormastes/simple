@@ -1,0 +1,77 @@
+"""
+The provider for apps installed in the SPM store: candidates
+from the catalog under the prerelease policy, and bounded feeds.
+"""
+# @cover src/app/spm/updates/portable_provider.spl
+
+use std.spec.{describe, it, expect}
+use app.spm.install_descriptor.{InstallPackageKind, SpmInstallDescriptor, encode_install_descriptor_sdn, make_basic_descriptor}
+use app.spm.store_manager.{store_register_descriptor}
+use app.spm.updates.portable_provider.{PortableProvider, observe_feed_body, portable_package_of_executable}
+use app.spm.updates.types.{InstalledIdentity, ProviderObservation, UpdateProvider, owned_feed_limits}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.env_ops.{env_set}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+
+fn _desc(root: text, version: text, channel: text) -> SpmInstallDescriptor:
+    # Validated descriptors carry only relative sources; the store resolves
+    # them from the working directory, so the payload is a repository file.
+    make_basic_descriptor("demo-app", version, InstallPackageKind.App, "types.spl", "src/app/spm/updates/types.spl",
+        channel, "Demo", "Update fixture", "app", [], "", "MIT", "")
+
+fn _provider(root: text, feed: text) -> PortableProvider:
+    PortableProvider(store_dir: root, pkg_id: "demo-app", feed_base: feed)
+
+fn _installed() -> InstalledIdentity:
+    InstalledIdentity(pkg_id: "demo-app", owner: "spm-portable", build: "1.0.0@v1", version: "1.0.0",
+        channel: "stable", install_root: "/apps/demo-app")
+
+fn _name(o: ProviderObservation) -> text:
+    match o:
+        case ProviderObservation.Release(id, version, _): "release {id} {version}"
+        case ProviderObservation.UnknownVersion: "unknown"
+        case ProviderObservation.Current: "current"
+        case ProviderObservation.Unavailable(reason, _): "unavailable {reason}"
+
+fn _setup() -> text:
+    val root = secure_temp_dir("/tmp", "spm-portable-").unwrap()
+    val _ = env_set("SIMPLE_SPM_CONFIG_DIR", root + "/config")
+    root
+
+describe "SPM portable update provider":
+    it "keeps prereleases behind the channel and the prerelease policy":
+        val root = _setup()
+        val p = _provider(root, "")
+        val id = _installed()
+        val _r = store_register_descriptor(root, _desc(root, "1.1.0-rc.1", "rc"))
+        expect(_name(p.observe(id, owned_feed_limits()))).to_equal("current")
+        # On the rc channel the user policy still decides.
+        var rc = id
+        rc.channel = "rc"
+        expect(_name(p.observe(rc, owned_feed_limits()))).to_equal("current")
+        val _e = env_set("SIMPLE_SPM_ALLOW_PRERELEASE", "allow")
+        expect(_name(p.observe(rc, owned_feed_limits()))).to_equal("release demo-app@1.1.0-rc.1 1.1.0-rc.1")
+        expect(_name(p.observe(id, owned_feed_limits()))).to_equal("current")
+        val _f = env_set("SIMPLE_SPM_ALLOW_PRERELEASE", "")
+        val _ = dir_remove_all(root)
+
+    it "accepts only a bounded, well-formed https feed for the same package":
+        val root = _setup()
+        val id = _installed()
+        val body = encode_install_descriptor_sdn(_desc(root, "2.0.0", "stable"))
+        expect(_name(observe_feed_body(id, body, 262144))).to_equal("release demo-app@2.0.0 2.0.0")
+        expect(_name(observe_feed_body(id, body, 10))).to_contain("larger than 10 bytes")
+        expect(_name(observe_feed_body(id, "<html>", 262144))).to_start_with("unavailable malformed feed")
+        expect(_name(observe_feed_body(id, body.replace("demo-app", "evil-app"), 262144))).to_contain("another package")
+        val plain = _provider(root, "http://feed.invalid")
+        expect(plain.needs_network()).to_be(true)
+        expect(_name(plain.observe(id, owned_feed_limits()))).to_contain("must use https")
+        # An announced version the catalog does not carry cannot be installed.
+        expect(plain.apply(id, "2.0.0").is_err()).to_be(true)
+        val _ = dir_remove_all(root)
+
+    it "recognizes only executables inside a store generation":
+        expect(portable_package_of_executable("/s", "/s/packages/demo-app/generations/v1/files/bin/demo")).to_equal("demo-app")
+        expect(portable_package_of_executable("/s", "/usr/bin/simple")).to_equal("")
+        expect(portable_package_of_executable("/s", "/s/packages/../generations/v1/files/x")).to_equal("")
+        expect(portable_package_of_executable("/s", "/s/packages/demo-app/store.journal")).to_equal("")

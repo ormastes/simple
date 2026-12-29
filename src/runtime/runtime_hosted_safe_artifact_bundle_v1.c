@@ -205,7 +205,11 @@ int64_t rt_hosted_safe_artifact_bundle_begin_v1(int64_t root_token,
         t->source_identity.st_size < 0 || t->source_identity.st_size > max_bytes) goto fail;
     for (unsigned int attempt = 0; attempt < 16; ++attempt) {
         uint64_t random[2];
+#if defined(__ANDROID__) /* bionic getrandom: API 28; arc4random_buf: every API */
+        arc4random_buf(random, sizeof(random));
+#else
         if (getrandom(random, sizeof(random), 0) != sizeof(random)) goto fail;
+#endif
         (void)snprintf(t->temp_leaf, sizeof(t->temp_leaf), ".simple-bundle-%016llx%016llx",
             (unsigned long long)random[0], (unsigned long long)random[1]);
         if (mkdirat(t->parent, t->temp_leaf, 0700) == 0) { t->created = 1; break; }

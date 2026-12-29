@@ -20,6 +20,7 @@
 # - Buffering for small reads/writes
 
 use common.string_builder.{StringBuilder}
+use std.common.encoding.external_text.{bytes_to_text_checked}
 
 # ============================================================================
 # ByteOrder - Endianness
@@ -325,14 +326,19 @@ class BinaryReader:
             length: Number of bytes to read
 
         Returns:
-            Some(string) if successful, nil if insufficient bytes
+            Some(string) if successful, None if there are fewer bytes left or
+            they are not valid UTF-8. The position moves only on success, so
+            read_bytes can still take a refused run.
         """
-        val bytes = self.read_bytes(length)
-        match bytes:
-            Some(raw):
-                Some(bytes_to_string(raw))
-            None:
-                nil
+        if self.remaining() < length:
+            return None
+
+        match bytes_to_text_checked(self.buffer[self.position : self.position + length]):
+            case Ok(value):
+                self.position = self.position + length
+                Some(value)
+            case Err(_):
+                None
 
     me skip(count: usize) -> bool:
         """Skip specified number of bytes.
@@ -983,6 +989,9 @@ pub fn f32_to_bits(value: f32) -> u32:
 # native linker to fabricate an alias.  Freestanding array layouts differ by
 # provider; use the same typed-u8/raw-codepoint path proven by DBFS rather than
 # letting the C runtime reinterpret those layouts.
+# It maps each byte to the character of that value (Latin-1), which is not UTF-8
+# decoding: use bytes_to_text_checked for text. The CAS readers need the total
+# byte-wise form because they feed it unverified object bytes.
 pub fn bytes_to_string(bytes: [u8]) -> text:
     var out = StringBuilder.new()
     var i: i64 = 0

@@ -1,0 +1,94 @@
+# Post-ready hooks for interactive hosts (REPL and TUI).
+#
+# Hosts import this module with `use lazy` and call it only after their first
+# prompt or frame is flushed and input is accepted. This module and everything
+# it imports has no top-level statement or initializer with an effect.
+#
+# Only an AOT-native process can run from an SPM store generation, and only
+# there are the terminal and thread providers known to be linked, so any other
+# runtime stays silent.
+
+use app.spm.updates.coordinator.{present_cached_offer, run_update_check}
+use app.spm.updates.host_session.{host_update_context, updates_opted_out, wall_clock_us}
+use app.spm.updates.portable_provider.{PortableProvider, portable_package_of_executable, portable_provider}
+use std.nogc_sync_mut.concurrent.thread.{thread_spawn}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.process_ops.{process_run_inherit, process_runtime_is_aot_native_v1}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.stderr_ops.{stderr_flush, stderr_write}
+use std.nogc_sync_mut.tui.terminal.{terminal_stdin_is_tty, terminal_stdout_is_tty}
+
+fn _host_is_interactive() -> bool:
+    if updates_opted_out():
+        return false
+    val ci = env_get("CI").trim().lower()
+    if ci != "" and ci != "false" and ci != "0":
+        return false
+    if env_get("TERM").trim() == "dumb":
+        return false
+    if not process_runtime_is_aot_native_v1():
+        return false
+    terminal_stdin_is_tty() and terminal_stdout_is_tty()
+
+# None unless this executable runs from an SPM store generation.
+fn _running_app_provider() -> Option<PortableProvider>:
+    match self_exe_path():
+        case None: None
+        case Some(exe):
+            val pkg = portable_package_of_executable("", exe)
+            if pkg == "":
+                return None
+            Some(portable_provider("", pkg))
+
+# There is no stderr terminal query in the runtime facades; `test -t 2` asks
+# with the inherited descriptor. Reached only when a notice is about to show.
+fn _stderr_is_terminal() -> bool:
+    process_run_inherit("/bin/test", ["-t", "2"]) == 0
+
+fn _emit_repl_line(message: text, prompt: text) -> bool:
+    if not _stderr_is_terminal():
+        return false
+    # The prompt is already on screen: replace it with the notice, then redraw
+    # it. All of it goes to stderr, so stdout bytes do not change.
+    stderr_write("\r{message}\n{prompt}")
+    stderr_flush()
+    true
+
+fn _background_check():
+    match _running_app_provider():
+        case None: ()
+        case Some(provider):
+            match host_update_context():
+                case Err(_): ()
+                case Ok(ctx):
+                    val _ = run_update_check(ctx, provider, false, \: wall_clock_us())
+
+# REPL: the first prompt is flushed. Shows at most one line, then starts the
+# fresh check on its own thread. Nothing waits for that thread, also at exit.
+pub fn updates_after_first_prompt(prompt: text):
+    if not _host_is_interactive():
+        return
+    match _running_app_provider():
+        case None: ()
+        case Some(provider):
+            match host_update_context():
+                case Err(_): return
+                case Ok(ctx):
+                    val _ = present_cached_offer(ctx, provider, \message: _emit_repl_line(message, prompt))
+            val _ = thread_spawn(\: _background_check())
+
+# TUI: called on a worker thread after the first frame is flushed and the input
+# reader runs. `post` hands the text to the host's event channel.
+pub fn updates_after_first_frame(post: fn(text) -> bool):
+    if not _host_is_interactive():
+        return
+    match _running_app_provider():
+        case None: ()
+        case Some(provider):
+            match host_update_context():
+                case Err(_): return
+                case Ok(ctx):
+                    val _ = present_cached_offer(ctx, provider, post)
+            _background_check()
+
+export updates_after_first_prompt, updates_after_first_frame

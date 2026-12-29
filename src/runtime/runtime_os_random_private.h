@@ -25,7 +25,14 @@
 #  if defined(__linux__)
 #    include <sys/syscall.h>
 extern long syscall(long number, ...);
-#  elif defined(__FreeBSD__) || defined(__APPLE__)
+#  elif defined(__APPLE__)
+#    include <TargetConditionals.h>
+#    include <stdlib.h>
+#    include <sys/types.h>
+#    if !TARGET_OS_IPHONE /* the iOS SDK has no <sys/random.h> */
+#      include <sys/random.h>
+#    endif
+#  elif defined(__FreeBSD__)
 #    include <sys/types.h>
 #    include <sys/random.h>
 #  endif
@@ -38,6 +45,9 @@ static ssize_t rt_os_random_call(void* out, size_t len) {
     return (ssize_t)syscall(SYS_getrandom, out, len, 0);
 #elif defined(__FreeBSD__)
     return getrandom(out, len, 0);
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+    arc4random_buf(out, len);
+    return (ssize_t)len;
 #elif defined(__APPLE__)
     return getentropy(out, len) == 0 ? (ssize_t)len : -1;
 #else

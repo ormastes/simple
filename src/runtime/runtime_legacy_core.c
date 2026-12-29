@@ -66,7 +66,10 @@ typedef int pid_t;
 #include <sys/sysctl.h>
 #endif
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE /* private on iOS */
 #include <libproc.h>
+#endif
 #elif defined(__FreeBSD__)
 #include <sys/user.h>
 #endif
@@ -838,10 +841,12 @@ static int64_t rt_mem_snapshot_status_kib(const char* key) {
         return peak > rss ? peak : rss;
     }
     if (strcmp(key, "VmRSS:") != 0) return -1;
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     struct proc_taskinfo ti;
     if (proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti)) != (int)sizeof(ti)) return -1;
     return (int64_t)(ti.pti_resident_size / 1024);
+#elif defined(__APPLE__)
+    return -1; /* iOS: no public per-key process status */
 #else
     struct kinfo_proc kp;
     size_t len = sizeof(kp);
