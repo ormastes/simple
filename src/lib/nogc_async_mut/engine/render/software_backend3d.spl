@@ -23,11 +23,16 @@ use std.nogc_async_mut.engine.render.backend3d.{
 # CpuBuffer — raw byte store for a single buffer handle
 # ============================================================================
 
+val SWB_MAX_BUFFER_BYTES: i64 = 67108864
+val SWB_MAX_TEXTURE_DIM: i64 = 8192
+
 class CpuBuffer:
     id: i64
     data: [u8]
 
     static fn create(id: i64, byte_count: i64) -> CpuBuffer:
+        if byte_count <= 0 or byte_count > SWB_MAX_BUFFER_BYTES:
+            return CpuBuffer(id: id, data: [])
         var d: [u8] = []
         var i = 0
         while i < byte_count:
@@ -46,7 +51,11 @@ class CpuTexture:
     data: [u8]
 
     static fn create(id: i64, width: i64, height: i64) -> CpuTexture:
+        if width <= 0 or height <= 0 or width > SWB_MAX_TEXTURE_DIM or height > SWB_MAX_TEXTURE_DIM:
+            return CpuTexture(id: id, width: 0, height: 0, data: [])
         val size = width * height * 4
+        if size > SWB_MAX_BUFFER_BYTES:
+            return CpuTexture(id: id, width: 0, height: 0, data: [])
         var d: [u8] = []
         var i = 0
         while i < size:
@@ -186,6 +195,8 @@ fn _swb_do_draw(
     base_vertex: i64
 ) -> ForwardRenderer3D:
     """Decode CPU buffers and rasterize via ForwardRenderer3D._render_mesh."""
+    if index_count <= 0:
+        return backend.renderer
     val vbuf_idx = _swb_find_buffer(backend, backend.active_pass.vertex_buf_id)
     val ibuf_idx = _swb_find_buffer(backend, backend.active_pass.index_buf_id)
     if vbuf_idx < 0:
@@ -198,24 +209,33 @@ fn _swb_do_draw(
 
     # Vertex stride: 96 bytes (12 f64 fields × 8 bytes each)
     val vertex_stride = 96
+    val max_vertices = vdata.len() / vertex_stride
+    val max_indices = idata.len() / 4
+    if max_vertices <= 0 or max_indices <= 0:
+        return backend.renderer
 
-    # Decode indices and vertices
+    val safe_index_count = if index_count > max_indices: max_indices else: index_count
+
+    # Decode indices and vertices (rejecting out-of-range indices)
     var indices: [i64] = []
     var idx = 0
-    while idx < index_count:
+    while idx < safe_index_count:
         val raw_idx = _swb_decode_index(idata, idx * 4)
         val adjusted = raw_idx + base_vertex
-        indices.push(adjusted)
+        if adjusted >= 0 and adjusted < max_vertices:
+            indices.push(adjusted)
         idx = idx + 1
+    if indices.len() < 3:
+        return backend.renderer
 
-    # Determine vertex count from index range
+    # Determine vertex count from validated index range
     var max_vi = 0
     var qi = 0
     while qi < indices.len():
         if indices[qi] > max_vi:
             max_vi = indices[qi]
         qi = qi + 1
-    val vertex_count = max_vi + 1
+    val vertex_count = if max_vi + 1 > max_vertices: max_vertices else: max_vi + 1
 
     var vertices: [Vertex3D] = []
     var vi = 0
@@ -260,6 +280,8 @@ impl RhiBackend3D for SoftwareRenderBackend3D:
         capability_software_3d()
 
     fn init(self, width: i64, height: i64) -> bool:
+        if width <= 0 or height <= 0 or width > SWB_MAX_TEXTURE_DIM or height > SWB_MAX_TEXTURE_DIM:
+            return false
         self.renderer = ForwardRenderer3D.create(width, height)
         self.initialized = true
         true
@@ -284,6 +306,8 @@ impl RhiBackend3D for SoftwareRenderBackend3D:
         BufferHandle(id: id)
 
     fn upload_buffer(self, buf: BufferHandle, data: [u8], offset: i64):
+        if offset < 0:
+            return
         val idx = _swb_find_buffer(self, buf.id)
         if idx < 0:
             return
@@ -296,8 +320,8 @@ impl RhiBackend3D for SoftwareRenderBackend3D:
         val capacity = bytes.len()
         var src_i = 0
         var dst_i = offset
-        while src_i < data.len():
-            if dst_i < capacity:
+        while src_i < data.len() and dst_i < capacity:
+            if dst_i >= 0:
                 bytes[dst_i] = data[src_i]
             src_i = src_i + 1
             dst_i = dst_i + 1
@@ -380,5 +404,6 @@ impl RhiBackend3D for SoftwareRenderBackend3D:
     fn shutdown(self):
         self.buffers = []
         self.textures = []
+        self.active_pass = ActivePass.invalid()
         self.initialized = false
         self.frame_open = false

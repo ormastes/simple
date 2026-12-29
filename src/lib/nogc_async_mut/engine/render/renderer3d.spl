@@ -43,7 +43,9 @@ class ForwardRenderer3D:
 
 impl ForwardRenderer3D:
     static fn create(width: i64, height: i64) -> ForwardRenderer3D:
-        val size = width * height
+        val safe_w = if width <= 0 or height <= 0 or width > 8192 or height > 8192: 0 else: width
+        val safe_h = if safe_w == 0: 0 else: height
+        val size = safe_w * safe_h
         var px: [i64] = []
         var dp: [f64] = []
         var i = 0
@@ -52,8 +54,8 @@ impl ForwardRenderer3D:
             dp.push(1.0)
             i = i + 1
         ForwardRenderer3D(
-            width: width,
-            height: height,
+            width: safe_w,
+            height: safe_h,
             pixels: px,
             depth: dp,
             clear_color: EngineColor(r: 0.0, g: 0.0, b: 0.0, a: 1.0),
@@ -71,9 +73,11 @@ impl ForwardRenderer3D:
             i = i + 1
 
     me resize(width: i64, height: i64):
-        self.width = width
-        self.height = height
-        val size = width * height
+        val safe_w = if width <= 0 or height <= 0 or width > 8192 or height > 8192: 0 else: width
+        val safe_h = if safe_w == 0: 0 else: height
+        self.width = safe_w
+        self.height = safe_h
+        val size = safe_w * safe_h
         var px: [i64] = []
         var dp: [f64] = []
         var i = 0
@@ -121,10 +125,11 @@ impl ForwardRenderer3D:
                         Component3D.Mesh(mesh, material):
                             # B1: Compute model matrix from node's world transform
                             var model_mat = Mat4.identity()
-                            val maybe_node = nodes.nodes[key]
-                            if val Some(node) = maybe_node:
-                                val world_tf = get_world_transform_3d(nodes, node.id)
-                                model_mat = world_tf.to_mat4()
+                            if key >= 0 and key < nodes.nodes.len():
+                                val maybe_node = nodes.nodes[key]
+                                if val Some(node) = maybe_node:
+                                    val world_tf = get_world_transform_3d(nodes, node.id)
+                                    model_mat = world_tf.to_mat4()
                             val mvp = view_proj.mul(model_mat)
                             # B4: Frustum culling — skip mesh if outside view frustum
                             if _is_in_frustum(mvp, mesh.aabb_min, mesh.aabb_max):
@@ -137,12 +142,17 @@ impl ForwardRenderer3D:
         self.stats
 
     me _render_mesh(mesh: MeshData, material: Material3D, mvp: Mat4, model_mat: Mat4, lights: [LightInstance], camera_pos: Vec3):
+        val vlen = mesh.vertices.len()
         val tri_count = mesh.indices.len() / 3
+        var drawn_tris = 0
         var t = 0
         while t < tri_count:
             val i0 = mesh.indices[t * 3]
             val i1 = mesh.indices[t * 3 + 1]
             val i2 = mesh.indices[t * 3 + 2]
+            if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= vlen or i1 >= vlen or i2 >= vlen:
+                t = t + 1
+                continue
             val v0 = mesh.vertices[i0]
             val v1 = mesh.vertices[i1]
             val v2 = mesh.vertices[i2]
@@ -169,12 +179,13 @@ impl ForwardRenderer3D:
 
             # Rasterize with depth test
             self._rasterize_triangle_3d(s0, s1, s2)
+            drawn_tris = drawn_tris + 1
             t = t + 1
 
         self.stats = DrawStats(
             draw_calls: self.stats.draw_calls + 1,
-            triangles: self.stats.triangles + tri_count,
-            vertices: self.stats.vertices + mesh.vertices.len()
+            triangles: self.stats.triangles + drawn_tris,
+            vertices: self.stats.vertices + vlen
         )
 
     fn _project_vertex(pos: Vec3, mvp: Mat4, color: EngineColor) -> ScreenVertex:
@@ -202,6 +213,8 @@ impl ForwardRenderer3D:
         if v2.sy > max_y: max_y = v2.sy
 
         # Clip to screen
+        if min_x != min_x or max_x != max_x or min_y != min_y or max_y != max_y:
+            return
         var ix0: i64 = min_x
         var iy0: i64 = min_y
         var ix1: i64 = max_x
@@ -215,7 +228,7 @@ impl ForwardRenderer3D:
 
         # Edge function area for barycentric
         val area = _edge_fn_3d(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy)
-        if area == 0.0:
+        if area == 0.0 or area != area:
             return
 
         var py = iy0
@@ -276,12 +289,13 @@ fn collect_light_instances(nodes: NodeStore3D, components: ComponentRegistry3D) 
                     # Resolve the light node's world transform
                     var light_world_pos = Vec3.zero()
                     var light_world_dir = light_data.direction
-                    val maybe_node = nodes.nodes[key]
-                    if val Some(node) = maybe_node:
-                        val light_tf = get_world_transform_3d(nodes, node.id)
-                        light_world_pos = light_tf.position
-                        # Transform the local direction to world space
-                        light_world_dir = light_tf.rotation.rotate_vector(light_data.direction)
+                    if key >= 0 and key < nodes.nodes.len():
+                        val maybe_node = nodes.nodes[key]
+                        if val Some(node) = maybe_node:
+                            val light_tf = get_world_transform_3d(nodes, node.id)
+                            light_world_pos = light_tf.position
+                            # Transform the local direction to world space
+                            light_world_dir = light_tf.rotation.rotate_vector(light_data.direction)
                     val li = LightInstance(
                         data: light_data,
                         world_position: light_world_pos,
@@ -342,7 +356,8 @@ fn light_incidence(light: LightInstance, world_pos: Vec3) -> LightIncidence:
             spot_factor = 0.0
         else if spot_cos < cos_inner:
             # Between inner and outer — smooth falloff
-            spot_factor = (spot_cos - cos_outer) / (cos_inner - cos_outer + 0.0001)
+            val cone_span = cos_inner - cos_outer
+            spot_factor = if cone_span <= 0.0: 1.0 else: (spot_cos - cos_outer) / cone_span
         else:
             spot_factor = 1.0
     else:
@@ -367,7 +382,8 @@ fn shade_phong_world(world_pos: Vec3, world_normal: Vec3, material: Material3D, 
 
     val n = world_normal.normalize()
     val view_dir = camera_pos.sub(world_pos).normalize()
-    val shininess = 32.0 / (material.roughness + 0.001)
+    val safe_roughness = if material.roughness < 0.0 or material.roughness != material.roughness: 0.0 else: material.roughness
+    val shininess = 32.0 / (safe_roughness + 0.001)
 
     var li = 0
     while li < lights.len():
@@ -426,17 +442,21 @@ fn _pow_approx(base: f64, exp: f64) -> f64:
 
 fn _ln_approx(x: f64) -> f64:
     """Natural logarithm approximation for x > 0."""
-    if x <= 0.0:
+    if x <= 0.0 or x != x:
         return -100.0
     # Reduce to range [0.5, 1.5) by pulling out powers of e ~ 2.718281828
     var val_x = x
     var adjust = 0.0
-    while val_x > 2.0:
+    var iters = 0
+    while val_x > 2.0 and iters < 1000:
         val_x = val_x / 2.718281828
         adjust = adjust + 1.0
-    while val_x < 0.3:
+        iters = iters + 1
+    iters = 0
+    while val_x < 0.3 and iters < 1000:
         val_x = val_x * 2.718281828
         adjust = adjust - 1.0
+        iters = iters + 1
     # Taylor series around 1: ln(1+u) = u - u^2/2 + u^3/3 - u^4/4 + ...
     val u = val_x - 1.0
     val u2 = u * u
