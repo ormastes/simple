@@ -498,7 +498,7 @@ impl MirLowering:
                             case HirExprKind.ArrayLit(elems, _):
                                 empty_init = elems.len() == 0
                             case HirExprKind.Var(psym) | HirExprKind.NamedVar(psym, _):
-                                if not self.nogc_strict and layout == RSF_PRIM_LAYOUT_V1 and self.rsf_is_non_mut_prim_array_param_v1(fn_def, psym.id):
+                                if not self.nogc_strict and self.rsf_shallow_buf_layout_ok_v1(layout) and self.rsf_is_non_mut_prim_array_param_v1(fn_def, psym.id):
                                     var ok_ty = true
                                     if rsf_let_type_present_v1(stmt.kind):
                                         val dt: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
@@ -513,7 +513,7 @@ impl MirLowering:
         if lets != 1 or (not empty_init and not param_init):
             return false
         var self_assign_pushes: i64 = 0
-        if layout == RSF_PRIM_LAYOUT_V1:
+        if self.rsf_shallow_buf_layout_ok_v1(layout):
             self_assign_pushes = self.rsf_self_assign_push_count_v1(fn_def.body, sid)
             if self_assign_pushes < 0:
                 return false
@@ -748,7 +748,7 @@ impl MirLowering:
                     layouts[link_name] = layout
                     bare_of[link_name] = fn_def.name
                     order.push(link_name)
-                    if layout == RSF_PRIM_LAYOUT_V1 and not self.nogc_strict:
+                    if self.rsf_shallow_buf_layout_ok_v1(layout) and not self.nogc_strict:
                         var safe_flags: [bool] = []
                         for p in fn_def.params:
                             val p_ok = (not p.is_mutable and p.name != "self" and p.name != "me"
@@ -759,7 +759,7 @@ impl MirLowering:
         for link_name in order:
             if not bad_links.has(link_name) and not bad_names.has(bare_of[link_name]):
                 self.fresh_array_returns[link_name] = layouts[link_name]
-                if layouts[link_name] == RSF_PRIM_LAYOUT_V1 and safe_param_map.has(link_name):
+                if self.rsf_shallow_buf_layout_ok_v1(layouts[link_name]) and safe_param_map.has(link_name):
                     self.fresh_array_safe_overwrite_params[link_name] = safe_param_map[link_name]
 
     # ------------------------------------------------------------------
@@ -1189,7 +1189,7 @@ impl MirLowering:
                     if elems.len() == 0 or typed_prim or self.rsf_array_lit_mode_v1(fn_, assigned, elems) == 3:
                         overwrites = overwrites + 1
                 else:
-                    val link = self.rsf_prim_array_call_link_v1(assigned.kind)
+                    val link = self.rsf_shallow_buf_array_call_link_v1(assigned.kind)
                     if link != "":
                         # `x = fresh(..)`: a plain call to a function returning a fresh primitive array (todo 878).
                         overwrites = overwrites + 1
@@ -1382,7 +1382,7 @@ impl MirLowering:
                             if elems.len() > 0 and self.rsf_array_lit_mode_v1(fn_, li, elems) == 3:
                                 return Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Int(64, true), span: expr.span), None), span: expr.span))
                         case HirExprKind.Call(callee, _, _):
-                            if self.rsf_prim_array_call_link_v1(li.kind) != "":
+                            if self.rsf_shallow_buf_array_call_link_v1(li.kind) != "":
                                 return Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Int(64, true), span: expr.span), None), span: expr.span))
                             match callee.kind:
                                 case HirExprKind.Var(csym) | HirExprKind.NamedVar(csym, _):
@@ -1682,7 +1682,7 @@ impl MirLowering:
         var safe_overwrite_args: i64 = 0
         var ix_ref = ix
         ix_ref.ensure_v1(fn_.body)
-        if elem_layout == RSF_PRIM_LAYOUT_V1 and (rsf_expr_is_array_lit_v1(init_expr) or mode == 6 or mode == 2) and not rsf_ix_iterated_v1(ix, sid):
+        if self.rsf_shallow_buf_layout_ok_v1(elem_layout) and (rsf_expr_is_array_lit_v1(init_expr) or mode == 6 or mode == 2) and not rsf_ix_iterated_v1(ix, sid):
             overwrites = events.1
             if overwrites > 0:
                 safe_overwrite_args = events.2
@@ -1975,7 +1975,7 @@ impl MirLowering:
             return
         if not self.returned_struct_bound_locals.has(symbol_id) or self.returned_struct_bound_locals[symbol_id] != local.id:
             return
-        val call_link = self.rsf_prim_array_call_link_v1(value_kind)
+        val call_link = self.rsf_shallow_buf_array_call_link_v1(value_kind)
         val fresh_call = call_link != "" and self.last_plain_struct_call_local == value_local.id and self.last_plain_struct_call_name == call_link
         val m6_fresh_copy = self.m6_release_drops_enabled and self.m6_copied_array_locals.has(value_local.id)
         if not self.array_lit_owned.has(value_local.id) and not fresh_call and not m6_fresh_copy:
@@ -2381,7 +2381,7 @@ impl MirLowering:
     me maybe_free_len_receiver_v1(receiver: HirExpr, receiver_local: LocalId):
         """`fresh(n).len()`: the array has no name, so nothing holds it once its length is read.
         Level 3 of the native text RC frees it itself."""
-        if self.rsf_prim_array_call_link_v1(receiver.kind) == "" or (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
+        if self.rsf_shallow_buf_array_call_link_v1(receiver.kind) == "" or (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
             return
         _ = self.maybe_free_discarded_array_call_v1(receiver, receiver_local)
 

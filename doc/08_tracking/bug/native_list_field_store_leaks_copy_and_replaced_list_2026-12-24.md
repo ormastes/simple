@@ -1,6 +1,6 @@
 # Native: storing a typed array in a `list` field loses memory twice
 
-**Status:** open
+**Status:** fixed
 **Severity:** P2, memory and time
 **Found:** 2026-12-24, review 143 of 4ed7cd8437c, native LLVM
 
