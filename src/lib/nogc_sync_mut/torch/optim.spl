@@ -74,18 +74,27 @@ class SGDOptimizer:
     velocities: [i64]
 
     static fn create(params: [i64], lr: f64, momentum: f64) -> SGDOptimizer:
-        var vels = []
+        var vels: [i64] = []
         var i = 0
         while i < params.len():
             val v = zeros_like_param_device(params[i])
-            vels = vels + [v]
+            vels.push(v)
             i = i + 1
         SGDOptimizer(
             params: params,
             lr: lr,
-            momentum: momentum,
+            momentum: if momentum > 0.0: momentum else: 0.0,
             velocities: vels
         )
+
+    fn drop():
+        var i = 0
+        while i < self.velocities.len():
+            val v = self.velocities[i]
+            if v > 0:
+                unsafe(capabilities: [ffi]):
+                    rt_torch_torchtensor_free(v)
+            i = i + 1
 
     # Perform one optimization step.
     # Updates parameters in-place using gradients.
@@ -93,19 +102,26 @@ class SGDOptimizer:
     me step() -> [i64]:
         unsafe(capabilities: [ffi]):
             rt_torch_autograd_no_grad_begin()
-        var new_params = []
+        var new_params: [i64] = []
         var i = 0
         while i < self.params.len():
             val p = self.params[i]
+            if p <= 0:
+                new_params.push(p)
+                i = i + 1
+                continue
             val g = unsafe(capabilities: [ffi]):
                 rt_torch_autograd_grad(p)
-            if g == 0:
+            if g <= 0:
                 # No gradient, keep param unchanged
                 val cloned = unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_clone(p)
-                new_params = new_params + [cloned]
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(p)
+                if cloned > 0:
+                    new_params.push(cloned)
+                    unsafe(capabilities: [ffi]):
+                        rt_torch_torchtensor_free(p)
+                else:
+                    new_params.push(p)
             else:
                 if self.momentum > 0.0:
                     # v = momentum * v + grad
@@ -117,37 +133,51 @@ class SGDOptimizer:
                     unsafe(capabilities: [ffi]):
                         rt_torch_torchtensor_free(v_scaled)
                     unsafe(capabilities: [ffi]):
-                        rt_torch_torchtensor_free(v_old)
-                    self.velocities[i] = v_new
-                    # param = param - lr * v
-                    val update = unsafe(capabilities: [ffi]):
-                        rt_torch_torchtensor_mul_scalar(v_new, self.lr)
-                    val p_new = unsafe(capabilities: [ffi]):
-                        rt_torch_torchtensor_sub(p, update)
-                    unsafe(capabilities: [ffi]):
-                        rt_torch_torchtensor_free(update)
-                    unsafe(capabilities: [ffi]):
-                        rt_torch_torchtensor_free(p)
-                    new_params = new_params + [p_new]
+                        rt_torch_torchtensor_free(g)
+                    if v_new > 0:
+                        unsafe(capabilities: [ffi]):
+                            rt_torch_torchtensor_free(v_old)
+                        self.velocities[i] = v_new
+                        # param = param - lr * v
+                        val update = unsafe(capabilities: [ffi]):
+                            rt_torch_torchtensor_mul_scalar(v_new, self.lr)
+                        val p_new = unsafe(capabilities: [ffi]):
+                            rt_torch_torchtensor_sub(p, update)
+                        unsafe(capabilities: [ffi]):
+                            rt_torch_torchtensor_free(update)
+                        if p_new > 0:
+                            unsafe(capabilities: [ffi]):
+                                rt_torch_torchtensor_free(p)
+                            new_params.push(p_new)
+                        else:
+                            new_params.push(p)
+                    else:
+                        new_params.push(p)
                 else:
                     # Vanilla SGD: param = param - lr * grad
                     val update = unsafe(capabilities: [ffi]):
                         rt_torch_torchtensor_mul_scalar(g, self.lr)
+                    unsafe(capabilities: [ffi]):
+                        rt_torch_torchtensor_free(g)
                     val p_new = unsafe(capabilities: [ffi]):
                         rt_torch_torchtensor_sub(p, update)
                     unsafe(capabilities: [ffi]):
                         rt_torch_torchtensor_free(update)
-                    unsafe(capabilities: [ffi]):
-                        rt_torch_torchtensor_free(p)
-                    new_params = new_params + [p_new]
+                    if p_new > 0:
+                        unsafe(capabilities: [ffi]):
+                            rt_torch_torchtensor_free(p)
+                        new_params.push(p_new)
+                    else:
+                        new_params.push(p)
             i = i + 1
         unsafe(capabilities: [ffi]):
             rt_torch_autograd_no_grad_end()
         # Re-enable gradient tracking
         var j = 0
         while j < new_params.len():
-            unsafe(capabilities: [ffi]):
-                rt_torch_autograd_set_requires_grad(new_params[j], true)
+            if new_params[j] > 0:
+                unsafe(capabilities: [ffi]):
+                    rt_torch_autograd_set_requires_grad(new_params[j], true)
             j = j + 1
         self.params = new_params
         new_params
@@ -155,8 +185,9 @@ class SGDOptimizer:
     fn zero_grads():
         var i = 0
         while i < self.params.len():
-            unsafe(capabilities: [ffi]):
-                rt_torch_autograd_zero_grad(self.params[i])
+            if self.params[i] > 0:
+                unsafe(capabilities: [ffi]):
+                    rt_torch_autograd_zero_grad(self.params[i])
             i = i + 1
 
 
@@ -223,6 +254,20 @@ class AdamOptimizer:
             t: 0
         )
 
+    fn drop():
+        var i = 0
+        while i < self.m.len():
+            if self.m[i] > 0:
+                unsafe(capabilities: [ffi]):
+                    rt_torch_torchtensor_free(self.m[i])
+            i = i + 1
+        var j = 0
+        while j < self.v.len():
+            if self.v[j] > 0:
+                unsafe(capabilities: [ffi]):
+                    rt_torch_torchtensor_free(self.v[j])
+            j = j + 1
+
     # Perform one Adam optimization step.
     # Returns new parameter handles.
     me step() -> [i64]:
@@ -230,22 +275,31 @@ class AdamOptimizer:
         unsafe(capabilities: [ffi]):
             rt_torch_autograd_no_grad_begin()
 
-        # Bias correction factors
-        val bc1 = 1.0 - pow_f64(self.beta1, self.t)
-        val bc2 = 1.0 - pow_f64(self.beta2, self.t)
+        # Bias correction factors (guarded against beta == 1.0)
+        val bc1_raw = 1.0 - pow_f64(self.beta1, self.t)
+        val bc2_raw = 1.0 - pow_f64(self.beta2, self.t)
+        val bc1 = if bc1_raw > 0.0: bc1_raw else: 1.0
+        val bc2 = if bc2_raw > 0.0: bc2_raw else: 1.0
 
-        var new_params = []
+        var new_params: [i64] = []
         var i = 0
         while i < self.params.len():
             val p = self.params[i]
+            if p <= 0:
+                new_params.push(p)
+                i = i + 1
+                continue
             val g = unsafe(capabilities: [ffi]):
                 rt_torch_autograd_grad(p)
-            if g == 0:
+            if g <= 0:
                 val cloned = unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_clone(p)
-                new_params = new_params + [cloned]
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(p)
+                if cloned > 0:
+                    new_params.push(cloned)
+                    unsafe(capabilities: [ffi]):
+                        rt_torch_torchtensor_free(p)
+                else:
+                    new_params.push(p)
             else:
                 val m_old = self.m[i]
                 val m_scaled = unsafe(capabilities: [ffi]):
@@ -258,15 +312,18 @@ class AdamOptimizer:
                     rt_torch_torchtensor_free(m_scaled)
                 unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_free(g_scaled)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(m_old)
-                self.m[i] = m_new
+                if m_new > 0:
+                    unsafe(capabilities: [ffi]):
+                        rt_torch_torchtensor_free(m_old)
+                    self.m[i] = m_new
 
                 val v_old = self.v[i]
                 val v_scaled = unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_mul_scalar(v_old, self.beta2)
                 val g_sq = unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_mul(g, g)
+                unsafe(capabilities: [ffi]):
+                    rt_torch_torchtensor_free(g)
                 val g_sq_scaled = unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_mul_scalar(g_sq, 1.0 - self.beta2)
                 unsafe(capabilities: [ffi]):
@@ -277,21 +334,25 @@ class AdamOptimizer:
                     rt_torch_torchtensor_free(v_scaled)
                 unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_free(g_sq_scaled)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(v_old)
-                self.v[i] = v_new
+                if v_new > 0:
+                    unsafe(capabilities: [ffi]):
+                        rt_torch_torchtensor_free(v_old)
+                    self.v[i] = v_new
 
+                val active_m = self.m[i]
+                val active_v = self.v[i]
                 val m_hat = unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_mul_scalar(m_new, 1.0 / bc1)
+                    rt_torch_torchtensor_mul_scalar(active_m, 1.0 / bc1)
                 val v_hat = unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_mul_scalar(v_new, 1.0 / bc2)
+                    rt_torch_torchtensor_mul_scalar(active_v, 1.0 / bc2)
 
                 val v_sqrt = unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_sqrt(v_hat)
                 unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_free(v_hat)
+                val safe_eps = if self.eps > 0.0: self.eps else: 0.00000001
                 val v_sqrt_eps = unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_add_scalar(v_sqrt, self.eps)
+                    rt_torch_torchtensor_add_scalar(v_sqrt, safe_eps)
                 unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_free(v_sqrt)
                 val update = unsafe(capabilities: [ffi]):
@@ -308,9 +369,12 @@ class AdamOptimizer:
                     rt_torch_torchtensor_sub(p, lr_update)
                 unsafe(capabilities: [ffi]):
                     rt_torch_torchtensor_free(lr_update)
-                unsafe(capabilities: [ffi]):
-                    rt_torch_torchtensor_free(p)
-                new_params = new_params + [p_new]
+                if p_new > 0:
+                    unsafe(capabilities: [ffi]):
+                        rt_torch_torchtensor_free(p)
+                    new_params.push(p_new)
+                else:
+                    new_params.push(p)
             i = i + 1
 
         unsafe(capabilities: [ffi]):
@@ -318,8 +382,9 @@ class AdamOptimizer:
         # Re-enable gradient tracking
         var j = 0
         while j < new_params.len():
-            unsafe(capabilities: [ffi]):
-                rt_torch_autograd_set_requires_grad(new_params[j], true)
+            if new_params[j] > 0:
+                unsafe(capabilities: [ffi]):
+                    rt_torch_autograd_set_requires_grad(new_params[j], true)
             j = j + 1
         self.params = new_params
         new_params
@@ -327,16 +392,22 @@ class AdamOptimizer:
     fn zero_grads():
         var i = 0
         while i < self.params.len():
-            unsafe(capabilities: [ffi]):
-                rt_torch_autograd_zero_grad(self.params[i])
+            if self.params[i] > 0:
+                unsafe(capabilities: [ffi]):
+                    rt_torch_autograd_zero_grad(self.params[i])
             i = i + 1
 
 
-# Simple f64 power for small integer exponents (for bias correction)
+# f64 power by exponentiation by squaring for non-negative integer exponents
 fn pow_f64(base: f64, exp: i64) -> f64:
+    if exp <= 0:
+        return 1.0
     var result = 1.0
-    var i = 0
-    while i < exp:
-        result = result * base
-        i = i + 1
+    var b = base
+    var e = exp
+    while e > 0:
+        if e % 2 == 1:
+            result = result * b
+        b = b * b
+        e = e / 2
     result

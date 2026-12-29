@@ -30,7 +30,8 @@ use std.common.string_core.{text_to_bytes}
 
 val SFM_FORMAT_MAJOR: i32 = 1
 val SFM_FORMAT_MINOR: i32 = 0
-val SFM_HEADER_BYTES: i32 = 16   # 4 magic + 2 + 2 + 4 + 4
+val SFM_HEADER_BYTES: i64 = 16   # 4 magic + 2 + 2 + 4 + 4
+val SFM_MAX_LAYER_COUNT: i64 = 4096
 
 # --- byte builder: pre-size + index-poke, never push(expr as u8) ---
 
@@ -76,17 +77,17 @@ fn push_bytes(buf: [u8], src: [u8]) -> [u8]:
 
 # --- byte readers ---
 
-fn read_u16_le(buf: [u8], at: i32) -> i32:
-    val b0: i32 = buf[at]     as i32
-    val b1: i32 = buf[at + 1] as i32
-    return (b0 & 0xff) | ((b1 & 0xff) << 8)
+fn read_u16_le(buf: [u8], at: i64) -> i64:
+    val b0: i64 = (buf[at] as i64) & 0xff
+    val b1: i64 = (buf[at + 1] as i64) & 0xff
+    return b0 | (b1 << 8)
 
-fn read_u32_le(buf: [u8], at: i32) -> i32:
-    val b0: i32 = buf[at]     as i32
-    val b1: i32 = buf[at + 1] as i32
-    val b2: i32 = buf[at + 2] as i32
-    val b3: i32 = buf[at + 3] as i32
-    return (b0 & 0xff) | ((b1 & 0xff) << 8) | ((b2 & 0xff) << 16) | ((b3 & 0xff) << 24)
+fn read_u32_le(buf: [u8], at: i64) -> i64:
+    val b0: i64 = (buf[at] as i64) & 0xff
+    val b1: i64 = (buf[at + 1] as i64) & 0xff
+    val b2: i64 = (buf[at + 2] as i64) & 0xff
+    val b3: i64 = (buf[at + 3] as i64) & 0xff
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 
 # --- public encode / decode ---
 
@@ -134,82 +135,121 @@ fn utf8_is_cont(b: i64) -> bool:
     return (b & 192) == 128
 
 # Decode `n` UTF-8 bytes of `buf` starting at `start` into text.
-fn decode_utf8(buf: [u8], start: i32, n: i32) -> text:
-    var out: text = ""
-    var i: i32 = 0
+fn decode_utf8(buf: [u8], start: i64, n: i64) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
     while i < n:
-        val b0: i64 = buf[start + i] as i64
+        val b0: i64 = (buf[start + i] as i64) & 0xff
         if b0 < 128:
-            out = out + b0.chr()
+            parts.push(b0.chr())
             i = i + 1
-        elif b0 >= 194 and b0 < 224 and i + 1 < n and utf8_is_cont(buf[start + i + 1] as i64):
-            val b1: i64 = buf[start + i + 1] as i64
-            out = out + (((b0 & 31) << 6) | (b1 & 63)).chr()
+        elif b0 >= 194 and b0 < 224 and i + 1 < n and utf8_is_cont((buf[start + i + 1] as i64) & 0xff):
+            val b1: i64 = (buf[start + i + 1] as i64) & 0xff
+            parts.push((((b0 & 31) << 6) | (b1 & 63)).chr())
             i = i + 2
-        elif b0 >= 224 and b0 < 240 and i + 2 < n and utf8_is_cont(buf[start + i + 1] as i64) and utf8_is_cont(buf[start + i + 2] as i64):
-            val b1: i64 = buf[start + i + 1] as i64
-            val b2: i64 = buf[start + i + 2] as i64
-            out = out + (((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)).chr()
-            i = i + 3
-        elif b0 >= 240 and b0 < 245 and i + 3 < n and utf8_is_cont(buf[start + i + 1] as i64) and utf8_is_cont(buf[start + i + 2] as i64) and utf8_is_cont(buf[start + i + 3] as i64):
-            val b1: i64 = buf[start + i + 1] as i64
-            val b2: i64 = buf[start + i + 2] as i64
-            val b3: i64 = buf[start + i + 3] as i64
-            out = out + (((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)).chr()
-            i = i + 4
+        elif b0 >= 224 and b0 < 240 and i + 2 < n and utf8_is_cont((buf[start + i + 1] as i64) & 0xff) and utf8_is_cont((buf[start + i + 2] as i64) & 0xff):
+            val b1: i64 = (buf[start + i + 1] as i64) & 0xff
+            val b2: i64 = (buf[start + i + 2] as i64) & 0xff
+            val cp: i64 = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+            if cp >= 2048 and (cp < 55296 or cp > 57343):
+                parts.push(cp.chr())
+                i = i + 3
+            else:
+                parts.push(65533.chr())
+                i = i + 1
+        elif b0 >= 240 and b0 < 245 and i + 3 < n and utf8_is_cont((buf[start + i + 1] as i64) & 0xff) and utf8_is_cont((buf[start + i + 2] as i64) & 0xff) and utf8_is_cont((buf[start + i + 3] as i64) & 0xff):
+            val b1: i64 = (buf[start + i + 1] as i64) & 0xff
+            val b2: i64 = (buf[start + i + 2] as i64) & 0xff
+            val b3: i64 = (buf[start + i + 3] as i64) & 0xff
+            val cp: i64 = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+            if cp >= 65536 and cp <= 1114111:
+                parts.push(cp.chr())
+                i = i + 4
+            else:
+                parts.push(65533.chr())
+                i = i + 1
         else:
-            out = out + 65533.chr()
+            parts.push(65533.chr())
             i = i + 1
-    return out
+    return parts.join("")
 
-# Read a u32-length-prefixed UTF-8 string at `at`; returns (text, next_offset).
-fn decode_str(buf: [u8], at: i32) -> (text, i32):
-    val n: i32 = read_u32_le(buf, at)
-    val s: text = decode_utf8(buf, at + 4, n)
-    return (s, at + 4 + n)
+# Read a u32-length-prefixed UTF-8 string at `at` within `limit`; returns (text, next_offset).
+fn decode_str(buf: [u8], at: i64, limit: i64) -> Result<(text, i64), text>:
+    if at < 0 or at > limit or limit - at < 4:
+        return Err("sfm: truncated string length")
+    val n: i64 = read_u32_le(buf, at)
+    val start: i64 = at + 4
+    if n < 0 or n > limit - start:
+        return Err("sfm: truncated string payload")
+    val s: text = decode_utf8(buf, start, n)
+    return Ok((s, start + n))
 
 # AC-1 / AC-2: decode the full container -> (manifest, embedded SMF bytes).
 fn decode_sfm(bytes: [u8]) -> Result<(FeatureManifest, [u8]), text>:
-    val total: i32 = bytes.len() as i32
+    val total: i64 = bytes.len().to_i64()
     if total < SFM_HEADER_BYTES:
         return Err("sfm: too short for header")
     if bytes[0] != (83 as u8) or bytes[1] != (70 as u8) or bytes[2] != (77 as u8) or bytes[3] != (49 as u8):
         return Err("sfm: bad magic")
 
-    val manifest_len: i32 = read_u32_le(bytes, 8)
-    val smf_len: i32 = read_u32_le(bytes, 12)
-    if SFM_HEADER_BYTES + manifest_len + smf_len > total:
+    val ver_major: i64 = read_u16_le(bytes, 4)
+    val ver_minor: i64 = read_u16_le(bytes, 6)
+    if ver_major != SFM_FORMAT_MAJOR.to_i64() or ver_minor > SFM_FORMAT_MINOR.to_i64():
+        return Err("sfm: unsupported format version")
+
+    val manifest_len: i64 = read_u32_le(bytes, 8)
+    val smf_len: i64 = read_u32_le(bytes, 12)
+    val payload_avail: i64 = total - SFM_HEADER_BYTES
+    if manifest_len < 0 or smf_len < 0 or manifest_len > payload_avail or smf_len > payload_avail - manifest_len:
         return Err("sfm: truncated payload")
+    if manifest_len + smf_len != payload_avail:
+        return Err("sfm: unexpected trailing bytes")
 
     # --- manifest blob ---
-    var off: i32 = SFM_HEADER_BYTES
-    val (name, off1) = decode_str(bytes, off)
-    val (version, off2) = decode_str(bytes, off1)
+    val manifest_end: i64 = SFM_HEADER_BYTES + manifest_len
+    var off: i64 = SFM_HEADER_BYTES
+    val (name, off1) = decode_str(bytes, off, manifest_end)?
+    val (version, off2) = decode_str(bytes, off1, manifest_end)?
     off = off2
-    val level: SfmSecurityLevel = security_level_from_byte(bytes[off] as i32)
+    if off >= manifest_end:
+        return Err("sfm: truncated security level")
+    val level_byte: i32 = ((bytes[off] as i64) & 0xff) as i32
+    val level: SfmSecurityLevel = security_level_from_byte(level_byte)?
     off = off + 1
-    val layer_count: i32 = read_u32_le(bytes, off)
+    if manifest_end - off < 4:
+        return Err("sfm: truncated layer count")
+    val layer_count: i64 = read_u32_le(bytes, off)
     off = off + 4
+    if layer_count < 0 or layer_count > SFM_MAX_LAYER_COUNT or layer_count > (manifest_end - off) / 10:
+        return Err("sfm: invalid layer count")
 
     var layers: [LayerDescriptor] = []
-    var i: i32 = 0
+    var i: i64 = 0
     while i < layer_count:
-        val kind: LayerKind = layer_kind_from_byte(bytes[off] as i32)
+        if manifest_end - off < 10:
+            return Err("sfm: truncated layer entry")
+        val kind_byte: i32 = ((bytes[off] as i64) & 0xff) as i32
+        val kind: LayerKind = layer_kind_from_byte(kind_byte)?
         off = off + 1
-        val priv_byte: i32 = bytes[off] as i32
+        val priv_byte: i64 = (bytes[off] as i64) & 0xff
+        if priv_byte != 0 and priv_byte != 1:
+            return Err("sfm: invalid layer privileged byte")
         off = off + 1
-        val (role, off_a) = decode_str(bytes, off)
+        val (role, off_a) = decode_str(bytes, off, manifest_end)?
         off = off_a
-        val (entry, off_b) = decode_str(bytes, off)
+        val (entry, off_b) = decode_str(bytes, off, manifest_end)?
         off = off_b
         val layer = LayerDescriptor(
             role: role,
             kind: kind,
             entry_symbol: entry,
-            privileged: priv_byte != 0
+            privileged: priv_byte == 1
         )
         layers.append(layer)
         i = i + 1
+
+    if off != manifest_end:
+        return Err("sfm: trailing bytes in manifest")
 
     val manifest = FeatureManifest(
         name: name,
@@ -219,11 +259,11 @@ fn decode_sfm(bytes: [u8]) -> Result<(FeatureManifest, [u8]), text>:
     )
 
     # --- embedded SMF blob (opaque, never re-encoded) ---
-    val smf_start: i32 = SFM_HEADER_BYTES + manifest_len
+    val smf_start: i64 = SFM_HEADER_BYTES + manifest_len
     var smf: [u8] = []
-    var j: i32 = 0
+    var j: i64 = 0
     while j < smf_len:
-        smf = push_u8(smf, bytes[smf_start + j] as i32)
+        smf = push_u8(smf, (bytes[smf_start + j] as i64) as i32)
         j = j + 1
 
     return Ok((manifest, smf))
