@@ -59,7 +59,7 @@ fn _browser_csp_sandbox_has_token(
 
 pub fn browser_csp_header_sandbox(policy: text) -> BrowserCspSandboxPolicy:
     """Intersect response-header CSP sandbox capabilities; meta strips sandbox."""
-    if policy.len() > BROWSER_CSP_SANDBOX_MAX_POLICY_BYTES:
+    if policy.byte_len() > BROWSER_CSP_SANDBOX_MAX_POLICY_BYTES:
         return BrowserCspSandboxPolicy.deny_all()
     var result = BrowserCspSandboxPolicy.unrestricted()
     var policy_count: i64 = 0
@@ -304,7 +304,7 @@ pub fn browser_csp_source_matches_url(
     target_path == source_path
 
 pub fn browser_csp_policy_valid(policy: text) -> bool:
-    if policy.len() > BROWSER_CSP_SANDBOX_MAX_POLICY_BYTES:
+    if policy.byte_len() > BROWSER_CSP_SANDBOX_MAX_POLICY_BYTES:
         return false
     var policy_count: i64 = 0
     for raw_policy in policy.split("\n"):
@@ -363,6 +363,8 @@ fn _browser_csp_allows(
 ) -> bool:
     if policy.trim() == "":
         return true
+    if not browser_csp_policy_valid(policy):
+        return false
     for raw_policy in policy.split("\n"):
         if raw_policy.trim() != "" and not browser_csp_single_policy_allows(
             raw_policy, directive, document_url, target_url, is_inline,
@@ -370,6 +372,10 @@ fn _browser_csp_allows(
         ):
             return false
     true
+
+fn _browser_csp_wildcard_scheme_allowed(url: text) -> bool:
+    val proto = url_protocol(_browser_csp_normalize_http_scheme(url))
+    proto == "http:" or proto == "https:" or proto == "ws:" or proto == "wss:"
 
 fn browser_csp_single_policy_allows(
     policy: text,
@@ -380,12 +386,14 @@ fn browser_csp_single_policy_allows(
     after_redirect: bool,
     default_src_fallback: bool
 ) -> bool:
+    val directive_lower = directive.lower()
     var sources = ""
     var found = false
-    for raw_directive in policy.replace("\t", " ").split(";"):
+    val normalized_policy = policy.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+    for raw_directive in normalized_policy.split(";"):
         val parts = raw_directive.trim().split(" ")
         if not found and parts.len() > 0 and
-           parts[0].trim().lower() == directive:
+           parts[0].trim().lower() == directive_lower:
             # Hoisted from `raw_directive.trim().substring(parts[0].len()).trim()`:
             # the seed interpreter fails to dispatch `substring` on a chained
             # str receiver with a nested call argument ("method 'substring' not
@@ -396,7 +404,7 @@ fn browser_csp_single_policy_allows(
             sources = trimmed_directive.substring(head_len).trim()
             found = true
     if (not found and default_src_fallback and
-        directive != "default-src"):
+        directive_lower != "default-src"):
         return browser_csp_single_policy_allows(
             policy, "default-src", document_url, target_url, is_inline,
             after_redirect, false
@@ -415,7 +423,9 @@ fn browser_csp_single_policy_allows(
                 return true
             continue
         if source == "*":
-            return true
+            if _browser_csp_wildcard_scheme_allowed(target_url):
+                return true
+            continue
         if lower_source == "'self'" and
            url_origin(target_url).lower() == url_origin(document_url).lower():
             return true
