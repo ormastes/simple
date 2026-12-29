@@ -1,0 +1,145 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+"""
+Reproducer spec for `native_enum_and_result_with_a_value_never_freed_2026-12-26`.
+
+Verifies that the exact `test/fixtures/repro/native_kept_memory/forms.spl`
+shapes (`f_enum` matching on `step(i) -> Step` and `f_result` matching on
+`ok(i) -> Result<Item, text>`) reclaim both the enum/Result box and the `Ok`
+record payload under both default native lowering and `SIMPLE_NATIVE_TEXT_RC=3`.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use std.env.variables.{env_get, env_has, env_set, env_unset}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options}
+
+fn lower_mir_with_rc(source: text, rc_level: text) -> MirModule:
+    val had = env_has("SIMPLE_NATIVE_TEXT_RC")
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+    if rc_level == "":
+        val _u = env_unset("SIMPLE_NATIVE_TEXT_RC")
+    else:
+        val _s = env_set("SIMPLE_NATIVE_TEXT_RC", rc_level)
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    val ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    val mir = ml.lower_module(hir)
+    if had:
+        val _r = env_set("SIMPLE_NATIVE_TEXT_RC", prev)
+    else:
+        val _r = env_unset("SIMPLE_NATIVE_TEXT_RC")
+    mir
+
+fn count_calls(mir: MirModule, fn_name: text, callee_wanted: text) -> i64:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var n = 0
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee_op, _):
+                            match callee_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == callee_wanted:
+                                        n = n + 1
+                                case _: ()
+                        case _: ()
+            return n
+    -1
+
+fn has_rc_release_on_call_dest(mir: MirModule, fn_name: text, producer_suffix: text) -> bool:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var prod_dest: i64 = -1
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(Some(d), callee_op, _):
+                            match callee_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == producer_suffix or cname.ends_with(".{producer_suffix}"):
+                                        prod_dest = d.id
+                                case _: ()
+                        case _: ()
+            if prod_dest < 0:
+                return false
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee_op, args):
+                            match callee_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == "rt_rc_release_value" and args.len() == 1:
+                                        match args[0].kind:
+                                            case MirOperandKind.Copy(l) | MirOperandKind.Move(l):
+                                                if l.id == prod_dest:
+                                                    return true
+                                            case _: ()
+                                case _: ()
+                        case _: ()
+            return false
+    false
+
+val FORMS_REPRO_FIXTURE = """
+struct Item:
+    path: text
+    size: i64
+
+enum Step:
+    Wait
+    Done(size: i64)
+
+fn ok(i: i64) -> Result<Item, text>: Ok(Item(path: "x", size: i))
+fn f_result(i: i64) -> i64:
+    match ok(i):
+        Ok(r): r.size
+        Err(_): 0
+
+fn step(i: i64) -> Step: Step.Done(size: i)
+fn f_enum(i: i64) -> i64:
+    match step(i):
+        Step.Done(n): n
+        _: 0
+"""
+
+describe "native returned enum and Result with record reclaim repro":
+    it "frees the returned enum box and Result box + Item payload in default mode":
+        val mir = lower_mir_with_rc(FORMS_REPRO_FIXTURE, "")
+        expect(count_calls(mir, "f_enum", "rt_enum_release_fresh")).to_equal(1)
+        expect(count_calls(mir, "f_result", "rt_enum_release_fresh")).to_equal(1)
+        expect(count_calls(mir, "f_result", "rt_free")).to_equal(1)
+
+    it "releases the returned enum box via RC and frees the Result box + Item payload under SIMPLE_NATIVE_TEXT_RC=3":
+        val mir = lower_mir_with_rc(FORMS_REPRO_FIXTURE, "3")
+        expect(has_rc_release_on_call_dest(mir, "f_enum", "step")).to_equal(true)
+        expect(count_calls(mir, "f_enum", "rt_enum_release_fresh")).to_equal(0)
+        expect(has_rc_release_on_call_dest(mir, "f_result", "ok")).to_equal(true)
+        expect(count_calls(mir, "f_result", "rt_enum_release_fresh")).to_equal(1)
+        expect(count_calls(mir, "f_result", "rt_free")).to_equal(1)

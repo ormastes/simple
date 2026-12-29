@@ -1,0 +1,454 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+"""
+Prevention spec for `native_enum_and_result_with_a_value_never_freed_2026-12-26`.
+
+Verifies soundness boundaries alongside positive reclaim under both default and
+`SIMPLE_NATIVE_TEXT_RC=3`:
+1. Positive cases: mixed unit/payload enums, `Result<Item, text>` with `Err(e): e.len()`,
+   inline enum/Result locals, `val r = ok(i)` and `if/else` joins, cross-module
+   canonical user enums, and `Ok(r)`/`Some(r)` forms (unused binder, borrowing call,
+   aliased binder, `Option<Item>`) followed by heap allocations under `RC=3`
+   with zero stale `rt_rc_retain_value` / `rt_rc_release_value` on freed payloads
+   or double-retained `val` bindings.
+2. Negative controls: escaping enums, escaping `Ok(r)` records, escaping `Err(e)`
+   strings, aliased parameter enums, and global enums/Results do not emit unsound frees.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use std.env.variables.{env_get, env_has, env_set, env_unset}
+use std.io_runtime.{host_os}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+
+fn lower_mir_with_rc(source: text, rc_level: text) -> MirModule:
+    val had = env_has("SIMPLE_NATIVE_TEXT_RC")
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+    if rc_level == "":
+        val _u = env_unset("SIMPLE_NATIVE_TEXT_RC")
+    else:
+        val _s = env_set("SIMPLE_NATIVE_TEXT_RC", rc_level)
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    val ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    val mir = ml.lower_module(hir)
+    if had:
+        val _r = env_set("SIMPLE_NATIVE_TEXT_RC", prev)
+    else:
+        val _r = env_unset("SIMPLE_NATIVE_TEXT_RC")
+    mir
+
+fn lower_two_module_mir_with_rc(types_src: text, main_src: text, rc_level: text) -> MirModule:
+    val had = env_has("SIMPLE_NATIVE_TEXT_RC")
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+    if rc_level == "":
+        val _u = env_unset("SIMPLE_NATIVE_TEXT_RC")
+    else:
+        val _s = env_set("SIMPLE_NATIVE_TEXT_RC", rc_level)
+    val ast_types = parse_full_frontend(types_src, "app/types.spl", "app.types", Logger(level: 0))
+    val ast_main = parse_full_frontend(main_src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.types"] = ast_types
+    modules["app.main"] = ast_main
+    val sources = [
+        SourceFile(path: "app/types.spl", content: types_src, module_name: "app.types"),
+        SourceFile(path: "app/main.spl", content: main_src, module_name: "app.main")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl_types = hirlowering_for_module("app.types", surfaces)
+    val hir_types = hl_types.lower_module(ast_types)
+    var hl_main = hirlowering_for_module("app.main", surfaces)
+    val hir_main = hl_main.lower_module(ast_main)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.types"] = hir_types
+    providers["app.main"] = hir_main
+    val ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir_main.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    val mir = ml.lower_module(hir_main)
+    if had:
+        val _r = env_set("SIMPLE_NATIVE_TEXT_RC", prev)
+    else:
+        val _r = env_unset("SIMPLE_NATIVE_TEXT_RC")
+    mir
+
+fn count_calls(mir: MirModule, fn_name: text, callee_wanted: text) -> i64:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var n = 0
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee_op, _):
+                            match callee_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == callee_wanted:
+                                        n = n + 1
+                                case _: ()
+                        case _: ()
+            return n
+    -1
+
+fn has_rc_touch_on_payload_or_alias(mir: MirModule, fn_name: text) -> bool:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var payload_locals: Dict<i64, bool> = {}
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(Some(d), callee_op, _):
+                            match callee_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == "rt_enum_payload" or cname == "rt_unwrap_or_self":
+                                        payload_locals[d.id] = true
+                                case _: ()
+                        case _: ()
+            var r = 0
+            while r < 4:
+                for blk in f.blocks:
+                    for inst in blk.instructions:
+                        match inst.kind:
+                            case MirInstKind.Copy(d, s) | MirInstKind.Move(d, s):
+                                if payload_locals.contains(s.id):
+                                    payload_locals[d.id] = true
+                            case MirInstKind.Cast(d, op, _) | MirInstKind.Bitcast(d, op, _):
+                                match op.kind:
+                                    case MirOperandKind.Copy(s) | MirOperandKind.Move(s):
+                                        if payload_locals.contains(s.id):
+                                            payload_locals[d.id] = true
+                                    case _: ()
+                            case _: ()
+                r = r + 1
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee_op, args):
+                            match callee_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if (cname == "rt_rc_release_value" or cname == "rt_rc_retain_value") and args.len() == 1:
+                                        match args[0].kind:
+                                            case MirOperandKind.Copy(l) | MirOperandKind.Move(l):
+                                                if payload_locals.contains(l.id):
+                                                    return true
+                                            case _: ()
+                                case _: ()
+                        case _: ()
+            return false
+    true
+
+fn has_rc_retain_on_call_or_alias(mir: MirModule, fn_name: text, producer_leaf: text) -> bool:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var roots: Dict<i64, bool> = {}
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(Some(d), callee_op, _):
+                            match callee_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == producer_leaf or cname.ends_with(".{producer_leaf}"):
+                                        roots[d.id] = true
+                                case _: ()
+                        case _: ()
+            var r = 0
+            while r < 4:
+                for blk in f.blocks:
+                    for inst in blk.instructions:
+                        match inst.kind:
+                            case MirInstKind.Copy(d, s) | MirInstKind.Move(d, s):
+                                if roots.contains(s.id):
+                                    roots[d.id] = true
+                            case MirInstKind.Cast(d, op, _) | MirInstKind.Bitcast(d, op, _):
+                                match op.kind:
+                                    case MirOperandKind.Copy(s) | MirOperandKind.Move(s):
+                                        if roots.contains(s.id):
+                                            roots[d.id] = true
+                                    case _: ()
+                            case _: ()
+                r = r + 1
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee_op, args):
+                            match callee_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == "rt_rc_retain_value" and args.len() == 1:
+                                        match args[0].kind:
+                                            case MirOperandKind.Copy(l) | MirOperandKind.Move(l):
+                                                if roots.contains(l.id):
+                                                    return true
+                                            case _: ()
+                                case _: ()
+                        case _: ()
+            return false
+    true
+
+val PREV_FIXTURE = """
+struct Item:
+    path: text
+    size: i64
+
+enum Step:
+    Wait
+    Done(size: i64)
+
+val G_STEP: Step = Step.Done(size: 777)
+val G_RES: Result<Item, text> = Ok(Item(path: "g", size: 888))
+
+fn ok(i: i64) -> Result<Item, text>:
+    Ok(Item(path: "x", size: i))
+
+fn opt_item(i: i64) -> Item?:
+    Some(Item(path: "x", size: i))
+
+fn ok_or_err(i: i64) -> Result<Item, text>:
+    if i % 2 == 0:
+        return Err("neg")
+    Ok(Item(path: "x", size: i))
+
+fn step_or_wait(i: i64) -> Step:
+    if i % 2 == 0:
+        return Step.Wait
+    Step.Done(size: i)
+
+fn borrow_item(it: Item) -> i64:
+    it.size
+
+fn f_enum_wait(i: i64) -> i64:
+    match step_or_wait(i):
+        Step.Done(n): n
+        _: 1
+
+fn f_result_err(i: i64) -> i64:
+    match ok_or_err(i):
+        Ok(r): r.size
+        Err(e): e.len()
+
+fn f_result_then_alloc(i: i64) -> i64:
+    val n = match ok(i):
+        Ok(r): r.size
+        Err(_): 0
+    val s = "val={n}"
+    s.len()
+
+fn f_result_unused_binder(i: i64) -> i64:
+    val n = match ok(i):
+        Ok(r): 1
+        Err(_): 0
+    val arr = [n, i, i + 1]
+    arr.len()
+
+fn f_result_borrow_call(i: i64) -> i64:
+    val n = match ok(i):
+        Ok(r): borrow_item(r)
+        Err(_): 0
+    val arr = [n, i, i + 1]
+    arr.len()
+
+fn f_result_alias_binder(i: i64) -> i64:
+    val n = match ok(i):
+        Ok(r):
+            val tmp: Item = r
+            tmp.size
+        Err(_): 0
+    val arr = [n, i, i + 1]
+    arr.len()
+
+fn f_opt_item_then_alloc(i: i64) -> i64:
+    val n = if val r = opt_item(i):
+        r.size
+    else:
+        0
+    val arr = [n, i, i + 1]
+    arr.len()
+
+fn f_val_bound_result(i: i64) -> i64:
+    val r = ok_or_err(i)
+    match r:
+        Ok(it): it.size
+        Err(e): e.len()
+
+fn f_join_result(i: i64) -> i64:
+    val r = if i % 2 == 0:
+        ok(i)
+    else:
+        ok_or_err(i)
+    match r:
+        Ok(it): it.size
+        Err(e): e.len()
+
+fn f_inline_enum(i: i64) -> i64:
+    val s = Step.Done(size: i)
+    match s:
+        Step.Done(n): n
+        _: 0
+
+fn f_inline_result(i: i64) -> i64:
+    val r: Result<Item, text> = Ok(Item(path: "x", size: i))
+    match r:
+        Ok(it): it.size
+        Err(_): 0
+
+fn id_step(s: Step) -> Step: s
+fn get_global_step() -> Step: G_STEP
+fn get_global_res() -> Result<Item, text>: G_RES
+
+fn escape_enum(i: i64) -> Step:
+    step_or_wait(i)
+
+fn escape_item(i: i64) -> Item:
+    match ok(i):
+        Ok(r): r
+        Err(_): Item(path: "z", size: 0)
+
+fn escape_err(i: i64) -> text:
+    match ok_or_err(i):
+        Ok(_): "ok"
+        Err(e): e
+
+fn read_param_enum(s: Step) -> i64:
+    val t = id_step(s)
+    match t:
+        Step.Done(n): n
+        _: -1
+
+fn read_global_enum() -> i64:
+    match get_global_step():
+        Step.Done(n): n
+        _: -1
+
+fn read_global_res() -> i64:
+    match get_global_res():
+        Ok(r): r.size
+        Err(_): -1
+
+fn main() -> i64:
+    val held = Step.Done(size: 123456)
+    val a = f_enum_wait(7)
+    val b = f_result_err(4)
+    val c = f_result_err(5)
+    val d = f_result_then_alloc(9)
+    val u = f_result_unused_binder(9)
+    val bc = f_result_borrow_call(9)
+    val al = f_result_alias_binder(9)
+    val op = f_opt_item_then_alloc(9)
+    val vb = f_val_bound_result(5)
+    val jr = f_join_result(6)
+    val e = f_inline_enum(11)
+    val f = f_inline_result(13)
+    val p1 = read_param_enum(held)
+    val p2 = read_param_enum(held)
+    val esc = escape_item(654321)
+    val esce = escape_err(4)
+    val g1 = read_global_enum()
+    val g2 = read_global_enum()
+    val gr1 = read_global_res()
+    val gr2 = read_global_res()
+    print "{a} {b} {c} {d} {u} {bc} {al} {op} {vb} {jr} {e} {f} {p1} {p2} {esc.size} {esce.len()} {g1} {g2} {gr1} {gr2}"
+    0
+"""
+
+val CROSS_MOD_TYPES = """
+enum RemoteStep:
+    Wait = 0
+    Done(size: i64) = 1
+
+export RemoteStep
+"""
+
+val CROSS_MOD_MAIN = """
+use app.types.{RemoteStep}
+
+fn make_remote(i: i64) -> RemoteStep:
+    RemoteStep.Done(size: i)
+
+fn f_cross_enum(i: i64) -> i64:
+    match make_remote(i):
+        RemoteStep.Done(n): n
+        _: 0
+"""
+
+describe "native returned enum and Result reclaim prevention":
+    it "reclaims non-escaping fresh enums and Results while omitting frees on escaping or aliased values":
+        val mir = lower_mir_with_rc(PREV_FIXTURE, "")
+        expect(count_calls(mir, "f_enum_wait", "rt_enum_release_fresh")).to_equal(1)
+        expect(count_calls(mir, "f_result_err", "rt_enum_release_fresh")).to_equal(1)
+        expect(count_calls(mir, "f_result_err", "rt_free")).to_equal(1)
+        expect(count_calls(mir, "f_val_bound_result", "rt_enum_release_fresh")).to_equal(1)
+        expect(count_calls(mir, "f_val_bound_result", "rt_free")).to_equal(1)
+        expect(count_calls(mir, "f_join_result", "rt_enum_release_fresh")).to_equal(1)
+        expect(count_calls(mir, "f_join_result", "rt_free")).to_equal(1)
+        expect(count_calls(mir, "f_inline_enum", "rt_enum_release_fresh")).to_equal(1)
+        expect(count_calls(mir, "f_inline_result", "rt_enum_release_fresh")).to_equal(1)
+        expect(count_calls(mir, "f_inline_result", "rt_free")).to_equal(1)
+        expect(count_calls(mir, "escape_enum", "rt_enum_release_fresh")).to_equal(0)
+        expect(count_calls(mir, "escape_item", "rt_free")).to_equal(0)
+        expect(count_calls(mir, "escape_err", "rt_free")).to_equal(0)
+        expect(count_calls(mir, "read_param_enum", "rt_enum_release_fresh")).to_equal(0)
+        expect(count_calls(mir, "read_global_enum", "rt_enum_release_fresh")).to_equal(0)
+        expect(count_calls(mir, "read_global_res", "rt_enum_release_fresh")).to_equal(0)
+        expect(count_calls(mir, "read_global_res", "rt_free")).to_equal(0)
+
+    it "prevents payload RC UAF and val/join double-retain under SIMPLE_NATIVE_TEXT_RC=3":
+        val mir = lower_mir_with_rc(PREV_FIXTURE, "3")
+        expect(count_calls(mir, "f_result_then_alloc", "rt_free")).to_equal(1)
+        expect(has_rc_touch_on_payload_or_alias(mir, "f_result_then_alloc")).to_equal(false)
+        expect(count_calls(mir, "f_result_unused_binder", "rt_free")).to_equal(1)
+        expect(has_rc_touch_on_payload_or_alias(mir, "f_result_unused_binder")).to_equal(false)
+        expect(count_calls(mir, "f_result_borrow_call", "rt_free")).to_equal(1)
+        expect(has_rc_touch_on_payload_or_alias(mir, "f_result_borrow_call")).to_equal(false)
+        # if val r = opt_item(i) exercises both rt_unwrap_or_self and its Copy alias binder `r`.
+        expect(count_calls(mir, "f_opt_item_then_alloc", "rt_free")).to_equal(1)
+        expect(has_rc_touch_on_payload_or_alias(mir, "f_opt_item_then_alloc")).to_equal(false)
+        # val tmp: Item = r deep-copies the struct, so M6 conservatively skips M6_DROP_RESULT_STRUCT.
+        expect(count_calls(mir, "f_result_alias_binder", "rt_enum_release_fresh")).to_equal(0)
+        # val-bound and if/else-joined Result must release once with zero retain on the Result root or its alias.
+        expect(count_calls(mir, "f_val_bound_result", "rt_free")).to_equal(1)
+        expect(count_calls(mir, "f_val_bound_result", "rt_rc_release_value")).to_equal(1)
+        expect(has_rc_retain_on_call_or_alias(mir, "f_val_bound_result", "ok_or_err")).to_equal(false)
+        expect(count_calls(mir, "f_join_result", "rt_free")).to_equal(1)
+        expect(count_calls(mir, "f_join_result", "rt_rc_release_value")).to_equal(1)
+        expect(has_rc_retain_on_call_or_alias(mir, "f_join_result", "ok")).to_equal(false)
+        expect(has_rc_retain_on_call_or_alias(mir, "f_join_result", "ok_or_err")).to_equal(false)
+        # Negative controls stay untouched under RC=3.
+        expect(count_calls(mir, "escape_item", "rt_free")).to_equal(0)
+        expect(count_calls(mir, "escape_err", "rt_enum_release_fresh")).to_equal(0)
+        expect(count_calls(mir, "escape_err", "rt_free")).to_equal(0)
+        expect(count_calls(mir, "read_global_res", "rt_free")).to_equal(0)
+
+    it "releases imported cross-module canonical user enums under SIMPLE_NATIVE_TEXT_RC=3":
+        val mir = lower_two_module_mir_with_rc(CROSS_MOD_TYPES, CROSS_MOD_MAIN, "3")
+        expect(count_calls(mir, "f_cross_enum", "rt_enum_release_fresh")).to_equal(0)
+        expect(count_calls(mir, "f_cross_enum", "rt_rc_release_value")).to_be_greater_than(0)
+
+    if host_os() == "linux":
+        it "preserves escaping, aliased, and global enums and Results under M_PERTURB=165":
+            val out = native_program_output(PREV_FIXTURE, "w4n_prev_enum_res_escape")
+            expect(out).to_equal("7 3 5 5 3 3 3 3 5 6 11 13 123456 123456 654321 3 777 777 888 888\n")

@@ -3291,6 +3291,26 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
     var deep_freed: Dict<i64, bool> = {}
     var array_freed: Dict<i64, bool> = {}
     var alias_edges: [RcrAlias] = []
+    var def_count: Dict<i64, i64> = {}
+    var const_m8_cand: Dict<i64, bool> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            val did = rcs_inst_shape(inst).def_id
+            if did >= 0:
+                def_count[did] = (def_count.get(did) ?? 0) + 1
+            match inst.kind:
+                case Const(cdest, MirConstValue.Int(cv), _):
+                    if cv == -8:
+                        const_m8_cand[cdest.id] = true
+                case _: ()
+    var const_m8: Dict<i64, bool> = {}
+    for cid in const_m8_cand.keys():
+        if (def_count.get(cid) ?? 0) == 1:
+            const_m8[cid] = true
+    var untag_alias_edges: [RcrAlias] = []
+    var enum_payload_src: Dict<i64, i64> = {}
+    var enum_box_freed: Dict<i64, bool> = {}
+    var rc_released_args: Dict<i64, bool> = {}
     var bi = 0
     for block in func.blocks:
         var ii = 0
@@ -3311,6 +3331,14 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
             if a.dest >= 0 and a.src >= 0:
                 alias_edges.push(a)
             match inst.kind:
+                case BinOp(bdest, MirBinOp.BitAnd, bl, br):
+                    val lid = rcr_operand_local(bl)
+                    val rid = rcr_operand_local(br)
+                    if lid >= 0 and rid >= 0:
+                        if const_m8.contains(rid):
+                            untag_alias_edges.push(RcrAlias(dest: bdest.id, src: lid))
+                        elif const_m8.contains(lid):
+                            untag_alias_edges.push(RcrAlias(dest: bdest.id, src: rid))
                 case Call(dest, func_op, args):
                     val name = rcr_callee_name(func_op)
                     if name == "rt_interp_cstr" and args.len() == 1:
@@ -3346,6 +3374,11 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
                     # Stage 3 boxes: the fresh box and a payload / slot word
                     # taken out of a box are holders; an explicit box free
                     # keeps its local out of the counts.
+                    if level >= 3 and (name == "rt_enum_payload" or name == "rt_unwrap_or_self") and args.len() == 1:
+                        val d = rcs_opt_dest(dest)
+                        val psrc = rcr_operand_local(args[0])
+                        if d >= 0 and psrc >= 0:
+                            enum_payload_src[d] = psrc
                     if level >= 3 and (RCS_BOX_FRESH_FNS_V3.contains(name) or RCS_BOX_ELEMENT_OUT_FNS_V3.contains(name)):
                         val d = rcs_opt_dest(dest)
                         if d >= 0 and word_local.contains(d):
@@ -3353,6 +3386,11 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
                     if level >= 3 and RCS_BOX_FREE_FNS_V3.contains(name):
                         for r in rcs_ops(args):
                             freed[r] = true
+                            if name == "rt_enum_release_fresh":
+                                enum_box_freed[r] = true
+                    if level >= 3 and name == RCS_RELEASE_FN:
+                        for r in rcs_ops(args):
+                            rc_released_args[r] = true
                     # A user call's erased-word result carries the callee's
                     # Ret count (the callee retains every word it returns):
                     # make it a holder so it adopts and later releases it.
@@ -3379,8 +3417,12 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
     if text_local.len() == 0:
         return rc_retain_v1(func, level)
     # Text-ness and freed-ness both flow along alias edges.
+    var untag_freed: Dict<i64, bool> = {}
+    var enum_rc_released: Dict<i64, bool> = {}
+    var enum_has_freed_payload: Dict<i64, bool> = {}
+    var enum_payload_borrowed: Dict<i64, bool> = {}
     var round = 0
-    while round < 3:
+    while round < 8:
         for e in alias_edges:
             if text_local.contains(e.src):
                 text_local[e.dest] = true
@@ -3396,6 +3438,40 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
                 array_freed[e.dest] = true
             if array_freed.contains(e.dest):
                 array_freed[e.src] = true
+            if untag_freed.contains(e.dest):
+                untag_freed[e.src] = true
+            if enum_box_freed.contains(e.src):
+                enum_box_freed[e.dest] = true
+            if enum_box_freed.contains(e.dest):
+                enum_box_freed[e.src] = true
+            if rc_released_args.contains(e.src):
+                rc_released_args[e.dest] = true
+            if rc_released_args.contains(e.dest):
+                rc_released_args[e.src] = true
+            if enum_rc_released.contains(e.src):
+                enum_rc_released[e.dest] = true
+            if enum_rc_released.contains(e.dest):
+                enum_rc_released[e.src] = true
+            if enum_has_freed_payload.contains(e.src):
+                enum_has_freed_payload[e.dest] = true
+            if enum_has_freed_payload.contains(e.dest):
+                enum_has_freed_payload[e.src] = true
+            if enum_payload_borrowed.contains(e.src):
+                enum_payload_borrowed[e.dest] = true
+        for ue in untag_alias_edges:
+            if freed.contains(ue.dest) or untag_freed.contains(ue.dest):
+                untag_freed[ue.src] = true
+        for eb in enum_box_freed.keys():
+            if rc_released_args.contains(eb):
+                enum_rc_released[eb] = true
+        for pd in enum_payload_src.keys():
+            val psrc = enum_payload_src[pd]
+            if (freed.contains(pd) or untag_freed.contains(pd)) and enum_box_freed.contains(psrc):
+                enum_has_freed_payload[psrc] = true
+        for pd in enum_payload_src.keys():
+            if enum_has_freed_payload.contains(enum_payload_src[pd]):
+                enum_payload_borrowed[pd] = true
+                freed[pd] = true
         round = round + 1
     # Counted holders: EVERY local carrying a counted value (named or not; a
     # `val` binding is often a temporary bound by name, so a Var-only rule let
@@ -3491,6 +3567,12 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
                     if not has_pop and sp.block == bi and sp.index >= 0 and rcs_slot_store_of(func.blocks[sp.block].instructions[sp.index], cur, store_adopt_arrays):
                         store_adopt["{sp.block}:{sp.index}:{cur}"] = true
                         share_after["{bi}:{ii}"] = start
+            elif level >= 3 and start >= 0 and fresh and enum_rc_released.contains(start):
+                # Stage 3: a fresh enum box (e.g. inline Ok/Err in a match or
+                # if/else join) whose release is owned by M6's
+                # rt_rc_release_value + rt_enum_release_fresh: root it at rc=1
+                # so rt_rc_release_value cascades any RC payload (e.g. Err text).
+                share_after["{bi}:{ii}"] = start
             elif level >= 3 and start >= 0 and user and array_freed.contains(start) and rcs_local_is_array_type(local_type.get(start)) and not rcs_birth_callee_name(inst).starts_with("rt_"):
                 # Stage 3: a user call's array result that an explicit
                 # rt_array_free consumes (`val a = f()`, later freed by rt_array_free):
@@ -3808,7 +3890,7 @@ fn rc_text_release_v1(func_in: MirFunction, level: i64, fresh_tuples: Dict<text,
                 # writes into `all_args` (including Move, since the source local
                 # is still released at overwrite/exit) and on non-Move writes
                 # into `is_var` unless free_adopt_at took it.
-                if d >= 0 and ((is_var.contains(d) and not rcs_is_move_inst(inst)) or all_args.contains(d)) and not ro_borrow.aliases.contains(d) and text_local.contains(d) and may_rc.contains(d) and not rcs_def_is_non_rc(inst, may_rc) and (free_adopt_at.get(key) ?? -1) != d:
+                if d >= 0 and ((is_var.contains(d) and not rcs_is_move_inst(inst)) or all_args.contains(d)) and not ro_borrow.aliases.contains(d) and not enum_rc_released.contains(d) and not enum_payload_borrowed.contains(d) and text_local.contains(d) and may_rc.contains(d) and not rcs_def_is_non_rc(inst, may_rc) and (free_adopt_at.get(key) ?? -1) != d:
                     insts.push(rcr_retain_inst(d, inst.span))
             if val shared = share_after.get(key):
                 if level >= 3 and rcs_is_maybe_fresh_string_call(call_rt_name) and repeat_saved_a0 >= 0:
