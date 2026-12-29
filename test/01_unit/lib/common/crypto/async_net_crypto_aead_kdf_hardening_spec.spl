@@ -1,0 +1,219 @@
+# Unit spec for Lane S12 hardening and performance fixes across
+# nogc_async_mut/net and common/crypto (AEAD/KDF/hash/PEM/TLS1.2 PRF).
+
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.net.telnet.{
+    TELNET_IAC, TELNET_SB, TELNET_SE, TELNET_WILL, TELOPT_ECHO,
+    telnet_connect, telnet_process_iac, telnet_login, telnet_send,
+    TelnetConnection
+}
+use std.nogc_async_mut.net.pure_server.{
+    pure_server_hosted_linux_ssh_preflight,
+    pure_server_hosted_linux_https_preflight
+}
+use std.nogc_async_mut.net.sffi.{file_write_bytes}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.common.crypto.aes_gcm.{
+    AesGcmResult, aes128_gcm_encrypt, aes128_gcm_decrypt,
+    aes256_gcm_encrypt, aes256_gcm_decrypt
+}
+use std.common.crypto.chacha20.{chacha20_encrypt}
+use std.common.crypto.chacha20_poly1305.{
+    Chacha20Poly1305Result, chacha20_poly1305_encrypt_checked,
+    chacha20_poly1305_decrypt
+}
+use std.common.crypto.poly1305.{
+    poly1305_init, poly1305_block, poly1305_finalize,
+    poly1305_mac, poly1305_key_gen
+}
+use std.common.crypto.blake2s.{blake2s_hash, blake2s_init, blake2s_update, blake2s_final}
+use std.common.crypto.blake3.{blake3_hash_xof}
+use std.common.crypto.pbkdf2.{
+    pbkdf2_sha1_bytes, pbkdf2_sha256_bytes, pbkdf2_sha256_bytes_pure,
+    pbkdf2_sha384_bytes, pbkdf2_sha512_bytes, pbkdf2_sha512_bytes_pure
+}
+use std.common.crypto.pem.{parse_pem, is_pem}
+use std.common.crypto.tls12_prf.{p_hash_sha256, tls12_prf_sha256}
+
+fn _seq_bytes(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < n:
+        out.push((i & 255).to_u8())
+        i = i + 1
+    out
+
+fn _slice_bytes(src: [u8], start: i64, end_excl: i64) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = start
+    while i < end_excl:
+        out.push(src[i])
+        i = i + 1
+    out
+
+fn _dummy_conn() -> TelnetConnection:
+    TelnetConnection(
+        stream: TcpStream(fd: -1, open: false),
+        connected: false,
+        echo_enabled: false,
+        sga_enabled: false
+    )
+
+describe "nogc_async_mut/net hardening":
+    it "rejects invalid telnet hosts and ports before connecting":
+        expect(telnet_connect("", 23, 100).is_err()).to_equal(true)
+        expect(telnet_connect("host with space", 23, 100).is_err()).to_equal(true)
+        expect(telnet_connect("127.0.0.1:9999", 23, 100).is_err()).to_equal(true)
+        expect(telnet_connect("[::1", 23, 100).is_err()).to_equal(true)
+        expect(telnet_connect("example.com/path", 23, 100).is_err()).to_equal(true)
+        expect(telnet_connect("127.0.0.1", 0, 100).is_err()).to_equal(true)
+        expect(telnet_connect("127.0.0.1", 65536, 100).is_err()).to_equal(true)
+        expect(telnet_connect("127.0.0.1", -1, 100).is_err()).to_equal(true)
+
+    it "handles escaped IAC IAC inside telnet subnegotiation without premature end":
+        val conn = _dummy_conn()
+        # "A" + IAC SB 24 IAC IAC SE "B" IAC SE + "C"
+        # RFC 854: IAC IAC inside SB is literal 0xFF, NOT end-of-subnegotiation.
+        # Only the second IAC SE terminates the subnegotiation, so clean output is "AC".
+        val raw: [u8] = [
+            65u8,
+            255u8, 250u8, 24u8, 255u8, 255u8, 240u8, 66u8, 255u8, 240u8,
+            67u8
+        ]
+        val clean = telnet_process_iac(conn, raw)
+        expect(clean).to_equal([65u8, 67u8])
+
+    it "strips negotiation floods cleanly on disconnected conn":
+        val conn = _dummy_conn()
+        var raw: [u8] = []
+        var i: i64 = 0
+        while i < 100:
+            raw.push(255u8)
+            raw.push(251u8)
+            raw.push(1u8)
+            i = i + 1
+        raw.push(79u8)
+        raw.push(75u8)
+        val clean = telnet_process_iac(conn, raw)
+        expect(clean).to_equal([79u8, 75u8])
+
+    it "rejects CTL injection in telnet_login and NUL in telnet_send":
+        val conn = _dummy_conn()
+        expect(telnet_login(conn, "admin\r\nid", "pw", 100)).to_equal(false)
+        expect(telnet_send(conn, "ok\0bad")).to_equal(false)
+
+    it "keeps pure_server preflight policy green":
+        expect(pure_server_hosted_linux_ssh_preflight().release_ready).to_equal(true)
+        expect(pure_server_hosted_linux_https_preflight().release_ready).to_equal(true)
+
+    it "rejects empty and NUL-containing paths in file_write_bytes":
+        expect(file_write_bytes("", [1u8]).is_err()).to_equal(true)
+        expect(file_write_bytes("a\0b", [1u8]).is_err()).to_equal(true)
+
+describe "common/crypto AEAD/KDF/hash/PEM bounds and streaming":
+    it "roundtrips AES-128-GCM and AES-256-GCM across GHASH block boundaries":
+        val k128 = _seq_bytes(16)
+        val k256 = _seq_bytes(32)
+        val nonce = _seq_bytes(12)
+        val aad = _seq_bytes(17)
+        val pt = _seq_bytes(33)
+        val out128 = aes128_gcm_encrypt(k128, nonce, pt, aad)
+        val ct128 = _slice_bytes(out128, 0, pt.len() as i64)
+        val tag128 = _slice_bytes(out128, pt.len() as i64, out128.len() as i64)
+        match aes128_gcm_decrypt(k128, nonce, ct128, aad, tag128):
+            case AesGcmResult.Ok(dec):
+                expect(dec).to_equal(pt)
+            case AesGcmResult.Err(msg):
+                expect(msg).to_equal("ok")
+        val out256 = aes256_gcm_encrypt(k256, nonce, pt, aad)
+        val ct256 = _slice_bytes(out256, 0, pt.len() as i64)
+        val tag256 = _slice_bytes(out256, pt.len() as i64, out256.len() as i64)
+        match aes256_gcm_decrypt(k256, nonce, ct256, aad, tag256):
+            case AesGcmResult.Ok(dec):
+                expect(dec).to_equal(pt)
+            case AesGcmResult.Err(msg):
+                expect(msg).to_equal("ok")
+
+    it "fails closed in chacha20_encrypt on bad key/nonce and counter wrap":
+        val k32 = _seq_bytes(32)
+        val n12 = _seq_bytes(12)
+        expect(chacha20_encrypt(_seq_bytes(31), 1u32, n12, [1u8])).to_equal([])
+        expect(chacha20_encrypt(k32, 1u32, _seq_bytes(11), [1u8])).to_equal([])
+        # counter = 0xFFFFFFFF allows at most 1 block (64 bytes); 65 bytes wraps to 0.
+        expect(chacha20_encrypt(k32, 0xFFFFFFFFu32, n12, _seq_bytes(65))).to_equal([])
+        expect(chacha20_encrypt(k32, 0xFFFFFFFFu32, n12, _seq_bytes(64)).len()).to_equal(64)
+
+    it "verifies ChaCha20-Poly1305 roundtrip and rejects tampered tag":
+        val k32 = _seq_bytes(32)
+        val n12 = _seq_bytes(12)
+        val aad = _seq_bytes(5)
+        val pt = _seq_bytes(23)
+        match chacha20_poly1305_encrypt_checked(k32, n12, pt, aad):
+            case Chacha20Poly1305Result.Ok(sealed):
+                val ct = _slice_bytes(sealed, 0, pt.len() as i64)
+                val tag = _slice_bytes(sealed, pt.len() as i64, sealed.len() as i64)
+                match chacha20_poly1305_decrypt(k32, n12, ct, aad, tag):
+                    case Chacha20Poly1305Result.Ok(dec):
+                        expect(dec).to_equal(pt)
+                    case Chacha20Poly1305Result.Err(msg):
+                        expect(msg).to_equal("ok")
+                var bad_tag = tag
+                bad_tag[0] = bad_tag[0] ^ 1u8
+                match chacha20_poly1305_decrypt(k32, n12, ct, aad, bad_tag):
+                    case Chacha20Poly1305Result.Err(msg):
+                        expect(msg).to_equal("authentication tag mismatch")
+                    case Chacha20Poly1305Result.Ok(_):
+                        expect("unexpected").to_equal("error")
+            case Chacha20Poly1305Result.Err(msg):
+                expect(msg).to_equal("ok")
+
+    it "fails closed in poly1305 on bad key/nonce and clamps short block_len":
+        expect(poly1305_mac(_seq_bytes(31), [1u8, 2u8])).to_equal([])
+        expect(poly1305_key_gen(_seq_bytes(31), _seq_bytes(12))).to_equal([])
+        expect(poly1305_key_gen(_seq_bytes(32), _seq_bytes(11))).to_equal([])
+        val st = poly1305_block(poly1305_init(_seq_bytes(32)), [1u8, 2u8, 3u8], 16u64, 0u32)
+        expect(poly1305_finalize(st).len()).to_equal(16)
+
+    it "rejects out-of-range blake2s out_len and key length":
+        expect(blake2s_hash([], 0u32, [1u8])).to_equal([])
+        expect(blake2s_hash([], 33u32, [1u8])).to_equal([])
+        expect(blake2s_hash(_seq_bytes(33), 32u32, [1u8])).to_equal([])
+        val bad = blake2s_init([], 33u32)
+        expect(blake2s_final(blake2s_update(bad, [1u8]))).to_equal([])
+
+    it "rejects absurd blake3 XOF output length":
+        expect(blake3_hash_xof([1u8], 0x7FFFFFFFFFFFFFFF)).to_equal([])
+
+    it "rejects invalid PBKDF2 iterations and dk_len across all variants":
+        val pw = _seq_bytes(4)
+        val salt = _seq_bytes(8)
+        expect(pbkdf2_sha1_bytes(pw, salt, 0, 20)).to_equal([])
+        expect(pbkdf2_sha1_bytes(pw, salt, 1, 0)).to_equal([])
+        expect(pbkdf2_sha1_bytes(pw, salt, 1, 0x7FFFFFFFFFFFFFFF)).to_equal([])
+        expect(pbkdf2_sha256_bytes(pw, salt, 0, 32)).to_equal([])
+        expect(pbkdf2_sha256_bytes(pw, salt, 1, -4)).to_equal([])
+        expect(pbkdf2_sha256_bytes_pure(pw, salt, 1, 0x7FFFFFFFFFFFFFFF)).to_equal([])
+        expect(pbkdf2_sha384_bytes(pw, salt, 1, 0)).to_equal([])
+        expect(pbkdf2_sha384_bytes(pw, salt, 1, -1)).to_equal([])
+        expect(pbkdf2_sha384_bytes(pw, salt, 0, 48)).to_equal([])
+        expect(pbkdf2_sha512_bytes(pw, salt, 0, 64)).to_equal([])
+        expect(pbkdf2_sha512_bytes(pw, salt, 1, -1)).to_equal([])
+        expect(pbkdf2_sha512_bytes_pure(pw, salt, 1, 0x7FFFFFFFFFFFFFFF)).to_equal([])
+
+    it "validates PEM labels and parses multi-block PEM linearly":
+        val bad_nl = "-----BEGIN BAD\nLABEL-----\nSGVsbG8=\n-----END BAD\nLABEL-----\n"
+        expect(parse_pem(bad_nl).len()).to_equal(0)
+        val bad_dash = "-----BEGIN -BAD-----\nSGVsbG8=\n-----END -BAD-----\n"
+        expect(parse_pem(bad_dash).len()).to_equal(0)
+        val ok = "-----BEGIN CERTIFICATE-----\nZg==\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nZm8=\n-----END PRIVATE KEY-----\n"
+        val blocks = parse_pem(ok)
+        expect(blocks.len()).to_equal(2)
+        expect(blocks[0].label).to_equal("CERTIFICATE")
+        expect(blocks[1].label).to_equal("PRIVATE KEY")
+        expect(is_pem(ok)).to_equal(true)
+
+    it "bounds TLS 1.2 PRF output length and preserves exact truncation":
+        val secret: list = [1, 2, 3, 4]
+        val seed: list = [5, 6, 7, 8]
+        expect(p_hash_sha256(secret, seed, 0x7FFFFFFFFFFFFFFF).len()).to_equal(0)
+        expect(tls12_prf_sha256(secret, "test label", seed, 12).len()).to_equal(12)
