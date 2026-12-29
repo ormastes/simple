@@ -2,7 +2,7 @@
 
 - Worktree: `C:\dev\wt-win-lane3-verify-b`
 - Branch: `work/rel100-win-essential-close-batch-b-20261229`
-- Base HEAD: `c05dab4de91d29c9aa77f7595ca7a24e4357decc` (`origin/release/1.0.0`)
+- Base HEAD: `c05dab4de91d29c9aa77f7595ca7a24e4357decc` (originally branched from `origin/release/1.0.0` at `c05dab4de91`; rebased onto `ff42df2ebbd0f6a97e64eb05f9844f531bc42bc3`)
 - Host: Windows x86_64 (`DESKTOP-VMF96U6`), bare-metal `ASRock B660M-STX` (`TotalPhysicalMemory=68470026240`, `HypervisorPresent=True`, NOT a Hyper-V dynamic-memory balloon guest), `makensis` NOT installed.
 - Pure-Simple Stage-2 binary (pin `56e6b9de0c24ab443f89b455d635a7e7f13d0e71`):
   - Path: `C:\dev\wt-win-bootstrap-restart\build\bootstrap\pinned-src\pinned-56e6b9de0c24\.simple\storage\build\bootstrap\stage2\x86_64-pc-windows-msvc\simple.exe`
@@ -20,8 +20,8 @@
 |---|--------|--------|--------|
 | 1 | `simple_run_any_spec_invalid_operands_ge_windows_2026-12-16` | HELD `verification_pending` | Stage-2 `test` exits `2` (`CORE-E-OPTIONAL-TOOL`); Stage-2 `run ctx_parse_string_array_spec.spl` fails (`CtxWallMs.ms` type mismatch at `src/app/mcp/main_lazy_ctx_tools.spl:1155:18`); Stage-2 `run interpreter_observed_run_extern_binding_spec.spl` leaked >31.35 GiB WS / 46.93 GiB PM and was terminated. |
 | 2 | `2026-11-15_ctx_capture_truncation_windows_bounded_run_timeout` | HELD `verification_pending` | Stage-2 `test` exits `2` (`CORE-E-OPTIONAL-TOOL`); shared spec `interpreter_observed_run_extern_binding_spec.spl` leaked >31.35 GiB WS / 46.93 GiB PM on Stage-2 `run` (terminated). Remaining `ctx_capture_*` specs were not re-run under Stage-2 `run` after the leak; all 5 pass on pinned seed. |
-| 3 | `windows_host_os_depends_on_os_env_variable_2026-12-25` | **CLOSED (`fixed`/`closed`)** | With `OS` env var unset (`Remove-Item Env:OS`), Stage-2 `simple.exe run` passed both repro (`2/2`, `82.2s`) and prevention (`4/4`, `83.3s`), and Stage-2 `native-build --entry test/fixtures/devhub/native_minio_binary_put/main.spl` succeeded (`rc=0`, `346s`, compiled Windows modules cleanly). Seed also passed both specs (`2/2`, `4/4`) with `OS` unset. |
-| 4 | `windows_core_http_client_unavailable_2026_10_27` | HELD `verification_pending` | C selfchecks + link completeness PASS (`390/4807/0`, closure-strict `86/6030/0`). Stage-2 `native-build` of `native_minio_binary_put/main.spl` succeeded (`rc=0`, `278.7s`); `verify_loopback.py` passed `direct.bin` and `file.bin` (`stage-a`, `stage-c`, `stage-b`, `failures=[]`), **but failed `empty.bin`**: `native binary empty accepted=false detail=invalid HTTP v2 argument` (`src/runtime/runtime_native.c:23093-23096`). |
+| 3 | `windows_host_os_depends_on_os_env_variable_2026-12-25` | HELD `verification_pending` | With `OS` env var unset (`Remove-Item Env:OS`; toolchain env preserved, NOT full `env -i` stripped), Stage-2 `simple.exe run` passed both repro (`2/2`, `82.2s`) and prevention (`4/4`, `83.3s`), and Stage-2 `native-build` succeeded (`rc=0`, `346s`). Reopened from `fixed` to `verification_pending` per PR #21984 review P1 #1: `environment=stripped` (`env -i` with `OS` unset) and `bin/release/x86_64-pc-windows-msvc/simple.exe` release-binary verification remain pending. |
+| 4 | `windows_core_http_client_unavailable_2026_10_27` | HELD `verification_pending` | C selfchecks + link completeness PASS (`390/4807/0`, closure-strict `86/6030/0`). Stage-2 `native-build` of `native_minio_binary_put/main.spl` succeeded (`rc=0`, `278.7s`); `verify_loopback.py` passed `direct.bin` and `file.bin` (`stage-a`, `stage-c`, `stage-b`, `failures=[]`), **but failed `empty.bin`**: `native binary empty accepted=false detail=invalid HTTP v2 argument` (`src/runtime/runtime_native.c:23328-23331`). |
 | 5 | `llvm_plugin_specs_windows_surface_missing_and_timeout_2026-12-24` | HELD `verification_pending` | Stage-2 `SIMPLE_JIT_STRICT=1 SIMPLE_JIT_SPEC_ENTRY=1 simple.exe run llvm_lib_ssa_phi_nary_join_spec.spl` failed at `phase=hir` (`phase 3 FAILED`, `rc=1`, `1027.7s`) with 18 `error[E1003] [E-RETURN-TYPE]` cross-type mismatches in `compiler.hir.*`. Both specs pass on pinned seed (`2/2`, `9/9`). |
 | 6 | `resume_stage3_materialized_links_dir_junction_refusal_2026-11-14` | HELD `verification_pending` (classified v2) | `materialized-consumer-junction-and-crossvol-test.shs` PASS (`5 checks`, `rc=0`), repro/prevention specs PASS on seed (`1/1`, `1/1`). Requires live resumed MSVC Stage-3 replay (`blk_stage3_resume_replay`). |
 | 7 | `windows_balloon_memory_headroom_false_refusal_2026-11-13` | HELD `verification_pending` (classified v2) | `build_memory_reserve_spec.spl` PASS on seed (`18/18`, `rc=0`). Host is bare-metal `ASRock B660M-STX`, not a Hyper-V dynamic-memory balloon guest (`blk_hyperv_balloon_guest`). |
@@ -60,7 +60,7 @@
   - `test/01_unit/app/mcp/ctx_capture_cap_boundary_prevention_spec.spl`: `5/5` (`rc=0`).
   - `test/01_unit/compiler/backend/interpreter_observed_run_extern_binding_spec.spl`: `4/4` (`rc=0`).
 
-### 3. `windows_host_os_depends_on_os_env_variable_2026-12-25` (CLOSED)
+### 3. `windows_host_os_depends_on_os_env_variable_2026-12-25` (HELD `verification_pending`)
 
 - Environment: `Remove-Item Env:OS` (`OS=''`); toolchain env (`PATH`, `SIMPLE_LIB=src`, `SIMPLE_LLVM_MINGW_ROOT=C:\dev\tool\llvm-mingw-20260908-ucrt-x86_64`) remained configured.
 - Stage-2 `simple.exe run` (`OS=''`):
@@ -103,7 +103,7 @@
   loopback native_exit=1 request_attempts=[('/bucket/dir/../direct.bin', 5, '27041e6e01b219382c3f088ed30b721653d18a97734e7bad9ad05c97fcdff0fb'), ('/bucket/file.bin', 5, '27041e6e01b219382c3f088ed30b721653d18a97734e7bad9ad05c97fcdff0fb')] verified_requests=[('/bucket/dir/../direct.bin', 5, '27041e6e01b219382c3f088ed30b721653d18a97734e7bad9ad05c97fcdff0fb'), ('/bucket/file.bin', 5, '27041e6e01b219382c3f088ed30b721653d18a97734e7bad9ad05c97fcdff0fb')] failures=[]
   verify_loopback_rc=1
   ```
-  - Root error site: `src/runtime/runtime_native.c:23093-23096` (`rt_http_request_v2` rejects `body` failing `!body || !(body->flags & RT_CORE_ARRAY_FLAG_BYTES) || body->len < 0 || (body->len > 0 && !body->data)`). Both `direct.bin` and `file.bin` uploaded byte-exact with valid SigV4!
+  - Root error site: `src/runtime/runtime_native.c:23328-23331` (`rt_http_request_v2` rejects `body` failing `!body || !(body->flags & RT_CORE_ARRAY_FLAG_BYTES) || body->len < 0 || (body->len > 0 && !body->data)`). Both `direct.bin` and `file.bin` uploaded byte-exact with valid SigV4!
 - Pinned Rust seed `simple.exe test --mode=interpreter`:
   - `test/01_unit/runtime/http/windows_core_http_client_provider_spec.spl`: `3/3` (`rc=0`).
   - `test/01_unit/runtime/http/windows_core_http_client_prevention_spec.spl`: `3/3` (`rc=0`).
