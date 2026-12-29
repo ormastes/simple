@@ -20,7 +20,9 @@ use std.nogc_async_mut.game2d.loop.driver.{LoopDriver}
 use std.nogc_async_mut.game2d.input.snapshot.{InputSnapshot}
 use std.nogc_async_mut.game2d.time.det_guard.{set_deterministic_mode, enter_callback, leave_callback}
 
+use std.common.game.actions.{GAME_HEADLESS_WATCHDOG_MS}
 use std.common.game.errors.{GameError}
+use std.nogc_async_mut.io.time_ops.{time_now_micros}
 use std.nogc_async_mut.io_runtime.{env_get}
 
 
@@ -58,7 +60,10 @@ fn try_run_config(app: App, config: GameConfig) -> Result<i64, GameError>:
         leave_callback()
         val limit = if max_f > 0: max_f else: 1
         var frame_idx: i64 = 0
+        val deadline_us = time_now_micros() + GAME_HEADLESS_WATCHDOG_MS * 1000
         while frame_idx < limit:
+            if time_now_micros() > deadline_us:
+                return Err(GameError.setup("GAME-RUN-002", "headless run hit its watchdog after {frame_idx} of {limit} frame(s)"))
             driver.step(app, backend, snapshot, step_ns)
             frame_idx = frame_idx + 1
         Ok(frame_idx)
@@ -80,9 +85,9 @@ fn try_run_config(app: App, config: GameConfig) -> Result<i64, GameError>:
 
 fn run_opened_window(app: App, mut backend: SdlBackend, hz: i64, max_frames: i64) -> Result<i64, GameError>:
     """Drive the app until the window closes, or for max_frames when that is
-    positive. A backend without a window is an error: it reports no close
-    event, so the loop would never end."""
-    if backend.window.raw == 0:
+    positive. A run without a limit needs a window: without one no close event
+    ever comes and the loop would never end."""
+    if backend.window.raw == 0 and max_frames <= 0:
         return Err(GameError.setup("GAME-WINDOW-001", "cannot open the game window"))
     val step_ns: i64 = (1_000_000_000 as i64) / hz
     val driver = LoopDriver.new(hz as i32)
