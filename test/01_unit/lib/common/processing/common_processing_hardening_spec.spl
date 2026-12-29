@@ -1,0 +1,54 @@
+use std.spec.{describe, it, expect}
+use std.common.processing.tile_layout.{tile_layout_strided, tile_layout_normalize, tile_layout_validate_write_map}
+use std.common.processing.numeric_index.{NumericJoinIndex}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_top_k_u32_ir.{ProcessingDbTopKU32Ir, processing_db_top_k_u32_cpu}
+
+describe "common processing hardening":
+    it "tile_layout rejects overflowing stride * extent in write map validation":
+        # 2D layout: dim0 extent=16777216 (2^24) stride=1099511627776? No, span check allows
+        # extent * stride when (extent - 1) * stride <= 2^40, so pick extent=2, stride=2^40.
+        # Validate accepts span=2^40, write_map checks floor <= i64 max without overflow.
+        # extent=2, stride=TILE_LAYOUT_MAX_SPAN passes span check ((2-1)*2^40 <= 2^40)
+        # but write_map rejects extent * stride > TILE_LAYOUT_MAX_SPAN without overflow.
+        val over_edge = tile_layout_strided([2], [1099511627776], 0)
+        val over_res = tile_layout_validate_write_map(over_edge)
+        expect(over_res.valid).to_equal(false)
+        expect(over_res.reason).to_equal("tile-layout-span-overflow")
+
+        val valid_edge = tile_layout_strided([2], [549755813888], 0)
+        val valid_res = tile_layout_validate_write_map(valid_edge)
+        expect(valid_res.valid).to_equal(true)
+
+        # Normalize with large valid strides merges contiguous dims cleanly
+        val two_dim = tile_layout_strided([2, 2], [549755813888, 274877906944], 0)
+        val norm = tile_layout_normalize(two_dim)
+        expect(norm.shape.len()).to_equal(1)
+        expect(norm.shape[0]).to_equal(4)
+        expect(norm.strides[0]).to_equal(274877906944)
+
+    it "numeric_index handles negative row_count and out-of-bounds next_row safely":
+        val idx = NumericJoinIndex.with_rows(-5)
+        expect(idx.next_row(-1)).to_equal(-1)
+        expect(idx.next_row(0)).to_equal(-1)
+        expect(idx.next_row(99)).to_equal(-1)
+        expect(idx.first(42)).to_equal(-1)
+
+        val valid = NumericJoinIndex.with_rows(4)
+        valid.insert(7, 0)
+        valid.insert(7, 2)
+        expect(valid.first(7)).to_equal(0)
+        expect(valid.next_row(0)).to_equal(2)
+        expect(valid.next_row(2)).to_equal(-1)
+        expect(valid.next_row(-1)).to_equal(-1)
+        expect(valid.next_row(100)).to_equal(-1)
+
+    it "db_top_k_u32_cpu orders rows cleanly without raw unwrap":
+        val col = ProcessingDbJoinU32Column(
+            values: [30u32, 10u32, 20u32, 5u32],
+            present: [true, true, true, true]
+        )
+        val ir = ProcessingDbTopKU32Ir(keys: col, k: 2, descending: false, missing_last: true)
+        val res = processing_db_top_k_u32_cpu(ir)
+        expect(res.is_ok()).to_equal(true)
+        expect(res.unwrap()).to_equal([3, 1])

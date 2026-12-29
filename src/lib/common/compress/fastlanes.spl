@@ -113,6 +113,8 @@ pub fn fastlanes_unpack_u32(packed: FastLanesPacked, max_count: i64) -> Result<[
     if packed.bit_width == 0:
         return Ok([0u32; n])
 
+    if n > (9223372036854775807 - 31) / packed.bit_width:
+        return Err(CodecError.ResourceLimitExceeded("fastlanes unpack bit count overflow"))
     val needed_words = (n * packed.bit_width + 31) / 32
     if packed.words.len() < needed_words:
         return Err(CodecError.TruncatedInput("fastlanes packed words truncated"))
@@ -172,7 +174,7 @@ pub fn fastlanes_for_encode(values: [i64], transpose_tiles: bool) -> Result<Fast
         if values[i] > max_v:
             max_v = values[i]
         i = i + 1
-    if max_v - min_v > 0xFFFFFFFF:
+    if (min_v < 0 and max_v > 9223372036854775807 + min_v) or max_v - min_v > 0xFFFFFFFF:
         return Err(CodecError.UnsupportedProfile("FOR value span exceeds 32-bit offset range"))
     var offsets: [u32] = [0u32; n]
     i = 0
@@ -215,7 +217,8 @@ pub fn fastlanes_for_filter_range(
 
     # Whole-block range pruning via FOR base and bit-width maximum
     val max_span: i64 = if p.bit_width == 0: 0 else: if p.bit_width == 32: 0xFFFFFFFF else: (1 << p.bit_width) - 1
-    if max_inclusive < block.base or min_inclusive > block.base + max_span:
+    val block_max_overflow = block.base > 9223372036854775807 - max_span
+    if max_inclusive < block.base or (not block_max_overflow and min_inclusive > block.base + max_span):
         return Ok([])
 
     if p.bit_width == 0:
@@ -226,6 +229,8 @@ pub fn fastlanes_for_filter_range(
             k = k + 1
         return Ok(all_idx)
 
+    if n > (9223372036854775807 - 31) / p.bit_width:
+        return Err(CodecError.ResourceLimitExceeded("fastlanes filter bit count overflow"))
     val needed_words = (n * p.bit_width + 31) / 32
     if p.words.len() < needed_words:
         return Err(CodecError.TruncatedInput("fastlanes filter words truncated"))
@@ -252,8 +257,11 @@ pub fn fastlanes_for_filter_range(
 
 pub fn fastlanes_for_filter_gt(block: FastLanesForBlock, threshold: i64, max_count: i64) -> Result<[i64], CodecError>:
     """Fused decode + greater-than predicate returning matching logical indices."""
+    if threshold == 9223372036854775807:
+        return Ok([])
     val max_span: i64 = if block.packed.bit_width == 0: 0 else: if block.packed.bit_width == 32: 0xFFFFFFFF else: (1 << block.packed.bit_width) - 1
-    fastlanes_for_filter_range(block, threshold + 1, block.base + max_span, max_count)
+    val upper = if block.base > 9223372036854775807 - max_span: 9223372036854775807 else: block.base + max_span
+    fastlanes_for_filter_range(block, threshold + 1, upper, max_count)
 
 # ============================================================================
 # Delta + RLE Columnar Encoders
@@ -276,8 +284,14 @@ pub fn fastlanes_delta_encode(monotonic_values: [i64], transpose_tiles: bool) ->
     deltas[0] = 0u32
     var i: i64 = 1
     while i < n:
-        val d = monotonic_values[i] - monotonic_values[i - 1]
-        if d < 0 or d > 0xFFFFFFFF:
+        val cur = monotonic_values[i]
+        val prev = monotonic_values[i - 1]
+        if cur < prev:
+            return Err(CodecError.UnsupportedProfile("delta encode requires non-decreasing sequence with delta <= u32::MAX"))
+        if prev < 0 and cur > 9223372036854775807 + prev:
+            return Err(CodecError.UnsupportedProfile("delta encode requires non-decreasing sequence with delta <= u32::MAX"))
+        val d = cur - prev
+        if d > 0xFFFFFFFF:
             return Err(CodecError.UnsupportedProfile("delta encode requires non-decreasing sequence with delta <= u32::MAX"))
         deltas[i] = d as u32
         i = i + 1
@@ -341,7 +355,7 @@ pub fn fastlanes_rle_decode(block: FastLanesRleBlock, max_count: i64) -> Result<
     while r < block.values.len():
         val v = block.values[r]
         val cnt: i64 = (block.run_lengths[r] as i64) & 0xFFFFFFFF
-        if out.len() + cnt > max_count:
+        if cnt > max_count - out.len():
             return Err(CodecError.ResourceLimitExceeded("RLE expanded size exceeds limit {max_count}"))
         var k: i64 = 0
         while k < cnt:

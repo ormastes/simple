@@ -3,11 +3,12 @@ use std.common.compress.zstd_types.{read_u32_le, append_bytes, compression_simd_
 use std.common.compress.types.{CompressionSimdTier}
 use std.common.compress.zstd_fse.{ZstdFseDecodeTable, zstd_fse_parse_normalized_counts, zstd_fse_build_decode_table}
 use std.common.compress.zstd_types.{ZstdFrameHeader, ZstdHufTableState, ZstdRepeatOffsets, ZstdSequenceTableHistory, ZSTD_LL_MAX_TABLE_LOG, ZSTD_ML_MAX_TABLE_LOG, ZSTD_OF_MAX_TABLE_LOG}
-use std.common.compress.zstd_seq.{_zstd_parse_sequence_count, _zstd_parse_sequence_modes, _zstd_parse_sequence_tables, _zstd_decode_fse_sequences, _zstd_execute_sequences, _zstd_default_sequence_table_history}
+use std.common.compress.zstd_seq.{_zstd_parse_sequence_count, _zstd_parse_sequence_modes, _zstd_parse_sequence_tables, _zstd_decode_fse_sequences, _zstd_execute_sequences_bounded, _zstd_default_sequence_table_history}
 use std.common.compress.zstd_literals.{_zstd_parse_literals_section, _zstd_huf_build_table_from_weights_msb, _zstd_parse_direct_weights}
 use std.common.compress.zstd_frame.{_zstd_parse_frame_header, _zstd_xxh64_bytes_for_tier}
 
 val ZSTD_DICT_MAGIC: u32 = 0xEC30A437u32
+val ZSTD_MAX_DECOMPRESSED_BYTES: i64 = 256 * 1024 * 1024
 
 # RFC 8478 §6 dictionary-state bundle. Used to seed the per-frame decoder when
 # a dictionary is referenced by the frame header.
@@ -175,6 +176,10 @@ fn _zstd_decompress_frame_for_tier_with_dictionary(input: [u8], tier: Compressio
         if header_res.is_err():
             return Err(header_res.unwrap_err())
         val frame_header = header_res.unwrap()
+        if frame_header.content_size.is_some():
+            val declared_cs = frame_header.content_size ?? 0
+            if declared_cs < 0 or declared_cs > ZSTD_MAX_DECOMPRESSED_BYTES - out.len():
+                return Err(CompressionError.SizeLimitExceeded(ZSTD_MAX_DECOMPRESSED_BYTES))
         val dictionary_state_res = _zstd_frame_dictionary_state(frame_header.dictionary_id, dictionary_bytes, dictionary_id)
         val dictionary_state: ZstdDictionaryState = match dictionary_state_res:
             case Ok(decoded): decoded
@@ -198,9 +203,12 @@ fn _zstd_decompress_frame_for_tier_with_dictionary(input: [u8], tier: Compressio
             val last_block = header & 1
             val block_type = (header >> 1) & 0x03
             val block_size = (header >> 3) & 0x1FFFFF
+            val remaining_budget = ZSTD_MAX_DECOMPRESSED_BYTES - out.len() - (frame_out.len() - frame_prefix_len)
             if block_type == 0:
-                if pos + block_size > input.len():
+                if block_size > input.len() - pos:
                     return Err(CompressionError.TruncatedInput("zstd raw block"))
+                if block_size > remaining_budget:
+                    return Err(CompressionError.SizeLimitExceeded(ZSTD_MAX_DECOMPRESSED_BYTES))
                 frame_out = append_bytes(frame_out, input.slice(pos, pos + block_size))
                 pos = pos + block_size
             elif block_type == 1:
@@ -208,6 +216,8 @@ fn _zstd_decompress_frame_for_tier_with_dictionary(input: [u8], tier: Compressio
                     return Err(CompressionError.CorruptStream("zstd empty rle block"))
                 if pos >= input.len():
                     return Err(CompressionError.TruncatedInput("zstd rle byte"))
+                if block_size > remaining_budget:
+                    return Err(CompressionError.SizeLimitExceeded(ZSTD_MAX_DECOMPRESSED_BYTES))
                 var i = 0
                 while i < block_size:
                     frame_out.push(input[pos])
@@ -216,9 +226,9 @@ fn _zstd_decompress_frame_for_tier_with_dictionary(input: [u8], tier: Compressio
             elif block_type == 2:
                 if block_size == 0:
                     return Err(CompressionError.CorruptStream("zstd empty compressed block"))
-                val block_end = pos + block_size
-                if block_end > input.len():
+                if block_size > input.len() - pos:
                     return Err(CompressionError.TruncatedInput("zstd compressed block"))
+                val block_end = pos + block_size
                 val literals_res = _zstd_parse_literals_section(input, pos, block_end, huffman_table_state)
                 val (literals, next_huffman_table_state) = match literals_res:
                     case Ok(decoded): decoded
@@ -249,7 +259,8 @@ fn _zstd_decompress_frame_for_tier_with_dictionary(input: [u8], tier: Compressio
                     val sequences_decoded = match sequences_decoded_res:
                         case Ok(decoded): decoded
                         case Err(reason): return Err(reason)
-                    val executed_res = _zstd_execute_sequences(frame_out, literals.literals, sequences_decoded, repeat_offsets)
+                    val max_frame_out = frame_prefix_len + (ZSTD_MAX_DECOMPRESSED_BYTES - out.len())
+                    val executed_res = _zstd_execute_sequences_bounded(frame_out, literals.literals, sequences_decoded, repeat_offsets, max_frame_out)
                     (frame_out, repeat_offsets) = match executed_res:
                         case Ok(decoded): decoded
                         case Err(reason): return Err(reason)
@@ -257,6 +268,8 @@ fn _zstd_decompress_frame_for_tier_with_dictionary(input: [u8], tier: Compressio
                 else:
                     if pos != block_end:
                         return Err(CompressionError.CorruptStream("zstd zero-sequence compressed block has trailing bytes"))
+                    if literals.literals.len() > remaining_budget:
+                        return Err(CompressionError.SizeLimitExceeded(ZSTD_MAX_DECOMPRESSED_BYTES))
                     frame_out = append_bytes(frame_out, literals.literals)
                 pos = block_end
             else:

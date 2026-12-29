@@ -477,6 +477,8 @@ fn inflate_fixed(input: ByteSpan) -> ByteBuffer:
         return out
     var done = 0
     var saw_end = false
+    var hist: [u8] = []
+    val max_output: i64 = 256 * 1024 * 1024
     while done == 0 and r.eof() == false:
         # Inline inflate_fixed_litlen_sym: decode one lit/len symbol
         var sym = -1
@@ -520,9 +522,13 @@ fn inflate_fixed(input: ByteSpan) -> ByteBuffer:
             done = 1
         else:
             if sym < 256:
-                out.push_byte(sym)
+                if hist.len() >= max_output:
+                    return ByteBuffer.new()
+                hist.push(sym.to_u8())
             else:
                 val lsym = sym
+                if lsym > 285:
+                    return ByteBuffer.new()
                 val lextra = deflate_length_extra(lsym)
                 val lbase = deflate_length_base(lsym)
                 var mlen = lbase
@@ -550,21 +556,19 @@ fn inflate_fixed(input: ByteSpan) -> ByteBuffer:
                 var dist = dbase
                 if dextra > 0:
                     dist = dist + r.read_bits(dextra)
-                val hist_sp = out.freeze()
-                val hist_len = hist_sp.len()
+                val hist_len = hist.len()
                 if dist <= 0 or dist > hist_len:
+                    return ByteBuffer.new()
+                if mlen < 0 or mlen > max_output - hist_len:
                     return ByteBuffer.new()
                 var k = 0
                 while k < mlen:
-                    val current = out.freeze()
-                    val idx = current.len() - dist
-                    var bv = 0
-                    if idx >= 0 and idx < current.len():
-                        bv = current.get(idx).to_i64()
-                    out.push_byte(bv)
+                    val idx = hist.len() - dist
+                    hist.push(hist[idx])
                     k = k + 1
     if not saw_end:
         return ByteBuffer.new()
+    out.push_bytes(hist)
     out
 
 # ============================================================================

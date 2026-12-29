@@ -1,0 +1,166 @@
+use std.spec.{describe, it, expect}
+use std.common.compress.types.{CompressionError, CompressionCodec}
+use std.common.compress.deflate.{deflate_compress_sync_flush, deflate_decompress_eof, deflate_compress, deflate_decompress}
+use std.common.compress.gdeflate.{gdeflate_compress, gdeflate_decompress}
+use std.common.compress.utilities.{read_u16_le, read_u32_le, read_u64_le, push_many_byte, append_bytes_range, append_self_overlap_copy, append_literal_copy, decode_match_extension_length}
+use std.common.compress.lz4.{_lz4_decode_block, lz4_decompress_frame, lz4_compress_frame}
+use std.common.compress.utilities.{default_compression_options}
+use std.common.compress.zstd_fse.{zstd_fse_build_decode_table}
+use std.common.compress.zstd_dict.{_zstd_decompress_frame_for_tier_with_dictionary}
+use std.common.compress.types.{CompressionSimdTier}
+use std.common.compress.zstd_seq.{_zstd_execute_sequences_bounded, ZstdSequence, ZstdRepeatOffsets}
+use std.common.compress.lzma2_xz_format.{_vli_decode, lzma2_decode_payload, _decode_xz_block}
+use std.common.compress.rans.{rans_encode_interleaved, rans_decode_interleaved}
+use std.common.compress.fastlanes.{fastlanes_for_encode, fastlanes_delta_encode, fastlanes_for_filter_gt, fastlanes_unpack_u32, FastLanesPacked, fastlanes_rle_decode, FastLanesRleBlock}
+use std.common.compress.snappy.{snappy_compress, try_snappy_decompress}
+use std.common.compress.typed.deflate_typed.{deflate_fixed, inflate_fixed}
+use std.common.compress.typed.lz4_typed.{lz4_compress as typed_lz4_compress, lz4_decompress as typed_lz4_decompress}
+use std.common.compress.typed.lzma2_typed.{RangeDecoder}
+use std.common.bytes.span.{ByteSpan}
+
+describe "common compress hardening":
+    it "deflate_decompress_eof round-trips valid data and rejects corrupt streams":
+        val sample: [u8] = [65u8, 66u8, 67u8, 65u8, 66u8, 67u8, 65u8, 66u8, 67u8]
+        val comp = deflate_compress(sample)
+        val dec = deflate_decompress_eof(comp)
+        expect(dec.is_ok()).to_equal(true)
+        expect(dec.unwrap()).to_equal(sample)
+
+        val sync_comp = deflate_compress_sync_flush(sample)
+        expect(sync_comp.is_ok()).to_equal(true)
+        val sync_dec = deflate_decompress_eof(sync_comp.unwrap())
+        expect(sync_dec.is_ok()).to_equal(true)
+        expect(sync_dec.unwrap()).to_equal(sample)
+
+        val bad = deflate_decompress_eof([0xFFu8, 0xFFu8, 0xFFu8])
+        expect(bad.is_err()).to_equal(true)
+
+    it "gdeflate_decompress rejects negative budget and oversized lane length":
+        val sample: [u8] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8]
+        val comp = gdeflate_compress(sample, 2)
+        expect(comp.is_ok()).to_equal(true)
+        val bytes = comp.unwrap()
+        val ok = gdeflate_decompress(bytes, 1024)
+        expect(ok.is_ok()).to_equal(true)
+        expect(ok.unwrap()).to_equal(sample)
+        expect(gdeflate_decompress(bytes, -1).is_err()).to_equal(true)
+        expect(gdeflate_decompress(bytes, 3).is_err()).to_equal(true)
+
+    it "gdeflate_decompress rejects a lane whose deflate stream exceeds declared lane length":
+        # Header: 'GDEF' v1 lanes=1 reserved=0,0 total_len=4; lane0 orig=4 comp=<len>
+        val big: [u8] = [65u8, 65u8, 65u8, 65u8, 65u8, 65u8, 65u8, 65u8, 65u8, 65u8, 65u8, 65u8]
+        val lane_stream = deflate_compress(big)
+        var frame: [u8] = [
+            0x47u8, 0x44u8, 0x45u8, 0x46u8,
+            1u8, 1u8, 0u8, 0u8,
+            4u8, 0u8, 0u8, 0u8,
+            4u8, 0u8, 0u8, 0u8,
+            (lane_stream.len() & 0xFF) as u8,
+            ((lane_stream.len() >> 8) & 0xFF) as u8,
+            ((lane_stream.len() >> 16) & 0xFF) as u8,
+            ((lane_stream.len() >> 24) & 0xFF) as u8
+        ]
+        var i = 0
+        while i < lane_stream.len():
+            frame.push(lane_stream[i])
+            i = i + 1
+        val res = gdeflate_decompress(frame, 1024)
+        expect(res.is_err()).to_equal(true)
+
+    it "utilities reject negative offsets, overflow lengths, and negative counts":
+        val buf: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        expect(read_u16_le(buf, -1).is_err()).to_equal(true)
+        expect(read_u32_le(buf, -1).is_err()).to_equal(true)
+        expect(read_u64_le(buf, -1).is_err()).to_equal(true)
+        expect(read_u64_le(buf, 9223372036854775800).is_err()).to_equal(true)
+        expect(push_many_byte([1u8], 9u8, -5)).to_equal([1u8])
+        expect(append_bytes_range([1u8], buf, -3, 2)).to_equal([1u8, 1u8, 2u8])
+        expect(append_bytes_range([1u8], buf, 6, 99)).to_equal([1u8, 7u8, 8u8])
+        expect(append_self_overlap_copy(buf, 1, -1).is_err()).to_equal(true)
+        expect(append_literal_copy([], buf, -1, 2, "t").is_err()).to_equal(true)
+        expect(append_literal_copy([], buf, 1, 9223372036854775807, "t").is_err()).to_equal(true)
+        expect(decode_match_extension_length(0, buf, -1, "t").is_err()).to_equal(true)
+        expect(decode_match_extension_length(9223372036854775807, [1u8], 0, "t").is_err()).to_equal(true)
+
+    it "lz4 rejects truncated extended literal length and oversized block bounds":
+        # Token 0xF0 followed by 0xFF with no terminating byte
+        val trunc: [u8] = [0xF0u8, 0xFFu8]
+        expect(_lz4_decode_block(trunc, 0, trunc.len(), 64).is_err()).to_equal(true)
+        # Overflowing length check
+        expect(_lz4_decode_block([0x00u8], 0, 9223372036854775807, 64).is_err()).to_equal(true)
+        val sample: [u8] = [1u8, 2u8, 3u8, 4u8, 1u8, 2u8, 3u8, 4u8, 1u8, 2u8, 3u8, 4u8, 1u8, 2u8, 3u8, 4u8]
+        val frame = lz4_compress_frame(sample, default_compression_options(CompressionCodec.lz4))
+        val dec = lz4_decompress_frame(frame)
+        expect(dec.is_ok()).to_equal(true)
+        expect(dec.unwrap()).to_equal(sample)
+
+    it "zstd rejects oversized FSE table_log, oversized declared content_size, and bounded sequences":
+        expect(zstd_fse_build_decode_table(16, [32768, 32768]).is_err()).to_equal(true)
+        # Minimal zstd header with single_segment=1, fcs=3 (8-byte LE content_size = 512 MiB)
+        var oversized_hdr: [u8] = [
+            0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8,
+            0xE0u8,
+            0x00u8, 0x00u8, 0x00u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8
+        ]
+        val dec = _zstd_decompress_frame_for_tier_with_dictionary(oversized_hdr, CompressionSimdTier.scalar, None, None)
+        expect(dec.is_err()).to_equal(true)
+        val seqs: [ZstdSequence] = [ZstdSequence(literal_length: 0, match_length: 10, offset_value: 4)]
+        val hist = ZstdRepeatOffsets(rep1: 1, rep2: 4, rep3: 8)
+        expect(_zstd_execute_sequences_bounded([65u8], [], seqs, hist, 5).is_err()).to_equal(true)
+
+    it "xz/lzma2 rejects overflowing VLI and enforces payload max_output":
+        # 10 bytes: 9 bytes of 0xFF followed by 0x02 (bits 1..6 set at shift 63)
+        val bad_vli: [u8] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x02u8]
+        expect(_vli_decode(bad_vli, 0).is_err()).to_equal(true)
+        # Uncompressed LZMA2 chunk declaring 4 bytes with max_output=2
+        val raw_lzma2: [u8] = [0x01u8, 0x00u8, 0x03u8, 1u8, 2u8, 3u8, 4u8, 0x00u8]
+        expect(lzma2_decode_payload(raw_lzma2, 0, 2).is_err()).to_equal(true)
+
+    it "rans rejects duplicate symbol entries and negative max_output":
+        val sample: [u8] = [1u8, 1u8, 1u8, 2u8, 2u8, 3u8, 4u8, 5u8]
+        val enc = rans_encode_interleaved(sample)
+        val ok = rans_decode_interleaved(enc, 64)
+        expect(ok.is_ok()).to_equal(true)
+        expect(ok.unwrap()).to_equal(sample)
+        expect(rans_decode_interleaved(enc, -1).is_err()).to_equal(true)
+        # Crafted rANS header with active_count=2 both naming symbol 0
+        var dup: [u8] = [
+            0x52u8, 0x41u8, 0x4Eu8, 0x53u8,
+            1u8, 12u8, 4u8, 0u8,
+            4u8, 0u8, 0u8, 0u8,
+            2u8, 0u8,
+            0u8, 0x00u8, 0x08u8,
+            0u8, 0x00u8, 0x08u8
+        ]
+        expect(rans_decode_interleaved(dup, 64).is_err()).to_equal(true)
+
+    it "fastlanes handles extreme i64 spans and overflow thresholds safely":
+        expect(fastlanes_for_encode([-9000000000000000000, 9000000000000000000], false).is_err()).to_equal(true)
+        expect(fastlanes_delta_encode([-9000000000000000000, 9000000000000000000], false).is_err()).to_equal(true)
+        val packed = FastLanesPacked(count: 1000000000000000000, bit_width: 32, transposed: false, words: [])
+        expect(fastlanes_unpack_u32(packed, 1000000000000000000).is_err()).to_equal(true)
+        val blk_r = fastlanes_for_encode([10, 20, 30], false)
+        expect(blk_r.is_ok()).to_equal(true)
+        val gt_max = fastlanes_for_filter_gt(blk_r.unwrap(), 9223372036854775807, 16)
+        expect(gt_max.is_ok()).to_equal(true)
+        expect(gt_max.unwrap().len()).to_equal(0)
+        val rle = FastLanesRleBlock(values: [1], run_lengths: [10u32], total_count: 1)
+        expect(fastlanes_rle_decode(rle, 5).is_err()).to_equal(true)
+
+    it "snappy round-trips and typed codecs guard negative lengths and zero range":
+        val sample: [u8] = [65u8, 66u8, 67u8, 68u8, 65u8, 66u8, 67u8, 68u8]
+        val s_enc = snappy_compress(sample)
+        val s_dec = try_snappy_decompress(s_enc)
+        expect(s_dec.is_ok()).to_equal(true)
+        expect(s_dec.unwrap()).to_equal(sample)
+
+        val d_enc = deflate_fixed(ByteSpan.new(sample))
+        val d_dec = inflate_fixed(d_enc.freeze())
+        expect(d_dec.to_bytes()).to_equal(sample)
+
+        val l_enc = typed_lz4_compress(ByteSpan.new(sample))
+        expect(typed_lz4_decompress(l_enc, -1).len()).to_equal(0)
+        expect(typed_lz4_decompress(l_enc, sample.len()).to_bytes()).to_equal(sample)
+
+        var rd = RangeDecoder(range_val: 0, code_val: 0, data: [], pos: 0)
+        expect(rd.decode_bit(1024)).to_equal(0)

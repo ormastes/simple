@@ -8,6 +8,8 @@ val SNAPPY_MAX_OFFSET_1: i64 = 2047
 val SNAPPY_MAX_OFFSET_2: i64 = 65535
 
 fn _snappy_encode_varint(value: i64) -> [u8]:
+    if value < 0:
+        return [0u8]
     var result: [u8] = []
     var remaining = value
     while remaining >= 0x80:
@@ -211,6 +213,8 @@ pub fn try_snappy_decompress(data: [u8]) -> Result<[u8], CompressionError>:
         return Err(CompressionError.CorruptStream("snappy varint length"))
     if pos > 1 and uncompressed_len < (1 << ((pos - 1) * 7)):
         return Err(CompressionError.CorruptStream("snappy varint length"))
+    if uncompressed_len < 0:
+        return Err(CompressionError.CorruptStream("snappy negative uncompressed length"))
     if uncompressed_len == 0:
         if pos != data.len():
             return Err(CompressionError.CorruptStream("snappy trailing data after empty block"))
@@ -252,9 +256,9 @@ pub fn try_snappy_decompress(data: [u8]) -> Result<[u8], CompressionError>:
                     return Err(CompressionError.TruncatedInput("snappy literal length"))
                 literal_len = (data[pos].to_i64() | (data[pos + 1].to_i64() << 8) | (data[pos + 2].to_i64() << 16) | (data[pos + 3].to_i64() << 24)) + 1
                 pos = pos + 4
-            if pos + literal_len > data.len():
+            if literal_len <= 0 or literal_len > data.len() - pos:
                 return Err(CompressionError.TruncatedInput("snappy literal body"))
-            if dst.len() + literal_len > uncompressed_len:
+            if literal_len > uncompressed_len - dst.len():
                 return Err(CompressionError.CorruptStream("snappy decoded length overrun"))
             dst = append_bytes(dst, data.slice(pos, pos + literal_len))
             pos = pos + literal_len
@@ -268,7 +272,7 @@ pub fn try_snappy_decompress(data: [u8]) -> Result<[u8], CompressionError>:
             pos = pos + 1
             if offset == 0 or offset > dst.len():
                 return Err(CompressionError.CorruptStream("snappy invalid copy-1 offset"))
-            if dst.len() + copy_len > uncompressed_len:
+            if copy_len > uncompressed_len - dst.len():
                 return Err(CompressionError.CorruptStream("snappy decoded length overrun"))
             val copy_res = append_self_overlap_copy(dst, offset, copy_len)
             dst = match copy_res:
@@ -277,13 +281,13 @@ pub fn try_snappy_decompress(data: [u8]) -> Result<[u8], CompressionError>:
         elif element_type == 2:
             val copy_len = ((tag >> 2) & 0x3F) + 1
             pos = pos + 1
-            if pos + 2 > data.len():
+            if data.len() - pos < 2:
                 return Err(CompressionError.TruncatedInput("snappy copy-2 offset"))
             val offset = data[pos].to_i64() | (data[pos + 1].to_i64() << 8)
             pos = pos + 2
             if offset == 0 or offset > dst.len():
                 return Err(CompressionError.CorruptStream("snappy invalid copy-2 offset"))
-            if dst.len() + copy_len > uncompressed_len:
+            if copy_len > uncompressed_len - dst.len():
                 return Err(CompressionError.CorruptStream("snappy decoded length overrun"))
             val copy_res = append_self_overlap_copy(dst, offset, copy_len)
             dst = match copy_res:
@@ -292,13 +296,13 @@ pub fn try_snappy_decompress(data: [u8]) -> Result<[u8], CompressionError>:
         else:
             val copy_len = ((tag >> 2) & 0x3F) + 1
             pos = pos + 1
-            if pos + 4 > data.len():
+            if data.len() - pos < 4:
                 return Err(CompressionError.TruncatedInput("snappy copy-4 offset"))
             val offset = data[pos].to_i64() | (data[pos + 1].to_i64() << 8) | (data[pos + 2].to_i64() << 16) | (data[pos + 3].to_i64() << 24)
             pos = pos + 4
             if offset == 0 or offset > dst.len():
                 return Err(CompressionError.CorruptStream("snappy invalid copy-4 offset"))
-            if dst.len() + copy_len > uncompressed_len:
+            if copy_len > uncompressed_len - dst.len():
                 return Err(CompressionError.CorruptStream("snappy decoded length overrun"))
             val copy_res = append_self_overlap_copy(dst, offset, copy_len)
             dst = match copy_res:
