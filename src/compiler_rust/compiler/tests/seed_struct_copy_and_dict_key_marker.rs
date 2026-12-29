@@ -228,6 +228,66 @@ fn main() -> i64:
     assert_eq!(copies, 0, "return_owned_local must not double-copy an owned local");
 }
 
+/// SimpleOS lost its network: `g_netstack!.poll_at(..)` changed a copy.
+#[test]
+fn force_unwrap_is_a_place_for_writes_and_a_copy_for_bindings() {
+    let src = r#"
+struct Driver:
+    last: i64
+    me receive() -> i64:
+        self.last = self.last + 1
+        self.last
+
+struct Service:
+    driver: Driver
+    n: i64
+    me poll() -> i64:
+        self.driver.receive()
+    me set(n: i64, last: i64):
+        self.n = n
+        self.driver.last = last
+
+struct Holder:
+    service: Service?
+
+var g_service: Service? = nil
+
+fn fresh() -> Service:
+    Service(driver: Driver(last: 0), n: 0)
+
+fn taken() -> Service:
+    g_service!
+
+fn main() -> i64:
+    g_service = Some(fresh())
+    g_service!.poll()
+    if g_service!.poll() != 2: return 1
+    g_service!.set(5, 40)
+    if g_service!.n != 5 or g_service!.driver.last != 40: return 2
+    var local: Service? = Some(fresh())
+    local!.poll()
+    if local!.poll() != 2: return 3
+    var h = Holder(service: Some(fresh()))
+    h.service!.poll()
+    if h.service!.poll() != 2: return 4
+    # A binding, a stored element and a returned value are copies.
+    var bound = g_service!
+    bound.n = 9
+    bound.driver.last = 9
+    var list = [g_service!]
+    list[0].n = 8
+    var back = taken()
+    back.driver.last = 7
+    var wrapped = Holder(service: Some(g_service!))
+    wrapped.service!.set(6, 6)
+    if g_service!.n != 5 or g_service!.driver.last != 40: return 5
+    if bound.n != 9 or list[0].n != 8 or back.driver.last != 7 or wrapped.service!.n != 6: return 6
+    0
+"#;
+    assert_eq!(run_interp_i64(src), 0, "interpreter");
+    assert_eq!(run_jit_i64(src), 0, "cranelift JIT");
+}
+
 #[test]
 fn struct_in_list_tuple_and_optional_copies_on_store_and_extract() {
     let src = r#"

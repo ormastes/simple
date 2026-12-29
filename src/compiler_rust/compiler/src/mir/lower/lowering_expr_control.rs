@@ -183,7 +183,12 @@ impl<'a> MirLowerer<'a> {
         let else_shared = else_branch
             .as_ref()
             .is_some_and(|e| self.hir_expr_yields_shared_struct(e));
-        let copy_mixed_shared_branch = self.copies_as_value_struct(expr_ty) && (then_shared != else_shared);
+        // An arm that never reaches the merge (the failure arm of `x!` and `x?`)
+        // is not a fresh value: a copy would lose what `x!.method()` writes.
+        let copy_mixed_shared_branch = self.copies_as_value_struct(expr_ty)
+            && then_shared != else_shared
+            && !Self::arm_never_merges(then_branch)
+            && !else_branch.as_ref().is_some_and(|e| Self::arm_never_merges(e));
 
         // Lower then branch
         let saved_zero_int_locals = self.zero_int_locals.clone();
@@ -285,6 +290,15 @@ impl<'a> MirLowerer<'a> {
         self.zero_int_locals.clear();
         self.array_capacity_local_sources.clear();
         Ok(dest)
+    }
+
+    /// True when evaluating `arm` always leaves the enclosing `if`.
+    fn arm_never_merges(arm: &HirExpr) -> bool {
+        match &arm.kind {
+            HirExprKind::BuiltinCall { name, .. } => name == "rt_panic",
+            HirExprKind::Block(stmts) => matches!(stmts.last(), Some(HirStmt::Return(_))),
+            _ => false,
+        }
     }
 
     pub(super) fn lower_let_in_expr(
