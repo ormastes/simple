@@ -63,17 +63,17 @@ fn ws_handshake_text_to_bytes(input: text) -> List<i64>:
     result
 
 fn ws_bytes_to_text(bytes: List<i64>) -> text:
-    var result = ""
+    var parts: [text] = []
     val len = bytes.length()
     var i = 0
 
     while i < len:
         val raw = bytes[i]
         val byte = if raw < 0: 63 else: raw & 0xFF
-        result = result + char_from_code(byte)
+        parts.push(char_from_code(byte))
         i = i + 1
 
-    result
+    parts.join("")
 
 fn base64_encode(input: text) -> text:
     base64_encode_bytes(crypto_text_to_bytes(input))
@@ -276,7 +276,20 @@ fn compute_websocket_accept(key: text) -> text:
     val concatenated = key + WEBSOCKET_GUID
     base64_encode_bytes(sha1_bytes(crypto_text_to_bytes(concatenated)))
 
+fn _ws_header_value_safe(value: text) -> bool:
+    if value.byte_len() == 0:
+        return false
+    for raw in value.bytes():
+        val b = raw as i64
+        if b <= 32 or b >= 127:
+            return false
+    true
+
 fn build_upgrade_request(host: text, path: text, key: text) -> text:
+    if not _ws_header_value_safe(host) or not _ws_header_value_safe(path) or not _ws_header_value_safe(key):
+        return ""
+    if not path.starts_with("/"):
+        return ""
     val line1 = "GET {path} HTTP/1.1\r\n"
     val line2 = "Host: {host}\r\n"
     val line3 = "Upgrade: websocket\r\n"
@@ -287,32 +300,65 @@ fn build_upgrade_request(host: text, path: text, key: text) -> text:
 
     line1 + line2 + line3 + line4 + line5 + line6 + line7
 
-fn parse_upgrade_response(response: text) -> i64:
-    val has_101 = response.contains("101")
-    val has_upgrade = response.contains("Upgrade: websocket")
-    val has_connection = response.contains("Connection: Upgrade")
+fn _ws_connection_has_upgrade(value: text) -> bool:
+    for token in value.to_lower().split(","):
+        if token.trim() == "upgrade":
+            return true
+    false
 
-    if has_101:
-        if has_upgrade:
-            if has_connection:
-                1
-            else:
-                0
-        else:
-            0
+fn parse_upgrade_response(response: text) -> i64:
+    val lines = response.split("\r\n")
+    if lines.length() < 2:
+        return 0
+    val status_line = lines[0]
+    val status_parts = status_line.split(" ")
+    if status_parts.length() < 2:
+        return 0
+    if status_parts[0] != "HTTP/1.1" or status_parts[1] != "101":
+        return 0
+    var has_upgrade = false
+    var has_connection = false
+    var i = 1
+    while i < lines.length():
+        val line = lines[i]
+        if line == "":
+            break
+        val colon = line.index_of(":")
+        if colon > 0:
+            val name = line.substring(0, colon).trim().to_lower()
+            val value = line.substring(colon + 1, line.byte_len()).trim()
+            if name == "upgrade" and value.to_lower() == "websocket":
+                has_upgrade = true
+            elif name == "connection" and _ws_connection_has_upgrade(value):
+                has_connection = true
+        i = i + 1
+    if has_upgrade and has_connection:
+        1
     else:
         0
 
 fn validate_websocket_accept(response: text, key: text) -> i64:
     val expected = compute_websocket_accept(key)
-    val header = "Sec-WebSocket-Accept: {expected}"
-
-    if response.contains(header):
-        1
-    else:
-        0
+    val lines = response.split("\r\n")
+    var i = 1
+    while i < lines.length():
+        val line = lines[i]
+        if line == "":
+            break
+        val colon = line.index_of(":")
+        if colon > 0:
+            val name = line.substring(0, colon).trim().to_lower()
+            if name == "sec-websocket-accept":
+                val value = line.substring(colon + 1, line.byte_len()).trim()
+                if value == expected:
+                    return 1
+                return 0
+        i = i + 1
+    0
 
 fn build_upgrade_response(key: text) -> text:
+    if not _ws_header_value_safe(key):
+        return ""
     val accept = compute_websocket_accept(key)
     val line1 = "HTTP/1.1 101 Switching Protocols\r\n"
     val line2 = "Upgrade: websocket\r\n"
@@ -329,9 +375,13 @@ fn extract_websocket_key(request: text) -> text:
 
     while i < len:
         val line = lines[i]
-        if line.starts_with("Sec-WebSocket-Key: "):
-            val key = line.substring(19)
-            return key
+        if line == "":
+            break
+        val colon = line.index_of(":")
+        if colon > 0:
+            val name = line.substring(0, colon).trim().to_lower()
+            if name == "sec-websocket-key":
+                return line.substring(colon + 1, line.byte_len()).trim()
         i = i + 1
 
     ""
