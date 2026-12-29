@@ -1,0 +1,47 @@
+"""
+Prevention for native_cross_module_default_argument_unfilled_2026-12-29.
+
+The native compiler does not fill in a default argument left out by a caller in
+another module, so the style cascade read an array handle (and the viewport)
+from whatever the registers held. Every call in the sources passes them all.
+"""
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_read}
+
+val DIR = "src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer"
+
+# Arguments of a call, from the text after its opening bracket.
+fn argument_count(rest: text) -> i64:
+    var depth = 0
+    var count = 1
+    for c in rest.chars():
+        if c == "(" or c == "[": depth = depth + 1
+        if c == ")" or c == "]":
+            if depth == 0: return count
+            depth = depth - 1
+        if c == "," and depth == 0: count = count + 1
+    -1
+
+# [calls, short calls] of `name(` in one file, without its declaration.
+fn scan(path: text, name: text, want: i64) -> [i64]:
+    var calls = 0
+    var short = 0
+    var before = "fn "
+    for piece in file_read(path).split(name + "("):
+        if not before.ends_with("fn "):
+            calls = calls + 1
+            if argument_count(piece) < want: short = short + 1
+        before = piece
+    [calls, short]
+
+describe "style cascade calls":
+    it "leave no argument to a default":
+        var calls = 0
+        for path in ["src/app/ui.browser/backend.spl", DIR + ".spl", DIR + "_core.spl",
+            DIR + "_geometry.spl", DIR + "_paint_layout.spl", DIR + "_compose_support.spl"]:
+            val plain = scan(path, "compute_styles", 8)
+            val material = scan(path, "compute_styles_with_material", 12)
+            val buckets = scan(path, "compute_styles_with_buckets", 13)
+            calls = calls + plain[0] + material[0] + buckets[0]
+            expect("{path} short={plain[1] + material[1] + buckets[1]}").to_equal("{path} short=0")
+        expect(calls >= 20).to_equal(true)
