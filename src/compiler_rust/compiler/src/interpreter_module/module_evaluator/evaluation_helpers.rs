@@ -704,6 +704,19 @@ pub(super) fn register_definitions(
                 exports.insert(t.name.clone(), Value::Nil);
                 env.insert(t.name.clone(), Value::Nil);
             }
+            Node::ClassAlias(ca) => {
+                let target_ty = ca
+                    .target_type
+                    .clone()
+                    .unwrap_or_else(|| Type::Simple(ca.target.clone()));
+                crate::interpreter::record_declared_type_alias(&ca.name, &target_ty);
+                exports.insert(ca.name.clone(), Value::Nil);
+                env.insert(ca.name.clone(), Value::Nil);
+            }
+            Node::FunctionAlias(fa) => {
+                exports.insert(fa.name.clone(), Value::Nil);
+                env.insert(fa.name.clone(), Value::Nil);
+            }
             _ => {}
         }
     }
@@ -1023,33 +1036,129 @@ pub(super) fn process_imports_and_assignments(
             _ => {}
         }
     }
-    // Third step: resolve `type X = Y` aliases once imports are bound, so that
-    // `X.new()` / `X.static()` dispatch to the target type instead of seeing nil
-    // (bug type_alias_static_dispatch_unresolved_2026-08-04). Done after the
-    // loop because the target may be imported or declared after the alias.
+    // Third step: resolve `type X = Y`, `alias X = Y`, and `fn a = b` aliases once
+    // imports are bound, rejecting direct/mutual cycles and following chains.
+    let mut mod_type_alias_links: HashMap<String, String> = HashMap::new();
+    let mut mod_fn_alias_links: HashMap<String, String> = HashMap::new();
     for item in items.iter() {
-        if let Node::TypeAlias(t) = item {
-            let target = match &t.ty {
-                Type::Simple(name) => Some(name.as_str()),
-                Type::Generic { name, .. } => Some(name.as_str()),
-                _ => None,
-            };
-            let Some(target) = target else { continue };
-            let resolved = if local_classes.contains_key(target) || global_classes.contains_key(target) {
-                Some(Value::Constructor {
-                    class_name: target.to_string(),
-                })
-            } else if local_enums.contains_key(target) || global_enums.contains_key(target) {
-                Some(Value::EnumType {
-                    enum_name: target.to_string(),
-                })
-            } else {
-                None
-            };
-            if let Some(value) = resolved {
-                exports.insert(t.name.clone(), value.clone());
-                env.insert(t.name.clone(), value);
+        match item {
+            Node::TypeAlias(t) => {
+                if let Type::Simple(tgt) = &t.ty {
+                    mod_type_alias_links.insert(t.name.clone(), tgt.clone());
+                }
             }
+            Node::ClassAlias(ca) => {
+                if !ca.target.is_empty() {
+                    mod_type_alias_links.insert(ca.name.clone(), ca.target.clone());
+                }
+            }
+            Node::FunctionAlias(fa) => {
+                mod_fn_alias_links.insert(fa.name.clone(), fa.target.clone());
+            }
+            _ => {}
+        }
+    }
+    for (alias_name, target) in &mod_type_alias_links {
+        let mut cur = target.as_str();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(alias_name.as_str());
+        while let Some(next) = mod_type_alias_links.get(cur) {
+            if !seen.insert(cur) {
+                return Err(CompileError::semantic(format!("cyclic type alias `{alias_name}`")));
+            }
+            cur = next.as_str();
+        }
+    }
+    for (alias_name, target) in &mod_fn_alias_links {
+        let mut cur = target.as_str();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(alias_name.as_str());
+        while let Some(next) = mod_fn_alias_links.get(cur) {
+            if !seen.insert(cur) {
+                return Err(CompileError::semantic(format!("cyclic function alias `{alias_name}`")));
+            }
+            cur = next.as_str();
+        }
+    }
+    for item in items.iter() {
+        match item {
+            Node::TypeAlias(t) => {
+                let resolved_ty = crate::interpreter::resolve_declared_type_alias(&t.ty);
+                let target = match &resolved_ty {
+                    Type::Simple(name) => Some(name.as_str()),
+                    Type::Generic { name, .. } => Some(name.as_str()),
+                    _ => None,
+                };
+                let Some(target) = target else { continue };
+                let resolved = if local_classes.contains_key(target) || global_classes.contains_key(target) {
+                    Some(Value::Constructor {
+                        class_name: target.to_string(),
+                    })
+                } else if local_enums.contains_key(target) || global_enums.contains_key(target) {
+                    Some(Value::EnumType {
+                        enum_name: target.to_string(),
+                    })
+                } else {
+                    None
+                };
+                if let Some(value) = resolved {
+                    exports.insert(t.name.clone(), value.clone());
+                    env.insert(t.name.clone(), value);
+                }
+            }
+            Node::ClassAlias(ca) => {
+                let raw_ty = ca
+                    .target_type
+                    .clone()
+                    .unwrap_or_else(|| Type::Simple(ca.target.clone()));
+                let resolved_ty = crate::interpreter::resolve_declared_type_alias(&raw_ty);
+                let target = match &resolved_ty {
+                    Type::Simple(name) => Some(name.as_str()),
+                    Type::Generic { name, .. } => Some(name.as_str()),
+                    _ => if !ca.target.is_empty() { Some(ca.target.as_str()) } else { None },
+                };
+                let Some(target) = target else { continue };
+                let resolved = if local_classes.contains_key(target) || global_classes.contains_key(target) {
+                    Some(Value::Constructor {
+                        class_name: target.to_string(),
+                    })
+                } else if local_enums.contains_key(target) || global_enums.contains_key(target) {
+                    Some(Value::EnumType {
+                        enum_name: target.to_string(),
+                    })
+                } else {
+                    None
+                };
+                if let Some(value) = resolved {
+                    exports.insert(ca.name.clone(), value.clone());
+                    env.insert(ca.name.clone(), value);
+                }
+            }
+            Node::FunctionAlias(fa) => {
+                let mut terminal = fa.target.as_str();
+                while let Some(next) = mod_fn_alias_links.get(terminal) {
+                    terminal = next.as_str();
+                }
+                if let Some(target_fn) = local_functions
+                    .get(terminal)
+                    .or_else(|| global_functions.get(terminal))
+                    .cloned()
+                {
+                    local_functions.insert(fa.name.clone(), target_fn.clone());
+                    global_functions.insert(fa.name.clone(), target_fn.clone());
+                    let val = Value::Function {
+                        name: target_fn.name.clone(),
+                        def: target_fn,
+                        captured_env: Arc::new(Env::new()),
+                    };
+                    exports.insert(fa.name.clone(), val.clone());
+                    env.insert(fa.name.clone(), val);
+                } else if let Some(existing) = env.get(terminal).cloned() {
+                    exports.insert(fa.name.clone(), existing.clone());
+                    env.insert(fa.name.clone(), existing);
+                }
+            }
+            _ => {}
         }
     }
     Ok(())

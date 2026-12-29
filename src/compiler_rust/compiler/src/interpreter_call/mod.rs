@@ -2858,6 +2858,11 @@ pub(crate) fn evaluate_call(
         if user_defined && !builtin_wins && super::interpreter_eval::is_user_facing_prelude(name.as_str()) {
             warn_prelude_shadow_once(name.as_str(), functions, false);
         }
+        if let Some(target_builtin) = super::interpreter_state::resolve_builtin_function_alias(name) {
+            if let Some(result) = builtins::eval_builtin(&target_builtin, args, env, functions, classes, enums, impl_methods)? {
+                return Ok(result);
+            }
+        }
         if builtin_wins && !local_callable_shadows(env) {
             if let Some(result) = builtins::eval_builtin(name, args, env, functions, classes, enums, impl_methods)? {
                 return Ok(result);

@@ -54,6 +54,8 @@ impl<'a> Parser<'a> {
                 let mut node = self.parse_function_with_doc(doc_comment)?;
                 if let Node::Function(ref mut f) = node {
                     f.visibility = visibility;
+                } else if let Node::FunctionAlias(ref mut fa) = node {
+                    fa.visibility = visibility;
                 }
                 Ok(node)
             }
@@ -229,6 +231,13 @@ impl<'a> Parser<'a> {
                 let mut node = self.parse_type_alias()?;
                 if let Node::TypeAlias(ref mut t) = node {
                     t.visibility = visibility;
+                }
+                Ok(node)
+            }
+            TokenKind::Alias => {
+                let mut node = self.parse_class_alias()?;
+                if let Node::ClassAlias(ref mut c) = node {
+                    c.visibility = visibility;
                 }
                 Ok(node)
             }
@@ -687,7 +696,7 @@ impl<'a> Parser<'a> {
                 }
                 Ok(node)
             }
-            TokenKind::Type | TokenKind::Newtype | TokenKind::Extend | TokenKind::Bitfield | TokenKind::Asm => {
+            TokenKind::Type | TokenKind::Alias | TokenKind::Newtype | TokenKind::Extend | TokenKind::Bitfield | TokenKind::Asm => {
                 self.parse_item()
             }
             // Handle attributes followed by empty block (Dedent/Eof)
@@ -720,6 +729,7 @@ impl<'a> Parser<'a> {
                 let mut node = self.parse_function_with_attrs(vec![], attributes)?;
                 match node {
                     Node::Function(ref mut f) => f.visibility = visibility,
+                    Node::FunctionAlias(ref mut fa) => fa.visibility = visibility,
                     // `@extern(...) pub fn` body-less alias (todo 1138).
                     Node::Extern(ref mut e) => e.visibility = visibility,
                     _ => {}

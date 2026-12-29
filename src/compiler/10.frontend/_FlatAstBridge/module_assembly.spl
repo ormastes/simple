@@ -36,7 +36,7 @@ use compiler.common.dynamic_identity.closure.{Closure}
 use compiler.core.ast.*
 use compiler.core.ast.{decl_get_body, decl_get_field_bits, decl_get_field_defaults, decl_get_field_types, decl_get_fields, decl_get_field_visibility, decl_get_field_array_sizes}
 use compiler.core.unit_scope.{unit_scope_reset_from, unit_scope_record_use, unit_scope_save, unit_scope_restore, unit_scope_restore_keeping_constraints}
-use compiler.core.ast.{decl_enum_payload_unnamed_marker,decl_get_imports, decl_get_is_comptime, decl_get_is_lazy, decl_get_name, decl_get_param_names}
+use compiler.core.ast.{decl_enum_payload_unnamed_marker,decl_get_imports, decl_get_is_comptime, decl_get_is_lazy, decl_get_name, decl_get_param_names, decl_get_asm_placement}
 use compiler.core.ast.{decl_get_param_types, decl_get_ret_type, decl_get_visibility_text, module_decl_at, module_decl_count_get}
 use compiler.core.ast.{decl_is_packed_at, decl_is_packed_len, decl_get_is_value_type}
 use compiler.core.ast_expr.*
@@ -546,6 +546,8 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
     # through into module.type_aliases instead of the old hardcoded `{}` --
     # pure plumbing, no semantic alias registry consumes this yet.
     var type_aliases: Dict<text, ParserTypeAlias> = {}
+    var function_aliases: Dict<text, ParserFunctionAlias> = {}
+    var function_alias_decl_ids: Dict<text, i64> = {}
     # Bare top-level statements (parsed as `_expr_N` val bindings). Collected in
     # source order so they can be wrapped into a synthetic `fn main` when the
     # module defines none (e.g. `-c "print(1+1)"` snippets / script-style files).
@@ -1039,8 +1041,13 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             var seen_method_lines: [i64] = []
             var seen_method_cols: [i64] = []
             var mi = 0
+            var method_alias_ids: [i64] = []
             while mi < method_ids.len():
                 val method_id = method_ids[mi]
+                if flat_decl_tag_text(method_id) == "18":
+                    method_alias_ids.push(method_id)
+                    mi = mi + 1
+                    continue
                 val fn_: ParserFunction = convert_decl_method_fn(method_id, target_name)
                 seen_method_keys.push(parser_callable_definition_key_v1("", fn_))
                 seen_method_name_keys.push((if fn_.is_static: "|static|" else: "|instance|") + fn_.name)
@@ -1049,6 +1056,41 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                 seen_method_cols.push(fn_.span.col)
                 methods[fn_.name] = fn_
                 mi = mi + 1
+            if method_alias_ids.len() > 0:
+                var ma_map: Dict<text, text> = {}
+                for ma_id in method_alias_ids:
+                    val ma_name = decl_get_name(ma_id)
+                    val ma_imports = decl_get_imports(ma_id)
+                    val ma_target = if ma_imports.len() > 0: ma_imports[0] else: ""
+                    val ma_span = decl_span_for(ma_id)
+                    if ma_map.contains(ma_name):
+                        parser_error_at(ma_span.line, ma_span.col, "duplicate method alias `" + ma_name + "` in `" + target_name + "`")
+                    elif methods.contains(ma_name):
+                        parser_error_at(ma_span.line, ma_span.col, "method alias `" + ma_name + "` conflicts with existing method `" + ma_name + "` in `" + target_name + "`")
+                    else:
+                        ma_map[ma_name] = ma_target
+                for ma_id in method_alias_ids:
+                    val ma_name = decl_get_name(ma_id)
+                    if not ma_map.contains(ma_name):
+                        continue
+                    val ma_span = decl_span_for(ma_id)
+                    var ma_cur = ma_map[ma_name]
+                    var ma_seen: [text] = [ma_name]
+                    var ma_cyclic = false
+                    while ma_map.contains(ma_cur):
+                        if ma_seen.contains(ma_cur):
+                            ma_cyclic = true
+                            break
+                        ma_seen.push(ma_cur)
+                        ma_cur = ma_map[ma_cur]
+                    if ma_cyclic:
+                        parser_error_at(ma_span.line, ma_span.col, "cyclic method alias `" + ma_name + "` in `" + target_name + "`")
+                    elif methods.contains(ma_cur):
+                        val target_m: ParserFunction = methods[ma_cur]
+                        val fwd_m = flat_synthesize_method_alias_fn(ma_id, target_name, ma_name, ma_cur, target_m)
+                        methods[ma_name] = fwd_m
+                    else:
+                        parser_error_at(ma_span.line, ma_span.col, "unresolved method alias target `" + ma_cur + "` for `" + ma_name + "` in `" + target_name + "`")
             # decl_get_type_params(idx) here reads the type params threaded by
             # parse_struct_decl / parse_impl_decl; reuse convert_decl_function_type_params
             # so bounds, defaults, and const-generic markers survive on impl headers too.
@@ -1606,14 +1648,42 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
             else:
                 dup_first_lines[ta_dup_key] = ta_line
             declaration_target_ids[ta_dup_key] = idx
+            val ta_dep = flat_extract_deprecated_info(idx)
             type_aliases[ta_name] = ParserTypeAlias(
                 name: ta_name,
                 type_params: convert_decl_function_type_params(idx, span),
                 type_: ta_type,
                 visibility: convert_decl_visibility(idx),
                 is_public: decl_get_visibility_text(idx) == "public",
-                span: span
+                span: decl_span_for(idx),
+                is_deprecated: ta_dep.0,
+                deprecated_message: ta_dep.1
             )
+        elif tag_text == "18":
+            val fa_name = decl_get_name(idx)
+            val fa_imports = decl_get_imports(idx)
+            val fa_target = if fa_imports.len() > 0: fa_imports[0] else: ""
+            val fa_span = decl_span_for(idx)
+            val fa_line = fa_span.line
+            val fa_col = fa_span.col
+            val fa_dup_key = "function_alias:" + fa_name
+            if dup_first_lines.contains(fa_dup_key):
+                val fa_prev = dup_first_lines[fa_dup_key]
+                val fa_msg = if fa_prev > 0 and fa_line > 0: "duplicate function alias `" + fa_name + "`: defined at line " + fa_prev.to_text() + " and again at line " + fa_line.to_text() else: "duplicate function alias `" + fa_name + "`"
+                parser_error_at(fa_line, fa_col, fa_msg)
+            else:
+                dup_first_lines[fa_dup_key] = fa_line
+                val fa_dep = flat_extract_deprecated_info(idx)
+                function_alias_decl_ids[fa_name] = idx
+                function_aliases[fa_name] = ParserFunctionAlias(
+                    name: fa_name,
+                    target: fa_target,
+                    visibility: convert_decl_visibility(idx),
+                    is_public: decl_get_visibility_text(idx) == "public",
+                    is_deprecated: fa_dep.0,
+                    deprecated_message: fa_dep.1,
+                    span: fa_span
+                )
         else:
             # Lane C2 (flat-bridge transition census). Until this arm existed
             # the decl dispatch chain above simply RAN OFF THE END for any tag
@@ -1770,6 +1840,49 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
                 candidate_row.with_trait_candidate = false
                 impls[candidate_index] = candidate_row
         candidate_index = candidate_index + 1
+    # Resolve top-level function aliases: detect conflicts with existing
+    # functions, detect cycles (direct or transitive), and synthesize
+    # forwarding ParserFunctions for same-module targets so calls, callbacks,
+    # generics, default/named args, pub exports, and native-build work uniformly.
+    # External/imported/builtin targets stay in built_module.function_aliases
+    # for HirLowering to bind against imports and builtins.
+    var fa_names = function_aliases.keys()
+    fa_names.sort()
+    for fa_name in fa_names:
+        val fa: ParserFunctionAlias = function_aliases[fa_name]
+        if functions.contains(fa_name):
+            parser_error_at(fa.span.line, fa.span.col, "function alias `" + fa_name + "` conflicts with existing function `" + fa_name + "`")
+            continue
+        if fa.target == "":
+            continue
+        var fa_cur = fa.target
+        var fa_visited: [text] = [fa_name]
+        var fa_cyclic = false
+        while function_aliases.contains(fa_cur):
+            if fa_visited.contains(fa_cur):
+                fa_cyclic = true
+                break
+            fa_visited.push(fa_cur)
+            val fa_next: ParserFunctionAlias = function_aliases[fa_cur]
+            fa_cur = fa_next.target
+        if fa_cyclic:
+            parser_error_at(fa.span.line, fa.span.col, "cyclic function alias `" + fa_name + "`")
+            continue
+        if functions.contains(fa_cur):
+            val target_fn: ParserFunction = functions[fa_cur]
+            val fwd_fn = flat_synthesize_function_alias_fn(fa, fa_cur, target_fn)
+            functions[fa_name] = fwd_fn
+            function_order.push(fa_name)
+            function_headers[fa_name] = parser_function_header(fwd_fn)
+            if function_alias_decl_ids.contains(fa_name):
+                declaration_target_ids["function:" + fa_name] = function_alias_decl_ids[fa_name]
+        elif fa.is_public and not flat_is_builtin_fn_alias_target(fa_cur):
+            # Public alias to an imported function: expose as a ModuleSurface
+            # re-export route (`source:alias`) so downstream importers resolve it.
+            # Builtin targets (`print`, `len`, ...) are not module items and
+            # must not emit a dangling export route.
+            exports.push(Export(items: [fa_cur + ":" + fa_name], span: fa.span))
+
     var built_module = parser_module_new(
         name: path,
         imports: imports,
@@ -1830,10 +1943,135 @@ fn flat_ast_to_module_body(path: text) -> ParserModule:
         if not matched: manifest_facts.valid = false
         manifest_facts.child_modifiers.push(modifier)
     built_module.manifest_visibility_v1 = manifest_facts
+    built_module.function_aliases = function_aliases
     if flat_bridge_trace_enabled():
         print "[flat-bridge] built frontend module path={path}"
     frontend_compiler_trace_scope_exit(saved_compiler_trace_scope)
     built_module
+
+fn flat_extract_deprecated_info(idx: i64) -> (bool, text):
+    val placement = decl_get_asm_placement(idx)
+    if placement == "":
+        return (false, "")
+    val parts = placement.split("|")
+    for spelling in parts:
+        if spelling == "deprecated":
+            return (true, "")
+        if spelling.starts_with("deprecated(") and spelling.ends_with(")"):
+            var msg = spelling[11:spelling.len() - 1].trim()
+            if msg.len() >= 2 and msg.starts_with("\"") and msg.ends_with("\""):
+                msg = msg[1:msg.len() - 1]
+            return (true, msg)
+    (false, "")
+
+fn flat_is_builtin_fn_alias_target(name: text) -> bool:
+    name == "print" or name == "eprint" or name == "len" or name == "sqrt" or name == "floor" or name == "ceil" or name == "abs" or name == "exit" or name == "panic" or name == "str" or name == "int" or name == "float" or name == "bool" or name == "assert"
+
+fn flat_synthesize_function_alias_fn(fa: ParserFunctionAlias, target_name: text, target_fn: ParserFunction) -> ParserFunction:
+    val span = fa.span
+    var call_args: [CallArg] = []
+    for param in target_fn.params:
+        val p_t: Param = param
+        call_args.push(CallArg(
+            has_name: false,
+            name: "",
+            value: Expr(kind: ExprKind.Ident(p_t.name), span: span),
+            span: span
+        ))
+    var explicit_types: [Type] = []
+    for tp in target_fn.type_params:
+        val tp_t: ParserTypeParam = tp
+        explicit_types.push(Type(kind: TypeKind.Named(tp_t.name, []), span: span))
+    val callee_expr = Expr(kind: ExprKind.Ident(target_name), span: span)
+    var call_expr = Expr(kind: ExprKind.Call(callee_expr, call_args), span: span, explicit_call_types: explicit_types)
+    if target_fn.is_async:
+        call_expr = Expr(kind: ExprKind.Await(call_expr), span: span)
+    val body_stmt = Stmt(kind: StmtKind.Expr(call_expr), span: span)
+    val body_block = Block(stmts: [body_stmt], span: span)
+    var attrs: [Attribute] = []
+    if fa.is_deprecated:
+        if fa.deprecated_message != "":
+            attrs.push(Attribute(name: "deprecated", args: [Expr(kind: ExprKind.StringLit(fa.deprecated_message, None), span: span)], span: span))
+        else:
+            attrs.push(Attribute(name: "deprecated", args: [], span: span))
+    parser_function_new(
+        fa.name,
+        target_fn.type_params,
+        target_fn.params,
+        target_fn.has_return_type,
+        target_fn.return_type,
+        body_block,
+        fa.visibility,
+        target_fn.is_async,
+        target_fn.is_static,
+        fa.is_public,
+        target_fn.is_method,
+        target_fn.is_mutable,
+        target_fn.is_const,
+        target_fn.is_kernel,
+        false,
+        attrs,
+        false,
+        "",
+        target_fn.contract,
+        span
+    )
+
+fn flat_synthesize_method_alias_fn(ma_id: i64, owner_name: text, alias_name: text, target_name: text, target_fn: ParserFunction) -> ParserFunction:
+    val span = decl_span_for(ma_id)
+    val alias_vis = convert_decl_visibility(ma_id)
+    val alias_is_pub = decl_get_visibility_text(ma_id) == "public"
+    val ma_dep = flat_extract_deprecated_info(ma_id)
+    var attrs: [Attribute] = []
+    if ma_dep.0:
+        if ma_dep.1 != "":
+            attrs.push(Attribute(name: "deprecated", args: [Expr(kind: ExprKind.StringLit(ma_dep.1, None), span: span)], span: span))
+        else:
+            attrs.push(Attribute(name: "deprecated", args: [], span: span))
+    var call_args: [CallArg] = []
+    for param in target_fn.params:
+        val p_t: Param = param
+        if p_t.name == "self":
+            continue
+        call_args.push(CallArg(
+            has_name: false,
+            name: "",
+            value: Expr(kind: ExprKind.Ident(p_t.name), span: span),
+            span: span
+        ))
+    var explicit_types: [Type] = []
+    for tp in target_fn.type_params:
+        val tp_t: ParserTypeParam = tp
+        explicit_types.push(Type(kind: TypeKind.Named(tp_t.name, []), span: span))
+    val recv_name = if target_fn.is_static: owner_name else: "self"
+    val recv_expr = Expr(kind: ExprKind.Ident(recv_name), span: span)
+    var call_expr = Expr(kind: ExprKind.MethodCall(recv_expr, target_name, call_args), span: span, explicit_call_types: explicit_types)
+    if target_fn.is_async:
+        call_expr = Expr(kind: ExprKind.Await(call_expr), span: span)
+    val body_stmt = Stmt(kind: StmtKind.Expr(call_expr), span: span)
+    val body_block = Block(stmts: [body_stmt], span: span)
+    parser_function_new(
+        alias_name,
+        target_fn.type_params,
+        target_fn.params,
+        target_fn.has_return_type,
+        target_fn.return_type,
+        body_block,
+        alias_vis,
+        target_fn.is_async,
+        target_fn.is_static,
+        alias_is_pub,
+        target_fn.is_method,
+        target_fn.is_mutable,
+        target_fn.is_const,
+        target_fn.is_kernel,
+        false,
+        attrs,
+        false,
+        "",
+        target_fn.contract,
+        span
+    )
 
 
 # ===== Flat-AST pool snapshot: whole-parse dump/restore ======================
