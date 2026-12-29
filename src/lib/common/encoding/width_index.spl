@@ -59,6 +59,8 @@ pub class WidthIndex:
         self.rs_handle = unsafe(capabilities: [ffi]): rt_rank_select_build(self.text_ref)
         if self.rs_handle > 0:
             self.mode = "rank_select"
+        else:
+            self.mode = "linear"
 
     me char_to_byte(char_idx: i64) -> i64:
         if char_idx < 0:
@@ -68,9 +70,11 @@ pub class WidthIndex:
             val result = unsafe(capabilities: [ffi]): rt_swi_char_to_byte(self.swi_handle, char_idx)
             if result < 0:
                 self.ensure_rank_select()
-                return unsafe(capabilities: [ffi]): rt_select_query(self.rs_handle, char_idx)
+                if self.mode == "rank_select" and self.rs_handle > 0:
+                    return unsafe(capabilities: [ffi]): rt_select_query(self.rs_handle, char_idx)
+                return _linear_char_to_byte(self.text_ref, char_idx)
             return result
-        if self.mode == "rank_select":
+        if self.mode == "rank_select" and self.rs_handle > 0:
             return unsafe(capabilities: [ffi]): rt_select_query(self.rs_handle, char_idx)
         _linear_char_to_byte(self.text_ref, char_idx)
 
@@ -82,9 +86,11 @@ pub class WidthIndex:
             val result = unsafe(capabilities: [ffi]): rt_swi_byte_to_char(self.swi_handle, byte_idx)
             if result < 0:
                 self.ensure_rank_select()
-                return unsafe(capabilities: [ffi]): rt_rank_query(self.rs_handle, byte_idx)
+                if self.mode == "rank_select" and self.rs_handle > 0:
+                    return unsafe(capabilities: [ffi]): rt_rank_query(self.rs_handle, byte_idx)
+                return _linear_byte_to_char(self.text_ref, byte_idx)
             return result
-        if self.mode == "rank_select":
+        if self.mode == "rank_select" and self.rs_handle > 0:
             return unsafe(capabilities: [ffi]): rt_rank_query(self.rs_handle, byte_idx)
         _linear_byte_to_char(self.text_ref, byte_idx)
 
@@ -93,26 +99,34 @@ pub class WidthIndex:
         val total_bytes = self.text_ref.byte_len()
         if byte_pos < 0 or byte_pos >= total_bytes:
             return ""
-        val bytes = self.text_ref.bytes()
-        val b0 = _u8(bytes[byte_pos])
-        var char_len = 1
-        if b0 >= 0xF0:
-            char_len = 4
-        elif b0 >= 0xE0:
-            char_len = 3
-        elif b0 >= 0xC0:
-            char_len = 2
-        val end = byte_pos + char_len
-        if end > total_bytes:
+        val b0 = _u8(self.text_ref.byte_at(byte_pos))
+        val char_len = _utf8_lead_step(b0)
+        if char_len > total_bytes - byte_pos:
             return ""
-        _bytes_to_text_slice(bytes, byte_pos, end)
+        var out: [i64] = []
+        var k: i64 = 0
+        while k < char_len:
+            out.push(_u8(self.text_ref.byte_at(byte_pos + k)))
+            k = k + 1
+        rt_bytes_to_text(out) ?? ""
 
     me slice(start: i64, end_idx: i64) -> text:
+        if start < 0 or end_idx <= start:
+            return ""
         val start_byte = self.char_to_byte(start)
         val end_byte = self.char_to_byte(end_idx)
-        if start_byte < 0 or end_byte < 0:
+        if start_byte < 0 or end_byte < start_byte:
             return ""
-        _bytes_to_text_slice(self.text_ref.bytes(), start_byte, end_byte)
+        val total_bytes = self.text_ref.byte_len()
+        val clamped_end = if end_byte > total_bytes: total_bytes else: end_byte
+        if start_byte >= clamped_end:
+            return ""
+        var out: [i64] = []
+        var i = start_byte
+        while i < clamped_end:
+            out.push(_u8(self.text_ref.byte_at(i)))
+            i = i + 1
+        rt_bytes_to_text(out) ?? ""
 
     me codepoint_len() -> i64:
         unsafe(capabilities: [ffi]): rt_text_count_codepoints_cached(self.text_ref)
@@ -126,39 +140,44 @@ pub class WidthIndex:
             self.rs_handle = 0
         self.mode = "freed"
 
+fn _utf8_lead_step(b: i64) -> i64:
+    if b < 0x80:
+        return 1
+    if b >= 0xC2 and b <= 0xDF:
+        return 2
+    if b >= 0xE0 and b <= 0xEF:
+        return 3
+    if b >= 0xF0 and b <= 0xF4:
+        return 4
+    1
+
 fn _linear_char_to_byte(s: text, char_idx: i64) -> i64:
-    val bytes = s.bytes()
+    val n = s.byte_len()
     var byte_pos = 0
     var char_pos = 0
-    while byte_pos < bytes.len() and char_pos < char_idx:
-        val b = _u8(bytes[byte_pos])
-        if b < 0x80:
+    while byte_pos < n and char_pos < char_idx:
+        val b = _u8(s.byte_at(byte_pos))
+        val step = _utf8_lead_step(b)
+        if step > n - byte_pos:
             byte_pos = byte_pos + 1
-        elif b < 0xE0:
-            byte_pos = byte_pos + 2
-        elif b < 0xF0:
-            byte_pos = byte_pos + 3
         else:
-            byte_pos = byte_pos + 4
+            byte_pos = byte_pos + step
         char_pos = char_pos + 1
     if char_pos == char_idx:
         return byte_pos
     -1
 
 fn _linear_byte_to_char(s: text, byte_idx: i64) -> i64:
-    val bytes = s.bytes()
+    val n = s.byte_len()
     var byte_pos = 0
     var char_pos = 0
-    while byte_pos < bytes.len() and byte_pos < byte_idx:
-        val b = _u8(bytes[byte_pos])
-        if b < 0x80:
+    while byte_pos < n and byte_pos < byte_idx:
+        val b = _u8(s.byte_at(byte_pos))
+        val step = _utf8_lead_step(b)
+        if step > n - byte_pos:
             byte_pos = byte_pos + 1
-        elif b < 0xE0:
-            byte_pos = byte_pos + 2
-        elif b < 0xF0:
-            byte_pos = byte_pos + 3
         else:
-            byte_pos = byte_pos + 4
+            byte_pos = byte_pos + step
         char_pos = char_pos + 1
     char_pos
 

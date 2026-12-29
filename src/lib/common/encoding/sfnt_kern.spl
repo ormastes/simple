@@ -62,7 +62,7 @@ val SFNT_KERN_HEAD_TAG: u32 = 0x68656164u32
 fn _kern_format0_ranges(blob: [u8], table_offset: i64, table_length: i64) -> [i64]:
     var out: [i64] = []
     if table_offset < 0 or table_length < 4: return out
-    if table_offset + table_length > blob.len(): return out
+    if table_offset > blob.len() or table_length > blob.len() - table_offset: return out
     val version32 = read_u32_be(blob, table_offset) as i64
     var apple = false
     var n_tables: i64 = 0
@@ -87,16 +87,18 @@ fn _kern_format0_ranges(blob: [u8], table_offset: i64, table_length: i64) -> [i6
         var coverage: i64 = 0
         var data_at: i64 = 0
         if apple:
-            if cursor + 8 > table_end: return out
+            if table_end - cursor < 8: return out
             sub_length = read_u32_be(blob, cursor) as i64
             coverage = read_u16_be(blob, cursor + 4) as i64
             # tupleIndex at cursor + 6; a variation tuple is not applied.
             data_at = cursor + 8
+            if sub_length < 8 or sub_length > table_end - cursor: return out
         else:
             sub_length = read_u16_be(blob, cursor + 2) as i64
             coverage = read_u16_be(blob, cursor + 4) as i64
             data_at = cursor + 6
-        if sub_length < 6 or cursor + sub_length > table_end: return out
+            if sub_length < 6 or sub_length > table_end - cursor: return out
+        val sub_end = cursor + sub_length
         var format: i64 = 0
         var horizontal = false
         var cross_stream = false
@@ -114,10 +116,10 @@ fn _kern_format0_ranges(blob: [u8], table_offset: i64, table_length: i64) -> [i6
             cross_stream = (coverage & 4) != 0
             variation = false
         if format == 0 and horizontal and not cross_stream and not variation:
-            if data_at + 2 <= table_end:
+            if sub_end - data_at >= 8:
                 val n_pairs = read_u16_be(blob, data_at) as i64
                 val pairs_at = data_at + 8
-                if n_pairs > 0 and pairs_at + n_pairs * 6 <= table_end:
+                if n_pairs > 0 and pairs_at <= sub_end and n_pairs <= (sub_end - pairs_at) / 6:
                     out.push(pairs_at)
                     out.push(n_pairs)
                     out.push(0)
@@ -173,7 +175,7 @@ pub fn sfnt_units_per_em(blob: [u8]) -> i64:
         val head_opt = find_table(font, SFNT_KERN_HEAD_TAG)
         if val Some(head) = head_opt:
             val at = (head.offset as i64) + 18
-            if at + 2 <= blob.len():
+            if (head.length as i64) >= 20 and at <= blob.len() - 2:
                 val upem = read_u16_be(blob, at) as i64
                 if upem >= 16 and upem <= 16384:
                     return upem
@@ -255,7 +257,10 @@ pub fn sfnt_kern_face_pair_size_milli_px(blob: [u8], face_info: [i64], left_glyp
     var units: i64 = 0
     var i: i64 = 1
     while i + 2 < face_info.len():
-        units = units + _kern_lookup_range(blob, face_info[i], face_info[i + 1], key)
+        val pairs_at = face_info[i]
+        val n_pairs = face_info[i + 1]
+        if pairs_at >= 0 and n_pairs > 0 and pairs_at <= blob.len() and n_pairs <= (blob.len() - pairs_at) / 6:
+            units = units + _kern_lookup_range(blob, pairs_at, n_pairs, key)
         i = i + 3
     if units == 0: return 0
     # Symmetric rounding about zero: kern values are predominantly negative and
@@ -499,6 +504,8 @@ pub fn sfnt_line_metric_units_ascent_descent_milli_px(units: [i64], size_milli: 
 pub fn sfnt_line_metric_units_ascent_descent_device_px(units: [i64], size_milli: i64, k: i64) -> [i64]:
     if k <= 1:
         return sfnt_line_metric_units_ascent_descent_milli_px(units, size_milli)
+    if size_milli <= 0 or k > SFNT_RASTER_MAX_SIZE_PX * 1000 or size_milli > (SFNT_RASTER_MAX_SIZE_PX * 1000) / k:
+        return []
     val ad = sfnt_line_metric_units_ascent_descent_milli_px(units, size_milli * k)
     if ad.len() != 2:
         return ad
