@@ -24,23 +24,40 @@ pub fn install_packages(packages: [ResolvedPackage], config: SpmConfig):
                 print "  ! {pkg.name}@{pkg.version}: {msg}"
         i = i + 1
 
+fn _has_sdn_control_or_quote(value: text) -> bool:
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b < 32 or b == 127 or b == 34:
+            return true
+        i = i + 1
+    false
+
 pub fn install_single_verified(pkg: ResolvedPackage, config: SpmConfig) -> Result<text, text>:
     """Write a verified package metadata receipt under `modules_dir/<name>/package.sdn`.
     Does not fabricate placeholder `src/mod.spl` source files."""
-    if pkg.name.trim() == "" or pkg.name.contains("..") or pkg.name.contains("/") or pkg.name.contains("\\"):
+    if (pkg.name.trim() == "" or pkg.name == "." or pkg.name.starts_with("-") or
+        pkg.name.contains("..") or pkg.name.contains("/") or pkg.name.contains("\\") or
+        _has_sdn_control_or_quote(pkg.name)):
         return Err("Invalid package name '{pkg.name}'")
-    if pkg.version.trim() == "":
-        return Err("Missing version for package '{pkg.name}'")
+    if pkg.version.trim() == "" or _has_sdn_control_or_quote(pkg.version):
+        return Err("Invalid or missing version for package '{pkg.name}'")
+    if _has_sdn_control_or_quote(pkg.integrity) or _has_sdn_control_or_quote(pkg.resolved_url):
+        return Err("Invalid metadata field for package '{pkg.name}'")
     val pkg_dir = "{config.modules_dir}/{pkg.name}"
     if not dir_create_all(pkg_dir):
         return Err("Failed to create package directory: {pkg_dir}")
-    var manifest = "package:\n"
-    manifest = manifest + "    name: \"{pkg.name}\"\n"
-    manifest = manifest + "    version: \"{pkg.version}\"\n"
+    var lines: [text] = [
+        "package:",
+        "    name: \"{pkg.name}\"",
+        "    version: \"{pkg.version}\""
+    ]
     if pkg.integrity != "":
-        manifest = manifest + "    integrity: \"{pkg.integrity}\"\n"
+        lines.push("    integrity: \"{pkg.integrity}\"")
     if pkg.resolved_url != "":
-        manifest = manifest + "    resolved_url: \"{pkg.resolved_url}\"\n"
+        lines.push("    resolved_url: \"{pkg.resolved_url}\"")
+    val manifest = lines.join("\n") + "\n"
     val manifest_path = "{pkg_dir}/package.sdn"
     match file_atomic_write_text_durable(manifest_path, manifest):
         case Ok(_): pass

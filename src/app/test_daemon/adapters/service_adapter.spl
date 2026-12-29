@@ -14,14 +14,28 @@ use app.test_daemon.{
     TRESP_COMPLETED, TRESP_FAILED
 }
 use app.test_daemon.session_adapter.{SessionAdapter, session_adapter_new}
-use app.test_daemon.types.{TestResult}
+use app.test_daemon.types.{TestResult, test_daemon_is_safe_test_path}
 use app.io.mod.{process_spawn_async_env, process_is_alive, process_kill}
 use std.nogc_sync_mut.io.http_sffi.{http_get}
 
-use std.io_runtime.{time_now_unix_micros}
-use std.io_runtime.{thread_sleep}
-use std.io_runtime.{shell_exec}
-extern fn rt_shell_exit_code() -> i64
+use std.io_runtime.{time_now_unix_micros, thread_sleep, process_run}
+
+fn _contains_control_bytes(value: text) -> bool:
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _combine_output(stdout: text, stderr: text) -> text:
+    if stdout != "" and stderr != "":
+        return stdout + stderr
+    if stderr != "":
+        return stderr
+    stdout
 
 # ============================================================================
 # Service Adapter
@@ -188,11 +202,23 @@ impl ServiceAdapter:
         to the running service.
         """
         val service_url = lease.qmp_socket
-        val cmd = "SERVICE_URL={service_url} bin/simple test {test_path} --no-session-daemon --sequential 2>&1"
+        if not test_daemon_is_safe_test_path(test_path) or _contains_control_bytes(service_url):
+            return TestResult(
+                test_path: test_path,
+                status: TRESP_FAILED,
+                passed: 0,
+                failed: 1,
+                skipped: 0,
+                duration_ms: 0,
+                output: "invalid test path or service URL",
+                cached: false
+            )
 
         val start = time_now_unix_micros()
-        val output = shell_exec(cmd)
-        val exit_code = rt_shell_exit_code()
+        val (stdout, stderr, exit_code) = process_run("env", [
+            "SERVICE_URL={service_url}", "bin/simple", "test", test_path, "--no-session-daemon", "--sequential"
+        ])
+        val output = _combine_output(stdout, stderr)
         val duration_ms = (time_now_unix_micros() - start) / 1000
 
         val status = if exit_code == 0: TRESP_COMPLETED else: TRESP_FAILED

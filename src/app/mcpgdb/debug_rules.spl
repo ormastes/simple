@@ -7,11 +7,19 @@ class RuleDecision:
     rule_class: text
     reason: text
 
+fn _normalize_command_ws(command: text) -> text:
+    val replaced = command.replace("\t", " ")
+    var parts: [text] = []
+    for seg in replaced.trim().split(" "):
+        if seg != "":
+            parts.push(seg)
+    parts.join(" ")
+
 fn command_prefix(command: text) -> text:
-    val trimmed = command.trim()
-    if trimmed == "":
+    val normalized = _normalize_command_ws(command)
+    if normalized == "":
         return ""
-    val parts = trimmed.split(" ")
+    val parts = normalized.split(" ")
     if parts.len() == 0:
         return ""
     parts[0].lower()
@@ -23,12 +31,19 @@ fn contains_any(text_value: text, needles: [text]) -> bool:
             return true
     false
 
-fn classify_command(backend: text, command: text) -> text:
-    val prefix = command_prefix(command)
-    val lower = command.trim().lower()
-    if lower == "":
+fn _classify_single_line(backend: text, line: text) -> text:
+    val normalized = _normalize_command_ws(line)
+    if normalized == "":
         return "invalid"
-    if prefix == "shell" or prefix == "script" or lower.starts_with("command source") or lower.starts_with("source "):
+    val lower = normalized.lower()
+    val parts = lower.split(" ")
+    val prefix = if parts.len() > 0: parts[0] else: ""
+    if (prefix == "shell" or prefix == "script" or prefix == "!" or lower.starts_with("!") or
+        prefix == "|" or lower.starts_with("|") or
+        prefix == "python" or prefix == "py" or prefix == "pi" or prefix == "python-interactive" or
+        prefix == "guile" or prefix == "pipe" or lower.starts_with("platform shell") or
+        lower.starts_with("command source") or lower.starts_with("command script") or
+        lower.starts_with("source ")):
         return "shell_escape"
     if prefix == "continue" or prefix == "c" or prefix == "step" or prefix == "s" or prefix == "next" or prefix == "n" or prefix == "finish" or prefix == "interrupt" or lower.starts_with("process continue") or lower.starts_with("process interrupt") or lower.starts_with("thread step-"):
         return "execution_control"
@@ -44,6 +59,44 @@ fn classify_command(backend: text, command: text) -> text:
             return "read_only"
         return "shell_escape"
     "read_only"
+
+fn _rule_severity(kind: text) -> i64:
+    if kind == "shell_escape":
+        return 4
+    if kind == "target_mutation":
+        return 3
+    if kind == "session_topology":
+        return 2
+    if kind == "execution_control":
+        return 1
+    0
+
+fn _contains_cr_or_nul(value: text) -> bool:
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b == 0 or b == 13:
+            return true
+        i = i + 1
+    false
+
+fn classify_command(backend: text, command: text) -> text:
+    if command.trim() == "":
+        return "invalid"
+    if _contains_cr_or_nul(command):
+        return "shell_escape"
+    var worst = "invalid"
+    var worst_sev = -1
+    for raw_line in command.split("\n"):
+        if raw_line.trim() == "":
+            continue
+        val kind = _classify_single_line(backend, raw_line)
+        val sev = _rule_severity(kind)
+        if sev > worst_sev:
+            worst_sev = sev
+            worst = kind
+    worst
 
 export classify_command
 

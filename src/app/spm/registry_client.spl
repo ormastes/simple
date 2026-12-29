@@ -11,9 +11,31 @@ use app.spm.prerelease_policy.{
     parse_prerelease_mode_v1
 }
 use app.spm.prerelease_policy_store.{load_effective_prerelease_policy_v1}
-use std.io_runtime.{file_exists}
+use std.io_runtime.{file_exists, file_delete}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use std.nogc_sync_mut.io_runtime.{process_run}
+
+fn _is_safe_registry_segment(value: text) -> bool:
+    val n = value.byte_len()
+    if n == 0 or n > 128 or value == "." or value == ".." or value.contains("..") or value.starts_with("-"):
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b <= 32 or b == 127 or b == 47 or b == 92 or b == 63 or b == 35 or b == 38:
+            return false
+        i = i + 1
+    true
+
+fn _query_has_control_bytes(value: text) -> bool:
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
 
 class PackageInfo:
     name: text
@@ -23,8 +45,10 @@ class PackageInfo:
 
 fn fetch_package_info(name: text, config: SpmConfig) -> Result<PackageInfo, text>:
     """Fetch package metadata from registry via curl."""
+    if not _is_safe_registry_segment(name):
+        return Err("Invalid package name '{name}'")
     val url = "{config.registry_url}/api/v1/packages/{name}"
-    val result = process_run("curl", ["-s", "-f", url])
+    val result = process_run("curl", ["-s", "-f", "--", url])
     if result.2 != 0:
         return Err("Failed to fetch package info for '{name}': HTTP error")
     val body = result.0
@@ -32,6 +56,8 @@ fn fetch_package_info(name: text, config: SpmConfig) -> Result<PackageInfo, text
 
 fn download_package(name: text, version: text, config: SpmConfig) -> Result<text, text>:
     """Download package tarball to cache directory (blocking beta/rc unless allowed)."""
+    if not _is_safe_registry_segment(name) or not _is_safe_registry_segment(version):
+        return Err("Invalid package name or version")
     val cfg_mode = match parse_prerelease_mode_v1(config.release_channel):
         case Ok(m): m
         case Err(msg): return Err(msg)
@@ -48,13 +74,18 @@ fn download_package(name: text, version: text, config: SpmConfig) -> Result<text
 
     val _ = dir_create_all(cache_path)
 
-    val result = process_run("curl", ["-s", "-f", "-o", tarball, url])
+    val result = process_run("curl", ["-s", "-f", "-o", tarball, "--", url])
     if result.2 != 0:
+        if file_exists(tarball):
+            file_delete(tarball)
         return Err("Failed to download {name}@{version}")
     Ok(tarball)
 
 fn search_registry(query: text, config: SpmConfig) -> [PackageInfo]:
     """Search registry for packages matching query (excluding beta/rc unless permitted)."""
+    if _query_has_control_bytes(query):
+        var empty: [PackageInfo] = []
+        return empty
     val cfg_mode = match parse_prerelease_mode_v1(config.release_channel):
         case Ok(m): m
         case Err(_): SpmPrereleaseModeV1.Inherit
@@ -63,7 +94,7 @@ fn search_registry(query: text, config: SpmConfig) -> [PackageInfo]:
         case Ok(pol): pol.search_mode == SpmPrereleaseModeV1.Allow
         case Err(_): false
     val url = "{config.registry_url}/api/v1/search?q={query}"
-    val result = process_run("curl", ["-s", "-f", url])
+    val result = process_run("curl", ["-s", "-f", "--", url])
     if result.2 != 0:
         var empty: [PackageInfo] = []
         return empty

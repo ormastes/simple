@@ -5,6 +5,49 @@ use app.mcpgdb.state.{DebugSession, MCPGDB_SESSIONS, MCPGDB_CURRENT_SESSION, MCP
 use app.mcpgdb.debug_backend_common.{choose_workspace_root, make_session, create_debugger_process, stop_session_process, run_session_command}
 use app.mcpgdb.debug_rules.{evaluate_command_rule, decision_json}
 
+val MCPGDB_MAX_SESSIONS: i64 = 32
+
+fn _arg_has_control_bytes(value: text) -> bool:
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _is_digits_only(value: text) -> bool:
+    val n = value.byte_len()
+    if n == 0 or n > 12:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
+
+fn _is_valid_port_text(value: text) -> bool:
+    if not _is_digits_only(value):
+        return false
+    val p = value.to_int() ?? 0
+    p >= 1 and p <= 65535
+
+fn _is_safe_host(value: text) -> bool:
+    val n = value.byte_len()
+    if n == 0 or n > 255 or _arg_has_control_bytes(value):
+        return false
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i) as i64
+        val ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 46 or b == 45 or b == 58 or b == 91 or b == 93
+        if not ok:
+            return false
+        i = i + 1
+    true
+
 fn bool_arg(body: text, key: text) -> bool:
     val value = extract_nested(body, key).lower()
     value == "true" or value == "1" or value == "yes"
@@ -36,9 +79,13 @@ fn handle_workspace_status(id: text, body: text) -> text:
     make_tool_result(id, result)
 
 fn handle_debug_session_create(id: text, body: text) -> text:
+    if session_count() >= MCPGDB_MAX_SESSIONS:
+        return make_tool_error(id, "maximum session limit reached")
     var backend = extract_nested(body, "backend")
     if backend == "":
         backend = "gdb"
+    if backend != "gdb" and backend != "lldb" and backend != "openocd_gdb" and backend != "t32_gdb":
+        return make_tool_error(id, "unsupported debugger backend: " + backend)
     val workspace_root = choose_workspace_root(extract_nested(body, "workspace_root"))
     val session_id = next_session_id()
     var session = make_session(session_id, backend, workspace_root)
@@ -180,7 +227,11 @@ fn handle_debug_launch(id: text, body: text) -> text:
     val program = extract_nested(body, "program")
     if program == "":
         return make_tool_error(id, "missing program")
+    if _arg_has_control_bytes(program):
+        return make_tool_error(id, "invalid program path")
     val args = extract_nested(body, "args")
+    if _arg_has_control_bytes(args):
+        return make_tool_error(id, "invalid launch arguments")
     var gdb_cmd = "file " + program + "\nrun"
     var lldb_cmd = "target create " + program + "\nrun"
     if args != "":
@@ -192,6 +243,8 @@ fn handle_debug_attach(id: text, body: text) -> text:
     val pid = extract_nested(body, "pid")
     if pid == "":
         return make_tool_error(id, "missing pid")
+    if not _is_digits_only(pid):
+        return make_tool_error(id, "invalid pid")
     run_structured_debug_tool(id, body, "attach " + pid, "process attach --pid " + pid, true, false)
 
 fn handle_debug_connect_remote(id: text, body: text) -> text:
@@ -199,6 +252,8 @@ fn handle_debug_connect_remote(id: text, body: text) -> text:
     val port = extract_nested(body, "port")
     if host == "" or port == "":
         return make_tool_error(id, "missing host or port")
+    if not _is_safe_host(host) or not _is_valid_port_text(port):
+        return make_tool_error(id, "invalid host or port")
     var session_id = extract_nested(body, "session_id")
     if val session = current_or_named_session(session_id):
         var command = "target extended-remote " + host + ":" + port
@@ -233,6 +288,8 @@ fn handle_breakpoint_set(id: text, body: text) -> text:
     val file = extract_nested(body, "file")
     val line = extract_nested(body, "line")
     val symbol = extract_nested(body, "symbol")
+    if _arg_has_control_bytes(file) or _arg_has_control_bytes(symbol) or (line != "" and not _is_digits_only(line)):
+        return make_tool_error(id, "invalid breakpoint arguments")
     val session_id = extract_nested(body, "session_id")
     if val session = current_or_named_session(session_id):
         val command = command_for_breakpoint(session, file, line, symbol)
@@ -243,6 +300,8 @@ fn handle_breakpoint_remove(id: text, body: text) -> text:
     val breakpoint_id = extract_nested(body, "breakpoint_id")
     if breakpoint_id == "":
         return make_tool_error(id, "missing breakpoint_id")
+    if _arg_has_control_bytes(breakpoint_id):
+        return make_tool_error(id, "invalid breakpoint_id")
     run_structured_debug_tool(id, body, "delete " + breakpoint_id, "breakpoint delete " + breakpoint_id, false, false)
 
 fn handle_breakpoint_list(id: text, body: text) -> text:
@@ -258,6 +317,8 @@ fn handle_frame_select(id: text, body: text) -> text:
     val frame_id = extract_nested(body, "frame_id")
     if frame_id == "":
         return make_tool_error(id, "missing frame_id")
+    if not _is_digits_only(frame_id):
+        return make_tool_error(id, "invalid frame_id")
     run_structured_debug_tool(id, body, "frame " + frame_id, "frame select " + frame_id, false, false)
 
 fn handle_variable_list(id: text, body: text) -> text:
@@ -267,10 +328,14 @@ fn handle_evaluate(id: text, body: text) -> text:
     val expr = extract_nested(body, "expression")
     if expr == "":
         return make_tool_error(id, "missing expression")
+    if _arg_has_control_bytes(expr):
+        return make_tool_error(id, "invalid expression")
     run_structured_debug_tool(id, body, "print " + expr, "expression -- " + expr, false, false)
 
 fn handle_register_read(id: text, body: text) -> text:
     val name = extract_nested(body, "name")
+    if _arg_has_control_bytes(name):
+        return make_tool_error(id, "invalid register name")
     val session_id = extract_nested(body, "session_id")
     if val session = current_or_named_session(session_id):
         val command = command_for_register_read(session, name)
@@ -282,6 +347,8 @@ fn handle_register_write(id: text, body: text) -> text:
     val value = extract_nested(body, "value")
     if name == "" or value == "":
         return make_tool_error(id, "missing name or value")
+    if _arg_has_control_bytes(name) or _arg_has_control_bytes(value):
+        return make_tool_error(id, "invalid register name or value")
     val session_id = extract_nested(body, "session_id")
     if val session = current_or_named_session(session_id):
         val command = command_for_register_write(session, name, value)
@@ -292,12 +359,18 @@ fn handle_memory_read(id: text, body: text) -> text:
     val address = extract_nested(body, "address")
     if address == "":
         return make_tool_error(id, "missing address")
+    if _arg_has_control_bytes(address):
+        return make_tool_error(id, "invalid address")
     var count = extract_nested(body, "count")
     if count == "":
         count = "16"
+    if not _is_digits_only(count):
+        return make_tool_error(id, "invalid count")
     var format = extract_nested(body, "format")
     if format == "":
         format = "x"
+    if _arg_has_control_bytes(format):
+        return make_tool_error(id, "invalid format")
     val session_id = extract_nested(body, "session_id")
     if val session = current_or_named_session(session_id):
         val command = command_for_memory_read(session, address, count, format)
@@ -309,6 +382,8 @@ fn handle_memory_write(id: text, body: text) -> text:
     val value = extract_nested(body, "value")
     if address == "" or value == "":
         return make_tool_error(id, "missing address or value")
+    if _arg_has_control_bytes(address) or _arg_has_control_bytes(value):
+        return make_tool_error(id, "invalid address or value")
     val session_id = extract_nested(body, "session_id")
     if val session = current_or_named_session(session_id):
         val command = command_for_memory_write(session, address, value)
