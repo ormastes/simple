@@ -1,0 +1,108 @@
+# Purpose and audience: mesh scenes and the viewer commands of `simple model3d`, for its users.
+# @cover src/app/model3d/main.spl 60%
+"""
+# model3d mesh scenes and views
+
+**Feature IDs:** #model3d-view
+**Category:** App / CLI Surface
+**Status:** Implemented
+
+`render`, `view` and `pick` share their camera, section and node options. A
+mesh scene may come from another program, so every index and coordinate is
+checked before use.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.io_runtime.{shell, ShellResult, file_read, write_file, mkdir_p}
+
+val CLI = "bin/simple src/app/model3d/main.spl"
+val PLATE = "test/fixtures/model3d/mesh_plate.sdn"
+val OUT_DIR = "build/test-artifacts/model3d"
+val BACKGROUND = "32 48 64"
+
+fn run_cli(args: text) -> ShellResult:
+    shell(CLI + " " + args)
+
+# Colour of one pixel of the default 256x192 picture.
+fn pixel(path: text, x: i64, y: i64) -> text:
+    file_read(path).split("\n")[3 + y * 256 + x]
+
+fn changed_scene(name: text, old: text, new_text: text) -> ShellResult:
+    val _ = mkdir_p(OUT_DIR)
+    val path = "{OUT_DIR}/{name}.sdn"
+    val _ = write_file(path, file_read(PLATE).replace(old, new_text))
+    run_cli("inspect {path}")
+
+describe "a mesh scene":
+    it "is inspected with its true counts and bounds":
+        step("inspect the plate")
+        val r = run_cli("inspect {PLATE}")
+        expect(r.exit_code).to_equal(0)
+        expect(r.stdout).to_contain("unit: mm")
+        expect(r.stdout).to_contain("tris=8 verts=8")
+        expect(r.stdout).to_contain("totals: tris=22 verts=48")
+        expect(r.stdout).to_contain("bounds: min=(-32.0, 0.0, -18.0) max=(32.0, 11.0, 18.0)")
+
+    it "is refused when a number in it is wrong":
+        step("break one index, one coordinate and one list")
+        val index = changed_scene("bad_index", "[0, 7, 4]", "[0, 7, 8]")
+        expect(index.exit_code).to_equal(1)
+        expect(index.stdout).to_contain("triangles[7]: element 2 is not a vertex number in 0..7")
+        expect(changed_scene("negative", "[0, 7, 4]", "[0, 7, -1]").exit_code).to_equal(1)
+        expect(changed_scene("fraction", "[0, 7, 4]", "[0, 7, 1.5]").exit_code).to_equal(1)
+        expect(changed_scene("far", "[-32, 5, -18]", "[-3200000000000, 5, -18]").exit_code).to_equal(1)
+        expect(changed_scene("short", "[-32, 5, -18]", "[-32, 5]").exit_code).to_equal(1)
+        expect(changed_scene("no_mesh", "vertices:", "points:").exit_code).to_equal(1)
+
+describe "render options":
+    it "fit the scene and leave the window in the plate open":
+        step("look from above")
+        val _ = mkdir_p(OUT_DIR)
+        val out = "{OUT_DIR}/top.ppm"
+        expect(run_cli("render {PLATE} --view top --shade off --out {out}").exit_code).to_equal(0)
+        expect(pixel(out, 128, 96)).to_equal("204 48 32")
+        expect(pixel(out, 2, 2)).to_equal(BACKGROUND)
+        # the middle of the window is at x = 12, z = 8 and shows nothing
+        var open = 0
+        for x in 129..200:
+            if pixel(out, x, 121) == BACKGROUND:
+                open = open + 1
+        expect(open > 8).to_equal(true)
+
+    it "cut, hide and isolate":
+        step("remove the right half")
+        val out = "{OUT_DIR}/cut.ppm"
+        expect(run_cli("render {PLATE} --view top --shade off --section x=0 --out {out}").exit_code).to_equal(0)
+        expect(pixel(out, 100, 96)).to_equal("204 48 32")
+        expect(pixel(out, 150, 96)).to_equal(BACKGROUND)
+        expect(run_cli("render {PLATE} --view top --shade off --section=-x=0 --out {out}").exit_code).to_equal(2)
+        expect(run_cli("render {PLATE} --view top --shade off --section -x=0 --out {out}").exit_code).to_equal(0)
+        expect(pixel(out, 100, 96)).to_equal(BACKGROUND)
+        step("show only the pin")
+        expect(run_cli("render {PLATE} --view top --shade off --only pin --out {out}").exit_code).to_equal(0)
+        expect(pixel(out, 128, 96)).to_equal("48 192 64")
+        expect(run_cli("render {PLATE} --hide lid --out {out}").stdout).to_contain("no node is named \"lid\"")
+
+    it "refuse a camera given twice":
+        val r = run_cli("render {PLATE} --view top --eye 0,0,9 --out {OUT_DIR}/never.ppm")
+        expect(r.exit_code).to_equal(2)
+        expect(r.stdout).to_contain("exclude each other")
+
+describe "pick":
+    it "names the node under a pixel":
+        val hit = run_cli("pick {PLATE} --view top --at 128,96")
+        expect(hit.exit_code).to_equal(0)
+        expect(hit.stdout).to_contain("plate/frame.top at (")
+        expect(run_cli("pick {PLATE} --view top --at 1,1").stdout).to_contain("nothing at 1,1")
+        expect(run_cli("pick {PLATE} --view top --at 256,1").exit_code).to_equal(2)
+
+describe "view without a window":
+    it "carries out the steps of the live viewer":
+        step("select the plate, hide it, and look at what is left")
+        val out = "{OUT_DIR}/steps.ppm"
+        val r = run_cli("view {PLATE} --shade off --do 'top pick:128,96 wider wider hide' --out {out}")
+        expect(r.exit_code).to_equal(0)
+        expect(r.stdout).to_contain("plate/frame.top at (")
+        expect(pixel(out, 128, 96)).to_equal("48 192 64")
+        expect(run_cli("view {PLATE} --do dance --out {out}").exit_code).to_equal(2)

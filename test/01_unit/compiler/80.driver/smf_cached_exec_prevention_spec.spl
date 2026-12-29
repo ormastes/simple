@@ -1,0 +1,125 @@
+# @req REQ-BUG-SMF-CACHED-RUN-EXEC
+# @cover src/compiler/80.driver/driver_pipeline_execution.spl
+# @cover src/compiler/80.driver/driver_api_interpret.spl
+#
+# Prevention spec for smf_cached_run_always_falls_back_to_source_2026-12-25:
+# Verifies:
+# 1. CompileMode.SmfExec executes real single-module SMF object images via
+#    moduleloader_execute_smf without requiring a Cranelift JIT lane and
+#    returns main's exit code. (Multi-module relocation and module-init
+#    execution are covered separately by smf_image_exec_spec.spl.)
+# 2. Missing, malformed, and library-only (no main) SMF files fail closed with
+#    "SMF execution failed: ..." so smf_cached_result_falls_back_v1 triggers a
+#    clean pre-entry fallback to source interpretation.
+# 3. Missing input_files fails closed with "SMF execution failed: missing SMF path".
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write_bytes, file_delete, getpid, host_arch, host_os}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.common.driver_core_types.{CompileMode, CompileResult, driver_core_compile_options_default}
+use compiler.driver.driver.{compiler_driver_create, compiler_driver_run_compile}
+use compiler.driver.driver_api_interpret.{smf_cached_result_falls_back_v1}
+use compiler.driver.smf_group_object_adapter.{smf_object_image_from_bytes_v1, SmfObjectImageNotesV1}
+use compiler.backend.linker.elf_writer.{
+    ElfWriterSection, ElfWriterSymbol, ElfWriterReloc,
+    elf_writer_config_x86_64, elf_writer_config_aarch64, elf_write_object
+}
+
+fn _to_u8(raw: [i64]) -> [u8]:
+    var bytes: [u8] = []
+    for byte in raw:
+        bytes.push(byte as u8)
+    bytes
+
+fn _notes() -> SmfObjectImageNotesV1:
+    SmfObjectImageNotesV1(
+        source_hash: 99,
+        deps_bytes: [],
+        meta_bytes: [],
+        driver_manifest_bytes: [],
+        launch_metadata_bytes: []
+    )
+
+fn _build_smf_with_ret(value: i64, sym_name: text) -> [u8]:
+    val arch = host_arch()
+    val code: [i64] = if arch == "aarch64":
+        # mov w0, #imm16; ret
+        val imm = value & 0xFFFF
+        val instr = 0x52800000 + (imm << 5)
+        [
+            instr & 0xFF, (instr >> 8) & 0xFF, (instr >> 16) & 0xFF, (instr >> 24) & 0xFF,
+            0xC0, 0x03, 0x5F, 0xD6
+        ]
+    else:
+        # mov eax, imm32; ret
+        [
+            0xB8,
+            value & 0xFF, (value >> 8) & 0xFF, (value >> 16) & 0xFF, (value >> 24) & 0xFF,
+            0xC3
+        ]
+    val cfg = if arch == "aarch64": elf_writer_config_aarch64() else: elf_writer_config_x86_64()
+    val sections: [ElfWriterSection] = [ElfWriterSection(".text", 1, 6, code, 0, 0)]
+    val symbols: [ElfWriterSymbol] = [ElfWriterSymbol(sym_name, 0x12, 0, 1, 0, code.len())]
+    val relocs: [ElfWriterReloc] = []
+    val obj = _to_u8(elf_write_object(cfg, sections, symbols, relocs))
+    smf_object_image_from_bytes_v1("prev_mod", obj, host_os(), arch, _notes()).unwrap()
+
+fn _run_smf_exec(files: [text]) -> CompileResult:
+    var opts = driver_core_compile_options_default()
+    opts.input_files = files
+    opts.mode = CompileMode.SmfExec
+    val driver = compiler_driver_create(opts)
+    compiler_driver_run_compile(driver)
+
+fn _smf_image_exec_supported() -> bool:
+    val os = host_os()
+    val arch = host_arch()
+    (os == "linux" or os == "freebsd") and (arch == "x86_64" or arch == "aarch64")
+
+fn _describe_result(result: CompileResult) -> text:
+    match result:
+        case CompileResult.Success(Some(v)): "ok:" + v
+        case CompileResult.Success(None): "ok:none"
+        case CompileResult.RuntimeError(m): "rt:" + m
+        case CompileResult.CodegenError(m): "cg:" + m
+        case _: "other"
+
+describe "CompileMode.SmfExec cached SMF execution prevention":
+    it "executes valid cached SMF images and returns their exact exit codes":
+        if _smf_image_exec_supported():
+            val p1 = get_temp_dir() + "/simple_smf_exec_prev_0_{getpid()}.smf"
+            val p2 = get_temp_dir() + "/simple_smf_exec_prev_73_{getpid()}.smf"
+            expect(file_write_bytes(p1, _build_smf_with_ret(0, "__simple_main"))).to_equal(true)
+            expect(file_write_bytes(p2, _build_smf_with_ret(73, "__simple_main"))).to_equal(true)
+            val r1 = _run_smf_exec([p1])
+            val r2 = _run_smf_exec([p2])
+            val _ = file_delete(p1)
+            val _ = file_delete(p2)
+            expect(smf_cached_result_falls_back_v1(r1)).to_equal(false)
+            expect(smf_cached_result_falls_back_v1(r2)).to_equal(false)
+            expect(_describe_result(r1)).to_equal("ok:0")
+            expect(_describe_result(r2)).to_equal("ok:73")
+
+    it "falls back cleanly on missing SMF path or missing SMF file":
+        val r_empty = _run_smf_exec([])
+        expect(smf_cached_result_falls_back_v1(r_empty)).to_equal(true)
+        expect(_describe_result(r_empty)).to_contain("SMF execution failed: missing SMF path")
+
+        val missing = get_temp_dir() + "/simple_smf_exec_missing_{getpid()}.smf"
+        val r_missing = _run_smf_exec([missing])
+        expect(smf_cached_result_falls_back_v1(r_missing)).to_equal(true)
+        expect(_describe_result(r_missing)).to_contain("SMF execution failed:")
+
+    it "falls back cleanly on library-only SMF (no main) and corrupt SMF bytes":
+        val lib_path = get_temp_dir() + "/simple_smf_exec_lib_{getpid()}.smf"
+        val bad_path = get_temp_dir() + "/simple_smf_exec_bad_{getpid()}.smf"
+        expect(file_write_bytes(lib_path, _build_smf_with_ret(7, "helper_only"))).to_equal(true)
+        expect(file_write_bytes(bad_path, _to_u8([0x01, 0x02, 0x03, 0x04]))).to_equal(true)
+        val r_lib = _run_smf_exec([lib_path])
+        val r_bad = _run_smf_exec([bad_path])
+        val _ = file_delete(lib_path)
+        val _ = file_delete(bad_path)
+        expect(smf_cached_result_falls_back_v1(r_lib)).to_equal(true)
+        expect(smf_cached_result_falls_back_v1(r_bad)).to_equal(true)
+        expect(_describe_result(r_lib)).to_contain("SMF execution failed:")
+        expect(_describe_result(r_bad)).to_contain("SMF execution failed:")
