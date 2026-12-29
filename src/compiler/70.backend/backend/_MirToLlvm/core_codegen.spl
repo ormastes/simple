@@ -58,7 +58,7 @@ use compiler.backend.llvm_target.{LlvmTargetTriple, LlvmTargetConfig}
 use compiler.backend.llvm_type_mapper.LlvmTypeMapper
 use compiler.backend.llvm_ir_builder.{LlvmIRBuilder, natural_alignment, is_integer_type, is_signed_int_type, is_float_type,
     llvm_ir_builder_build, llvm_ir_builder_handle,
-    llvm_ir_builder_push_line, llvm_codegen_error_module}
+    llvm_ir_builder_push_line, llvm_ir_with_call_location, llvm_codegen_error_module}
 use compiler.backend.common.mir_text_codegen.MirTextCodegen
 use compiler.mir.mir_call_ownership.{mir_runtime_owned_call_name}
 use compiler.mir.text_extern_abi.{runtime_tuple_result_facade}
@@ -1415,6 +1415,7 @@ impl MirTextCodegen for MirToLlvm:
         self.remember_function_param_types(fn_name, param_types)
 
         var dbg_id: i64? = None
+        var call_location_id: i64 = -1
         if self.debug_info:
             val sub_id = self.builder.next_debug_id()
             # Synthetic functions (module init, generic specialization
@@ -1424,6 +1425,7 @@ impl MirTextCodegen for MirToLlvm:
             val dbg_line = if span.? and span.line > 0: span.line else: 1
             self.builder.emit_di_subprogram(sub_id, name, dbg_line)
             dbg_id = Some(sub_id)
+            call_location_id = self.builder.emit_di_call_location(sub_id, dbg_line)
 
         # Asm-embedding contract (design A.2): `@naked` -> `naked noinline`
         # (never alwaysinline), `@section` -> `section "..."`, `@align` ->
@@ -1506,6 +1508,7 @@ impl MirTextCodegen for MirToLlvm:
             val opening = "define {effective_ret_ty} @{fn_name}({param_str}){attrs}{dbg_suffix}{semantic_suffix} {{"
             val builder_handle = llvm_ir_builder_handle(self.builder)
             llvm_ir_builder_push_line(opening, builder_handle)
+        self.builder.call_location_id = call_location_id
         if bootstrap_debug:
             print "[mir-to-llvm] function:started {name}"
 
@@ -1536,6 +1539,7 @@ impl MirTextCodegen for MirToLlvm:
         if ir_handle >= 0:
             val closing = "\n}\n"
             _sffi_string_builder_push(ir_handle, closing)
+            self.builder.call_location_id = -1
         else:
             self.builder.end_function()
         if bootstrap_debug:
@@ -3668,7 +3672,8 @@ impl MirTextCodegen for MirToLlvm:
                     self.unsigned_locals[dest_id] = self.lookup_function_return_unsigned(call_func_name)
                 val call_line = "  {name} = call {ret_ty} {call_sig}{call_func_name}({args_str})"
                 if ir_handle >= 0:
-                    val emitted_call = "\n{call_line}"
+                    val located_call = llvm_ir_with_call_location(call_line, self.builder.call_location_id)
+                    val emitted_call = "\n{located_call}"
                     _sffi_string_builder_push(ir_handle, emitted_call)
                 else:
                     self.builder.emit(call_line)
@@ -3678,7 +3683,8 @@ impl MirTextCodegen for MirToLlvm:
             val ignored_return = if imported_argv or call_func_name == "@rt_get_args": "ptr" elif declared_return == "" or declared_return == "nil": "void" else: self.valid_llvm_type(declared_return)
             val call_line = "  call {ignored_return} {call_sig}{call_func_name}({args_str})"
             if ir_handle >= 0:
-                val emitted_call = "\n{call_line}"
+                val located_call = llvm_ir_with_call_location(call_line, self.builder.call_location_id)
+                val emitted_call = "\n{located_call}"
                 _sffi_string_builder_push(ir_handle, emitted_call)
             else:
                 self.builder.emit(call_line)
