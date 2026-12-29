@@ -10,8 +10,8 @@ enclosing function. On an optional (`T?`) `?.` stays safe navigation. When the
 type of the receiver is not known, the value decides at run time, so an `Err`
 is never dropped.
 
-One program is run by the seed interpreter, by the seed JIT and by the HIR
-interpreter of the self-hosted compiler, and its output is compared line by line.
+Two programs are run by the seed interpreter, by the seed JIT and by the HIR
+interpreter of the self-hosted compiler, and their output is compared line by line.
 """
 use std.spec.{describe, it, expect, step}
 use std.nogc_sync_mut.io.process_ops.{env_mode_pin_save, env_mode_pin_restore}
@@ -23,56 +23,19 @@ use compiler.hir.hir_lowering.items.*
 use compiler.backend.backend_types.{BackendResult, Value}
 use compiler.backend.interpreter.{InterpreterBackendImpl}
 
-val PROGRAM = "test/fixtures/language/result_member_chain/main.spl"
+# `unknown_receiver.spl` holds the `Any` cases: MIR refuses a field of an unknown
+# receiver, with or without `?.`, so the native fence in
+# .github/workflows/aot-lane-fences.yml builds `main.spl` only. Both read the
+# expected text from the `.expected` files.
+val PROGRAMS = ["main", "unknown_receiver"]
 
-val EXPECTED: [text] = [
-    "after field 4",
-    "field ok: Ok(5)",
-    "field err: Err(no leaf)",
-    "after method 8",
-    "method ok: Ok(9)",
-    "method err: Err(no leaf)",
-    "text ok: Ok(A)",
-    "text err: Err(no leaf)",
-    "gate ok: Ok(big)",
-    "gate err: Err(no leaf)",
-    "local ok: Ok(4)",
-    "local err: Err(no leaf)",
-    "after chain a/p",
-    "chain ok ok: Ok(a/p)",
-    "chain ok err: Err(no parent)",
-    "chain err: Err(no leaf)",
-    "mixed present: Ok(14)",
-    "mixed absent: Ok(-5)",
-    "mixed err: Err(no leaf)",
-    "opt result ok: Ok(o/p)",
-    "opt result err: Err(no parent)",
-    "opt result nil: Ok(absent)",
-    "fallback ok: Ok(4)",
-    "fallback err: Err(no leaf)",
-    "once ok: Ok(2) hits 1",
-    "once err: Err(load 2) hits 2",
-    "optional value: 7",
-    "optional nil: -1",
-    "optional method: 14",
-    "optional method nil: -1",
-    "optional is nil: true",
-    "after any",
-    "any ok: Ok(a)",
-    "any err: Err(no leaf)",
-    "after any",
-    "any plain: Ok(p)",
-    "after any",
-    "any nil: Ok(nil)",
-    "any method ok: Ok(8)",
-    "any method err: Err(no leaf)",
-    "result slot return: true true",
-    "result slot parameter: true false",
-    "result slot local: true false true",
-    "result slot field: true",
-    "result slot element: true true false",
-    "result slot Option: true",
-]
+fn path_of(name: text, suffix: text) -> text:
+    "test/fixtures/language/result_member_chain/" + name + suffix
+
+fn expected(name: text) -> [text]:
+    val lines = lines_of(read_file_text(path_of(name, ".expected")))
+    expect(lines.len()).to_be_greater_than(7)
+    lines
 
 fn simple_binary() -> text:
     for name in ["SIMPLE_TEST_BINARY", "SIMPLE_BIN", "SIMPLE_BINARY", "SIMPLE_RUNTIME"]:
@@ -80,10 +43,10 @@ fn simple_binary() -> text:
         if found != "": return found
     "bin/simple"
 
-fn run_in_mode(mode: text) -> (text, text, i64):
+fn run_in_mode(name: text, mode: text) -> (text, text, i64):
     val saved = env_mode_pin_save("SIMPLE_EXECUTION_MODE")
     env_set("SIMPLE_EXECUTION_MODE", mode)
-    val outcome = process_run(simple_binary(), ["run", PROGRAM])
+    val outcome = process_run(simple_binary(), ["run", path_of(name, ".spl")])
     env_mode_pin_restore(saved)
     outcome
 
@@ -96,8 +59,8 @@ fn lines_of(output: text) -> [text]:
 
 # The program under the HIR interpreter of the self-hosted compiler; its `main`
 # gives the report back instead of printing it.
-fn run_in_hir_interpreter() -> text:
-    val program = read_file_text(PROGRAM).split("fn main() -> i64:")[0]
+fn run_in_hir_interpreter(name: text) -> text:
+    val program = read_file_text(path_of(name, ".spl")).split("fn main() -> i64:")[0]
     hir_result(program + "fn main() -> text:\n    report()\n")
 
 fn hir_result(source: text) -> text:
@@ -114,17 +77,20 @@ fn hir_result(source: text) -> text:
 
 describe "`?.` on a Result, an optional and an unknown receiver":
     it "propagates Err and navigates optionals in the interpreter":
-        val outcome = run_in_mode("interpret")
-        expect(lines_of(outcome.0)).to_equal(EXPECTED)
-        expect(outcome.2).to_equal(0)
+        for name in PROGRAMS:
+            val outcome = run_in_mode(name, "interpret")
+            expect(lines_of(outcome.0)).to_equal(expected(name))
+            expect(outcome.2).to_equal(0)
 
     it "propagates Err and navigates optionals under the JIT":
-        val outcome = run_in_mode("jit")
-        expect(lines_of(outcome.0)).to_equal(EXPECTED)
-        expect(outcome.2).to_equal(0)
+        for name in PROGRAMS:
+            val outcome = run_in_mode(name, "jit")
+            expect(lines_of(outcome.0)).to_equal(expected(name))
+            expect(outcome.2).to_equal(0)
 
     it "propagates Err and navigates optionals in the self-hosted HIR interpreter":
-        expect(lines_of(run_in_hir_interpreter())).to_equal(EXPECTED)
+        for name in PROGRAMS:
+            expect(lines_of(run_in_hir_interpreter(name))).to_equal(expected(name))
 
     it "runs the pending defers before an Err leaves through `?.`, and only then":
         val source = """
