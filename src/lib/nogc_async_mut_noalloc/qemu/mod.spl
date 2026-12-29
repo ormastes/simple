@@ -9,7 +9,7 @@
 # - src/remote/test/qemu_runner.spl
 # - src/app/test_runner/host/loader.spl
 
-use std.nogc_sync_mut.io.process_ops.{shell, ProcessResult}
+use std.nogc_sync_mut.io.process_ops.{shell, process_run_direct, ProcessResult}
 use types.{PortNumber, Millis}
 
 # ===========================================================================
@@ -289,21 +289,43 @@ class QemuInstance:
 impl QemuInstance:
     # Start QEMU instance
     static fn start(config: QemuConfig) -> Result<QemuInstance, text>:
+        # Validate security-sensitive inputs before spawning
+        if not _is_safe_arg(config.binary_path):
+            return Err("Invalid binary path: {config.binary_path}")
+        if config.gdb_enabled and not _is_valid_port(config.gdb_port.value):
+            return Err("Invalid GDB port: {config.gdb_port.value}")
+        if config.replay_mode.len() > 0 and config.replay_mode != "record" and config.replay_mode != "replay":
+            return Err("Invalid replay mode: {config.replay_mode}")
+        if config.serial_file.len() > 0 and not _is_safe_arg(config.serial_file):
+            return Err("Invalid serial file path: {config.serial_file}")
+        if config.replay_file.len() > 0 and not _is_safe_arg(config.replay_file):
+            return Err("Invalid replay file path: {config.replay_file}")
+        if config.qmp_socket.len() > 0 and not _is_safe_arg(config.qmp_socket):
+            return Err("Invalid QMP socket path: {config.qmp_socket}")
+        if not _is_safe_arg(config.machine) or not _is_safe_arg(config.memory):
+            return Err("Invalid QEMU machine or memory option")
+        for extra in config.extra_args:
+            if _qemu_has_control_byte(extra):
+                return Err("Invalid QEMU extra argument: contains control byte")
+
         # Resolve QEMU binary path (project-local first, then system PATH)
         val qemu_path = resolve_qemu_path(config.arch)
         if qemu_path.len() == 0:
             val cmd_name = config.arch.qemu_command()
             return Err("{cmd_name} not found - install qemu-system-{config.arch}")
 
-        # Verify binary exists
-        val elf_check = shell("test -f '{config.binary_path}'")
-        if elf_check.exit_code != 0:
+        # Verify binary exists without shell interpolation
+        val (_chk_out, _chk_err, chk_code) = process_run_direct("test", ["-f", config.binary_path])
+        if chk_code != 0:
             return Err("Binary not found: {config.binary_path}")
 
-        # Build command
+        # Build safely quoted command for background launch
         val args = config.build_args()
-        val args_str = args.join(" ")
-        val full_cmd = "{qemu_path} {args_str} &"
+        var quoted_parts: [text] = []
+        quoted_parts.push(_shell_quote(qemu_path))
+        for arg in args:
+            quoted_parts.push(_shell_quote(arg))
+        val full_cmd = quoted_parts.join(" ") + " &"
 
         # Start QEMU in background
         val start_result = shell(full_cmd)
@@ -311,24 +333,27 @@ impl QemuInstance:
             return Err("Failed to start QEMU: {start_result.stderr}")
 
         # Give QEMU time to start
-        shell("sleep 0.5")
+        process_run_direct("sleep", ["0.5"])
 
-        # Get QEMU PID (use command name for pattern matching)
+        # Get QEMU PID (use command name for pattern matching, regex-escaped)
         val qemu_cmd = config.arch.qemu_command()
         val pid_pattern = if config.gdb_enabled:
-            "{qemu_cmd}.*-gdb tcp::{config.gdb_port.value}"
+            "{_escape_regex(qemu_cmd)}.*-gdb tcp::{config.gdb_port.value}"
         else:
-            "{qemu_cmd}.*{config.binary_path}"
+            "{_escape_regex(qemu_cmd)}.*{_escape_regex(config.binary_path)}"
 
-        val pid_result = shell("pgrep -f '{pid_pattern}' | tail -1")
-        val pid = pid_result.stdout.trim()
+        val (pgrep_out, _pgrep_err, _pgrep_code) = process_run_direct("pgrep", ["-f", pid_pattern])
+        val pid_lines = pgrep_out.trim().split("\n")
+        val pid = if pid_lines.len() > 0: pid_lines[pid_lines.len() - 1].trim() else: ""
 
-        if pid.len() == 0:
+        if not _is_valid_pid(pid):
             return Err("QEMU process not found - may have failed to start")
 
         # Verify GDB port is listening (if enabled)
         if config.gdb_enabled:
-            val port_check = shell("timeout 3 bash -c 'while ! ss -tlnp | grep -q :{config.gdb_port.value}; do sleep 0.1; done' 2>/dev/null")
+            val port_val = config.gdb_port.value
+            val port_cmd = "timeout 3 bash -c 'while ! ss -tlnp | grep -q :$1; do sleep 0.1; done' _ {port_val} 2>/dev/null"
+            shell(port_cmd)
             # Continue even if port check fails (may not work in all environments)
 
         Ok(QemuInstance(
@@ -340,35 +365,47 @@ impl QemuInstance:
     # Stop QEMU instance
     me stop():
         if self.running:
-            # Try graceful kill first
-            shell("kill {self.pid} 2>/dev/null")
-            shell("sleep 0.2")
-            # Force kill if still running
-            shell("kill -9 {self.pid} 2>/dev/null")
+            if _is_valid_pid(self.pid):
+                # Try graceful kill first
+                process_run_direct("kill", [self.pid])
+                process_run_direct("sleep", ["0.2"])
+                # Force kill if still running
+                process_run_direct("kill", ["-9", self.pid])
             self.running = false
 
     # Check if QEMU is still running
     fn is_running() -> bool:
         if not self.running:
             return false
-        val check = shell("kill -0 {self.pid} 2>/dev/null")
-        check.exit_code == 0
+        if not _is_valid_pid(self.pid):
+            return false
+        val (_out, _err, code) = process_run_direct("kill", ["-0", self.pid])
+        code == 0
 
     # Wait for QEMU to exit with timeout
     me wait_exit(timeout_ms: Millis) -> Result<i32, text>:
-        val timeout_sec = timeout_ms.value / 1000
-        val wait_cmd = "timeout {timeout_sec} tail --pid={self.pid} -f /dev/null 2>/dev/null"
-        val wait_result = shell(wait_cmd)
+        if not _is_valid_pid(self.pid):
+            return Err("Invalid QEMU PID: {self.pid}")
+        val raw_ms = timeout_ms.value
+        val timeout_sec = if raw_ms <= 0:
+            1
+        else:
+            (raw_ms + 999) / 1000
+        val (_wait_out, _wait_err, wait_code) = process_run_direct("timeout", [
+            "{timeout_sec}",
+            "tail",
+            "--pid={self.pid}",
+            "-f",
+            "/dev/null"
+        ])
 
-        if wait_result.exit_code == 124:
+        if wait_code == 124:
             return Err("QEMU did not exit within {timeout_ms.value}ms")
 
         self.running = false
 
-        # Get actual exit code
-        val exit_result = shell("echo $?")
-        val exit_code = parse_i32(exit_result.stdout.trim())
-        Ok(exit_code)
+        # Wait succeeded (exit status of reaped non-child PID cannot be queried here)
+        Ok(0)
 
     # Get QEMU process ID
     fn get_pid() -> text:
@@ -427,14 +464,14 @@ fn resolve_qemu_path(arch: QemuArch) -> text:
 
     # 1. Check project-local QEMU (resources/qemu/bin/)
     val project_path = "resources/qemu/bin/{cmd}"
-    val project_check = shell("test -x '{project_path}'")
-    if project_check.exit_code == 0:
+    val (_p_out, _p_err, project_code) = process_run_direct("test", ["-x", project_path])
+    if project_code == 0:
         return project_path
 
     # 2. Check system PATH
-    val which_result = shell("which {cmd} 2>/dev/null")
-    if which_result.exit_code == 0:
-        return which_result.stdout.trim()
+    val (which_out, _w_err, which_code) = process_run_direct("which", [cmd])
+    if which_code == 0:
+        return which_out.trim()
 
     # 3. Not found
     ""
@@ -451,9 +488,9 @@ fn find_rv32_gcc() -> text:
     ]
 
     for candidate in candidates:
-        val check = shell("which {candidate} 2>/dev/null")
-        if check.exit_code == 0:
-            return check.stdout.trim()
+        val (out, _err, code) = process_run_direct("which", [candidate])
+        if code == 0:
+            return out.trim()
 
     ""
 
@@ -472,9 +509,9 @@ fn find_gdb(arch: QemuArch) -> text:
             ["gdb-multiarch", "gdb"]
 
     for candidate in candidates:
-        val check = shell("which {candidate} 2>/dev/null")
-        if check.exit_code == 0:
-            return check.stdout.trim()
+        val (out, _err, code) = process_run_direct("which", [candidate])
+        if code == 0:
+            return out.trim()
 
     ""
 
@@ -485,6 +522,53 @@ fn is_gdb_available(arch: QemuArch) -> bool:
 # ===========================================================================
 # Utility Functions
 # ===========================================================================
+
+fn _qemu_has_control_byte(s: text) -> bool:
+    var i = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _is_safe_arg(s: text) -> bool:
+    s.len() > 0 and not _qemu_has_control_byte(s)
+
+fn _is_valid_port(port: i32) -> bool:
+    port >= 1 and port <= 65535
+
+fn _is_valid_pid(pid: text) -> bool:
+    if pid.len() == 0 or pid.len() > 10:
+        return false
+    for c in pid:
+        if char_to_digit(c) < 0:
+            return false
+    true
+
+fn _shell_quote(s: text) -> text:
+    var parts: [text] = ["'"]
+    var i = 0
+    while i < s.len():
+        val ch = s[i:i+1]
+        if ch == "'":
+            parts.push("'\\''")
+        else:
+            parts.push(ch)
+        i = i + 1
+    parts.push("'")
+    parts.join("")
+
+fn _escape_regex(s: text) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < s.len():
+        val ch = s[i:i+1]
+        if ch == "." or ch == "*" or ch == "+" or ch == "?" or ch == "[" or ch == "]" or ch == "(" or ch == ")" or ch == "^" or ch == "$" or ch == "\\" or ch == "|" or ch == "{" or ch == "}":
+            parts.push("\\")
+        parts.push(ch)
+        i = i + 1
+    parts.join("")
 
 fn char_to_digit(c: text) -> i32:
     match c:
@@ -501,7 +585,7 @@ fn char_to_digit(c: text) -> i32:
         _: -1
 
 fn parse_i32(s: text) -> i32:
-    var result: i32 = 0 as i32
+    var result: i64 = 0
     var negative = false
 
     var chars = s.trim()
@@ -512,20 +596,35 @@ fn parse_i32(s: text) -> i32:
     for c in chars:
         val digit = char_to_digit(c)
         if digit >= 0:
-            result = (result * 10 + digit) as i32
+            result = result * 10 + (digit as i64)
+            if result > 2147483647:
+                if negative:
+                    return -2147483648
+                return 2147483647
         else:
             break  # Stop on non-digit
 
-    if negative: -result else: result
+    val signed = if negative: -result else: result
+    signed as i32
 
 # Build a RISC-V 32 test binary from assembly
 fn build_rv32_binary(asm_path: text, output_path: text) -> Result<text, text>:
+    if not _is_safe_arg(asm_path):
+        return Err("Invalid assembly path: {asm_path}")
+    if not _is_safe_arg(output_path):
+        return Err("Invalid output path: {output_path}")
     val gcc = find_rv32_gcc()
     if gcc.len() == 0:
         return Err("RISC-V cross-compiler not found. Install: apt install gcc-riscv64-unknown-elf")
 
-    val result = shell("{gcc} -nostdlib -march=rv32imac -mabi=ilp32 -o {output_path} {asm_path}")
-    if result.exit_code != 0:
-        return Err("Build failed: {result.stderr}")
+    val (_out, stderr, exit_code) = process_run_direct(gcc, [
+        "-nostdlib",
+        "-march=rv32imac",
+        "-mabi=ilp32",
+        "-o", output_path,
+        asm_path
+    ])
+    if exit_code != 0:
+        return Err("Build failed: {stderr}")
 
     Ok(output_path)
