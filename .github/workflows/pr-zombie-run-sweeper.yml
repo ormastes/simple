@@ -1,30 +1,19 @@
 name: PR Zombie Run Sweeper
 
-# Cancels queued / in-progress `pull_request` runs whose PR is already MERGED or
-# CLOSED (and whose head branch has no OPEN PR). Such runs produce nothing
-# anyone reads, but they hold hosted-runner slots that the required
-# "Code Idiom & Structural Ratchet Gates" job waits for.
+# Cancels queued / in-progress `pull_request` and `push` runs on `work/*`
+# branches whose PR is already MERGED or CLOSED (and whose head branch has no
+# OPEN PR), plus superseded queued `push` runs on `main` / `release/*` whose
+# head SHA is behind the live branch tip. Such runs produce nothing anyone
+# reads, yet they hold hosted-runner slots that the required "Code Idiom &
+# Structural Ratchet Gates" job waits for (target end-to-end CI <= 10 min).
 #
-# Measured 2026-12-05 05:30-07:05 UTC (free plan, 0 self-hosted runners): the
-# account sat on a flat ~15-job plateau for 95 minutes while the required job
-# queued 5-35 minutes. The largest holder (5.3 slots on average) was ONE
-# `ci:full` PR run of "Phase 4 Tools" whose label was removed 18 s after it was
-# added and whose PR then merged; it kept running until it was cancelled by
-# hand at 07:09, and the plateau dropped from 15 to 7. All push-triggered
-# release/main workflows together held ~3 slots, because they already cancel
-# superseded runs.
-#
-# A `pull_request: types: [closed]` trigger would be cleaner but is forbidden by
-# check-pr-workflow-label-gate.shs (PR triggers are `labeled` only), so this
-# sweeps on every merge (a push to main / release/**) and on a schedule.
-# It never touches pull_request_target runs (review-admission runs on `closed`
-# on purpose) and never cancels a run whose branch still has an OPEN PR.
+# Runs on a 10-minute schedule and workflow_dispatch only — NOT on `push`, so
+# rapid merges to release/** do not queue copies of the sweeper itself.
+# Never touches pull_request_target or workflow_dispatch runs.
 
 on:
-  push:
-    branches: [main, 'release/**']
   schedule:
-    - cron: '*/20 * * * *'
+    - cron: '*/10 * * * *'
   workflow_dispatch:
 
 concurrency:
@@ -33,15 +22,16 @@ concurrency:
 
 permissions:
   actions: write
+  contents: read
   pull-requests: read
 
 jobs:
   sweep:
-    name: Cancel runs of merged/closed PRs
+    name: Cancel zombie and superseded CI runs
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Cancel zombie PR runs
+      - name: Cancel zombie PR/branch and superseded push runs
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -49,26 +39,46 @@ jobs:
         run: |
           set -euo pipefail
           runs=$(mktemp)
+          trap 'rm -f "$runs"' EXIT
           for st in queued in_progress; do
-            gh api "repos/$REPO/actions/runs?status=$st&event=pull_request&per_page=100" --paginate \
-              --jq ".workflow_runs[] | select(.head_repository.full_name == \"$REPO\") | \"\(.id)\t\(.head_branch)\t\(.name)\""
+            gh api "repos/$REPO/actions/runs?status=$st&per_page=100" --paginate \
+              --jq ".workflow_runs[] | select(.head_repository.full_name == \"$REPO\") | select(.event == \"pull_request\" or .event == \"push\") | \"\(.id)\t\(.event)\t\(.status)\t\(.head_branch)\t\(.head_sha)\t\(.name)\""
           done > "$runs"
           seen=0; cancelled=0; failed=0
-          declare -A state
-          while IFS=$'\t' read -r id branch name; do
+          declare -A pr_state
+          declare -A branch_tip
+          while IFS=$'\t' read -r id ev st branch sha name; do
             seen=$((seen + 1))
-            if [ -z "${state[$branch]+x}" ]; then
-              state[$branch]=$(gh pr list --repo "$REPO" --head "$branch" --state all --limit 20 \
-                --json state --jq 'map(.state) | unique | join(",")')
-            fi
-            s=${state[$branch]}
-            case ",$s," in
-              *,OPEN,*|,,) continue ;;
+            reason=""
+            case "$branch" in
+              main|release/*)
+                if [ "$ev" = "push" ] && [ "$st" = "queued" ]; then
+                  if [ -z "${branch_tip[$branch]+x}" ]; then
+                    branch_tip[$branch]=$(gh api "repos/$REPO/git/ref/heads/$branch" --jq .object.sha 2>/dev/null || echo "")
+                  fi
+                  tip=${branch_tip[$branch]}
+                  if [ -n "$tip" ] && [ "$sha" != "$tip" ]; then
+                    reason="superseded $branch push (${sha:0:10} != ${tip:0:10})"
+                  fi
+                fi
+                ;;
+              *)
+                if [ -z "${pr_state[$branch]+x}" ]; then
+                  pr_state[$branch]=$(gh pr list --repo "$REPO" --head "$branch" --state all --limit 20 \
+                    --json state --jq 'map(.state) | unique | join(",")')
+                fi
+                s=${pr_state[$branch]}
+                case ",$s," in
+                  *,OPEN,*|,,) continue ;;
+                esac
+                reason="PR $s"
+                ;;
             esac
+            [ -n "$reason" ] || continue
             if gh run cancel --repo "$REPO" "$id" >/dev/null 2>&1; then
-              cancelled=$((cancelled + 1)); echo "cancelled $id ($name) on $branch: PR $s"
+              cancelled=$((cancelled + 1)); echo "cancelled $id [$ev/$st] ($name) on $branch: $reason"
             else
-              failed=$((failed + 1)); echo "::notice::could not cancel $id ($name) on $branch: PR $s"
+              failed=$((failed + 1)); echo "::notice::could not cancel $id [$ev/$st] ($name) on $branch: $reason"
             fi
           done < "$runs"
-          echo "PR zombie sweep: $seen active pull_request run(s) seen, $cancelled cancelled, $failed not cancellable"
+          echo "PR zombie sweep: $seen active run(s) seen, $cancelled cancelled, $failed not cancellable"

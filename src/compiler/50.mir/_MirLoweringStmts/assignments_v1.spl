@@ -17,6 +17,7 @@ use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
 use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
 use compiler.mir._MirLoweringExpr.result_tuple_payload.*
 use compiler.hir.hir_exists_places_v1.*
+use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_bound_or_key_v1}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instruction_support.{MirBinOp}
 use compiler.mir._MirLowering.native_trait_registration.*
@@ -65,8 +66,8 @@ impl MirLowering:
         val form = match target.kind:
             case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): 1
             case HirTypeKind.Dict(_, _): 2
-            case HirTypeKind.Named(_, _):
-                if record != "" and self.struct_field_order.contains(record) and not self.class_type_names.contains(record) and not self.mir_layout_or_runtime_key_is_enum(record): 3 else: 0
+            case HirTypeKind.Named(type_sym, _):
+                if record != "" and self.struct_field_order.contains(record) and not self.class_type_names.contains(record) and not self.mir_layout_or_runtime_key_is_enum(record) and not self.layout_is_unit_v1(record) and not custom_primitive_bound_or_key_v1(self.symbols, type_sym.id, record): 3 else: 0
             case _: 0
         if form == 0:
             return false
@@ -81,8 +82,8 @@ impl MirLowering:
         b.terminate_if(mir_operand_copy(differs), refill_block, done_block)
         b.switch_to_block(refill_block)
         self.builder = b
-        if form == 1: self.refill_list_v1(local, value)
-        elif form == 2: self.refill_dict_v1(local, value)
+        if form == 1: self.refill_list_v1(local, value, value_kind)
+        elif form == 2: self.refill_dict_v1(local, value, value_kind)
         else: self.refill_struct_v1(local, value, record, value_kind)
         var b_done = self.builder
         b_done.terminate_goto(done_block)
@@ -105,17 +106,26 @@ impl MirLowering:
         self.builder = b
         got
 
-    me refill_list_v1(target: LocalId, source: LocalId):
+    me refill_list_v1(target: LocalId, source: LocalId, value_kind: HirExprKind):
         val flag = MirType(kind: MirTypeKind.I8)
         _ = self.emit_word_call_v1("rt_array_clear", [target], flag)
         var b = self.builder
         val all = b.emit_const_int(-1)
         self.builder = b
         _ = self.emit_word_call_v1("rt_array_extend_i64", [target, source, all], flag)
+        if not self.local_is_symbol_bound(source):
+            val call_link = self.rsf_kind_array_call_link_v1(value_kind)
+            val fresh_call = call_link != "" and self.last_plain_struct_call_local == source.id and self.last_plain_struct_call_name == call_link
+            val fresh_lit = self.array_lit_owned.has(source.id) or (match value_kind:
+                case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _): true
+                case _: false)
+            val fresh_copy = self.m6_copied_array_locals.has(source.id)
+            if fresh_lit or fresh_call or fresh_copy:
+                _ = self.emit_word_call_v1("rt_array_free", [source], MirType.unit())
 
-    me refill_dict_v1(target: LocalId, source: LocalId):
+    me refill_dict_v1(target: LocalId, source: LocalId, value_kind: HirExprKind):
         val word = MirType.i64()
-        _ = self.emit_word_call_v1("rt_dict_clear", [target], word)
+        _ = self.emit_word_call_v1("rt_dict_clear", [target], MirType(kind: MirTypeKind.I8))
         val keys = self.emit_word_call_v1("rt_dict_keys", [source], word)
         val count = self.emit_word_call_v1("rt_array_len", [keys], word)
         var b = self.builder
@@ -140,12 +150,21 @@ impl MirLowering:
         b_next.switch_to_block(exit_block)
         self.builder = b_next
         _ = self.emit_word_call_v1("rt_array_free", [keys], MirType.unit())
+        val fresh_dict = not self.local_is_symbol_bound(source) and (match value_kind:
+            case HirExprKind.DictLit(_, _, _): true
+            case _: false)
+        if fresh_dict:
+            # Clear before rt_dict_free_deep so only the shell (header + entries
+            # table) is freed and shallow-copied keys/values now held by target stay live.
+            _ = self.emit_word_call_v1("rt_dict_clear", [source], MirType(kind: MirTypeKind.I8))
+            _ = self.emit_word_call_v1("rt_dict_free_deep", [source], word)
 
     me refill_struct_v1(target: LocalId, source: LocalId, record: text, value_kind: HirExprKind):
         # A live record keeps its inner records to itself, as in `val x = v`.
-        val from_place = match value_kind:
+        val source_is_m6_copy = source.id >= 0 and self.last_struct_value_copy_local == source.id and not self.local_is_symbol_bound(source)
+        val from_place = not source_is_m6_copy and (match value_kind:
             case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _): true
-            case _: false
+            case _: false)
         val own = self.maybe_copy_struct_value(source, Some(record), from_place) ?? source
         val declared = self.struct_field_hir_type.get(record) ?? []
         var b = self.builder
@@ -156,6 +175,25 @@ impl MirLowering:
         for i in 0..fields.len():
             b.emit_set_field(mir_operand_copy(target), i, mir_operand_copy(fields[i]))
         self.builder = b
+        if self.free_returned_structs or self.free_param_struct_copies or self.free_literal_object_locals:
+            var free_own = own.id != source.id or source_is_m6_copy
+            if not free_own and not self.local_is_symbol_bound(source):
+                val fresh_lit = source.id >= 0 and self.last_literal_object_local == source.id
+                var fresh_call = false
+                if self.last_plain_struct_call_local == source.id and self.last_plain_struct_call_name != "":
+                    val raw_cn = self.last_plain_struct_call_name
+                    val norm_cn = raw_cn.replace("::", ".")
+                    val clayout = self.fresh_struct_returns.get(raw_cn) ?? (self.fresh_struct_returns.get(norm_cn) ?? "")
+                    if clayout == record:
+                        fresh_call = true
+                if fresh_lit or fresh_call:
+                    free_own = true
+            if source_is_m6_copy or own.id != source.id:
+                self.last_struct_value_copy_local = -1
+            if free_own:
+                if self.last_literal_object_local == own.id:
+                    self.last_literal_object_local = -1
+                self.emit_guarded_struct_free_v1(own)
 
     me lower_assign_var(symbol_id: i64, op: HirAssignOp?, value_local: LocalId, span: Span, value_kind: HirExprKind):
         self.ensure_imported_global_initialized(symbol_id)

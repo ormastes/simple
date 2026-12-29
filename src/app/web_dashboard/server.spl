@@ -5,6 +5,7 @@ use app.web_dashboard.tasks_api.{handle_tasks_api_http}
 use app.web_dashboard.terminal_ws.{handle_terminal_ws, validate_terminal_ws_request, terminal_ws_handshake_response}
 use app.llm_dashboard.http_auth_boundary.{dashboard_header, dashboard_local_origin}
 use std.common.text_bytes.{text_to_bytes}
+use std.common.web.html_escape.{html_escape_core}
 use std.convert.{try_parse_int}
 use app.llm_dashboard.collectors.diagnostics_jsonl_collector.{collect_llm_diagnostics_jsonl, render_llm_diagnostics_panel_html}
 use app.llm_dashboard.collectors.tooling_artifact_collector.{collect_llm_tooling_artifacts, render_llm_tooling_artifacts_panel_html}
@@ -40,10 +41,78 @@ use app.llm_dashboard.web_login.{
 use std.io_runtime.{env_get}
 
 val DEFAULT_DIAGNOSTICS_JSONL = ".build/llm_dashboard/diagnostics/session.jsonl"
+val MAX_HEADER_LINE_BYTES: i64 = 8192
+val MAX_HEADER_COUNT: i64 = 128
+val MAX_HEADER_BYTES: i64 = 65536
+val MAX_BODY_BYTES: i64 = 65536
+val MAX_AGENT_LIVE_LINES: i64 = 500
+val DASHBOARD_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
 # Auth is opt-in (DASH_AUTH=1) so plain localhost dev usage needs no login.
 fn _dash_auth_enabled() -> bool:
     env_get("DASH_AUTH") == "1"
+
+fn _header_has_ctl(value: text) -> bool:
+    value.contains("\r") or value.contains("\n") or value.contains("\0")
+
+fn _sanitize_header_value(value: text) -> text:
+    if _header_has_ctl(value):
+        return ""
+    value.trim()
+
+fn _sanitize_redirect_location(location: text) -> text:
+    if _header_has_ctl(location):
+        return "/"
+    val clean = location.trim()
+    if clean == "" or not clean.starts_with("/") or clean.starts_with("//") or clean.starts_with("/\\"):
+        return "/"
+    clean
+
+fn _security_headers() -> text:
+    "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\nCache-Control: no-store\r\nContent-Security-Policy: " + DASHBOARD_CSP + "\r\n"
+
+fn _strip_single_crlf(line: text) -> text:
+    var s = line
+    if s.ends_with("\n"):
+        s = s.slice(0, s.byte_len() - 1)
+    if s.ends_with("\r"):
+        s = s.slice(0, s.byte_len() - 1)
+    s
+
+fn _is_ascii_digits_strict(value: text) -> bool:
+    val bytes = text_to_bytes(value)
+    if bytes.len() == 0 or bytes.len() > 10:
+        return false
+    for b in bytes:
+        if b < 48 or b > 57:
+            return false
+    true
+
+fn _is_valid_http_method(method: text) -> bool:
+    val bytes = text_to_bytes(method)
+    if bytes.len() == 0 or bytes.len() > 16:
+        return false
+    for b in bytes:
+        if b < 65 or b > 90:
+            return false
+    true
+
+fn _has_unsafe_path(path: text) -> bool:
+    if path == "" or not path.starts_with("/") or path.starts_with("//"):
+        return true
+    for b in text_to_bytes(path):
+        if b < 32 or b == 127:
+            return true
+    val clean = _clean_path(path)
+    if clean == "/.." or clean.contains("/../") or clean.ends_with("/..") or clean.contains("\\"):
+        return true
+    val lower_clean = clean.lower()
+    if lower_clean.contains("%2e%2e") or lower_clean.contains("%2f") or lower_clean.contains("%5c") or lower_clean.contains("%00"):
+        return true
+    false
+
+fn _is_tmux_api_path(path: text) -> bool:
+    path == "/api/tmux" or path.starts_with("/api/tmux/")
 
 fn _status_text(status: i64) -> text:
     match status:
@@ -68,19 +137,40 @@ fn _status_text(status: i64) -> text:
             "Error"
 
 pub fn http_response(status: i64, content_type: text, body: text) -> text:
-    var response = "HTTP/1.1 " + str(status) + " " + _status_text(status) + "\r\n"
-    response = response + "Content-Type: " + content_type + "\r\n"
-    response = response + "Content-Length: " + str(text_to_bytes(body).len()) + "\r\nConnection: close\r\n\r\n"
-    response + body
+    val clean_ct = _sanitize_header_value(content_type).trim()
+    val safe_ct = if clean_ct == "": "text/plain" else: clean_ct
+    [
+        "HTTP/1.1 ",
+        str(status),
+        " ",
+        _status_text(status),
+        "\r\nContent-Type: ",
+        safe_ct,
+        "\r\nContent-Length: ",
+        str(text_to_bytes(body).len()),
+        "\r\n",
+        _security_headers(),
+        "Connection: close\r\n\r\n",
+        body
+    ].join("")
 
 pub fn http_redirect(location: text) -> text:
-    "HTTP/1.1 302 Found\r\nLocation: " + location + "\r\nContent-Length: 0\r\n\r\n"
+    http_redirect_with_headers(location, [])
 
 pub fn http_redirect_with_headers(location: text, extra_headers: [text]) -> text:
-    var response = "HTTP/1.1 302 Found\r\nLocation: " + location + "\r\n"
+    val safe_loc = _sanitize_redirect_location(location)
+    var parts: [text] = [
+        "HTTP/1.1 302 Found\r\nLocation: ",
+        safe_loc,
+        "\r\n",
+        _security_headers()
+    ]
     for header in extra_headers:
-        response = response + header + "\r\n"
-    response + "Content-Length: 0\r\n\r\n"
+        if not _header_has_ctl(header) and header.trim() != "":
+            parts.push(header)
+            parts.push("\r\n")
+    parts.push("Content-Length: 0\r\nConnection: close\r\n\r\n")
+    parts.join("")
 
 pub fn http_error(status: i64, message: text) -> text:
     http_response(status, "text/plain", message)
@@ -116,6 +206,9 @@ pub struct DashboardServer:
     # dispatching every request through route_http (auth optionally gated by
     # DASH_AUTH=1; see dash_route_request).
     fn start():
+        if self.port < 1 or self.port > 65535:
+            print "Error: Invalid port {self.port}; must be between 1 and 65535"
+            return
         print "Starting LLM dashboard web server on http://localhost:{self.port}"
         print "Press Ctrl+C to stop"
         match TcpListener.bind("127.0.0.1:{self.port}"):
@@ -138,49 +231,74 @@ pub struct DashboardServer:
         if stream.set_read_timeout(Some(15000)).is_err() or stream.set_write_timeout(Some(15000)).is_err():
             val _ = stream.close()
             return
-        match stream.read_line_bounded(8192):
+        match stream.read_line_bounded(MAX_HEADER_LINE_BYTES):
             Err(_):
                 val _ = stream.close()
                 return
-            Ok(request_line):
+            Ok(raw_request_line):
+                val request_line = _strip_single_crlf(raw_request_line)
+                if _header_has_ctl(request_line):
+                    val _ = stream.write_text(http_error(400, "Bad Request"))
+                    val _ = stream.close()
+                    return
                 val parts = request_line.split(" ")
-                if parts.len() < 2:
+                if parts.len() != 3:
                     val _ = stream.write_text(http_error(400, "Bad Request"))
                     val _ = stream.close()
                     return
                 val method = parts[0]
                 val path = parts[1]
+                val version = parts[2]
+                if not _is_valid_http_method(method) or (version != "HTTP/1.1" and version != "HTTP/1.0") or _has_unsafe_path(path):
+                    val _ = stream.write_text(http_error(400, "Bad Request"))
+                    val _ = stream.close()
+                    return
 
-                var headers = ""
+                var header_lines: [text] = []
                 var content_length = 0
                 var length_seen = false
                 var header_count = 0
                 var header_bytes = 0
                 loop:
-                    match stream.read_line_bounded(8192):
-                        Ok(header_line):
-                            if header_line.trim() == "":
+                    match stream.read_line_bounded(MAX_HEADER_LINE_BYTES):
+                        Ok(raw_header_line):
+                            val header_line = _strip_single_crlf(raw_header_line)
+                            if header_line == "":
                                 break
+                            if _header_has_ctl(header_line) or header_line.starts_with(" ") or header_line.starts_with("\t"):
+                                val _ = stream.write_text(http_error(400, "Invalid header"))
+                                val _ = stream.close()
+                                return
+                            if header_line.find(":") <= 0:
+                                val _ = stream.write_text(http_error(400, "Malformed header"))
+                                val _ = stream.close()
+                                return
                             header_count = header_count + 1
                             header_bytes = header_bytes + text_to_bytes(header_line).len() + 1
-                            if header_count > 128 or header_bytes > 65536:
+                            if header_count > MAX_HEADER_COUNT or header_bytes > MAX_HEADER_BYTES:
                                 val _ = stream.write_text(http_error(431, "Headers too large"))
                                 val _ = stream.close()
                                 return
-                            headers = "{headers}{header_line}\n"
-                            if header_line.lower().starts_with("transfer-encoding:"):
+                            header_lines.push(header_line)
+                            val lower_header = header_line.lower()
+                            if lower_header.starts_with("transfer-encoding:"):
                                 val _ = stream.write_text(http_error(400, "Transfer-Encoding not supported"))
                                 val _ = stream.close()
                                 return
-                            if header_line.lower().starts_with("content-length:"):
-                                val parsed = try_parse_int(header_line[15:].trim())
-                                if length_seen or parsed.is_none():
+                            if lower_header.starts_with("content-length:"):
+                                val raw_len = header_line[15:].trim()
+                                if length_seen or not _is_ascii_digits_strict(raw_len):
+                                    val _ = stream.write_text(http_error(400, "Invalid Content-Length"))
+                                    val _ = stream.close()
+                                    return
+                                val parsed = try_parse_int(raw_len)
+                                if parsed.is_none():
                                     val _ = stream.write_text(http_error(400, "Invalid Content-Length"))
                                     val _ = stream.close()
                                     return
                                 length_seen = true
                                 content_length = parsed.unwrap()
-                                if content_length < 0 or content_length > 65536:
+                                if content_length < 0 or content_length > MAX_BODY_BYTES:
                                     val _ = stream.write_text(http_error(413, "Body exceeds 65536 bytes"))
                                     val _ = stream.close()
                                     return
@@ -188,6 +306,7 @@ pub struct DashboardServer:
                             val _ = stream.write_text(http_error(400, "Incomplete headers"))
                             val _ = stream.close()
                             return
+                val headers = header_lines.join("\n")
 
                 var body = ""
                 if content_length > 0:
@@ -215,6 +334,8 @@ pub struct DashboardServer:
     # Mux control always needs live operator authentication. The development
     # bypass applies only to unrelated read-only dashboard surfaces.
     fn dash_route_request(method: text, path: text, body: text, headers: text) -> text:
+        if _has_unsafe_path(path):
+            return http_error(400, "Invalid request path")
         val clean_path = _clean_path(path)
         val session = auth_session_from_headers(headers)
         if clean_path == "/login":
@@ -244,13 +365,16 @@ pub struct DashboardServer:
             if ws_check.is_err():
                 return http_error(400, ws_check.unwrap_err())
             return terminal_ws_handshake_response(ws_check.unwrap())
-        if clean_path.starts_with("/api/tmux") or _is_tasks_api_path(clean_path):
+        if _is_tmux_api_path(clean_path) or _is_tasks_api_path(clean_path):
             if not dashboard_local_origin(headers, self.port, method == "POST" or method == "DELETE"):
                 return http_error(403, "Same-origin operator request required")
             if session.is_some():
                 val active: DashboardAuthSession = session!
                 return self.route_http(method, path, body, active.session_id)
             return http_error(403, "Authenticated operator session required")
+        if clean_path == "/api/vllm/control":
+            if not dashboard_local_origin(headers, self.port, false):
+                return http_error(403, "Local operator origin required")
         if not _dash_auth_enabled():
             return self.route_http(method, path, body, "local-dev")
         if session.is_some():
@@ -288,6 +412,8 @@ pub struct DashboardServer:
         )
 
     fn route_http(method: text, path: text, body: text, session: text?) -> text:
+        if _has_unsafe_path(path):
+            return http_error(400, "Invalid request path")
         val clean_path = _clean_path(path)
         if clean_path == "/ws/terminal":
             if auth_session_lookup(session ?? "").is_none():
@@ -370,12 +496,20 @@ pub struct DashboardServer:
         val snapshot = collect_assistant_snapshot_from_root(self.agent_dir)
         val view = assistant_dashboard_live_view_from_snapshot(snapshot, assistant_bridge_default_policy(), 0, 0, false)
         val lines = assistant_dashboard_render_live_view(view)
-        var html = "<!doctype html><html><head><title>Agents</title></head><body><main id=\"agent-dashboard\"><h1>Agents</h1>"
-        html = html + "<section id=\"agent-live-view\">"
+        var parts: [text] = [
+            "<!doctype html><html><head><title>Agents</title></head><body><main id=\"agent-dashboard\"><h1>Agents</h1>",
+            "<section id=\"agent-live-view\">"
+        ]
+        var count: i64 = 0
         for line in lines:
-            html = html + "<p>" + _html_escape(line) + "</p>"
-        html = html + "</section></main></body></html>"
-        html
+            if count >= MAX_AGENT_LIVE_LINES:
+                break
+            parts.push("<p>")
+            parts.push(_html_escape(line))
+            parts.push("</p>")
+            count = count + 1
+        parts.push("</section></main></body></html>")
+        parts.join("")
 
     fn _route_vllm_control(path: text) -> text:
         val action = _query_value(path, "action")
@@ -431,10 +565,7 @@ fn _session_authenticated(session: text?) -> bool:
     false
 
 fn _html_escape(value: text) -> text:
-    var escaped = value.split("&").join("&amp;")
-    escaped = escaped.split("<").join("&lt;")
-    escaped = escaped.split(">").join("&gt;")
-    escaped.split("\"").join("&quot;")
+    html_escape_core(value)
 
 fn _query_value(path: text, key: text) -> text:
     val marker = key + "="
@@ -474,7 +605,7 @@ fn _is_vllm_side_effect_action(action: text) -> bool:
     normalized == "start" or normalized == "poll" or normalized == "probe" or normalized == "stop"
 
 fn _strip_manifest_newlines(value: text) -> text:
-    value.replace("\r", "").replace("\n", "")
+    value.replace("\r", "").replace("\n", "").replace("\0", "")
 
 fn _vllm_manifest_text_with_overrides(manifest_text: text, base_model: text, endpoint: text) -> text:
     var out = manifest_text

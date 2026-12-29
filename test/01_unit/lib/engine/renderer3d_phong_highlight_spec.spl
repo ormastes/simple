@@ -1,0 +1,97 @@
+# Phong highlight direction tests
+
+"""
+## Purpose and audience
+Verifies that the Phong highlight of ForwardRenderer3D sits at the mirror
+direction of the light.
+Audience: engineers changing the 3D render path.
+
+## Compatibility and limitations
+Covers `shade_phong_world` and one rendered frame on the CPU path.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.color.{EngineColor}
+use std.common.engine.math3d.{Vec3}
+use std.common.math.math.{math_abs}
+use std.nogc_sync_mut.engine.component.camera3d.{Camera3DData}
+use std.nogc_sync_mut.engine.component.registry3d.{Component3D, ComponentRegistry3D}
+use std.nogc_sync_mut.engine.component.mesh.{Vertex3D, MeshData, directional_light}
+use std.nogc_sync_mut.engine.render.material3d.{phong_material}
+use std.nogc_sync_mut.engine.render.renderer3d.{ForwardRenderer3D, LightInstance, shade_phong_world}
+use std.nogc_sync_mut.engine.scene.node3d.{NodeStore3D}
+
+val _DARK = EngineColor(r: 0.2, g: 0.2, b: 0.2, a: 1.0)
+val _HALF_SQRT2 = 0.7071067811865476
+
+# Red value of a dark glossy surface at the origin that faces -Z, under one
+# directional light of intensity 0.25 travelling along `travel`.
+fn shade(travel: Vec3, camera: Vec3) -> f64:
+    val sun = directional_light(travel, EngineColor.white(), 0.25)
+    val light = LightInstance(data: sun, world_position: Vec3.zero(), world_direction: travel)
+    shade_phong_world(Vec3.zero(), Vec3(x: 0.0, y: 0.0, z: -1.0), phong_material(_DARK, 32.0), [light], camera).r
+
+fn expect_near(actual: f64, expected: f64):
+    expect(math_abs(actual - expected)).to_be_less_than(0.00001)
+
+# @req: REQ-ENGINE-Renderer3d-003
+describe "Phong highlight":
+    it "peaks when light and viewer face the surface head on":
+        step("Look along the light")
+        # oracle: 0.2 * 0.1 ambient + 0.2 * 0.25 diffuse + 0.25 highlight
+        expect_near(shade(Vec3(x: 0.0, y: 0.0, z: 1.0), Vec3(x: 0.0, y: 0.0, z: -5.0)), 0.32)
+
+    it "peaks at the mirror direction of a slanted light":
+        step("Send the light toward +X and view from both sides")
+        # The light comes from -X and bounces toward +X.
+        val travel = Vec3(x: 1.0, y: 0.0, z: 1.0)
+        # oracle: 0.02 + 0.05 * cos 45 = 0.0553553, plus 0.25 in the mirror
+        val diffuse = 0.02 + 0.05 * _HALF_SQRT2
+        expect_near(shade(travel, Vec3(x: 5.0, y: 0.0, z: -5.0)), diffuse + 0.25)
+        expect_near(shade(travel, Vec3(x: -5.0, y: 0.0, z: -5.0)), diffuse)
+
+    it "falls off as a power of the cosine to the mirror direction":
+        step("View a rough surface from 16.7 degrees beside the mirror ray")
+        val sun = directional_light(Vec3(x: 0.0, y: 0.0, z: 1.0), EngineColor.white(), 0.25)
+        val light = LightInstance(data: sun, world_position: Vec3.zero(), world_direction: Vec3(x: 0.0, y: 0.0, z: 1.0))
+        var rough = phong_material(_DARK, 32.0)
+        rough.roughness = 1.0
+        val c = shade_phong_world(Vec3.zero(), Vec3(x: 0.0, y: 0.0, z: -1.0), rough, [light], Vec3(x: 3.0, y: 0.0, z: -10.0))
+        # oracle: 0.07 + 0.25 * (10 / sqrt(109)) ^ (32 / 1.001) = 0.1330542
+        expect_near(c.r, 0.1330542)
+
+    it "shows no highlight to a viewer behind the surface":
+        step("View from the far side, straight along the negated mirror ray")
+        val travel = Vec3(x: 1.0, y: 0.0, z: 1.0)
+        expect_near(shade(travel, Vec3(x: -5.0, y: 0.0, z: 5.0)), 0.02 + 0.05 * _HALF_SQRT2)
+
+    it "reaches the pixels of ForwardRenderer3D":
+        step("Render a small quad straight ahead of the camera")
+        var nodes = NodeStore3D.create()
+        var parts = ComponentRegistry3D.create()
+        val camera = nodes.create_node("camera")
+        parts.attach(camera, Component3D.Camera(data: Camera3DData.orthographic(0.001, 1.0, 0.1, 10.0)))
+        val sun = nodes.create_node("sun")
+        val travel = Vec3(x: 0.0, y: 0.0, z: 1.0)
+        parts.attach(sun, Component3D.Light(data: directional_light(travel, EngineColor.white(), 0.25)))
+        val n = Vec3(x: 0.0, y: 0.0, z: -1.0)
+        val quad = MeshData(
+            vertices: [
+                Vertex3D.create(Vec3(x: -0.001, y: -0.001, z: 2.0), n, 0.0, 1.0),
+                Vertex3D.create(Vec3(x: 0.001, y: -0.001, z: 2.0), n, 1.0, 1.0),
+                Vertex3D.create(Vec3(x: 0.001, y: 0.001, z: 2.0), n, 1.0, 0.0),
+                Vertex3D.create(Vec3(x: -0.001, y: 0.001, z: 2.0), n, 0.0, 0.0)
+            ],
+            indices: [0, 1, 2, 0, 2, 3],
+            aabb_min: Vec3(x: -0.001, y: -0.001, z: 2.0),
+            aabb_max: Vec3(x: 0.001, y: 0.001, z: 2.0)
+        )
+        val wall = nodes.create_node("wall")
+        parts.attach(wall, Component3D.Mesh(mesh: quad, material: phong_material(_DARK, 32.0)))
+        var renderer = ForwardRenderer3D.create(2, 2)
+        renderer.clear()
+        renderer.render_scene(nodes, parts, camera)
+        # oracle: the corners are 0.04 degrees off the mirror ray, which costs
+        # under 0.0002, so floor(0.32 * 255 = 81.6) = 81. Without it: 17.
+        for p in renderer.get_pixels():
+            expect((p >> 24) & 255).to_equal(81)

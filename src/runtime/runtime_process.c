@@ -168,9 +168,9 @@ bool rt_process_exists(int64_t pid) {
 #endif
 }
 
-int64_t rt_process_start_identity(int64_t pid) {
-    return rt_proc_start_time(pid);
-}
+/* rt_process_start_identity lives next to rt_proc_start_time in
+ * runtime_process_tree.c so Rust-seed builds (which exclude runtime_process.c
+ * but compile runtime_process_tree.c) export it without a Windows trap stub. */
 
 bool rt_process_kill(int64_t pid) {
     if (!rt_pid_is_valid(pid)) return false;

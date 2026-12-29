@@ -1,0 +1,150 @@
+# Engine3D PBR rendering tests
+
+"""
+## Purpose and audience
+Verifies that Engine3D draws PBR materials with the reference renderer and
+leaves Phong and Unlit pixels exactly as ForwardRenderer3D makes them.
+Audience: engineers changing the 3D engine facade or its render paths.
+
+## Compatibility and limitations
+Runs the engine without a window. Presentation is not covered.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.color.{EngineColor}
+use std.common.engine.ids.{NodeId, TextureId}
+use std.common.engine.math3d.{Vec3}
+use std.nogc_sync_mut.engine.component.camera3d.{Camera3DData}
+use std.nogc_sync_mut.engine.component.registry3d.{Component3D}
+use std.nogc_sync_mut.engine.component.mesh.{Vertex3D, MeshData, directional_light}
+use std.nogc_sync_mut.engine.core.engine3d.{Engine3D}
+use std.nogc_sync_mut.engine.render.material3d.{pbr_material, phong_material, unlit_material}
+use std.nogc_sync_mut.engine.render.software_backend3d.{CpuTexture}
+
+val _GREY = EngineColor(r: 0.5, g: 0.5, b: 0.5, a: 1.0)
+val _BASE = EngineColor(r: 0.6, g: 0.25, b: 0.0, a: 1.0)
+
+# Rectangle at depth z facing the camera (normal -Z).
+fn wall(x0: f64, x1: f64, y0: f64, y1: f64, z: f64) -> MeshData:
+    val n = Vec3(x: 0.0, y: 0.0, z: -1.0)
+    MeshData(
+        vertices: [
+            Vertex3D.create(Vec3(x: x0, y: y0, z: z), n, 0.0, 1.0),
+            Vertex3D.create(Vec3(x: x1, y: y0, z: z), n, 1.0, 1.0),
+            Vertex3D.create(Vec3(x: x1, y: y1, z: z), n, 1.0, 0.0),
+            Vertex3D.create(Vec3(x: x0, y: y1, z: z), n, 0.0, 0.0)
+        ],
+        indices: [0, 1, 2, 0, 2, 3],
+        aabb_min: Vec3(x: x0, y: y0, z: z),
+        aabb_max: Vec3(x: x1, y: y1, z: z)
+    )
+
+fn full_wall(z: f64) -> MeshData:
+    wall(-1.0, 1.0, -1.0, 1.0, z)
+
+class Shot:
+    engine: Engine3D
+    camera: NodeId
+
+    # Camera at the origin looking along +Z with an orthographic half height of
+    # 1 and a head-on sun. World +X appears on the LEFT of the image.
+    static fn lit(size: i64, intensity: f64) -> Shot:
+        var engine = Engine3D.create_headless(size, size)
+        val camera = engine.create_node("camera")
+        engine.attach_component(camera, Component3D.Camera(data: Camera3DData.orthographic(1.0, 1.0, 0.1, 10.0)))
+        val sun = engine.create_node("sun")
+        val travel = Vec3(x: 0.0, y: 0.0, z: 1.0)
+        engine.attach_component(sun, Component3D.Light(data: directional_light(travel, EngineColor.white(), intensity)))
+        Shot(engine: engine, camera: camera)
+
+    fn pixel(x: i64, y: i64) -> text:
+        val p = self.engine.renderer.get_pixels()[y * self.engine.renderer.width + x]
+        "{(p >> 24) & 255},{(p >> 16) & 255},{(p >> 8) & 255},{p & 255}"
+
+# @req: REQ-ENGINE-Engine3d-002
+describe "Engine3D PBR rendering":
+    it "shades a PBR wall with the glTF BRDF and the display transform":
+        step("Light a rough grey wall head on")
+        var shot = Shot.lit(4, 1.0)
+        shot.engine.create_mesh_node("wall", full_wall(2.0), pbr_material(_GREY, 0.0, 1.0))
+        val stats = shot.engine.render_scene(shot.camera)
+        # oracle: radiance 0.05 ambient + 0.96 * 0.5/pi + 0.04/(4 pi) = 0.2059718,
+        # Narkowicz curve 0.3089957, sRGB 150.89 -> 151. Phong would give 140.
+        for y in 0..4:
+            for x in 0..4:
+                expect(shot.pixel(x, y)).to_equal("151,151,151,255")
+        expect(stats.draw_calls).to_equal(1)
+        expect(stats.triangles).to_equal(2)
+        expect(shot.engine.renderer.get_stats().draw_calls).to_equal(1)
+        shot.engine.destroy()
+
+    it "keeps the exact pixels of scenes with only old materials":
+        step("Render an unlit and a Phong half")
+        var shot = Shot.lit(4, 0.5)
+        shot.engine.create_mesh_node("left", wall(0.0, 1.0, -1.0, 1.0, 2.0), unlit_material(EngineColor(r: 0.5, g: 0.25, b: 0.0, a: 1.0)))
+        shot.engine.create_mesh_node("right", wall(-1.0, 0.0, -1.0, 1.0, 2.0), phong_material(_BASE, 32.0))
+        shot.engine.render_scene(shot.camera)
+        # oracle: floor(0.5 * 255), floor(0.25 * 255); 0.6 * (0.1 + 0.5) = 0.36
+        # and 0.25 * 0.6 = 0.15 -> 91, 38, as pinned for ForwardRenderer3D
+        expect(shot.pixel(0, 2)).to_equal("127,63,0,255")
+        expect(shot.pixel(3, 2)).to_equal("91,38,0,255")
+        # The reference targets were never allocated
+        expect(shot.engine.reference.depth.len()).to_equal(0)
+        shot.engine.destroy()
+
+    it "mixes old and PBR materials by depth in one frame":
+        step("Stack Phong at z 5, PBR at z 2 and unlit at z 1 over a blue background")
+        var shot = Shot.lit(4, 0.5)
+        shot.engine.renderer.clear_color = EngineColor.blue()
+        # Image: rows 0 and 1 are y > 0. Column 0 is x > 0.5.
+        shot.engine.create_mesh_node("phong", wall(-1.0, 0.5, -1.0, 1.0, 5.0), phong_material(_BASE, 32.0))
+        val pbr = shot.engine.create_mesh_node("pbr", wall(-1.0, 0.0, -1.0, 1.0, 2.0), pbr_material(_GREY, 0.0, 1.0))
+        val unlit = shot.engine.create_mesh_node("unlit", wall(-1.0, 0.0, 0.0, 1.0, 1.0), unlit_material(EngineColor(r: 0.5, g: 0.25, b: 0.0, a: 1.0)))
+        val stats = shot.engine.render_scene(shot.camera)
+        expect(shot.pixel(0, 0)).to_equal("0,0,255,255")
+        expect(shot.pixel(1, 0)).to_equal("91,38,0,255")
+        expect(shot.pixel(1, 3)).to_equal("91,38,0,255")
+        expect(shot.pixel(2, 0)).to_equal("127,63,0,255")
+        expect(shot.pixel(3, 1)).to_equal("127,63,0,255")
+        # oracle: radiance 0.05 + 0.5 * 0.1559718 = 0.1279859 -> 116
+        expect(shot.pixel(2, 3)).to_equal("116,116,116,255")
+        expect(shot.pixel(3, 2)).to_equal("116,116,116,255")
+        expect(stats.draw_calls).to_equal(3)
+        step("Pick through the reference targets of the same frame")
+        val targets = shot.engine.reference
+        expect(targets.objects[targets.object_slots[3 * 4 + 3]].raw).to_equal(pbr.raw)
+        expect(targets.objects[targets.object_slots[3]].raw).to_equal(unlit.raw)
+        shot.engine.destroy()
+
+    it "uses the textures registered on the reference renderer":
+        step("Bind a black base colour map to a white wall without sunlight")
+        var shot = Shot.lit(2, 0.0)
+        var mat = pbr_material(EngineColor.white(), 0.0, 1.0)
+        mat.albedo_texture = TextureId(raw: 7)
+        shot.engine.create_mesh_node("wall", full_wall(2.0), mat)
+        shot.engine.reference.textures = [CpuTexture(id: 7, width: 1, height: 1, data: [0, 0, 0, 255])]
+        shot.engine.render_scene(shot.camera)
+        # oracle: ambient times a black base is black. Without the map: grey.
+        expect(shot.pixel(1, 1)).to_equal("0,0,0,255")
+        shot.engine.destroy()
+
+    it "follows a resize of the pixel target":
+        step("Render, shrink to 2x2 and render again")
+        var shot = Shot.lit(4, 1.0)
+        shot.engine.create_mesh_node("wall", full_wall(2.0), pbr_material(_GREY, 0.0, 1.0))
+        shot.engine.render_scene(shot.camera)
+        shot.engine.renderer.resize(2, 2)
+        shot.engine.render_scene(shot.camera)
+        expect(shot.engine.renderer.get_pixels().len()).to_equal(4)
+        expect(shot.pixel(1, 1)).to_equal("151,151,151,255")
+        shot.engine.destroy()
+
+    it "leaves direct ForwardRenderer3D callers on the Phong path":
+        step("Render a PBR wall through engine.renderer")
+        var shot = Shot.lit(2, 0.5)
+        shot.engine.create_mesh_node("wall", full_wall(2.0), pbr_material(_GREY, 0.0, 1.0))
+        shot.engine.renderer.clear()
+        shot.engine.renderer.render_scene(shot.engine.nodes, shot.engine.components, shot.camera)
+        # oracle: 0.5 * (0.1 + 0.5) = 0.3 -> 76
+        expect(shot.pixel(0, 0)).to_equal("76,76,76,255")
+        shot.engine.destroy()

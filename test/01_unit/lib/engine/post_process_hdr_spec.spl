@@ -1,0 +1,143 @@
+# HDR bloom and display transform tests
+
+"""
+## Purpose and audience
+Verifies the CPU bloom filter in linear HDR and the ACES-fitted display
+transform against hand-computed values.
+Audience: engineers comparing accelerated post effects with the CPU reference.
+
+## Compatibility and limitations
+The curve is the Narkowicz fit, not the ACES reference transform.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.math.math.{math_abs}
+use std.nogc_sync_mut.engine.render.material_sampling3d.{LinearRgb}
+use std.nogc_sync_mut.engine.render.post_process.{
+    BloomConfig, HdrImage3D, default_bloom, apply_bloom, aces_fitted_narkowicz, resolve_to_display
+}
+
+val _EPS = 0.000001
+
+fn expect_near(actual: f64, expected: f64):
+    expect(math_abs(actual - expected)).to_be_less_than(_EPS)
+
+# 8x8 black image with a grey 2x2 block at (2, 2), which is exactly one texel
+# of the half resolution image.
+fn lamp(level: f64) -> HdrImage3D:
+    var image = HdrImage3D.filled(8, 8, LinearRgb.black())
+    for at in [18, 19, 26, 27]:
+        image.texels[at] = LinearRgb.gray(level)
+    image
+
+fn fitted_gray(level: f64) -> f64:
+    aces_fitted_narkowicz(LinearRgb.gray(level)).g
+
+# @req: REQ-ENGINE-PostProcess-001
+describe "apply_bloom":
+    it "leaves an image below the threshold exactly unchanged":
+        step("Bloom a non-emissive control at 0.7 with threshold 0.8")
+        val control = HdrImage3D.filled(5, 3, LinearRgb(r: 0.7, g: 0.6, b: 0.5))
+        val out = apply_bloom(control, default_bloom())
+        expect(out.texels.len()).to_equal(15)
+        for texel in out.texels:
+            expect(texel.r).to_equal(0.7)
+            expect(texel.g).to_equal(0.6)
+            expect(texel.b).to_equal(0.5)
+
+    it "spreads the energy above the threshold by the filter weights":
+        step("Bloom a lamp of 5 with threshold 1, intensity 0.5, radius 2")
+        val source = lamp(5.0)
+        val out = apply_bloom(source, BloomConfig(threshold: 1.0, intensity: 0.5, radius: 2.0))
+        # oracle: the extract keeps 5 - 1 = 4 in half texel (1, 1). Radius 2 gives
+        # sigma 0.5 and reach 1 at half resolution: weights exp(-2) = 0.1353353
+        # and 1 over 1.2706706 = 0.1065070, 0.7869860, 0.1065070.
+        # Pixel 2 sits at half coordinate 0.75, so its 1D weight is
+        # 0.25*0.1065070 + 0.75*0.7869860 = 0.6168663.
+        # Pixel (2, 2): 5 + 0.5 * 4 * 0.6168663^2 = 5.7610480
+        expect_near(out.at(2, 2).r, 5.7610480)
+        # Pixel (5, 2): half coordinate 2.25, weight 0.75*0.1065070 = 0.0798802,
+        # 0.5 * 4 * 0.0798802 * 0.6168663 = 0.0985509
+        expect_near(out.at(5, 2).r, 0.0985509)
+        expect_near(out.at(2, 5).b, 0.0985509)
+        step("Check a control pixel outside the footprint and the source image")
+        expect(out.at(7, 7).r).to_equal(0.0)
+        expect(source.at(2, 2).r).to_equal(5.0)
+
+    it "treats a vanishing radius as no blur":
+        step("Bloom with a radius whose square is below the smallest number")
+        # oracle: without a blur pixel (2, 2) keeps 0.75 * 0.75 of the 4 above
+        # the threshold: 5 + 0.5 * 4 * 0.5625 = 6.125
+        for radius in [0.0, 1.0e-200]:
+            val out = apply_bloom(lamp(5.0), BloomConfig(threshold: 1.0, intensity: 0.5, radius: radius))
+            expect_near(out.at(2, 2).r, 6.125)
+
+    it "blooms progressively along an emissive ramp":
+        step("Raise the lamp from below the threshold upward")
+        val config = BloomConfig(threshold: 1.0, intensity: 1.0, radius: 2.0)
+        expect(apply_bloom(lamp(0.9), config).at(4, 2).r).to_equal(0.0)
+        var previous = 0.0
+        for level in [1.5, 2.0, 4.0, 16.0]:
+            val halo = apply_bloom(lamp(level), config).at(4, 2).r
+            expect(halo).to_be_greater_than(previous)
+            previous = halo
+
+    it "keeps an unfiltered bloom finite at radius zero":
+        step("Bloom with radius zero")
+        val out = apply_bloom(lamp(5.0), BloomConfig(threshold: 1.0, intensity: 1.0, radius: 0.0))
+        # oracle: only the upsample filter spreads: 5 + 4 * 0.75 * 0.75
+        expect_near(out.at(2, 2).r, 7.25)
+
+describe "ACES-fitted transform":
+    it "matches hand-computed values of the Narkowicz fit":
+        step("Evaluate x(2.51x + 0.03) / (x(2.43x + 0.59) + 0.14)")
+        expect(fitted_gray(0.0)).to_equal(0.0)
+        # oracle: 0.18*0.4818/(0.18*1.0274 + 0.14) = 0.086724/0.324932
+        expect_near(fitted_gray(0.18), 0.2668989)
+        # oracle: 2.54/3.16
+        expect_near(fitted_gray(1.0), 0.8037975)
+        # oracle: 4*10.07/(4*10.31 + 0.14) = 40.28/41.38
+        expect_near(fitted_gray(4.0), 0.9734171)
+
+    it "is monotonic on a neutral ramp and saturates at one":
+        step("Walk the ramp up to the clamp near 7.24")
+        var previous = -1.0
+        for level in [0.0, 0.01, 0.05, 0.18, 0.5, 1.0, 2.0, 4.0, 7.0]:
+            val mapped = fitted_gray(level)
+            expect(mapped).to_be_greater_than(previous)
+            previous = mapped
+        expect(fitted_gray(7.3)).to_equal(1.0)
+        expect(fitted_gray(1000.0)).to_equal(1.0)
+
+    it "maps channels independently and clamps negatives to black":
+        step("Map a saturated red and an out of gamut value")
+        val c = aces_fitted_narkowicz(LinearRgb(r: 1.0, g: 0.0, b: -0.5))
+        expect_near(c.r, 0.8037975)
+        expect(c.g).to_equal(0.0)
+        expect(c.b).to_equal(0.0)
+
+describe "resolve_to_display":
+    it "applies exposure, the fit and sRGB encoding in that order":
+        step("Resolve grey 0.5 at exposure 2, mid grey and black")
+        var image = HdrImage3D.filled(3, 1, LinearRgb.gray(0.5))
+        val once = resolve_to_display(image, 2.0, None)
+        # oracle: 0.5 * 2 -> 0.8037975, 1.055 * 0.8037975^(1/2.4) - 0.055
+        # = 0.9082 -> 232. Alpha is opaque.
+        expect(once[0]).to_equal(0xE8E8E8FF)
+        image.texels[1] = LinearRgb.gray(0.18)
+        image.texels[2] = LinearRgb.black()
+        val mapped = resolve_to_display(image, 1.0, None)
+        # oracle: 0.2668989 encodes to 0.5535 -> 141 = 0x8D
+        expect(mapped[1]).to_equal(0x8D8D8DFF)
+        expect(mapped[2]).to_equal(0x000000FF)
+
+    it "blooms before the display transform":
+        step("Resolve a lamp with and without bloom")
+        val config = BloomConfig(threshold: 1.0, intensity: 0.5, radius: 2.0)
+        val plain = resolve_to_display(lamp(5.0), 1.0, None)
+        val bloomed = resolve_to_display(lamp(5.0), 1.0, Some(config))
+        expect(plain[21]).to_equal(0x000000FF)
+        # oracle: pixel (5, 2) holds 0.0985509 in linear light. The fit gives
+        # 0.0273343/0.2217459 = 0.1232688, which encodes to 0.3860 -> 98 = 0x62
+        expect(bloomed[21]).to_equal(0x626262FF)
+        expect(bloomed[63]).to_equal(0x000000FF)

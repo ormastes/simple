@@ -10,6 +10,10 @@
 #   stack.enable_vignette(default_vignette())
 #   val active = stack.active_effects()
 
+use std.common.color.lab_xyz.{linear_channel_to_srgb}
+use std.common.math.math.{math_exp, math_min}
+use std.nogc_async_mut.engine.render.material_sampling3d.{LinearRgb}
+
 # ============================================================================
 # PostEffectType — available post-processing effect kinds
 # ============================================================================
@@ -214,3 +218,158 @@ impl PostProcessStack:
     fn effect_count(self) -> i32:
         """Return the number of registered effects (enabled or disabled)."""
         self.effects.len()
+
+# ============================================================================
+# HdrImage3D — scene-linear colour buffer the CPU effects run on
+# ============================================================================
+
+class HdrImage3D:
+    width: i64
+    height: i64
+    # Row-major, top row first.
+    texels: [LinearRgb]
+
+impl HdrImage3D:
+    static fn filled(width: i64, height: i64, color: LinearRgb) -> HdrImage3D:
+        var texels: [LinearRgb] = []
+        for _i in 0..(width * height):
+            texels.push(color)
+        HdrImage3D(width: width, height: height, texels: texels)
+
+    fn at(x: i64, y: i64) -> LinearRgb:
+        self.texels[y * self.width + x]
+
+# ============================================================================
+# CPU bloom in scene-linear HDR
+# ============================================================================
+
+val _LUMA = LinearRgb(r: 0.2126, g: 0.7152, b: 0.0722)
+
+fn apply_bloom(image: HdrImage3D, config: BloomConfig) -> HdrImage3D:
+    """Add a blurred copy of the light above the threshold. Returns a new image.
+
+    1. Extract: scale each texel by (luma - threshold) / luma, Rec. 709 luma.
+    2. Downsample by two with a box filter.
+    3. Blur with a separable Gaussian. `radius` is the reach in full resolution
+       pixels and equals two standard deviations. Outside the image is black.
+    4. Upsample bilinearly and add, scaled by `intensity`.
+    """
+    val glow = _bloom_blur(_downsample_bright(image, config.threshold), config.radius)
+    var out: [LinearRgb] = []
+    for y in 0..image.height:
+        for x in 0..image.width:
+            out.push(image.at(x, y).add(_upsample(glow, x, y).scale(config.intensity)))
+    HdrImage3D(width: image.width, height: image.height, texels: out)
+
+fn _bright_part(color: LinearRgb, threshold: f64) -> LinearRgb:
+    val luma = color.r * _LUMA.r + color.g * _LUMA.g + color.b * _LUMA.b
+    if luma <= threshold or luma <= 0.0:
+        return LinearRgb.black()
+    color.scale((luma - threshold) / luma)
+
+fn _downsample_bright(image: HdrImage3D, threshold: f64) -> HdrImage3D:
+    val w = (image.width + 1) / 2
+    val h = (image.height + 1) / 2
+    var out: [LinearRgb] = []
+    for y in 0..h:
+        for x in 0..w:
+            var sum = LinearRgb.black()
+            for dy in 0..2:
+                for dx in 0..2:
+                    sum = sum.add(_bright_part(_at_clamped(image, x * 2 + dx, y * 2 + dy), threshold))
+            out.push(sum.scale(0.25))
+    HdrImage3D(width: w, height: h, texels: out)
+
+fn _at_clamped(image: HdrImage3D, x: i64, y: i64) -> LinearRgb:
+    val cx = if x < 0: 0 else if x >= image.width: image.width - 1 else: x
+    val cy = if y < 0: 0 else if y >= image.height: image.height - 1 else: y
+    image.at(cx, cy)
+
+fn _bloom_blur(image: HdrImage3D, radius: f64) -> HdrImage3D:
+    # So narrow a filter only keeps its centre, and far below this the square of
+    # sigma becomes zero.
+    if radius <= 0.000001:
+        return image
+    # Half resolution halves both the reach and the standard deviation.
+    val sigma = radius / 4.0
+    var reach = (radius / 2.0).to_i64()
+    if reach.to_f64() < radius / 2.0:
+        reach = reach + 1
+    var weights: [f64] = []
+    var total = 0.0
+    for i in 0..(reach * 2 + 1):
+        val d = (i - reach).to_f64()
+        val weight = math_exp(0.0 - d * d / (2.0 * sigma * sigma))
+        weights.push(weight)
+        total = total + weight
+    for i in 0..weights.len():
+        weights[i] = weights[i] / total
+    _blur_axis(_blur_axis(image, weights, 1, 0), weights, 0, 1)
+
+fn _blur_axis(image: HdrImage3D, weights: [f64], step_x: i64, step_y: i64) -> HdrImage3D:
+    val reach = weights.len() / 2
+    var out: [LinearRgb] = []
+    for y in 0..image.height:
+        for x in 0..image.width:
+            var sum = LinearRgb.black()
+            for i in 0..weights.len():
+                val sx = x + (i - reach) * step_x
+                val sy = y + (i - reach) * step_y
+                if sx >= 0 and sy >= 0 and sx < image.width and sy < image.height:
+                    sum = sum.add(image.at(sx, sy).scale(weights[i]))
+            out.push(sum)
+    HdrImage3D(width: image.width, height: image.height, texels: out)
+
+fn _upsample(half: HdrImage3D, x: i64, y: i64) -> LinearRgb:
+    # An even pixel lies 3/4 of the way to its half texel, an odd one 1/4 past it.
+    val x0 = (x + 1) / 2 - 1
+    val y0 = (y + 1) / 2 - 1
+    val fx = if x % 2 == 0: 0.75 else: 0.25
+    val fy = if y % 2 == 0: 0.75 else: 0.25
+    val top = _at_clamped(half, x0, y0).lerp(_at_clamped(half, x0 + 1, y0), fx)
+    val bottom = _at_clamped(half, x0, y0 + 1).lerp(_at_clamped(half, x0 + 1, y0 + 1), fx)
+    top.lerp(bottom, fy)
+
+# ============================================================================
+# Display transform
+# ============================================================================
+
+fn aces_fitted_narkowicz(color: LinearRgb) -> LinearRgb:
+    """ACES-fitted tone curve, applied per channel. Output is linear, 0 to 1.
+
+    Krzysztof Narkowicz, "ACES Filmic Tone Mapping Curve":
+        x (2.51 x + 0.03) / (x (2.43 x + 0.59) + 0.14)
+    This approximates the look of the ACES output transform. It is not an ACES
+    transform and has no gamut mapping. hlsl_aces_tonemap_ps uses the same
+    constants. The curve reaches 1 near x = 7.24.
+    """
+    LinearRgb(r: _narkowicz(color.r), g: _narkowicz(color.g), b: _narkowicz(color.b))
+
+fn _narkowicz(value: f64) -> f64:
+    if value <= 0.0:
+        return 0.0
+    math_min(value * (2.51 * value + 0.03) / (value * (2.43 * value + 0.59) + 0.14), 1.0)
+
+fn resolve_to_display(image: HdrImage3D, exposure: f64, bloom: BloomConfig?) -> [i64]:
+    """Bloom, exposure, ACES-fitted curve and sRGB encoding, in that order.
+
+    Returns opaque pixels packed as 0xRRGGBBAA, like ForwardRenderer3D. `image`
+    keeps its scene-linear values. The other PostProcessStack effects have no
+    CPU implementation and are not applied.
+    """
+    var scene = image
+    if val Some(config) = bloom:
+        scene = apply_bloom(image, config)
+    var pixels: [i64] = []
+    for texel in scene.texels:
+        val c = aces_fitted_narkowicz(texel.scale(exposure))
+        pixels.push(
+            linear_channel_to_srgb(c.r) * 16777216 + linear_channel_to_srgb(c.g) * 65536
+            + linear_channel_to_srgb(c.b) * 256 + 255
+        )
+    pixels
+
+export PostEffectType, BloomConfig, BlurConfig, ColorGradeConfig, VignetteConfig, ChromaticAberrationConfig
+export PostEffect, PostProcessStack
+export default_bloom, default_blur, default_color_grade, default_vignette, default_chromatic_aberration
+export HdrImage3D, apply_bloom, aces_fitted_narkowicz, resolve_to_display

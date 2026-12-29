@@ -1,0 +1,202 @@
+# Directional shadow map tests
+
+"""
+## Purpose and audience
+Verifies the CPU directional shadow map: depth raster, bias and filtered
+comparison, plus its use by the reference renderer.
+Audience: engineers comparing accelerated shadows with the CPU reference.
+
+## Compatibility and limitations
+One map for one directional light. Cascades remain configuration only.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.color.{EngineColor}
+use std.common.engine.ids.{TextureId}
+use std.common.engine.math3d.{Vec3}
+use std.common.math.math.{math_abs}
+use std.nogc_sync_mut.engine.component.camera3d.{Camera3DData}
+use std.nogc_sync_mut.engine.component.registry3d.{Component3D, ComponentRegistry3D}
+use std.nogc_sync_mut.engine.component.mesh.{Vertex3D, MeshData, directional_light}
+use std.nogc_sync_mut.engine.render.material3d.{pbr_material}
+use std.nogc_sync_mut.engine.render.reference_renderer3d.{ReferenceRenderer3D}
+use std.nogc_sync_mut.engine.render.shadow_map.{ShadowMapConfig, DirectionalShadowMap3D}
+use std.nogc_sync_mut.engine.render.software_backend3d.{CpuTexture}
+use std.nogc_sync_mut.engine.scene.node3d.{NodeStore3D}
+
+val _EPS = 0.000001
+val _DOWN = Vec3(x: 0.0, y: -1.0, z: 0.0)
+
+fn expect_near(actual: f64, expected: f64):
+    expect(math_abs(actual - expected)).to_be_less_than(_EPS)
+
+# Horizontal square of half size `half` at height `y`, as two triangles.
+fn slab(half: f64, y: f64) -> [Vec3]:
+    val a = Vec3(x: 0.0 - half, y: y, z: 0.0 - half)
+    val b = Vec3(x: half, y: y, z: 0.0 - half)
+    val c = Vec3(x: half, y: y, z: half)
+    val d = Vec3(x: 0.0 - half, y: y, z: half)
+    [a, b, c, a, c, d]
+
+fn config(resolution: i32, bias: f64, soft: bool) -> ShadowMapConfig:
+    ShadowMapConfig(resolution: resolution, bias: bias, normal_bias: 0.0, soft_shadows: soft)
+
+# 8x8 floor at y = 0 below a 4x4 occluder at y = 2.
+fn covered_floor(settings: ShadowMapConfig, light: Vec3) -> DirectionalShadowMap3D:
+    var casters = slab(4.0, 0.0)
+    for p in slab(2.0, 2.0):
+        casters.push(p)
+    DirectionalShadowMap3D.build(settings, light, casters)
+
+fn floor_light(map: DirectionalShadowMap3D, x: f64, z: f64) -> f64:
+    map.visibility(Vec3(x: x, y: 0.0, z: z), Vec3.up())
+
+# @req: REQ-ENGINE-ShadowMap-002
+describe "DirectionalShadowMap3D":
+    it "gives a hard edge without filtering":
+        step("Light straight down with one unit texels")
+        val map = covered_floor(config(8, 0.01, false), _DOWN)
+        expect(floor_light(map, 0.5, 0.5)).to_equal(0.0)
+        expect(floor_light(map, 1.5, 0.5)).to_equal(0.0)
+        expect(floor_light(map, 2.5, 0.5)).to_equal(1.0)
+        # The occluder itself is the first surface the light meets
+        expect(map.visibility(Vec3(x: 0.5, y: 2.0, z: 0.5), Vec3.up())).to_equal(1.0)
+
+    it "softens the edge by the share of lit taps":
+        step("Filter the same scene over 3x3 texels")
+        val map = covered_floor(config(8, 0.01, true), _DOWN)
+        # oracle: the occluder covers texel centres -1.5 to 1.5. From x = 1.5 the
+        # taps are 0.5, 1.5 and 2.5, so one column of three is lit, and so on.
+        expect_near(floor_light(map, 0.5, 0.5), 0.0)
+        expect_near(floor_light(map, 1.5, 0.5), 3.0 / 9.0)
+        expect_near(floor_light(map, 2.5, 0.5), 6.0 / 9.0)
+        expect_near(floor_light(map, 3.5, 0.5), 1.0)
+        # At the corner 2x2 of the 9 taps are blocked
+        expect_near(floor_light(map, 1.5, 1.5), 5.0 / 9.0)
+        expect_near(floor_light(map, 0.5, 1.5), 3.0 / 9.0)
+
+    it "uses a single texel when the resolution is not positive":
+        step("Build maps of resolution 1, 0 and -4")
+        # oracle: the only texel is sampled at the centre, under the occluder, so
+        # the whole floor lies behind it and the occluder itself is lit
+        for resolution in [1, 0, -4]:
+            val map = covered_floor(config(resolution, 0.01, false), _DOWN)
+            expect(floor_light(map, 0.5, 0.5)).to_equal(0.0)
+            expect(map.visibility(Vec3(x: 0.5, y: 2.0, z: 0.5), Vec3.up())).to_equal(1.0)
+
+    it "moves the shadow along a slanted light":
+        step("Send the light toward +X at 45 degrees")
+        # oracle: from height 2 the shadow shifts by 2, covering x from 0 to 4
+        val map = covered_floor(config(16, 0.5, false), Vec3(x: 1.0, y: -1.0, z: 0.0))
+        expect(floor_light(map, 2.0, 0.1)).to_equal(0.0)
+        expect(floor_light(map, 3.4, 0.1)).to_equal(0.0)
+        expect(floor_light(map, -1.0, 0.1)).to_equal(1.0)
+        expect(floor_light(map, 2.0, 3.0)).to_equal(1.0)
+
+    it "needs the bias to stop a slope from shadowing itself":
+        step("Walk across a bare floor under a slanted light")
+        # oracle: at 45 degrees the 8 unit floor spans 5.657 in light space, so a
+        # texel is 0.707 wide and the stored depth is off by up to half of that,
+        # 0.354. A bias of 0.4 covers it and zero does not. Moving 0.4 * sqrt(2)
+        # = 0.566 along the normal gives the same depth offset of 0.4.
+        val slant = Vec3(x: 1.0, y: -1.0, z: 0.0)
+        val bare = DirectionalShadowMap3D.build(config(8, 0.0, false), slant, slab(4.0, 0.0))
+        val biased = DirectionalShadowMap3D.build(config(8, 0.4, false), slant, slab(4.0, 0.0))
+        var shadowed_bare = 0
+        var shadowed_biased = 0
+        for i in 0..12:
+            val x = i.to_f64() * 0.25 - 1.4
+            if floor_light(bare, x, 0.1) < 1.0:
+                shadowed_bare = shadowed_bare + 1
+            if floor_light(biased, x, 0.1) < 1.0:
+                shadowed_biased = shadowed_biased + 1
+        expect(shadowed_bare).to_be_greater_than(0)
+        expect(shadowed_biased).to_equal(0)
+
+    it "moves the lookup along the normal by the normal bias":
+        step("Lift a shadowed point above the occluder")
+        # oracle: a normal bias of 2.5 moves (0.5, 0, 0.5) above the slab at 2
+        val lifted = ShadowMapConfig(resolution: 8, bias: 0.01, normal_bias: 2.5, soft_shadows: false)
+        expect(floor_light(covered_floor(lifted, _DOWN), 0.5, 0.5)).to_equal(1.0)
+
+    it "treats points outside the map and an empty scene as lit":
+        step("Look up far away and without casters")
+        val map = covered_floor(config(8, 0.01, true), _DOWN)
+        expect(floor_light(map, 40.0, 0.0)).to_equal(1.0)
+        val empty = DirectionalShadowMap3D.build(config(8, 0.01, true), _DOWN, [])
+        expect(floor_light(empty, 0.0, 0.0)).to_equal(1.0)
+
+describe "ReferenceRenderer3D shadows":
+    it "removes only the sun from shadowed pixels":
+        step("Hang a strip in front of a wall and light it from the side")
+        var nodes = NodeStore3D.create()
+        var parts = ComponentRegistry3D.create()
+        val camera = nodes.create_node("camera")
+        parts.attach(camera, Component3D.Camera(data: Camera3DData.orthographic(1.0, 1.0, 0.1, 10.0)))
+        val sun = nodes.create_node("sun")
+        val slant = Vec3(x: 1.0, y: 0.0, z: 1.0)
+        parts.attach(sun, Component3D.Light(data: directional_light(slant, EngineColor.white(), 1.0)))
+        val grey = pbr_material(EngineColor(r: 0.5, g: 0.5, b: 0.5, a: 1.0), 0.0, 1.0)
+        val wall = nodes.create_node("wall")
+        parts.attach(wall, Component3D.Mesh(mesh: strip(-1.0, 1.0, 5.0), material: grey))
+        val blind = nodes.create_node("blind")
+        parts.attach(blind, Component3D.Mesh(mesh: strip(-1.0, -0.5, 4.0), material: grey))
+
+        var renderer = ReferenceRenderer3D.create(4, 4)
+        renderer.render_scene(nodes, parts, camera)
+        # oracle: columns 0 to 3 look at world x 0.75, 0.25, -0.25, -0.75.
+        # NdotL = 0.7071068, VdotH = cos 22.5, F = 0.0400025, so the BRDF gives
+        # 0.1106748. Ambient adds 0.05.
+        expect_near(renderer.color.at(1, 1).r, 0.1606748)
+        step("Enable the shadow map")
+        renderer.shadow = Some(config(16, 0.1, false))
+        renderer.render_scene(nodes, parts, camera)
+        # oracle: the strip at x -1 to -0.5 is one unit in front of the wall, so
+        # its shadow lands on x 0 to 0.5, which is column 1
+        for y in 0..4:
+            expect_near(renderer.color.at(0, y).r, 0.1606748)
+            expect_near(renderer.color.at(1, y).r, 0.05)
+            expect_near(renderer.color.at(2, y).r, 0.1606748)
+            expect_near(renderer.color.at(3, y).r, 0.1606748)
+
+    it "keeps light from behind the surface off a bumpy front":
+        step("Light a normal-mapped wall from behind and above")
+        var nodes = NodeStore3D.create()
+        var parts = ComponentRegistry3D.create()
+        val camera = nodes.create_node("camera")
+        parts.attach(camera, Component3D.Camera(data: Camera3DData.orthographic(1.0, 1.0, 0.1, 10.0)))
+        val sun = nodes.create_node("sun")
+        # Travels down and toward the camera, so it reaches the wall's back.
+        val travel = Vec3(x: 0.0, y: -0.96, z: -0.28)
+        parts.attach(sun, Component3D.Light(data: directional_light(travel, EngineColor.white(), 1.0)))
+        var bumpy = pbr_material(EngineColor(r: 0.5, g: 0.5, b: 0.5, a: 1.0), 0.0, 1.0)
+        bumpy.normal_texture = TextureId(raw: 1)
+        val wall = nodes.create_node("wall")
+        parts.attach(wall, Component3D.Mesh(mesh: strip(-1.0, 1.0, 5.0), material: bumpy))
+        var renderer = ReferenceRenderer3D.create(4, 4)
+        # The texel leans the normal to about (0, 0.8, -0.6), toward the sun:
+        # NdotL = 0.77 - 0.17 = 0.6 although the wall itself has NdotL = -0.28.
+        renderer.textures = [CpuTexture(id: 1, width: 1, height: 1, data: [128, 230, 204, 255])]
+        renderer.render_scene(nodes, parts, camera)
+        expect(renderer.color.at(1, 1).r).to_be_greater_than(0.1)
+        step("Enable the shadow map with each kind of bias")
+        for normal_bias in [0.0, 0.5]:
+            renderer.shadow = Some(ShadowMapConfig(resolution: 16, bias: 0.5, normal_bias: normal_bias, soft_shadows: false))
+            renderer.render_scene(nodes, parts, camera)
+            # oracle: the wall blocks the sun, so 0.1 * 0.5 ambient remains
+            for texel in renderer.color.texels:
+                expect_near(texel.r, 0.05)
+
+fn strip(x0: f64, x1: f64, z: f64) -> MeshData:
+    val n = Vec3(x: 0.0, y: 0.0, z: -1.0)
+    MeshData(
+        vertices: [
+            Vertex3D.create(Vec3(x: x0, y: -1.0, z: z), n, 0.0, 1.0),
+            Vertex3D.create(Vec3(x: x1, y: -1.0, z: z), n, 1.0, 1.0),
+            Vertex3D.create(Vec3(x: x1, y: 1.0, z: z), n, 1.0, 0.0),
+            Vertex3D.create(Vec3(x: x0, y: 1.0, z: z), n, 0.0, 0.0)
+        ],
+        indices: [0, 1, 2, 0, 2, 3],
+        aabb_min: Vec3.zero(),
+        aabb_max: Vec3.zero()
+    )

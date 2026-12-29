@@ -14,6 +14,8 @@ use common.ui.liquid_motion.{LiquidRippleWave, liquid_ripple_displacement_milli}
 
 val _LG_MAX_BLUR_RADIUS: i32 = 48
 val _LG_LN2: f64 = 0.6931471805599453
+val _LG_I32_MAX_I64: i64 = 2147483647i64
+val _LG_I32_MIN_I64: i64 = -2147483648i64
 
 struct LiquidGlassOpticalConfigV2:
     framebuffer_width: i32
@@ -120,8 +122,8 @@ fn liquid_glass_config_dark(
         pointer_tilt_x_milli: 0,
         pointer_tilt_y_milli: 0,
         ripple_active: false,
-        ripple_cx: x + w / 2,
-        ripple_cy: y + h / 2,
+        ripple_cx: _midpoint_i32(x, w),
+        ripple_cy: _midpoint_i32(y, h),
         ripple_elapsed_ms: 0
     )
 
@@ -160,8 +162,8 @@ fn liquid_glass_config_light(
         pointer_tilt_x_milli: 0,
         pointer_tilt_y_milli: 0,
         ripple_active: false,
-        ripple_cx: x + w / 2,
-        ripple_cy: y + h / 2,
+        ripple_cx: _midpoint_i32(x, w),
+        ripple_cy: _midpoint_i32(y, h),
         ripple_elapsed_ms: 0
     )
 
@@ -200,8 +202,8 @@ fn aqua_glass_config_light(
         pointer_tilt_x_milli: 0,
         pointer_tilt_y_milli: 0,
         ripple_active: false,
-        ripple_cx: x + w / 2,
-        ripple_cy: y + h / 2,
+        ripple_cx: _midpoint_i32(x, w),
+        ripple_cy: _midpoint_i32(y, h),
         ripple_elapsed_ms: 0
     )
 
@@ -240,8 +242,8 @@ fn aqua_glass_config_dark(
         pointer_tilt_x_milli: 0,
         pointer_tilt_y_milli: 0,
         ripple_active: false,
-        ripple_cx: x + w / 2,
-        ripple_cy: y + h / 2,
+        ripple_cx: _midpoint_i32(x, w),
+        ripple_cy: _midpoint_i32(y, h),
         ripple_elapsed_ms: 0
     )
 
@@ -260,6 +262,42 @@ fn _clamp_i32(v: i32, lo: i32, hi: i32) -> i32:
     if v > hi: return hi
     v
 
+fn _clamp_i64_to_i32(v: i64, lo: i32, hi: i32) -> i32:
+    val lo64 = lo.to_i64()
+    val hi64 = hi.to_i64()
+    if v < lo64: return lo
+    if v > hi64: return hi
+    v.to_i32()
+
+fn _midpoint_i32(origin: i32, size: i32) -> i32:
+    val mid = origin.to_i64() + (size.to_i64() / 2i64)
+    if mid < _LG_I32_MIN_I64: return _LG_I32_MIN_I64.to_i32()
+    if mid > _LG_I32_MAX_I64: return _LG_I32_MAX_I64.to_i32()
+    mid.to_i32()
+
+fn _frame_dims_valid(buf_len: i64, w: i32, h: i32) -> bool:
+    if w <= 0 or h <= 0:
+        return false
+    val area = w.to_i64() * h.to_i64()
+    area > 0i64 and area <= _LG_I32_MAX_I64 and buf_len >= area
+
+fn _expand_rect_clamped(
+    x: i32, y: i32, w: i32, h: i32, pad: i32, fb_w: i32, fb_h: i32
+) -> (i32, i32, i32, i32):
+    val p = pad.to_i64()
+    val x0 = _clamp_i64_to_i32(x.to_i64() - p, 0, fb_w)
+    val y0 = _clamp_i64_to_i32(y.to_i64() - p, 0, fb_h)
+    val x1 = _clamp_i64_to_i32(x.to_i64() + w.to_i64() + p, x0, fb_w)
+    val y1 = _clamp_i64_to_i32(y.to_i64() + h.to_i64() + p, y0, fb_h)
+    (x0, y0, x1 - x0, y1 - y0)
+
+fn _effective_bevel_px(bevel_px: i32, min_dim: i32) -> i32:
+    if bevel_px <= 0:
+        return 0
+    if bevel_px.to_i64() * 2i64 >= min_dim.to_i64():
+        return _max_i32(1, min_dim / 2 - 1)
+    bevel_px
+
 fn _lg_clamp_f64(v: f64, lo: f64, hi: f64) -> f64:
     if v < lo: return lo
     if v > hi: return hi
@@ -273,6 +311,10 @@ fn _lg_floor_i32(v: f64) -> i32:
     if v < i.to_f64(): i - 1 else: i
 
 fn _lg_round_u8_i32(v: f64) -> i32:
+    if not (v > 0.0):
+        return 0
+    if v >= 255.0:
+        return 255
     _clamp_i32((v + 0.5).to_i32(), 0, 255)
 
 fn _lg_ln_f64(x: f64) -> f64:
@@ -468,26 +510,27 @@ fn liquid_blur_region_3pass(
     radius_px: i32
 ) -> [u32]:
     """O(1)/px 3-pass separable sliding-window Gaussian blur over a padded ROI."""
-    if fb_w <= 0 or fb_h <= 0 or rw <= 0 or rh <= 0 or radius_px <= 0:
+    if rw <= 0 or rh <= 0 or radius_px <= 0 or not _frame_dims_valid(backdrop.len().to_i64(), fb_w, fb_h):
         return backdrop
-    if backdrop.len() < fb_w * fb_h:
-        return backdrop
-    val dst_x0 = _max_i32(0, rx)
-    val dst_y0 = _max_i32(0, ry)
-    val dst_x1 = _min_i32(fb_w, rx + rw)
-    val dst_y1 = _min_i32(fb_h, ry + rh)
+    val dst_x0 = _clamp_i64_to_i32(rx.to_i64(), 0, fb_w)
+    val dst_y0 = _clamp_i64_to_i32(ry.to_i64(), 0, fb_h)
+    val dst_x1 = _clamp_i64_to_i32(rx.to_i64() + rw.to_i64(), 0, fb_w)
+    val dst_y1 = _clamp_i64_to_i32(ry.to_i64() + rh.to_i64(), 0, fb_h)
     if dst_x0 >= dst_x1 or dst_y0 >= dst_y1:
         return backdrop
 
     val (r0, r1, r2) = _blur_pass_radii(radius_px)
     val pad = _min_i32(r0 + r1 + r2, _LG_MAX_BLUR_RADIUS + 24)
-    val roi_x0 = _max_i32(0, dst_x0 - pad)
-    val roi_y0 = _max_i32(0, dst_y0 - pad)
-    val roi_x1 = _min_i32(fb_w, dst_x1 + pad)
-    val roi_y1 = _min_i32(fb_h, dst_y1 + pad)
+    val roi_x0 = _clamp_i64_to_i32(dst_x0.to_i64() - pad.to_i64(), 0, fb_w)
+    val roi_y0 = _clamp_i64_to_i32(dst_y0.to_i64() - pad.to_i64(), 0, fb_h)
+    val roi_x1 = _clamp_i64_to_i32(dst_x1.to_i64() + pad.to_i64(), 0, fb_w)
+    val roi_y1 = _clamp_i64_to_i32(dst_y1.to_i64() + pad.to_i64(), 0, fb_h)
     val roi_w = roi_x1 - roi_x0
     val roi_h = roi_y1 - roi_y0
-    val roi_n = roi_w * roi_h
+    val roi_n64 = roi_w.to_i64() * roi_h.to_i64()
+    if roi_w <= 0 or roi_h <= 0 or roi_n64 <= 0i64 or roi_n64 > _LG_I32_MAX_I64:
+        return backdrop
+    val roi_n = roi_n64.to_i32()
 
     var buf_a: [i32] = [0i32; roi_n]
     var buf_r: [i32] = [0i32; roi_n]
@@ -545,7 +588,7 @@ fn liquid_sample_bilinear_argb(
     fy: f64
 ) -> u32:
     """Clamped bilinear interpolation of ARGB8888 pixels at subpixel (fx, fy)."""
-    if w <= 0 or h <= 0 or pixels.len() < w * h:
+    if not _frame_dims_valid(pixels.len().to_i64(), w, h):
         return 0u32
     val max_x = (w - 1).to_f64()
     val max_y = (h - 1).to_f64()
@@ -690,7 +733,7 @@ fn liquid_solve_adaptive_scrim(
         _chan_b(config.foreground_text_rgba),
         lut
     )
-    if fb_w <= 0 or fb_h <= 0 or blurred.len() < fb_w * fb_h or rw <= 0 or rh <= 0:
+    if rw <= 0 or rh <= 0 or not _frame_dims_valid(blurred.len().to_i64(), fb_w, fb_h):
         return AdaptiveScrimSolution(
             applied_alpha_milli: _clamp_i32(config.surface_alpha_milli, 0, 1000),
             backdrop_luma_milli: 0,
@@ -698,10 +741,10 @@ fn liquid_solve_adaptive_scrim(
             predicted_min_contrast_milli: 21000
         )
 
-    val x0 = _max_i32(0, rx)
-    val y0 = _max_i32(0, ry)
-    val x1 = _min_i32(fb_w, rx + rw)
-    val y1 = _min_i32(fb_h, ry + rh)
+    val x0 = _clamp_i64_to_i32(rx.to_i64(), 0, fb_w)
+    val y0 = _clamp_i64_to_i32(ry.to_i64(), 0, fb_h)
+    val x1 = _clamp_i64_to_i32(rx.to_i64() + rw.to_i64(), 0, fb_w)
+    val y1 = _clamp_i64_to_i32(ry.to_i64() + rh.to_i64(), 0, fb_h)
     if x0 >= x1 or y0 >= y1:
         return AdaptiveScrimSolution(
             applied_alpha_milli: _clamp_i32(config.surface_alpha_milli, 0, 1000),
@@ -713,7 +756,7 @@ fn liquid_solve_adaptive_scrim(
     val sat_scale = _lg_clamp_f64(config.saturation_milli.to_f64() / 1000.0, 0.0, 2.5)
     var sum_l = 0.0
     var sum_l2 = 0.0
-    var count = 0
+    var count: i64 = 0
     var worst_r = 0
     var worst_g = 0
     var worst_b = 0
@@ -837,7 +880,7 @@ fn liquid_glass_render_v2(
     """Render Optical Liquid Glass v2 over backdrop and return rendered pixels + WCAG/refraction audit."""
     val fb_w = config.framebuffer_width
     val fb_h = config.framebuffer_height
-    if fb_w <= 0 or fb_h <= 0 or config.width <= 0 or config.height <= 0 or backdrop.len() < fb_w * fb_h:
+    if config.width <= 0 or config.height <= 0 or not _frame_dims_valid(backdrop.len().to_i64(), fb_w, fb_h):
         return LiquidGlassOpticalAuditV2(
             pixels: backdrop,
             backdrop_luma_milli: 0,
@@ -850,12 +893,7 @@ fn liquid_glass_render_v2(
 
     val min_dim = _min_i32(config.width, config.height)
     val eff_r = _clamp_i32(config.corner_radius_px, 0, min_dim / 2).to_f64()
-    val eff_bevel_i = if config.bevel_px <= 0:
-        0
-    elif config.bevel_px * 2 >= min_dim:
-        _max_i32(1, min_dim / 2 - 1)
-    else:
-        config.bevel_px
+    val eff_bevel_i = _effective_bevel_px(config.bevel_px, min_dim)
     val eff_bevel = eff_bevel_i.to_f64()
 
     val eta = _lg_clamp_f64(config.ior_milli.to_f64() / 1000.0, 1.0, 2.5)
@@ -866,13 +904,11 @@ fn liquid_glass_render_v2(
 
     # Blur a slightly expanded box so rim refraction never samples unblurred boundary edges.
     val refract_reach = (eff_bevel * (eta - 1.0) + 3.0).to_i32()
+    val (bx, by, bw, bh) = _expand_rect_clamped(
+        config.x, config.y, config.width, config.height, refract_reach, fb_w, fb_h
+    )
     val blurred = liquid_blur_region_3pass(
-        backdrop, fb_w, fb_h,
-        config.x - refract_reach,
-        config.y - refract_reach,
-        config.width + 2 * refract_reach,
-        config.height + 2 * refract_reach,
-        config.blur_radius_px
+        backdrop, fb_w, fb_h, bx, by, bw, bh, config.blur_radius_px
     )
 
     val scrim = liquid_solve_adaptive_scrim(
@@ -933,20 +969,24 @@ fn liquid_glass_render_v2(
     val hy = 0.5 * config.height.to_f64()
     val denom_h = if config.height > 1: (config.height - 1).to_f64() else: 1.0
 
-    val x0 = _max_i32(0, config.x - 1)
-    val y0 = _max_i32(0, config.y - 1)
-    val x1 = _min_i32(fb_w, config.x + config.width + 1)
-    val y1 = _min_i32(fb_h, config.y + config.height + 1)
+    val x0 = _clamp_i64_to_i32(config.x.to_i64() - 1i64, 0, fb_w)
+    val y0 = _clamp_i64_to_i32(config.y.to_i64() - 1i64, 0, fb_h)
+    val x1 = _clamp_i64_to_i32(config.x.to_i64() + config.width.to_i64() + 1i64, 0, fb_w)
+    val y1 = _clamp_i64_to_i32(config.y.to_i64() + config.height.to_i64() + 1i64, 0, fb_h)
 
     # Interior O(1)/px fast-path bounds: pixels strictly inside this rectangle
     # are guaranteed sdf <= -eff_bevel (cov == 1.0, 0px refraction, 0 Fresnel),
     # bypassing per-pixel SDF hypot/Snell/dispersion math for near-zero delay.
-    val fast_margin = _max_i32(eff_r.to_i32(), eff_bevel_i) + 2
-    val inner_x0 = config.x + fast_margin
-    val inner_y0 = config.y + fast_margin
-    val inner_x1 = config.x + config.width - fast_margin
-    val inner_y1 = config.y + config.height - fast_margin
-    val can_fast_interior = (not config.ripple_active) and (inner_x0 < inner_x1) and (inner_y0 < inner_y1)
+    val fast_margin = (_max_i32(eff_r.to_i32(), eff_bevel_i)).to_i64() + 2i64
+    val inner_x0_64 = config.x.to_i64() + fast_margin
+    val inner_y0_64 = config.y.to_i64() + fast_margin
+    val inner_x1_64 = config.x.to_i64() + config.width.to_i64() - fast_margin
+    val inner_y1_64 = config.y.to_i64() + config.height.to_i64() - fast_margin
+    val can_fast_interior = (not config.ripple_active) and (inner_x0_64 < inner_x1_64) and (inner_y0_64 < inner_y1_64)
+    val inner_x0 = _clamp_i64_to_i32(inner_x0_64, x0, x1)
+    val inner_y0 = _clamp_i64_to_i32(inner_y0_64, y0, y1)
+    val inner_x1 = _clamp_i64_to_i32(inner_x1_64, x0, x1)
+    val inner_y1 = _clamp_i64_to_i32(inner_y1_64, y0, y1)
 
     var out = backdrop
     var interior_max_disp = 0.0
@@ -1120,19 +1160,15 @@ fn liquid_glass_render_v2_cached(
     """Cached dirty-rect blur wrapper around Optical Liquid Glass v2."""
     val fb_w = config.framebuffer_width
     val fb_h = config.framebuffer_height
+    if config.width <= 0 or config.height <= 0 or not _frame_dims_valid(backdrop.len().to_i64(), fb_w, fb_h):
+        return (liquid_glass_render_v2(backdrop, config), cache)
     val min_dim = _min_i32(config.width, config.height)
-    val eff_bevel_i = if config.bevel_px <= 0:
-        0
-    elif config.bevel_px * 2 >= min_dim:
-        _max_i32(1, min_dim / 2 - 1)
-    else:
-        config.bevel_px
+    val eff_bevel_i = _effective_bevel_px(config.bevel_px, min_dim)
     val eta = _lg_clamp_f64(config.ior_milli.to_f64() / 1000.0, 1.0, 2.5)
     val refract_reach = (eff_bevel_i.to_f64() * (eta - 1.0) + 3.0).to_i32()
-    val rx = config.x - refract_reach
-    val ry = config.y - refract_reach
-    val rw = config.width + 2 * refract_reach
-    val rh = config.height + 2 * refract_reach
+    val (rx, ry, rw, rh) = _expand_rect_clamped(
+        config.x, config.y, config.width, config.height, refract_reach, fb_w, fb_h
+    )
 
     val hit = cache.valid and
         cache.backdrop_epoch == backdrop_epoch and
@@ -1359,7 +1395,7 @@ fn liquid_refract_perimeter_bevel(src_pixels: [u32], fb_w: i32, fb_h: i32, x: i3
     var out: [u32] = [0u32; n]
     if n > 0:
         out.write_span(src_pixels, 0, 0, n.to_i64())
-    if fb_w <= 0 or fb_h <= 0 or w <= 16 or h <= 16 or n < fb_w * fb_h:
+    if w <= 16 or h <= 16 or not _frame_dims_valid(n.to_i64(), fb_w, fb_h):
         return out
     val hx: f64 = w.to_f64() * 0.5
     val hy: f64 = h.to_f64() * 0.5
@@ -1369,23 +1405,27 @@ fn liquid_refract_perimeter_bevel(src_pixels: [u32], fb_w: i32, fb_h: i32, x: i3
     if rad_f > hx: rad_f = hx
     if rad_f > hy: rad_f = hy
     val bevel: f64 = 6.5
-    val x0: i32 = _max_i32(0, x)
-    val y0: i32 = _max_i32(0, y)
-    val x1: i32 = _min_i32(fb_w, x + w)
-    val y1: i32 = _min_i32(fb_h, y + h)
+    val x0: i32 = _clamp_i64_to_i32(x.to_i64(), 0, fb_w)
+    val y0: i32 = _clamp_i64_to_i32(y.to_i64(), 0, fb_h)
+    val x1: i32 = _clamp_i64_to_i32(x.to_i64() + w.to_i64(), 0, fb_w)
+    val y1: i32 = _clamp_i64_to_i32(y.to_i64() + h.to_i64(), 0, fb_h)
     if x0 >= x1 or y0 >= y1:
         return out
 
-    val corner_band: i32 = _max_i32(8, rad_f.to_i32() + 2)
-    val left_end: i32 = _min_i32(x1, _max_i32(x0, x + corner_band))
-    val right_start: i32 = _max_i32(left_end, _min_i32(x1, x + w - corner_band))
-    val top_end: i32 = _min_i32(y1, _max_i32(y0, y + corner_band))
-    val bot_start: i32 = _max_i32(top_end, _min_i32(y1, y + h - corner_band))
+    val corner_band: i64 = (_max_i32(8, rad_f.to_i32() + 2)).to_i64()
+    val x64: i64 = x.to_i64()
+    val y64: i64 = y.to_i64()
+    val w64: i64 = w.to_i64()
+    val h64: i64 = h.to_i64()
+    val left_end: i32 = _clamp_i64_to_i32(x64 + corner_band, x0, x1)
+    val right_start: i32 = _clamp_i64_to_i32(x64 + w64 - corner_band, left_end, x1)
+    val top_end: i32 = _clamp_i64_to_i32(y64 + corner_band, y0, y1)
+    val bot_start: i32 = _clamp_i64_to_i32(y64 + h64 - corner_band, top_end, y1)
 
-    val top_bevel_end: i32 = _min_i32(top_end, y + 7)
-    val bot_bevel_start: i32 = _max_i32(bot_start, y + h - 7)
-    val left_bevel_end: i32 = _min_i32(x1, _max_i32(x0, x + 7))
-    val right_bevel_start: i32 = _max_i32(left_bevel_end, _min_i32(x1, x + w - 7))
+    val top_bevel_end: i32 = _clamp_i64_to_i32(y64 + 7i64, y0, top_end)
+    val bot_bevel_start: i32 = _clamp_i64_to_i32(y64 + h64 - 7i64, bot_start, y1)
+    val left_bevel_end: i32 = _clamp_i64_to_i32(x64 + 7i64, x0, x1)
+    val right_bevel_start: i32 = _clamp_i64_to_i32(x64 + w64 - 7i64, left_bevel_end, x1)
 
     # 1. Top corner rows (left corner SDF, straight top 7px strip, right corner SDF)
     var py: i32 = y0
