@@ -11,6 +11,7 @@ Each path came with the PR named.
 |---|---|---|
 | Paint model, undo, file format | `src/lib/common/drawing/{document,paint_edit,paint_codec}.spl` | #21886 |
 | Paint strokes, files, PNG | `src/lib/nogc_sync_mut/drawing/` (the async directory only re-exports it) | #21886 |
+| Paint in the IDE | `src/editor/paint_viewport.spl` in ormastes/simple-ide | ormastes/simple-ide#47 |
 | Diagram edit session, layout, SVG | `src/lib/editor/services/sdn_graph*.spl` | #21883 |
 | Viewport leases and admission | `src/lib/editor/extensions/viewport_{lease,admission}.spl` | #21887 |
 | 3D contacts, inertia, broadphase, breakage | `src/lib/nogc_async_mut/engine/physics/` | #21888, #22000 |
