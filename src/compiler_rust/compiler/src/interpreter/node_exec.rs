@@ -111,7 +111,11 @@ fn reject_absent_accessor_into_plain(
 
 /// `val n: i64 = o` and `P(x: o)` with a present `o: i64?` take the payload,
 /// as a parameter does. Not bool, which takes the presence.
-fn open_present_option(value: Value, ty: Option<&Type>) -> Value {
+pub(crate) fn open_present_option(value: Value, ty: Option<&Type>) -> Value {
+    let mut ty = ty;
+    while let Some(Type::Capability { inner, .. }) = ty {
+        ty = Some(inner.as_ref());
+    }
     let Some(Type::Simple(name)) = ty else { return value };
     let scalar = matches!(
         name.as_str(),
@@ -127,7 +131,10 @@ fn open_present_option(value: Value, ty: Option<&Type>) -> Value {
 
 pub(crate) fn coerce_to_declared_type(value: Value, ty: Option<&Type>) -> Value {
     let resolved_ty = ty.map(super::resolve_declared_type_alias);
-    let ty = resolved_ty.as_ref();
+    let mut ty = resolved_ty.as_ref();
+    while let Some(Type::Capability { inner, .. }) = ty {
+        ty = Some(inner.as_ref());
+    }
     let value = open_present_option(value, ty);
     match ty {
         // A `bool`-declared binding: absent (`Value::Nil`) is false and an
@@ -254,7 +261,7 @@ pub(crate) fn has_coercible_slot_type(ty: &Type) -> bool {
             }
             Type::Simple(name) => matches!(
                 name.as_str(),
-                "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64"
+                "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" | "text"
             ),
             _ => false,
         }
@@ -277,10 +284,22 @@ pub(crate) fn should_record_declared_slot_type(ty: &Type) -> bool {
 }
 
 fn value_needs_declared_coercion(value: &Value, ty: &Type) -> bool {
+    let mut ty = ty;
+    while let Type::Capability { inner, .. } = ty {
+        ty = inner.as_ref();
+    }
     match ty {
         Type::Simple(name) => match (name.as_str(), value) {
             ("bool", Value::Nil) => true,
             ("bool", Value::Enum { enum_name, .. }) if enum_name == "Option" => true,
+            (
+                "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "text",
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(_),
+                },
+            ) if enum_name == "Option" && variant == "Some" => true,
             ("f32", Value::Int(_) | Value::UInt { .. } | Value::Float(_)) => true,
             ("f64", Value::Int(_) | Value::UInt { .. } | Value::Float32(_)) => true,
             ("text", Value::Symbol(_)) => true,
@@ -377,7 +396,11 @@ pub(crate) fn coerce_to_array_element_type(ty: Option<&Type>, whole_list: bool, 
 }
 
 pub(crate) fn coerce_to_named_list_element(env: &Env, name: &str, whole_list: bool, value: Value) -> Value {
-    coerce_to_array_element_type(env.declared_slot_type(name), whole_list, value)
+    let slot_ty = env
+        .declared_slot_type(name)
+        .cloned()
+        .or_else(|| super::global_declared_slot_type(env, name));
+    coerce_to_array_element_type(slot_ty.as_ref(), whole_list, value)
 }
 
 fn coerce_to_declared_array(value: Value, element: &Type) -> Value {
@@ -418,10 +441,25 @@ fn coerce_to_declared_array(value: Value, element: &Type) -> Value {
             let coerced: Vec<Value> = if float_kind.is_some() {
                 items
                     .iter()
-                    .map(|elem| match (float_kind, elem) {
-                        (Some(crate::value::FloatArrayKind::F32), Value::Float(f)) => Value::Float32(*f as f32),
-                        (Some(crate::value::FloatArrayKind::F64), Value::Float32(f)) => Value::Float(f64::from(*f)),
-                        _ => elem.clone(),
+                    .map(|elem| {
+                        let inner = match elem {
+                            Value::Enum {
+                                enum_name,
+                                variant,
+                                payload: Some(p),
+                            } if enum_name == "Option"
+                                && variant == "Some"
+                                && matches!(p.as_ref(), Value::Float(_) | Value::Float32(_)) =>
+                            {
+                                p.as_ref()
+                            }
+                            other => other,
+                        };
+                        match (float_kind, inner) {
+                            (Some(crate::value::FloatArrayKind::F32), Value::Float(f)) => Value::Float32(*f as f32),
+                            (Some(crate::value::FloatArrayKind::F64), Value::Float32(f)) => Value::Float(f64::from(*f)),
+                            _ => inner.clone(),
+                        }
                     })
                     .collect()
             } else {
@@ -784,7 +822,10 @@ fn float_to_declared_unsigned(f: f64, width: u8) -> Value {
 /// omitted undefaulted `class` fields preserve `Value::Nil`.
 fn coerce_field_value(value: Value, ty: &Type, init: Option<&Expr>) -> Value {
     let resolved = super::resolve_declared_type_alias(ty);
-    let ty = &resolved;
+    let mut ty = &resolved;
+    while let Type::Capability { inner, .. } = ty {
+        ty = inner.as_ref();
+    }
     let value = open_present_option(value, Some(ty));
     if init.is_some() {
         if matches!(init, Some(Expr::ExistsCheck(_))) {
@@ -1056,6 +1097,14 @@ fn pack_u8_array(value: Value) -> Value {
     };
     let mut bytes = Vec::with_capacity(data.len());
     for element in data.iter() {
+        let element = match element {
+            Value::Enum {
+                enum_name,
+                variant,
+                payload: Some(inner),
+            } if enum_name == "Option" && variant == "Some" => inner.as_ref(),
+            other => other,
+        };
         match element {
             // Truncate numeric elements to u8 (modulo 256), matching
             // `coerce_to_declared_unsigned` for scalar `u8` and `[u16]`/`[u32]`
@@ -4164,14 +4213,23 @@ fn try_array_append_in_place(
         return Ok(false);
     }
     // Only fire when the current binding is a Value::Array.
-    if !matches!(env.get(name), Some(Value::Array(_))) {
+    match env.get(name) {
+        Some(Value::Array(arr)) if arr.float_kind().is_none() => {}
+        _ => return Ok(false),
+    }
+    if env
+        .numeric_kind(name)
+        .and_then(|kind| kind.float_element())
+        .is_some()
+    {
         return Ok(false);
     }
     // Evaluate all RHS elements first (so any side effects run before we take
     // ownership of the LHS array).
     let mut evaluated: Vec<Value> = Vec::with_capacity(items.len());
     for item in items {
-        evaluated.push(evaluate_expr(item, env, functions, classes, enums, impl_methods)?);
+        let val = evaluate_expr(item, env, functions, classes, enums, impl_methods)?;
+        evaluated.push(coerce_to_named_list_element(env, name, false, val));
     }
     // Re-check after side effects in case RHS evaluation rebound `name`.
     if let Some(Value::Array(arc)) = env.remove(name) {
@@ -4413,13 +4471,15 @@ pub(crate) fn exec_augmented_assignment(
         }
 
         // Evaluate the RHS (unless the string fast path already did it)
+        let slot_ty = resolve_assign_slot_type(&assign.target, env, classes);
         let declared_f32_ty = env
             .is_declared_f32(name)
             .then(|| Type::Simple("f32".to_string()));
+        let expected_ty = declared_f32_ty.clone().or_else(|| slot_ty.clone());
         let mut rhs_value = match pre_evaluated_rhs {
             Some(v) => v,
             None => {
-                let _expected_guard = super::push_expected_target_type(declared_f32_ty.clone());
+                let _expected_guard = super::push_expected_target_type(expected_ty);
                 evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?
             }
         };
@@ -4461,6 +4521,7 @@ pub(crate) fn exec_augmented_assignment(
             rhs_value
         };
         let new_value = coerce_to_declared_float(new_value, declared_f32_ty.as_ref());
+        let new_value = coerce_to_declared_type(new_value, slot_ty.as_ref());
 
         // A non-local name that lives in MODULE_GLOBALS (every top-level `var`)
         // is read back from there (expr/literals.rs), so sync it like the plain

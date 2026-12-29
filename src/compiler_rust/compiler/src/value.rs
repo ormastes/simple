@@ -2853,6 +2853,7 @@ impl CowEnv {
         let mut env = CowEnv::new();
         env.scope = self.scope.clone();
         env.binding_classes = self.binding_classes.clone();
+        env.track_array_provenance = self.track_array_provenance;
         env.release_scope();
         for (k, v) in self.iter() {
             if names.contains(k.as_str()) {
@@ -2872,6 +2873,12 @@ impl CowEnv {
                 let mark = self.binding_mark(name).filter(|mark| *mark != u32::from(UNMARKED))
                     .unwrap_or_else(|| u32::from(self.numeric_kind(name).map_or(UNMARKED, |kind| kind.mark())));
                 env.local_bindings.insert(name.clone(), mark);
+            }
+            if let Some(w) = self.declared_int_widths.as_ref().and_then(|dw| dw.live(name)) {
+                env.set_indirect_binding_mark(name, Some(w));
+            }
+            if let Some(ty) = self.declared_slot_type(name) {
+                env.set_declared_slot_type(name, Some(ty.clone()));
             }
         }
         // Built field-by-field above, so seed the superset from the finished
