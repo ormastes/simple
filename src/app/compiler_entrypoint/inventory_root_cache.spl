@@ -259,6 +259,8 @@ pub fn compiler_inventory_scopes_pointer_write_v1(
             case Err(_):
                 pass
     if dir_create_all(dir) and dir_is_real_no_follow(dir):
+        if file_exists(path) and not file_is_regular_no_follow(path):
+            return false
         return file_atomic_write(path, content)
     false
 
@@ -273,6 +275,8 @@ pub fn compiler_inventory_scopes_gc_v1(
     else:
         ""
     val dir = _compiler_inventory_scopes_dir_v1(cache_root)
+    if not dir_is_real_no_follow(dir):
+        return 0
     var removed: i64 = 0
     for name in dir_list_or_empty(dir):
         if not name.ends_with(".scopes") or (referenced != "" and name == referenced):
@@ -334,13 +338,21 @@ fn _root_cache_row_encode_v1(event: CompileSourceEventV1) -> text:
         "{event.export_digest}\t{event.initializer_digest}\t{event.provider_digest}\t" +
         "{event.byte_count}"
 
+fn _bucket_name_valid_v1(bucket: text) -> bool:
+    bucket != "" and bucket != "." and bucket != ".." and
+        not bucket.contains("/") and not bucket.contains("\\") and
+        not bucket.contains("..") and not bucket.contains("\0") and not bucket.contains(":")
+
 fn _root_cache_read_bucket_events_v1(
     cache_root: text, producer: text, bucket: text
 ) -> [CompileSourceEventV1]:
     var empty: [CompileSourceEventV1] = []
-    if cache_root == "" or producer == "" or bucket == "":
+    if cache_root == "" or producer == "" or not _bucket_name_valid_v1(bucket):
         return empty
-    val path = "{compiler_inventory_root_cache_dir_v1(cache_root)}/{bucket}.v1"
+    val dir = compiler_inventory_root_cache_dir_v1(cache_root)
+    if not dir_is_real_no_follow(dir):
+        return empty
+    val path = "{dir}/{bucket}.v1"
     if not file_is_regular_no_follow(path):
         return empty
     val size = file_size(path)
@@ -416,12 +428,17 @@ pub fn compiler_inventory_root_cache_write_bucket_v1(
     val body = "count={rows.len()}\n" + rows.join("\n")
     if body.byte_len() > COLD_ROOT_CACHE_MAX_BYTES_V1 - 256:
         return false
+    if not _bucket_name_valid_v1(bucket):
+        return false
     val dir = compiler_inventory_root_cache_dir_v1(cache_root)
     if not dir_create_all(dir) or not dir_is_real_no_follow(dir):
         return false
+    val out_path = "{dir}/{bucket}.v1"
+    if file_exists(out_path) and not file_is_regular_no_follow(out_path):
+        return false
     val seal = sha256_text(body)
     val payload = "{_root_cache_header_v1(producer)}sha256={seal}\n{body}"
-    val ok = file_atomic_write("{dir}/{bucket}.v1", payload)
+    val ok = file_atomic_write(out_path, payload)
     if ok:
         _root_cache_buckets_written_v1 = _root_cache_buckets_written_v1 + 1
     ok

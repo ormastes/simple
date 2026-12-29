@@ -1,0 +1,175 @@
+# Focused hardening regression tests for app-tail directories.
+use app.optimize.sprof_loader.{
+    _sprof_unescape_native_key, sprof_write_profile_file,
+    sprof_records_from_native_counter_values, sprof_counter_record
+}
+use app.optimize.profile_layout_cli.{
+    _profile_layout_unescape, profile_layout_write_manifest_file,
+    profile_layout_profiles_from_sprof_records
+}
+use app.optimize.executable_layout.{
+    ExecutableLayoutFunctionProfile, ExecutableLayoutManifestEntry,
+    layout_hot_weight, layout_profile_guided_plan
+}
+use app.optimize.analyze.{OptDomain, OptOpportunity, format_opportunity_lines}
+use app.optimize.compare.{optimize_compare}
+use app.image_to_markdown.cache.{
+    load_image_extraction_cache_v1, store_image_extraction_cache_v1
+}
+use app.image_to_markdown.input.{path_within_allowed_root_v1}
+use app.image_to_markdown.artifacts.{
+    render_extraction_receipt_json_v1, publish_extraction_artifacts_v1
+}
+use app.image_to_markdown.markdown.{
+    _md_escape_cell_v1, render_audited_json_markdown_v1
+}
+use app.image_to_markdown.extraction_json.{validate_extraction_document_wire_v1}
+use app.llm_caret.multimodal_types.{ExtractionReceiptV1}
+use app.desugar.lazy_proxy_gen.{generate_proxy_code, count_indent}
+use app.desugar.trait_scanner.{TraitMethod}
+use app.desugar.trait_desugar.{_method_to_fn_field}
+use app.desugar.rewriter.{rewrite_static_patterns}
+use app.desugar.context_params.{_is_alpha_num_underscore, desugar_context_params}
+use app.slop.source.{slop_source_path_valid}
+use app.slop.defect_lifecycle_v1.{
+    DefectClassV1, DefectLifecycleLedgerV1, build_slop_defect_summary_v1
+}
+use app.slop.projection.{SlopAlias, slop_aliases}
+use app.slop.view.{slop_tree_rows}
+use app.play.session_store.{_valid_session_id, _encode, _decode}
+use app.play.wm_daemon_client.{wm_daemon_windows_from_response}
+use std.daemon_sdk.types.{daemon_response_new}
+use app.compiler_entrypoint.derived_composition.{compiler_source_selector_relative_v1}
+use app.compiler_entrypoint.source_authority.{compiler_source_authority_extra_root_valid_v1}
+use app.compiler_entrypoint.inventory_root_cache.{_bucket_name_valid_v1}
+use app.compiler_entrypoint.inventory_win_stat_cache.{
+    WinStatCacheEntryV1, win_stat_cache_entry_settled_v1
+}
+
+describe "app tail hardening":
+    it "unescapes native sprof and layout keys in a single pass":
+        expect(_sprof_unescape_native_key("a\\\\pb")).to_equal("a\\pb")
+        expect(_sprof_unescape_native_key("a\\pb")).to_equal("a|b")
+        expect(_profile_layout_unescape("a\\\\tb")).to_equal("a\\tb")
+        expect(_profile_layout_unescape("a\\nb")).to_equal("a\nb")
+
+    it "rejects NUL paths in optimize writers and compare":
+        val rec = sprof_counter_record("function", "main", "", 1)
+        val wr = sprof_write_profile_file("bad\0path", "mod", "wl", [rec])
+        expect(wr.wrote).to_equal(false)
+        val lr = profile_layout_write_manifest_file("m", "p", "bad\0out", 0, 100, 1, 0)
+        expect(lr.status).to_equal("invalid")
+        expect(optimize_compare("bad\0file.spl")).to_equal(1)
+
+    it "tracks missing native counter slots and indexes layout profiles":
+        val imp = sprof_records_from_native_counter_values(
+            ["counter|slot=0|kind=function_entry|key=c:main:entry"],
+            [10, 20]
+        )
+        expect(imp.diagnostic_count).to_equal(1)
+        val entries = [
+            ExecutableLayoutManifestEntry(
+                symbol_name: "hot", section_name: ".text",
+                original_offset: 0, optimized_offset: 0, size_bytes: 64
+            )
+        ]
+        val profiles = profile_layout_profiles_from_sprof_records([rec_for("hot", 5)], entries)
+        expect(profiles.len()).to_equal(1)
+        expect(profiles[0].size_bytes).to_equal(64)
+
+    it "saturates layout weight and aggregates optimizer opportunities":
+        val huge = ExecutableLayoutFunctionProfile(
+            symbol_name: "huge", sample_count: 9223372036854775800,
+            call_count: 100, size_bytes: 64, original_index: 0
+        )
+        expect(layout_hot_weight(huge)).to_equal(9223372036854775807)
+        val opps = [
+            OptOpportunity(pass_name: "dce", location: "1:1", description: "d", expected_speedup: "low", domain: OptDomain.Mir),
+            OptOpportunity(pass_name: "fold", location: "2:1", description: "f", expected_speedup: "low", domain: OptDomain.Mir),
+            OptOpportunity(pass_name: "dce", location: "3:1", description: "d", expected_speedup: "low", domain: OptDomain.Mir)
+        ]
+        val lines = format_opportunity_lines(opps, false)
+        expect(lines.len()).to_equal(3)
+        expect(lines[1]).to_contain("dce  x2")
+        expect(lines[2]).to_contain("fold  x1")
+
+    it "rejects invalid image cache keys, traversal paths, and bad output targets":
+        val bad_key = "../../etc/passwd000000000000000000000000000000000000000000000000"
+        expect(bad_key.byte_len()).to_equal(64)
+        expect(load_image_extraction_cache_v1("/tmp", bad_key, 1024).error).to_equal("invalid cache identity")
+        expect(store_image_extraction_cache_v1("/tmp", bad_key, "x")).to_equal("invalid cache identity")
+        expect(path_within_allowed_root_v1("../secret.png", "/tmp/root")).to_equal(false)
+        expect(path_within_allowed_root_v1("a\\..\\secret.png", "/tmp/root")).to_equal(false)
+        expect(path_within_allowed_root_v1("a\0b.png", "/tmp/root")).to_equal(false)
+        expect(path_within_allowed_root_v1("/tmp/a.png", "/")).to_equal(true)
+
+    it "escapes receipt JSON fields and markdown cells and fences":
+        val receipt = ExtractionReceiptV1(
+            schema_version: "v3", extraction_schema_version: "v1", renderer_version: "v3",
+            status: "ok", error_code: "", source_artifact_id: "id",
+            source_sha256: "a\"b", source_width: 1, source_height: 1,
+            markdown_path: "", markdown_sha256: "m\nc", structured_path: "",
+            structured_sha256: "s\\d", result_sha256: "r\"e", profile_fingerprint: "p\"f",
+            provider: "p", model_id: "m", model_revision: "1",
+            prompt_version: "1", preprocessing_version: "1",
+            load_ms: 0, preprocess_ms: 0, transport_ms: 0, inference_ms: 0,
+            validation_ms: 0, render_ms: 0, cache_ms: 0,
+            retry_count: 0, request_count: 0, cache_hit: false,
+            provenance_item_count: 0, validation_check_count: 0, validation_failure_count: 0,
+            warnings: []
+        )
+        val json = render_extraction_receipt_json_v1(receipt)
+        expect(json).to_contain("a\\\"b")
+        expect(json).to_contain("p\\\"f")
+        val art = publish_extraction_artifacts_v1("/tmp", ".", "md", "{}", receipt)
+        expect(art.error).to_equal("invalid output path")
+        expect(_md_escape_cell_v1("a\\|<b>\nc")).to_equal("a\\\\\\|&lt;b&gt;<br>c")
+        val fenced = render_audited_json_markdown_v1("id", "sha", 1, 1, "x ``` y")
+        expect(fenced).to_contain("````json")
+
+    it "hardens desugar proxy generation, indent counting, escaping, and parens":
+        val method = TraitMethod(name: "run", is_me: false, param_names: [], has_default: false, ret_type: "i64")
+        expect(generate_proxy_code("bad\"); evil()", "Svc", [method]).len()).to_equal(0)
+        expect(count_indent("\t\tfoo")).to_equal(8)
+        expect(count_indent("\t  foo")).to_equal(6)
+        expect(_is_alpha_num_underscore("")).to_equal(false)
+        expect(_method_to_fn_field("fn apply(f: fn(i64) -> i64) -> i64")).to_equal("apply_fn: fn(fn(i64) -> i64) -> i64")
+        val rewritten = rewrite_static_patterns("val s = \"\\\\\" Foo.bar()")
+        expect(rewritten).to_contain("Foo__bar()")
+
+    it "hardens slop path validation, latest defect reporting, and cycle safety":
+        expect(slop_source_path_valid("src/a\0b.spl")).to_equal(false)
+        var ledger = DefectLifecycleLedgerV1.new()
+        ledger = ledger.record_finding("d1", "R1", DefectClassV1.RuntimeBehavior, "m1", "owner", "1:1", "first")
+        ledger = ledger.record_finding("d2", "R2", DefectClassV1.RuntimeBehavior, "m1", "owner", "2:1", "second")
+        expect(build_slop_defect_summary_v1(ledger, "m1")).to_contain("latest=d2")
+        val cyclic = [
+            SlopAlias(widget_id: "a", canonical_id: "ca", parent_id: "", label: "A"),
+            SlopAlias(widget_id: "b", canonical_id: "cb", parent_id: "a", label: "B"),
+            SlopAlias(widget_id: "c", canonical_id: "cc", parent_id: "b", label: "C")
+        ]
+        val rows = slop_tree_rows(cyclic, [], "", "", "")
+        expect(rows.len()).to_equal(1)
+
+    it "hardens play session IDs, pipe encoding, and daemon response bounds":
+        expect(_valid_session_id("../evil")).to_equal(false)
+        expect(_valid_session_id("a/b")).to_equal(false)
+        expect(_valid_session_id("a\0b")).to_equal(false)
+        expect(_valid_session_id("play-123_ok.1")).to_equal(true)
+        expect(_decode(_encode("a|b=c%d\ne"))).to_equal("a|b=c%d\ne")
+        var resp = daemon_response_new("req-1", 0)
+        resp.set_field("count", "9999999999")
+        expect(wm_daemon_windows_from_response(resp).len()).to_equal(0)
+
+    it "hardens compiler entrypoint selectors, buckets, and stat mtime overflow":
+        expect(compiler_source_selector_relative_v1("/repo", "src/a\rb.spl")).to_equal("")
+        expect(compiler_source_authority_extra_root_valid_v1("/repo", "src/a\0b")).to_equal(false)
+        expect(compiler_source_authority_extra_root_valid_v1("/repo", "src/a\rb")).to_equal(false)
+        expect(_bucket_name_valid_v1("../escape")).to_equal(false)
+        expect(_bucket_name_valid_v1("a/b")).to_equal(false)
+        expect(_bucket_name_valid_v1("src_app")).to_equal(true)
+        val cached = WinStatCacheEntryV1(content_digest: "d", byte_count: 10, mtime_ns: 1000, snapshot_ns: 5000000000)
+        expect(win_stat_cache_entry_settled_v1(cached, "d", 10, 10, 9999999999, 6000000000)).to_equal(false)
+
+fn rec_for(name: text, count: i64):
+    sprof_counter_record("function", "c:{name}:entry", "", count)

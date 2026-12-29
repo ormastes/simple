@@ -2,8 +2,7 @@
 # This slice models validation, merge, hot-path policy, and diagnostic bounds
 # without opening profile files from hot request handlers.
 
-use std.nogc_sync_mut.io.file_ops.{file_read}
-use std.nogc_sync_mut.io_runtime.{file_write}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists, file_is_regular_no_follow, file_read}
 use std.common.trace.data.data_observation_contracts.{DataObservationV1}
 use std.common.trace.data.data_sprof_v1.{DataSprofLoadV1, DATA_SPROF_ENVELOPE_V1, data_sprof_load_v1, data_sprof_profile_lines_v1}
 
@@ -158,28 +157,37 @@ fn _sprof_parse_count(value: text) -> i64:
     value.trim().to_int() ?? -1
 
 fn _sprof_pipe_i64_value(line: text, key: text) -> i64:
-    val prefix = "{key}="
-    val parts = line.split("|")
-    var part_index = 0
-    while part_index < parts.len():
-        val part = parts[part_index].trim()
-        if part.starts_with(prefix):
-            var i = prefix.len()
-            var digits = ""
-            while i < part.len():
-                digits = digits + part[i:i + 1]
-                i = i + 1
-            return digits.to_int() ?? -1
-        part_index = part_index + 1
-    -1
+    val value = _sprof_pipe_value(line, key)
+    if value == "":
+        return -1
+    value.to_int() ?? -1
 
 fn _sprof_token_safe(value: text) -> bool:
     value != "" and not value.contains(";") and not value.contains("\n")
 
 fn _sprof_unescape_native_key(value: text) -> text:
-    var unescaped = value.replace("\\p", "|")
-    unescaped = unescaped.replace("\\n", "_")
-    unescaped.replace("\\\\", "\\")
+    var parts: [text] = []
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i) as i64
+        if b == 92 and i + 1 < n:
+            val next = value.byte_at(i + 1) as i64
+            if next == 112:
+                parts.push("|")
+                i = i + 2
+                continue
+            elif next == 110:
+                parts.push("_")
+                i = i + 2
+                continue
+            elif next == 92:
+                parts.push("\\")
+                i = i + 2
+                continue
+        parts.push(value.substring(i, i + 1))
+        i = i + 1
+    parts.join("")
 
 fn _sprof_function_from_stable_key(stable_key: text) -> text:
     val parts = stable_key.split(":")
@@ -292,6 +300,7 @@ fn _sprof_native_metadata_has_slot(lines: [text], slot_index: i64) -> bool:
 fn sprof_records_from_native_counter_values(metadata_lines: [text], final_counter_values: [i64]) -> SprofNativeCounterImport:
     var records: [SprofCounterRecord] = []
     var diagnostics: [text] = []
+    var seen_slots: Dict<text, bool> = {}
     var i = 0
     while i < metadata_lines.len():
         val line = metadata_lines[i].trim()
@@ -307,6 +316,7 @@ fn sprof_records_from_native_counter_values(metadata_lines: [text], final_counte
             diagnostics.push("invalid_slot:{i}")
             i = i + 1
             continue
+        seen_slots["{slot_index}"] = true
         if slot_index >= final_counter_values.len():
             diagnostics.push("missing_count:{slot_index}")
             i = i + 1
@@ -325,7 +335,7 @@ fn sprof_records_from_native_counter_values(metadata_lines: [text], final_counte
 
     var extra_index = 0
     while extra_index < final_counter_values.len():
-        if not _sprof_native_metadata_has_slot(metadata_lines, extra_index):
+        if not seen_slots.contains_key("{extra_index}"):
             diagnostics.push("count_without_metadata:{extra_index}")
         extra_index = extra_index + 1
 
@@ -369,7 +379,7 @@ fn sprof_profile_write_diagnostics(module_identity: text, workload_label: text, 
 
 fn sprof_write_profile_file(path: text, module_identity: text, workload_label: text, records: [SprofCounterRecord]) -> SprofWriteResult:
     val diagnostics = sprof_profile_write_diagnostics(module_identity, workload_label, records)
-    if path == "":
+    if path == "" or path.contains("\0") or (file_exists(path) and not file_is_regular_no_follow(path)):
         return SprofWriteResult(
             wrote: false,
             byte_count: 0,
@@ -387,10 +397,10 @@ fn sprof_write_profile_file(path: text, module_identity: text, workload_label: t
         )
 
     val body = sprof_serialize_profile(module_identity, workload_label, records)
-    val wrote = file_write(path, body)
+    val wrote = file_atomic_write(path, body)
     SprofWriteResult(
         wrote: wrote,
-        byte_count: if wrote: body.len() else: 0,
+        byte_count: if wrote: body.byte_len() else: 0,
         record_count: if wrote: records.len() else: 0,
         diagnostic_count: if wrote: 0 else: 1,
         diagnostics: if wrote: [] else: ["write_failed"]

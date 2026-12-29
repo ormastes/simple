@@ -109,8 +109,8 @@
 #   - enum_constructors.spl - Enum variant factory generation
 #   - rewriter.spl - Call site rewriting logic
 
-extern fn rt_file_read_text(path: text) -> text?
-use std.io_runtime.{file_write}
+use std.io_runtime.{read_file_text_result}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists, file_is_regular_no_follow}
 use std.cli.cli_util.{get_cli_args}
 use std.fs.path.{Path}
 
@@ -146,18 +146,20 @@ export desugar_file, desugar_source
 #   if ok:
 #       print "desugared successfully"
 fn desugar_file(input_path: Path, output_path: Path) -> bool:
-    val source_opt = rt_file_read_text(input_path.to_string())
-    if source_opt.is_none():
-        error("desugar", "could not read file: {input_path.to_string()}")
+    val in_path = input_path.to_string()
+    val out_path = output_path.to_string()
+    if in_path == "" or out_path == "" or in_path.contains("\0") or out_path.contains("\0"):
+        error("desugar", "invalid file path")
         return false
-    val source = source_opt.unwrap()
-    if source == "":
-        error("desugar", "could not read file: {input_path.to_string()}")
+    val source_res = read_file_text_result(in_path)
+    if source_res.is_err():
+        error("desugar", "could not read file: {in_path}")
         return false
-
-    val result = desugar_source(source)
-    val ok = file_write(output_path.to_string(), result)
-    ok
+    if file_exists(out_path) and not file_is_regular_no_follow(out_path):
+        error("desugar", "refusing to overwrite non-regular output path: {out_path}")
+        return false
+    val result = desugar_source(source_res.unwrap())
+    file_atomic_write(out_path, result)
 
 # Desugar source text, returning transformed source.
 #
@@ -206,29 +208,22 @@ fn desugar_source(source: text) -> text:
     #       -> "fn process<__T0: Printable>(x: __T0):"
     val pass_static = desugar_trait_static_dispatch(pass_ctx)
 
-    # Pass -1: Transform trait declarations into struct-with-fn-fields.
-    #          Must run before forwarding so that `alias TraitName = field`
-    #          in class bodies can still reference the generated struct.
-    #
-    # Example: "trait Repo:\n    fn find(id: text) -> Item"
-    #       -> "struct Repo:\n    find_fn: fn(text) -> Item"
-    val pass_trait = desugar_traits(pass_static)
+    # Pass -1: Generate lazy proxy delegation functions for traits
+    #          annotated with # @lazy_proxy("service_name").
+    #          Must run BEFORE trait desugar converts `trait ` to `struct `.
+    val pass_proxy = desugar_lazy_proxies(pass_static)
 
-    # Pass -0.5: Generate lazy proxy delegation functions for traits
-    #            annotated with # @lazy_proxy("service_name").
-    #            Must run after trait desugar (needs trait scanning) and
-    #            before forwarding (generates standalone functions).
-    #
-    # Example: "# @lazy_proxy(\"json\")\ntrait JsonSvc:\n    fn escape(s: text) -> text"
-    #       -> generates __lazy_json_escape() + make_lazy_JsonSvc()
-    val pass_proxy = desugar_lazy_proxies(pass_trait)
+    # Pass -0.5: Transform trait declarations into struct-with-fn-fields.
+    #            Must run before forwarding so that `alias TraitName = field`
+    #            in class bodies can still reference the generated struct.
+    val pass_trait = desugar_traits(pass_proxy)
 
     # Pass 0: Generate delegation methods from alias-based forwarding
     #         declarations in class/struct bodies.
     #
     # Example: "class Stack:\n    inner: [i64]\n    alias fn push(item) = inner.push"
     #       -> "class Stack:\n    inner: [i64]\n    fn push(item):\n        self.inner.push(item)"
-    val pass0 = desugar_forwarding(pass_proxy)
+    val pass0 = desugar_forwarding(pass_trait)
 
     # Pass 1: Extract static constant definitions from impl blocks,
     #         hoist them as module-level values named TypeName__CONSTANT
@@ -299,24 +294,28 @@ fn main() -> i64:
     # If -o <path>, output is written to the specified file
     var i = 1
     while i < args.len():
-        if args[i] == "-o" and i + 1 < args.len():
+        if args[i] == "-o":
+            if i + 1 >= args.len():
+                error("desugar", "missing output path after -o")
+                return 1
             output = args[i + 1]
             i = i + 2
         else:
-            i = i + 1
+            error("desugar", "unexpected argument: {args[i]}")
+            return 1
 
     if output == "":
         # Default: print to stdout (no -o flag provided)
         # This is useful for piping to other tools or quick inspection
-        val source_opt = rt_file_read_text(Path(path: input).to_string())
-        if source_opt.is_none():
+        val in_path = Path(path: input).to_string()
+        if in_path == "" or in_path.contains("\0"):
+            error("desugar", "invalid input path")
+            return 1
+        val source_res = read_file_text_result(in_path)
+        if source_res.is_err():
             error("desugar", "could not read file: {input}")
             return 1
-        val source = source_opt.unwrap()
-        if source == "":
-            error("desugar", "could not read file: {input}")
-            return 1
-        val result = desugar_source(source)
+        val result = desugar_source(source_res.unwrap())
         print result
         return 0
     else:

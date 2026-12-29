@@ -95,19 +95,20 @@ fn _is_command_separator(ch: text) -> bool:
 fn _command_tokens(command: text) -> [text]:
     val input = command.lower()
     var tokens: [text] = []
-    var current = ""
+    var current: [text] = []
     var i = 0
-    while i < input.len():
-        val ch = input[i:i + 1]
+    val n = input.byte_len()
+    while i < n:
+        val ch = input.substring(i, i + 1)
         if _is_command_separator(ch):
-            if current != "":
-                tokens.push(current)
-                current = ""
+            if current.len() > 0:
+                tokens.push(current.join(""))
+                current = []
         else:
-            current = current + ch
+            current.push(ch)
         i = i + 1
-    if current != "":
-        tokens.push(current)
+    if current.len() > 0:
+        tokens.push(current.join(""))
     tokens
 
 fn _is_external_bolt_token(token: text) -> bool:
@@ -128,12 +129,30 @@ pub fn layout_uses_external_bolt(command: text) -> bool:
 pub fn layout_external_bolt_allowed(command: text) -> bool:
     not layout_uses_external_bolt(command)
 
+val LAYOUT_I64_MAX: i64 = 9223372036854775807
+
+fn _layout_sat_add(a: i64, b: i64) -> i64:
+    if a <= 0:
+        return b
+    if b <= 0:
+        return a
+    if a > LAYOUT_I64_MAX - b:
+        return LAYOUT_I64_MAX
+    a + b
+
+fn _layout_sat_mul(a: i64, b: i64) -> i64:
+    if a <= 0 or b <= 0:
+        return 0
+    if a > LAYOUT_I64_MAX / b:
+        return LAYOUT_I64_MAX
+    a * b
+
 pub fn layout_hot_weight(profile: ExecutableLayoutFunctionProfile) -> i64:
     if profile.symbol_name.trim() == "":
         return 0
     if profile.sample_count < 0 or profile.call_count < 0 or profile.size_bytes <= 0:
         return 0
-    (profile.sample_count * 100) + (profile.call_count * 10)
+    _layout_sat_add(_layout_sat_mul(profile.sample_count, 100), _layout_sat_mul(profile.call_count, 10))
 
 fn _profile_precedes(left: ExecutableLayoutFunctionProfile, right: ExecutableLayoutFunctionProfile) -> bool:
     val left_weight = layout_hot_weight(left)
@@ -348,13 +367,28 @@ pub fn layout_profile_guided_plan(
         )
 
     val ordered_hot_symbols = layout_weighted_hot_function_order(profiles)
+    var entry_indices: Dict<text, i64> = {}
+    var ei: i64 = 0
+    while ei < ordered_entries.len():
+        val sym = ordered_entries[ei].symbol_name
+        if not entry_indices.contains_key(sym):
+            entry_indices[sym] = ei
+        ei = ei + 1
+    var profile_indices: Dict<text, i64> = {}
+    var pi: i64 = 0
+    while pi < profiles.len():
+        val sym = profiles[pi].symbol_name
+        if not profile_indices.contains_key(sym):
+            profile_indices[sym] = pi
+        pi = pi + 1
+    var placed_symbols: Dict<text, bool> = {}
     var hot_offset = hot_section_start
     var hot_i = 0
     while hot_i < ordered_hot_symbols.len():
         val symbol_name = ordered_hot_symbols[hot_i]
-        val entry_index = _entry_index_for_symbol(ordered_entries, symbol_name)
-        val profile_index = _profile_index_for_symbol(profiles, symbol_name)
-        if entry_index >= 0 and profile_index >= 0:
+        val entry_index = entry_indices.get(symbol_name) ?? -1
+        val profile_index = profile_indices.get(symbol_name) ?? -1
+        if entry_index >= 0 and profile_index >= 0 and not placed_symbols.contains_key(symbol_name):
             val entry = ordered_entries[entry_index]
             val profile = profiles[profile_index]
             val cold = layout_mark_cold_candidate(
@@ -365,15 +399,16 @@ pub fn layout_profile_guided_plan(
             if layout_manifest_entry_valid(entry) and _profile_valid(profile) and not cold.is_cold:
                 plan_entries.push(_make_plan_entry(entry, hot_offset, "hot", "valid", "ok"))
                 hot_order.push(entry.symbol_name)
-                hot_offset = hot_offset + entry.size_bytes
+                placed_symbols[entry.symbol_name] = true
+                hot_offset = _layout_sat_add(hot_offset, entry.size_bytes)
         hot_i = hot_i + 1
 
     var cold_offset = cold_section_start
     var entry_i = 0
     while entry_i < ordered_entries.len():
         val entry = ordered_entries[entry_i]
-        if _plan_entry_index_for_symbol(plan_entries, entry.symbol_name) < 0:
-            val profile_index = _profile_index_for_symbol(profiles, entry.symbol_name)
+        if not placed_symbols.contains_key(entry.symbol_name):
+            val profile_index = profile_indices.get(entry.symbol_name) ?? -1
             if not layout_manifest_entry_valid(entry):
                 plan_entries.push(_make_plan_entry(entry, entry.original_offset, "skipped", "skipped", "invalid_manifest_entry"))
             elif profile_index < 0:
@@ -392,11 +427,13 @@ pub fn layout_profile_guided_plan(
                         val cold_entry = _make_plan_entry(entry, cold_offset, "cold", "valid", "ok")
                         plan_entries.push(cold_entry)
                         cold_entries.push(cold_entry)
-                        cold_offset = cold_offset + entry.size_bytes
+                        placed_symbols[entry.symbol_name] = true
+                        cold_offset = _layout_sat_add(cold_offset, entry.size_bytes)
                     else:
                         plan_entries.push(_make_plan_entry(entry, hot_offset, "hot", "valid", "ok"))
                         hot_order.push(entry.symbol_name)
-                        hot_offset = hot_offset + entry.size_bytes
+                        placed_symbols[entry.symbol_name] = true
+                        hot_offset = _layout_sat_add(hot_offset, entry.size_bytes)
         entry_i = entry_i + 1
 
     var status = "valid"
@@ -462,6 +499,8 @@ fn _plan_entries_non_overlapping(entries: [ExecutableLayoutPlanEntry]) -> bool:
         val entry = sorted[i]
         if entry.new_offset < 0 or entry.size_bytes <= 0:
             return false
+        if entry.new_offset > LAYOUT_I64_MAX - entry.size_bytes:
+            return false
         if i > 0 and entry.new_offset < previous_end:
             return false
         previous_end = entry.new_offset + entry.size_bytes
@@ -495,18 +534,20 @@ fn _escape_manifest_text(value: text) -> text:
     tabs.replace("\n", "\\n")
 
 fn _layout_c_identifier(value: text) -> text:
-    var output = ""
+    var parts: [text] = []
     var i = 0
-    while i < value.len():
-        val ch = value[i:i + 1]
+    val n = value.byte_len()
+    while i < n:
+        val ch = value.substring(i, i + 1)
         if (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_":
-            output = output + ch
+            parts.push(ch)
         else:
-            output = output + "_"
+            parts.push("_")
         i = i + 1
-    if output == "":
+    if parts.len() == 0:
         return "anonymous"
-    val first = output[0:1]
+    val output = parts.join("")
+    val first = parts[0]
     if first >= "0" and first <= "9":
         return "_" + output
     output

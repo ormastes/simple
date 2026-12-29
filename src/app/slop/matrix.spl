@@ -139,16 +139,41 @@ fn _format_cell_summary(cell: FeatureLayerCellV1) -> text:
         parts.push(m.canonical_id + " · " + flags.join(", "))
     parts.join("; ")
 
+fn _escape_md_cell(value: text) -> text:
+    value.replace("\\", "\\\\").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+fn _matrix_cell_key(f: text, l: text) -> text:
+    "{f.byte_len()}:{f}:{l}"
+
+fn _matrix_cell_index(matrix: ScenarioMatrixProjectionV1) -> Dict<text, i64>:
+    var idx: Dict<text, i64> = {}
+    var i: i64 = 0
+    while i < matrix.cells.len():
+        val c = matrix.cells[i]
+        idx[_matrix_cell_key(c.feature_id, c.layer_id)] = i
+        i = i + 1
+    idx
+
+fn _matrix_cell_lookup(matrix: ScenarioMatrixProjectionV1, idx: Dict<text, i64>, f: text, l: text) -> FeatureLayerCellV1:
+    val key = _matrix_cell_key(f, l)
+    if idx.contains_key(key):
+        return matrix.cells[idx.get(key) ?? 0]
+    FeatureLayerCellV1(feature_id: f, layer_id: l, hit_status: CellHitStatusV1.Empty, modules: [])
+
 fn slop_render_matrix_table_v1(matrix: ScenarioMatrixProjectionV1) -> text:
+    val idx = _matrix_cell_index(matrix)
     var lines: [text] = []
     lines.push("Scenario: " + matrix.scenario_id + " | Attempt: " + matrix.attempt_id + " | Revision: " + matrix.revision_id + " | Target: " + matrix.target + " | Backend: " + matrix.backend)
     lines.push("Capture: " + trace_capture_completeness_name(matrix.capture_completeness) + " | Test: " + matrix.test_outcome + " | Formal: " + matrix.formal_status)
-    lines.push("| Feature / Layer | " + matrix.layers.join(" | ") + " |")
+    var header_layers: [text] = []
+    for l in matrix.layers:
+        header_layers.push(_escape_md_cell(l))
+    lines.push("| Feature / Layer | " + header_layers.join(" | ") + " |")
     for f in matrix.features:
         var row_cells: [text] = []
         for l in matrix.layers:
-            row_cells.push(_format_cell_summary(matrix.cell(f, l)))
-        lines.push("| " + f + " | " + row_cells.join(" | ") + " |")
+            row_cells.push(_escape_md_cell(_format_cell_summary(_matrix_cell_lookup(matrix, idx, f, l))))
+        lines.push("| " + _escape_md_cell(f) + " | " + row_cells.join(" | ") + " |")
     lines.push("Unique executed (" + matrix.unique_executed_ids.len().to_text() + "): " + matrix.unique_executed_ids.join(", "))
     lines.join("\n")
 
@@ -165,10 +190,11 @@ fn slop_render_matrix_tui_v1(
         lines.push(slop_render_matrix_table_v1(matrix))
     else:
         # Narrow terminal fallback: feature -> layer -> module hierarchy
+        val idx = _matrix_cell_index(matrix)
         for f in matrix.features:
             lines.push("Feature: " + f)
             for l in matrix.layers:
-                val c = matrix.cell(f, l)
+                val c = _matrix_cell_lookup(matrix, idx, f, l)
                 if c.modules.len() > 0:
                     lines.push("  Layer: " + l + " [" + c.status_name() + "]")
                     for m in c.modules:
@@ -205,10 +231,11 @@ fn slop_matrix_widget_nodes_v1(
                 prefix + ".matrix.header",
                 "Scenario " + matrix.scenario_id + " | attempt=" + matrix.attempt_id + " | rev=" + matrix.revision_id + " | backend=" + matrix.backend + " | target=" + matrix.target + " | capture=" + trace_capture_completeness_name(matrix.capture_completeness) + " | test=" + matrix.test_outcome + " | formal=" + matrix.formal_status
             ))
+            val idx = _matrix_cell_index(matrix)
             for f in matrix.features:
                 var layer_widgets: [WidgetNode] = []
                 for l in matrix.layers:
-                    val c = matrix.cell(f, l)
+                    val c = _matrix_cell_lookup(matrix, idx, f, l)
                     val summary = _format_cell_summary(c)
                     var cell_btn = button(
                         prefix + ".matrix.cell." + f + "." + l,
