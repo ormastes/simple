@@ -1,0 +1,115 @@
+# One end of a two-player Signal Relay session over real UDP. The host and the
+# client are separate processes on one machine, in two containers, or on two
+# machines; the program is the same.
+#
+#   simple run src/app/game_suite/signal_relay_peer.spl host   <bind> <peer> <host-name> <client-name> <deadline-ms>
+#   simple run src/app/game_suite/signal_relay_peer.spl client <bind> <peer> <client-name> <deadline-ms> [<drop-after-inputs>]
+#
+# <bind> and <peer> are ip:port. Each event is one `peer-event` line on stdout.
+# <drop-after-inputs> makes the client exit without a word after that many
+# inputs, as a crashed process would (exit 9).
+#
+# Exit: 0 session completed, 2 usage, 3 deadline, 4 bind refused, 5 join refused, 9 dropped.
+use std.sffi.cli.{cli_get_args}
+use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
+use std.nogc_async_mut.game_net.peer_session.{PeerSessionHost, PeerSessionClient}
+use std.nogc_async_mut.game_net.udp_transport.{UdpTransport}
+
+val STEP_MS: i64 = 20
+val PEER_TIMEOUT_MS: i64 = 2000
+# The client answers repeated completion messages for this long before it exits.
+val LINGER_MS: i64 = 1000
+
+fn _now_ms() -> i64:
+    time_sample_unix_micros_or_failure() / 1000
+
+fn _event(line: text):
+    print "peer-event " + line
+
+fn _run_host(bind: text, peer: text, host_name: text, client_name: text, deadline_ms: i64) -> i64:
+    val opened = UdpTransport.bind(bind, peer)
+    if opened.is_none():
+        _event("bind-refused addr=" + bind)
+        return 4
+    val socket = opened.unwrap()
+    _event("listening role=host addr=" + bind + " peer=" + peer)
+    val host = PeerSessionHost.new(host_name, client_name, PEER_TIMEOUT_MS)
+    val start = _now_ms()
+    var joins = 0
+    var lost = 0
+    var next_step = start
+    while _now_ms() - start < deadline_ms:
+        for datagram in socket.poll():
+            for reply in host.handle(datagram, _now_ms()): socket.send(reply)
+        if _now_ms() >= next_step:
+            next_step = _now_ms() + STEP_MS
+            for datagram in host.step(_now_ms()): socket.send(datagram)
+        if host.lost != lost:
+            lost = host.lost
+            _event("peer-lost count={lost} inputs={host.expected_seq - 1u32}")
+        if host.joins != joins:
+            joins = host.joins
+            if joins == 1: _event("peer-joined name=" + client_name)
+            else: _event("peer-rejoined name={client_name} rejoins={host.rejoins} resume={host.expected_seq - 1u32}")
+        if host.completion_acked:
+            _event("completed role=host completions={host.completions} hash={host.completion_hash} inputs={host.expected_seq - 1u32} lost={host.lost} rejoins={host.rejoins}")
+            socket.close()
+            return 0
+    _event("deadline role=host joins={host.joins} lost={host.lost}")
+    socket.close()
+    3
+
+fn _run_client(bind: text, peer: text, name: text, deadline_ms: i64, drop_after: i64) -> i64:
+    val opened = UdpTransport.bind(bind, peer)
+    if opened.is_none():
+        _event("bind-refused addr=" + bind)
+        return 4
+    val socket = opened.unwrap()
+    val start = _now_ms()
+    # A new process gets a new epoch; 2 and up, see COMPLETION_OP.
+    val client = PeerSessionClient.new(name, (2 + (start & 0x3fffffff)).to_u32())
+    _event("started role=client addr=" + bind + " peer=" + peer)
+    var synced = false
+    var completed_at: i64 = 0
+    var next_step = start
+    while _now_ms() - start < deadline_ms:
+        for datagram in socket.poll():
+            for reply in client.handle(datagram): socket.send(reply)
+        if _now_ms() >= next_step:
+            next_step = _now_ms() + STEP_MS
+            for datagram in client.step(): socket.send(datagram)
+        if client.refused:
+            _event("join-refused name=" + name)
+            return 5
+        if client.synced and not synced:
+            synced = true
+            _event("joined role=client resume={client.resumed_from}")
+        if drop_after > 0 and client.inputs_sent >= drop_after:
+            _event("dropping inputs={client.inputs_sent}")
+            return 9
+        if client.completions > 0 and completed_at == 0:
+            completed_at = _now_ms()
+            _event("completed role=client completions={client.completions} hash={client.state_hash()} inputs={client.inputs_sent}")
+        if completed_at > 0 and _now_ms() - completed_at >= LINGER_MS:
+            socket.close()
+            return 0
+    if completed_at > 0: return 0
+    _event("deadline role=client joined={client.joined}")
+    3
+
+fn _usage() -> i64:
+    print "usage: signal_relay_peer.spl host <bind> <peer> <host-name> <client-name> <deadline-ms>"
+    print "       signal_relay_peer.spl client <bind> <peer> <client-name> <deadline-ms> [<drop-after-inputs>]"
+    2
+
+fn main() -> i64:
+    val all = cli_get_args()
+    var at = 0
+    while at < all.len() and all[at] != "host" and all[at] != "client": at = at + 1
+    val args = all[at:]
+    if args.len() == 6 and args[0] == "host":
+        return _run_host(args[1], args[2], args[3], args[4], args[5].to_i64())
+    if (args.len() == 5 or args.len() == 6) and args[0] == "client":
+        val drop_after = if args.len() == 6: args[5].to_i64() else: 0
+        return _run_client(args[1], args[2], args[3], args[4].to_i64(), drop_after)
+    _usage()

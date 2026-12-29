@@ -17,11 +17,9 @@ driven through manually in `netcode_prediction_spec.spl`, so this spec swaps
 only the transport and reuses `wire.spl`'s codecs and the prediction/
 reconciliation classes unchanged.
 
-Two fixed high localhost ports are bound (127.0.0.1:39811/39812) rather than
-an OS-assigned ephemeral port, because no `native_udp_local_addr` extern
-exists to read an ephemeral bind back (see `udp_transport.spl`'s `ponytail:`
-note). If binding either port fails (port in use, sandbox denies socket
-binding, etc.) each `it` below classifies the run as a concrete, visible
+The OS chooses the ports: each is bound once with port 0, read back and
+released. A fixed port failed on hosts that reserve it (Windows 11, error 10048
+for 39811 with no visible owner). If a bind fails, each `it` below classifies the run as a concrete, visible
 failure via the final `expect` — never a silent pass. This is fail-closed
 classification: unlike a `skip()`, a bind failure here is reported as a test
 failure with the reason in the message, not a quietly-green no-op.
@@ -35,8 +33,8 @@ so every check below folds into one boolean before the single final assert.
 ## Examples
 
 ```simple
-val client = UdpTransport.bind("127.0.0.1:39811", "127.0.0.1:39812")?
-val server = UdpTransport.bind("127.0.0.1:39812", "127.0.0.1:39811")?
+val client = UdpTransport.bind(client_addr, server_addr)?
+val server = UdpTransport.bind(server_addr, client_addr)?
 client.send(encode_input_frame(frame))   # fire-and-forget, real localhost UDP
 val received = server.poll()             # drains everything currently queued
 ```
@@ -53,10 +51,26 @@ use std.nogc_sync_mut.game_net.predictor.{Predictor}
 use std.nogc_sync_mut.game_net.server.{GameNetServer}
 use std.nogc_sync_mut.game_net.reconciler.{reconcile}
 use std.nogc_sync_mut.game_net.udp_transport.{UdpTransport}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+
+# Loopback addresses that were free a moment ago; all are held until the last
+# one is known, so they differ.
+fn free_addresses(count: i64) -> [text]:
+    var held: [UdpSocket] = []
+    var found: [text] = []
+    while found.len() < count:
+        val socket = UdpSocket.bind("127.0.0.1:0").unwrap()
+        found.push(socket.local_addr().unwrap())
+        held.push(socket)
+    for socket in held:
+        val _ = socket.close()
+    found
 
 val DT: f32 = 0.1
-val CLIENT_ADDR: text = "127.0.0.1:39811"
-val SERVER_ADDR: text = "127.0.0.1:39812"
+val PORTS: [text] = free_addresses(3)
+val CLIENT_ADDR: text = PORTS[0]
+val SERVER_ADDR: text = PORTS[1]
+val STRANGER_ADDR: text = PORTS[2]
 val OK: text = "ok"
 val POLL_ATTEMPTS: i64 = 60
 
@@ -109,6 +123,27 @@ describe "Netcode: real UDP transport (localhost)":
                 classification = "server bind to {SERVER_ADDR} failed"
         else:
             classification = "client bind to {CLIENT_ADDR} failed"
+        expect(classification).to_equal(OK)
+
+    it "drops a datagram that does not come from the configured peer":
+        var classification = "bind failed"
+        val server = UdpTransport.bind(SERVER_ADDR, CLIENT_ADDR)
+        val stranger = UdpTransport.bind(STRANGER_ADDR, SERVER_ADDR)
+        val client = UdpTransport.bind(CLIENT_ADDR, SERVER_ADDR)
+        if server.is_some() and stranger.is_some() and client.is_some():
+            val s = server.unwrap()
+            val from_stranger: [u8] = [9u8, 9u8]
+            val from_peer: [u8] = [1u8, 2u8, 3u8]
+            # Loopback keeps the order, so the stranger's datagram is there
+            # when the peer's arrives.
+            stranger.unwrap().send(from_stranger)
+            client.unwrap().send(from_peer)
+            val received = _poll_until_nonempty(s, POLL_ATTEMPTS)
+            val only_peer = received.len() == 1u64 and _bytes_equal(received[0], from_peer)
+            classification = if only_peer: OK else: "received {received}"
+            s.close()
+        if stranger.is_some(): stranger.unwrap().close()
+        if client.is_some(): client.unwrap().close()
         expect(classification).to_equal(OK)
 
     it "converges to exact positions after a 3-tick client/server prediction round-trip over real localhost UDP":
