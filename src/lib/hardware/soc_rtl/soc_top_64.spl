@@ -116,6 +116,9 @@ struct SocTop64State:
 fn soc_top_64_init(dram_size: i64) -> SocTop64State:
     soc_top_64_init_with_initrd(dram_size, 0, 0)
 
+val SOC64_MAX_UART_TX: i64 = 1048576  # 1 MiB TX console log cap
+val SOC64_MAX_UART_RX: i64 = 65536    # 64 KiB RX FIFO cap
+
 fn soc_top_64_init_with_initrd(dram_size: i64, initrd_start: i64,
                                initrd_end: i64) -> SocTop64State:
     """Create and initialize the full RV64GC SoC.
@@ -124,12 +127,13 @@ fn soc_top_64_init_with_initrd(dram_size: i64, initrd_start: i64,
     - core.priv_mode   = 3       (M-mode)
     - ram.size         = dram_size bytes
     - clint initialized with mtime = 0, mtimecmp = max"""
+    val safe_dram_size = if dram_size > 0: dram_size else: 0
     val regions = wb64_qemu_virt_regions()
     val tx_log: [i64] = []
     val rx_queue: [i64] = []
     SocTop64State(
         core:  core64_init_single_master(SOC64_RESET_VECTOR),
-        ram:   ram64_init(dram_size),
+        ram:   ram64_init(safe_dram_size),
         clint: clint_create(),
         plic:  plic_create(),
         ic:    wb64_init(regions),
@@ -140,7 +144,7 @@ fn soc_top_64_init_with_initrd(dram_size: i64, initrd_start: i64,
         protected_response_error: false,
         protected_response_data: 0,
         dtb_size: SOC_DTB_RESERVED_SIZE as i64,
-        dtb_ram_size: dram_size,
+        dtb_ram_size: safe_dram_size,
         dtb_initrd_start: initrd_start,
         dtb_initrd_end: initrd_end
     )
@@ -159,7 +163,8 @@ fn soc_top_64_sim_preload_dtb(soc: SocTop64State) -> SocTop64State:
     var out = soc
     val blob = soc_rv64_linux_dtb_for_ram_initrd(soc.dtb_ram_size as u64,
         soc.dtb_initrd_start as u64, soc.dtb_initrd_end as u64)
-    out.ram = ram64_load_bytes(out.ram, SOC64_DTB_BASE - SOC64_RAM_BASE, blob)
+    if (blob.len() as i64) <= soc.dtb_size:
+        out.ram = ram64_load_bytes(out.ram, SOC64_DTB_BASE - SOC64_RAM_BASE, blob)
     out
 
 # ============================================================================
@@ -168,7 +173,7 @@ fn soc_top_64_sim_preload_dtb(soc: SocTop64State) -> SocTop64State:
 
 fn soc64_in_ram(soc: SocTop64State, addr: i64) -> bool:
     """True when the byte address falls inside the DRAM region."""
-    addr >= SOC64_RAM_BASE and addr < SOC64_RAM_BASE + soc.ram.size
+    soc.ram.size > 0 and addr >= SOC64_RAM_BASE and (addr - SOC64_RAM_BASE) < soc.ram.size
 
 fn soc64_width_bytes(width_code: u32) -> i64:
     """Map funct3 low bits (0=byte 1=half 2=word 3=dword) to byte count."""
@@ -214,7 +219,7 @@ fn soc64_in_plic(addr: i64) -> bool:
 
 fn soc64_in_dtb(soc: SocTop64State, addr: i64) -> bool:
     """True when the byte address falls inside the complete DTB asset."""
-    addr >= SOC64_DTB_BASE and addr < SOC64_DTB_BASE + soc.dtb_size
+    soc.dtb_size > 0 and addr >= SOC64_DTB_BASE and (addr - SOC64_DTB_BASE) < soc.dtb_size
 
 fn soc64_dtb_read(soc: SocTop64State, addr: i64, width_bytes: i64) -> i64:
     """DTB load: assemble width_bytes little-endian from the shared asset,
@@ -361,7 +366,8 @@ fn soc64_mem_write(soc: SocTop64State, addr: i64, width_bytes: i64, wdata: i64) 
     else if soc64_in_uart(addr):
         val off = addr - WB64_UART_BASE
         if off == SOC64_UART_OFF_THR:
-            out.uart_tx = out.uart_tx.push(wdata & 0xFF)
+            if out.uart_tx.len() < SOC64_MAX_UART_TX:
+                out.uart_tx = out.uart_tx.push(wdata & 0xFF)
         else if off == SOC64_UART_OFF_IER:
             out.uart_ier = wdata & 0xF
     out
@@ -375,7 +381,8 @@ fn soc64_uart_push_rx(soc: SocTop64State, byte_val: i64) -> SocTop64State:
     RX shift register load). The byte becomes readable at RBR, sets LSR.DR,
     and — with IER.ERBFI set — asserts PLIC source 10 on the next tick."""
     var out = soc
-    out.uart_rx = out.uart_rx.push(byte_val & 0xFF)
+    if out.uart_rx.len() < SOC64_MAX_UART_RX:
+        out.uart_rx = out.uart_rx.push(byte_val & 0xFF)
     out
 
 # ============================================================================
@@ -557,32 +564,40 @@ fn soc64_accept_core_request(soc: SocTop64State,
     var out = soc
 
     if cycle.bus_valid:
+        val width = cycle.bus_size as i64
+        val size_ok = width == 1 or width == 2 or width == 4 or width == 8
         val bootrom_first = BOOTROM_BASE as i64
         val bootrom_last = bootrom_first + (BOOTROM_SIZE as i64)
-        val in_bootrom = cycle.bus_addr >= bootrom_first and cycle.bus_addr < bootrom_last
+        val in_bootrom = size_ok and cycle.bus_addr >= bootrom_first and (bootrom_last - cycle.bus_addr) >= width
         val in_dtb = soc64_in_dtb(out, cycle.bus_addr)
-        val mapped = (in_bootrom or in_dtb or
-            soc64_in_ram(out, cycle.bus_addr) or soc64_in_clint(cycle.bus_addr) or
-            soc64_in_plic(cycle.bus_addr) or soc64_in_uart(cycle.bus_addr))
-        val writable = (not in_dtb and (soc64_in_ram(out, cycle.bus_addr) or
-            soc64_in_clint(cycle.bus_addr) or soc64_in_plic(cycle.bus_addr) or
-            soc64_in_uart(cycle.bus_addr)))
-        val atomic_ok = not cycle.bus_atomic or (out.core.atomic_bus_exclusive and
-            soc64_in_ram(out, cycle.bus_addr))
+        val dtb_range_ok = in_dtb and size_ok and ((SOC64_DTB_BASE + out.dtb_size) - cycle.bus_addr) >= width
+        val in_ram = soc64_in_ram(out, cycle.bus_addr)
+        val ram_range_ok = in_ram and size_ok and ((SOC64_RAM_BASE + out.ram.size) - cycle.bus_addr) >= width
+        val in_clint = soc64_in_clint(cycle.bus_addr)
+        val clint_range_ok = in_clint and size_ok and ((WB64_CLINT_BASE + WB64_CLINT_SIZE) - cycle.bus_addr) >= width
+        val in_plic = soc64_in_plic(cycle.bus_addr)
+        val plic_ok = in_plic and width == 4 and ((WB64_PLIC_BASE + WB64_PLIC_SIZE) - cycle.bus_addr) >= width
+        val in_uart = soc64_in_uart(cycle.bus_addr)
+        val uart_range_ok = in_uart and size_ok and ((WB64_UART_BASE + WB64_UART_SIZE) - cycle.bus_addr) >= width
+        val mapped = size_ok and (in_bootrom or dtb_range_ok or ram_range_ok or
+            clint_range_ok or plic_ok or uart_range_ok)
+        val writable = (not in_dtb and (ram_range_ok or clint_range_ok or plic_ok or uart_range_ok))
+        val pte_ok = not cycle.bus_is_pte or (not cycle.bus_write and width == 8 and
+            not in_dtb and (in_bootrom or ram_range_ok))
+        val atomic_ok = not cycle.bus_atomic or (out.core.atomic_bus_exclusive and ram_range_ok)
         val write_ok = not cycle.bus_write or writable
+        val ok = mapped and pte_ok and atomic_ok and write_ok
         out.protected_response_valid = true
-        out.protected_response_error = not mapped or not atomic_ok or not write_ok
-        if mapped and atomic_ok and write_ok and cycle.bus_write:
-            out = soc64_mem_write(out, cycle.bus_addr, cycle.bus_size as i64,
-                cycle.bus_wdata)
-        else if mapped and atomic_ok and write_ok:
+        out.protected_response_error = not ok
+        if ok and cycle.bus_write:
+            out = soc64_mem_write(out, cycle.bus_addr, width, cycle.bus_wdata)
+        else if ok:
             if in_bootrom:
-                out.protected_response_data = soc64_bootrom_read(cycle.bus_addr,
-                    cycle.bus_size as i64)
+                out.protected_response_data = soc64_bootrom_read(cycle.bus_addr, width)
             else:
-                out.protected_response_data = soc64_mem_read(out, cycle.bus_addr,
-                    cycle.bus_size as i64)
-                out = soc64_mem_read_update(out, cycle.bus_addr)
+                out.protected_response_data = soc64_mem_read(out, cycle.bus_addr, width)
+                if not cycle.bus_is_pte:
+                    out = soc64_mem_read_update(out, cycle.bus_addr)
 
     out
 

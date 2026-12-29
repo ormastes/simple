@@ -33,6 +33,8 @@ struct Ram64State:
 # Create — initialize all zeros
 # ============================================================================
 
+val RAM64_MAX_BYTES: i64 = 536870912  # 512 MiB safety ceiling
+
 fn ram64_init(size: i64) -> Ram64State:
     """Create a RAM with the given byte size, all initialized to zero.
     Internally allocates (size + 7) / 8 doublewords.
@@ -44,7 +46,9 @@ fn ram64_init(size: i64) -> Ram64State:
     allocation from impractical (minutes) into well under a second — the
     throughput wall for loading a real fw_payload.  Pure `[i64]` only; the loop
     maps to a block-RAM init in synthesis just as the old append loop did."""
-    val num_words = (size + 7) >> 3
+    if size <= 0 or size > RAM64_MAX_BYTES:
+        return Ram64State(data: [], size: 0)
+    val num_words = (size >> 3) + (if (size & 7) != 0: 1 else: 0)
     var data: [i64] = []
     var block: [i64] = [0]
     var remaining = num_words
@@ -65,6 +69,10 @@ fn ram64_logical_shr(x: i64, s: i64) -> i64:
     sign-extends when bit 63 is set; that corrupts sub-word reads of data with
     the high bit set.  Mask the surviving low (64 - s) bits after the shift so
     the vacated high bits are always zero.  Caller guarantees 0 < s < 64."""
+    if s <= 0:
+        return x
+    if s >= 64:
+        return 0
     val m = (1 << (64 - s)) - 1
     (x >> s) & m
 
@@ -84,9 +92,11 @@ fn ram64_read(ram: Ram64State, addr: i64, width: i64) -> i64:
     LOGICAL shifts throughout so a high-bit-set value is never sign-extended.
 
     Returns 0 for out-of-range addresses."""
+    if addr < 0 or ram.size <= 0:
+        return 0
     val word_idx = addr >> 3
-    val num_words = (ram.size + 7) >> 3
-    if word_idx >= num_words:
+    val num_words = ram.data.len() as i64
+    if word_idx < 0 or word_idx >= num_words:
         return 0
 
     val lo = ram.data[word_idx]
@@ -126,9 +136,13 @@ fn ram64_write(ram: Ram64State, addr: i64, width: i64, val_data: i64) -> Ram64St
 
     Sub-word writes use read-modify-write with byte-enable masking.
     Returns updated RAM state."""
+    if addr < 0 or ram.size <= 0:
+        return ram
+    if width != 1 and width != 2 and width != 4 and width != 8:
+        return ram
     val word_idx = addr >> 3
-    val num_words = (ram.size + 7) >> 3
-    if word_idx >= num_words:
+    val num_words = ram.data.len() as i64
+    if word_idx < 0 or word_idx >= num_words:
         return ram
 
     var out = ram
@@ -176,14 +190,18 @@ fn ram64_load_binary(ram: Ram64State, offset: i64, data: [i64]) -> Ram64State:
     Used for loading binary blobs (e.g. boot code) into simulated RAM.
 
     Bytes are packed into doublewords in little-endian order."""
+    if offset < 0 or offset >= ram.size or ram.size <= 0:
+        return ram
     var out = ram
     val data_len = len(data) as i64
+    val max_bytes = ram.size - offset
+    val n = if data_len < max_bytes: data_len else: max_bytes
+    val num_words = out.data.len() as i64
     var i: i64 = 0
-    while i < data_len:
+    while i < n:
         val byte_addr = offset + i
         val word_idx = byte_addr >> 3
-        val num_words = (ram.size + 7) >> 3
-        if word_idx < num_words:
+        if word_idx >= 0 and word_idx < num_words:
             val byte_off = byte_addr & 7
             val shift = byte_off * 8
             val mask = 0xFF << shift
@@ -214,9 +232,13 @@ fn ram64_load_bytes(ram: Ram64State, base_off: i64, bytes: [u8]) -> Ram64State:
     Accepts `[u8]` directly so a file blob from `rt_file_read_bytes` needs no
     intermediate `[i64]` rebuild.  NOT part of the synthesizable subset — it
     exists only to make interpreter-driven firmware boots tractable."""
+    if base_off < 0 or base_off >= ram.size or ram.size <= 0:
+        return ram
     var data = ram.data
-    val num_words = (ram.size + 7) >> 3
-    val n = len(bytes) as i64
+    val num_words = data.len() as i64
+    val raw_n = len(bytes) as i64
+    val max_bytes = ram.size - base_off
+    val n = if raw_n < max_bytes: raw_n else: max_bytes
     var i: i64 = 0
 
     # Fast path: when base_off is doubleword-aligned, assemble whole
@@ -228,7 +250,7 @@ fn ram64_load_bytes(ram: Ram64State, base_off: i64, bytes: [u8]) -> Ram64State:
         var w: i64 = 0
         while w < nfull:
             val wi = base_word + w
-            if wi < num_words:
+            if wi >= 0 and wi < num_words:
                 val b = w << 3
                 val dw = ((bytes[b] as i64) & 0xFF)
                     | (((bytes[b + 1] as i64) & 0xFF) << 8)
@@ -246,7 +268,7 @@ fn ram64_load_bytes(ram: Ram64State, base_off: i64, bytes: [u8]) -> Ram64State:
     while i < n:
         val byte_addr = base_off + i
         val word_idx = byte_addr >> 3
-        if word_idx < num_words:
+        if word_idx >= 0 and word_idx < num_words:
             val byte_off = byte_addr & 7
             val shift = byte_off * 8
             val mask = 0xFF << shift

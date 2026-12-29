@@ -94,12 +94,19 @@ struct MuxPumpResult:
     mux: LinkMux
     frame: [u8]
 
+val MUX_MAX_WIRE_FRAME: i64 = 65536
+val MUX_MAX_CHAN_QUEUE: i64 = 1048576
+
 fn mux_create(profile: TransportProfile) -> LinkMux:
-    LinkMux(max_frame: profile.max_frame, num_channels: profile.num_channels,
-        bufs: make_bufs(profile.num_channels), rr: 0)
+    val safe_max = if profile.max_frame > 0: profile.max_frame else: 1
+    val safe_chans = if profile.num_channels > 0: profile.num_channels else: 0
+    LinkMux(max_frame: safe_max, num_channels: safe_chans,
+        bufs: make_bufs(safe_chans), rr: 0)
 
 fn mux_push(mux: LinkMux, chan: i64, data: [u8]) -> LinkMux:
     """Enqueue payload bytes for `chan` (appended in order)."""
+    if chan < 0 or chan >= mux.num_channels or chan >= mux.bufs.len():
+        return mux
     var bufs = mux.bufs
     var cb = bufs[chan]
     # compact a fully-drained buffer before appending so it can't grow unbounded
@@ -109,7 +116,7 @@ fn mux_push(mux: LinkMux, chan: i64, data: [u8]) -> LinkMux:
         cb.head = 0
     var i = 0
     val n = data.len()
-    while i < n:
+    while i < n and (cb.data.len() - cb.head) < MUX_MAX_CHAN_QUEUE:
         cb.data.push(data[i])
         i = i + 1
     bufs[chan] = cb
@@ -127,8 +134,11 @@ fn mux_pump_frame(mux: LinkMux) -> MuxPumpResult:
     """Emit the next framed chunk from the round-robin-next non-empty channel
     (<= max_frame payload bytes). Empty frame = nothing pending. Advancing rr past
     the served channel guarantees fairness: no channel starves."""
+    if mux.num_channels <= 0 or mux.max_frame <= 0 or mux.bufs.len() < mux.num_channels:
+        var none: [u8] = []
+        return MuxPumpResult(mux: mux, frame: none)
     var bufs = mux.bufs
-    var rr = mux.rr
+    var rr = if mux.rr >= 0 and mux.rr < mux.num_channels: mux.rr else: 0
     var ch = rr
     var tries = 0
     while tries < mux.num_channels:
@@ -212,15 +222,24 @@ fn demux_feed(demux: LinkDemux, data: [u8]) -> LinkDemux:
                 var fresh: [u8] = []
                 acc = fresh
         else:
-            acc.push(data[i])
+            if acc.len() < MUX_MAX_WIRE_FRAME:
+                acc.push(data[i])
+            else:
+                bad = bad + 1
+                var fresh: [u8] = []
+                acc = fresh
         i = i + 1
     LinkDemux(acc: acc, outs: outs, num_channels: demux.num_channels, bad_frames: bad)
 
 fn demux_peek(demux: LinkDemux, chan: i64) -> [u8]:
+    if chan < 0 or chan >= demux.num_channels or chan >= demux.outs.len():
+        return []
     demux.outs[chan].data
 
 fn demux_drain(demux: LinkDemux, chan: i64) -> DemuxDrainResult:
     """Return the channel's accumulated output and a demux with it cleared."""
+    if chan < 0 or chan >= demux.num_channels or chan >= demux.outs.len():
+        return DemuxDrainResult(demux: demux, bytes: [])
     var outs = demux.outs
     var cb = outs[chan]
     val out = cb.data

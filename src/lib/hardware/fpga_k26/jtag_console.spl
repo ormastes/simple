@@ -123,8 +123,15 @@ pub fn console_with_mode(cfg: ConsoleConfig, mode: i64) -> ConsoleConfig:
     ConsoleConfig(mode: mode, buf_words: cfg.buf_words, user_chain: cfg.user_chain,
                   baud: cfg.baud, tck_hz: cfg.tck_hz)
 
+val MAX_OBS_BUF_WORDS: i64 = 65536
+val MAX_SAFE_CAPACITY_WORDS: i64 = 0x1fff_ffff_ffff_ffff
+
 pub fn console_capacity(cfg: ConsoleConfig) -> i64:
     """Bytes the on-chip capture buffer can hold before it stops writing."""
+    if cfg.buf_words <= 0:
+        return 0
+    if cfg.buf_words > MAX_SAFE_CAPACITY_WORDS:
+        return MAX_SAFE_CAPACITY_WORDS * 4
     cfg.buf_words * 4
 
 pub fn console_has_jtag(cfg: ConsoleConfig) -> bool:
@@ -300,11 +307,13 @@ fn field_hex(line: text, key: text) -> i64:
     var v = 0
     var n = 0
     var scanning = true
-    while scanning and i < line.len():
+    while scanning and i < line.byte_len():
         val d = hex_val(line.substring(i, i + 1))
         if d < 0:
             scanning = false
         else:
+            if n >= 15:
+                return -1
             v = v * 16 + d
             n = n + 1
             i = i + 1
@@ -321,13 +330,18 @@ pub fn console_parse_obs_log(log: text, cfg: ConsoleConfig) -> ConsoleReadout:
     is returned — a hole in the middle is missing data, and surfacing it as a
     short prefix makes console_decode report SHORT_READ instead of splicing
     unrelated words together into a plausible-looking transcript."""
-    val cap_words = cfg.buf_words
+    val cap_words = if cfg.buf_words <= 0:
+        0
+    elif cfg.buf_words > MAX_OBS_BUF_WORDS:
+        MAX_OBS_BUF_WORDS
+    else:
+        cfg.buf_words
     var words: [i64] = []
     var seen: [bool] = []
     var w = 0
     while w < cap_words:
-        words = words.push(0)
-        seen = seen.push(false)
+        words.push(0)
+        seen.push(false)
         w = w + 1
 
     var status_word = 0

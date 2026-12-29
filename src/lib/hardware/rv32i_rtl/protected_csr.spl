@@ -151,10 +151,13 @@ fn core32_csr_source(funct3: u32, rs1: u32, rs1_data: u32) -> u32:
     if (funct3 & 4) != 0: return rs1
     rs1_data
 
+fn protected_csr32_write_requested_rs1(funct3: u32, rs1_nonzero: bool) -> bool:
+    val op = funct3 & 3
+    op == 1 or ((op == 2 or op == 3) and rs1_nonzero)
+
 @hardware
 fn protected_csr32_write_requested(funct3: u32, source: u32) -> bool:
-    val op = funct3 & 3
-    op == 1 or ((op == 2 or op == 3) and source != 0)
+    protected_csr32_write_requested_rs1(funct3, source != 0)
 
 @hardware
 fn protected_csr32_next_value(old_value: u32, source: u32, funct3: u32) -> u32:
@@ -172,10 +175,14 @@ fn protected_csr32_invalid(state: ProtectedCsrState32) -> Core32CsrAccess:
 
 fn protected_csr32_access(state: ProtectedCsrState32, addr: u32, source: u32,
                           funct3: u32) -> Core32CsrAccess:
+    protected_csr32_access_rs1(state, addr, source, funct3, source != 0)
+
+fn protected_csr32_access_rs1(state: ProtectedCsrState32, addr: u32, source: u32,
+                              funct3: u32, rs1_nonzero: bool) -> Core32CsrAccess:
     if (funct3 & 3) == 0:
         return protected_csr32_invalid(state)
-    val write_requested = protected_csr32_write_requested(funct3, source)
-    val read_only = ((addr >> 10) & 3) == 3 or addr == CSR_ADDR_MISA or addr == CSR_ADDR_MHARTID
+    val write_requested = protected_csr32_write_requested_rs1(funct3, rs1_nonzero)
+    val read_only = ((addr >> 10) & 3) == 3 or addr == CSR_ADDR_MHARTID
     if state.privilege < ((addr >> 8) & 3) or (write_requested and read_only):
         return protected_csr32_invalid(state)
 
@@ -252,6 +259,9 @@ fn protected_csr32_access(state: ProtectedCsrState32, addr: u32, source: u32,
                 new_s = protected_csr32_s_write(state.csr_s, addr, next_value)
                 if addr == CSR_ADDR_MIDELEG:
                     new_s.mideleg = next_value & CORE32_S_INTERRUPT_MASK
+                else if addr == CSR_ADDR_MEDELEG:
+                    # Priv Spec §3.1.8: bit 11 (M-mode ECALL) is never delegatable
+                    new_s.medeleg = next_value & 0xFFFFF7FF
             if addr == CSR_ADDR_SATP and new_s.satp != state.csr_s.satp:
                 new_mmu = mmu_set_satp(mmu_flush(state.mmu), new_s.satp)
         new_s = core32_sync_supervisor_aliases(new_csr, new_s)
@@ -263,4 +273,4 @@ fn protected_csr32_access(state: ProtectedCsrState32, addr: u32, source: u32,
 
 export ProtectedCsrState32, Core32CsrAccess
 export CORE32_S_INTERRUPT_MASK
-export core32_sync_supervisor_aliases, core32_csr_source, protected_csr32_access
+export core32_sync_supervisor_aliases, core32_csr_source, protected_csr32_access, protected_csr32_access_rs1

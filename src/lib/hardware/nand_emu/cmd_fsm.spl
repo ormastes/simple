@@ -214,7 +214,13 @@ fn ne_fsm_decide(st: NeChipState, cmd: i64, ctx: NeFsmCtx) -> NeFsmDecision:
         var reset = ne_decide_ok(NeChipState.Idle)
         reset.clears_busy = true
         return reset
-    # 2. Status reads (70h/F1h/7Bh) are legal in ANY state, including busy. While
+    # 1b. Undefined state: only FFh escapes Undefined (doc §1.3 / §7.2).
+    match st:
+        case Undefined:
+            return ne_decide_violation(st, cmd, ctx)
+        case _:
+            pass
+    # 2. Status reads (70h/F1h/7Bh) are legal in ANY non-Undefined state, including busy. While
     #    busy they select the register but leave the running op untouched;
     #    otherwise they enter StatusOut(reg).
     if cmd == 0x70 or cmd == 0xF1 or cmd == 0x7B:
@@ -375,6 +381,8 @@ fn ne_advance_addr(c: i64, g: i64) -> NeChipState:
     """Advance one address cycle for latching command `c` at count `g`, moving to
     the next phase once the required cycle count is reached."""
     val need = ne_addr_cycles(c)
+    if g < 0 or g >= need:
+        return NeChipState.Undefined
     val got = g + 1
     if got < need:
         NeChipState.AddrLatch(c, got)
@@ -492,7 +500,7 @@ pub fn ne_check_nop(nop_count: i64) -> bool:
     Nop <= 4 budget (doc §7.2): legal while nop_count < 4 (the page has been
     programmed 0..3 times so far); the 5th partial program (nop_count == 4) is a
     NopExceeded violation."""
-    nop_count < 4
+    nop_count >= 0 and nop_count < 4
 
 pub fn ne_page_nop_bump(meta: NePageMeta) -> NePageMeta:
     """Record one more partial program to this page: bump NePageMeta.nop_count
