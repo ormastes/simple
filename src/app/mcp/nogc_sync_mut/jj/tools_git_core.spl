@@ -2,8 +2,8 @@
 #
 # Tools: status, init, clone, add, commit, log, diff, show, blame
 
-use app.mcp.nogc_sync_mut.jj.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, escape_json, make_tool_result, make_error_response, make_tool_schema_multi, make_tool_schema, make_no_param_tool, make_prop, make_prop_bool, make_prop_int, extract_nested_string, extract_arguments_dict}
-use app.mcp.nogc_sync_mut.jj.jj_runner.{JjResult, jj_run, jj_run_with_args, shell_quote}
+use app.mcp.nogc_sync_mut.jj.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, escape_json, make_tool_result, make_error_response, make_tool_schema_multi, make_tool_schema, make_no_param_tool, make_prop, make_prop_bool, make_prop_int, extract_nested_string, extract_arguments_dict, truncate_output}
+use app.mcp.nogc_sync_mut.jj.jj_runner.{JjResult, jj_run_with_args, is_safe_jj_arg, is_safe_jj_remote_url, is_safe_jj_limit, parse_jj_multi_args, escape_jj_revset_string}
 use app.mcp.nogc_sync_mut.jj.warning.{git_compat_warning, git_compat_warning_no_equiv, show_warnings, handle_git_result_simple}
 use common.text.{NL}
 
@@ -15,7 +15,7 @@ pub fn schema_git_status() -> String:
     make_no_param_tool("git_status", "[Git compat] Show repository status (translates to jj status)", true, false, true)
 
 pub fn handle_git_status(id: String, body: String, repo_path: String) -> String:
-    handle_git_result_simple(id, jj_run("status", repo_path), "git_status", "jj status", "jj_status")
+    handle_git_result_simple(id, jj_run_with_args(["status"], repo_path), "git_status", "jj status", "jj_status")
 
 # =============================================================================
 # Tool 2: git_init -> jj git init
@@ -26,18 +26,21 @@ pub fn schema_git_init() -> String:
 
 pub fn handle_git_init(id: String, body: String, repo_path: String) -> String:
     val path = extract_nested_string(body, "arguments", "path")
-    var cmd = "git init"
+    var args: [String] = ["git", "init"]
     if path != "":
-        cmd = cmd + " " + shell_quote(path)
-    val result = jj_run(cmd, repo_path)
+        if not is_safe_jj_arg(path):
+            return make_error_response(id, -32602, "Invalid parameter: path")
+        args.push("--")
+        args.push(path)
+    val result = jj_run_with_args(args, repo_path)
     if result.success:
         val warning = git_compat_warning("git_init", "jj git init", "jj_init")
         var msg = warning
         msg = msg + result.stdout
         msg = msg + "{NL}Note: jj does not support bare repositories. A colocated git+jj repo was created."
-        make_tool_result(id, msg)
+        make_tool_result(id, truncate_output(msg))
     else:
-        make_error_response(id, -32603, result.stderr)
+        make_error_response(id, -32603, truncate_output(result.stderr))
 
 # =============================================================================
 # Tool 3: git_clone -> jj git clone
@@ -57,19 +60,23 @@ pub fn schema_git_clone() -> String:
     make_tool_schema_multi("git_clone", "[Git compat] Clone a repository (translates to jj git clone)", props, required, false, false, false)
 
 pub fn handle_git_clone(id: String, body: String, repo_path: String) -> String:
-    val args = extract_arguments_dict(body)
-    val url = args.get("url") ?? ""
+    val url = extract_nested_string(body, "arguments", "url")
     if url == "":
         return make_error_response(id, -32602, "Missing required parameter: url")
-    val destination = args.get("destination") ?? ""
-    val colocate = args.get("colocate") ?? ""
-    var cmd = "git clone"
+    if not is_safe_jj_remote_url(url):
+        return make_error_response(id, -32602, "Invalid parameter: url")
+    val destination = extract_nested_string(body, "arguments", "destination")
+    val colocate = extract_nested_string(body, "arguments", "colocate")
+    var args: [String] = ["git", "clone"]
     if colocate != "false":
-        cmd = cmd + " --colocate"
-    cmd = cmd + " " + shell_quote(url)
+        args.push("--colocate")
+    args.push("--")
+    args.push(url)
     if destination != "":
-        cmd = cmd + " " + shell_quote(destination)
-    handle_git_result_simple(id, jj_run(cmd, repo_path), "git_clone", "jj git clone", "jj_clone")
+        if not is_safe_jj_arg(destination):
+            return make_error_response(id, -32602, "Invalid parameter: destination")
+        args.push(destination)
+    handle_git_result_simple(id, jj_run_with_args(args, repo_path), "git_clone", "jj git clone", "jj_clone")
 
 # =============================================================================
 # Tool 4: git_add -> jj file track
@@ -80,10 +87,16 @@ pub fn schema_git_add() -> String:
 
 pub fn handle_git_add(id: String, body: String, repo_path: String) -> String:
     val paths = extract_nested_string(body, "arguments", "paths")
-    var cmd = "file track"
+    var args: [String] = ["file", "track"]
     if paths != "":
-        cmd = cmd + " " + paths
-    val result = jj_run(cmd, repo_path)
+        match parse_jj_multi_args(paths):
+            case Ok(path_list):
+                args.push("--")
+                for p in path_list:
+                    args.push(p)
+            case Err(err):
+                return make_error_response(id, -32602, err)
+    val result = jj_run_with_args(args, repo_path)
     val warning = git_compat_warning("git_add", "jj file track", "jj_track")
     var parts = []
     parts.append(warning)
@@ -94,7 +107,7 @@ pub fn handle_git_add(id: String, body: String, repo_path: String) -> String:
     else:
         parts.append("Command output: " + result.stderr)
     val msg = parts.join("")
-    make_tool_result(id, msg)
+    make_tool_result(id, truncate_output(msg))
 
 # =============================================================================
 # Tool 5: git_commit -> jj commit / jj describe
@@ -111,30 +124,29 @@ pub fn schema_git_commit() -> String:
     make_tool_schema_multi("git_commit", "[Git compat] Commit changes (translates to jj commit/describe)", props, "[]", false, false, false)
 
 pub fn handle_git_commit(id: String, body: String, repo_path: String) -> String:
-    val args = extract_arguments_dict(body)
-    val message = args.get("message") ?? ""
-    val amend = args.get("amend") ?? ""
+    val message = extract_nested_string(body, "arguments", "message")
+    val amend = extract_nested_string(body, "arguments", "amend")
     if amend == "true":
         # amend translates to jj describe
-        var cmd = "describe"
+        var args: [String] = ["describe"]
         if message != "":
-            cmd = cmd + " -m " + shell_quote(message)
-        val result = jj_run(cmd, repo_path)
+            args.push("--message=" + message)
+        val result = jj_run_with_args(args, repo_path)
         if result.success:
             val warning = git_compat_warning("git_commit --amend", "jj describe", "jj_describe")
-            make_tool_result(id, warning + result.stdout)
+            make_tool_result(id, truncate_output(warning + result.stdout))
         else:
-            make_error_response(id, -32603, result.stderr)
+            make_error_response(id, -32603, truncate_output(result.stderr))
     else:
-        var cmd = "commit"
+        var args: [String] = ["commit"]
         if message != "":
-            cmd = cmd + " -m " + shell_quote(message)
-        val result = jj_run(cmd, repo_path)
+            args.push("--message=" + message)
+        val result = jj_run_with_args(args, repo_path)
         if result.success:
             val warning = git_compat_warning("git_commit", "jj commit", "jj_commit")
-            make_tool_result(id, warning + result.stdout)
+            make_tool_result(id, truncate_output(warning + result.stdout))
         else:
-            make_error_response(id, -32603, result.stderr)
+            make_error_response(id, -32603, truncate_output(result.stderr))
 
 # =============================================================================
 # Tool 6: git_log -> jj log
@@ -157,29 +169,33 @@ pub fn schema_git_log() -> String:
     make_tool_schema_multi("git_log", "[Git compat] Show commit log (translates to jj log)", props, "[]", true, false, true)
 
 pub fn handle_git_log(id: String, body: String, repo_path: String) -> String:
-    val args = extract_arguments_dict(body)
-    val count = args.get("count") ?? ""
-    val author = args.get("author") ?? ""
-    val since = args.get("since") ?? ""
-    val until_val = args.get("until") ?? ""
-    val oneline = args.get("oneline") ?? ""
-    var cmd = "log"
+    val count = extract_nested_string(body, "arguments", "count")
+    val author = extract_nested_string(body, "arguments", "author")
+    val since = extract_nested_string(body, "arguments", "since")
+    val until_val = extract_nested_string(body, "arguments", "until")
+    val oneline = extract_nested_string(body, "arguments", "oneline")
+    var args: [String] = ["log"]
     if count != "":
-        cmd = cmd + " -n " + count
+        if not is_safe_jj_limit(count):
+            return make_error_response(id, -32602, "Invalid parameter: count must be an integer between 1 and 10000")
+        args.push("-n")
+        args.push(count)
     if author != "":
-        cmd = cmd + " --revisions " + shell_quote("author(" + author + ")")
+        args.push("--revisions")
+        args.push("author(\"" + escape_jj_revset_string(author) + "\")")
     if oneline == "true":
-        cmd = cmd + " --template builtin_log_oneline"
-    val result = jj_run(cmd, repo_path)
+        args.push("--template")
+        args.push("builtin_log_oneline")
+    val result = jj_run_with_args(args, repo_path)
     if result.success:
         val warning = git_compat_warning("git_log", "jj log", "jj_log")
         var msg = warning
         if since != "" or until_val != "":
             msg = msg + "Note: Date-based filtering in jj uses revset expressions. Use 'jj log --revisions' with date filters.{NL}"
         msg = msg + result.stdout
-        make_tool_result(id, msg)
+        make_tool_result(id, truncate_output(msg))
     else:
-        make_error_response(id, -32603, result.stderr)
+        make_error_response(id, -32603, truncate_output(result.stderr))
 
 # =============================================================================
 # Tool 7: git_diff -> jj diff
@@ -198,25 +214,33 @@ pub fn schema_git_diff() -> String:
     make_tool_schema_multi("git_diff", "[Git compat] Show changes (translates to jj diff)", props, "[]", true, false, true)
 
 pub fn handle_git_diff(id: String, body: String, repo_path: String) -> String:
-    val args = extract_arguments_dict(body)
-    val revision = args.get("revision") ?? ""
-    val staged = args.get("staged") ?? ""
-    val paths = args.get("paths") ?? ""
-    var cmd = "diff"
+    val revision = extract_nested_string(body, "arguments", "revision")
+    val staged = extract_nested_string(body, "arguments", "staged")
+    val paths = extract_nested_string(body, "arguments", "paths")
+    var args: [String] = ["diff"]
     if revision != "":
-        cmd = cmd + " -r " + shell_quote(revision)
+        if not is_safe_jj_arg(revision):
+            return make_error_response(id, -32602, "Invalid parameter: revision")
+        args.push("-r")
+        args.push(revision)
     if paths != "":
-        cmd = cmd + " " + paths
-    val result = jj_run(cmd, repo_path)
+        match parse_jj_multi_args(paths):
+            case Ok(path_list):
+                args.push("--")
+                for p in path_list:
+                    args.push(p)
+            case Err(err):
+                return make_error_response(id, -32602, err)
+    val result = jj_run_with_args(args, repo_path)
     if result.success:
         val warning = git_compat_warning("git_diff", "jj diff", "jj_diff")
         var msg = warning
         if staged == "true":
             msg = msg + "Note: jj has no staging area. All working copy changes are part of the current change. The --staged flag was ignored.{NL}"
         msg = msg + result.stdout
-        make_tool_result(id, msg)
+        make_tool_result(id, truncate_output(msg))
     else:
-        make_error_response(id, -32603, result.stderr)
+        make_error_response(id, -32603, truncate_output(result.stderr))
 
 # =============================================================================
 # Tool 8: git_show -> jj show
@@ -227,10 +251,13 @@ pub fn schema_git_show() -> String:
 
 pub fn handle_git_show(id: String, body: String, repo_path: String) -> String:
     val revision = extract_nested_string(body, "arguments", "revision")
-    var cmd = "show"
+    var args: [String] = ["show"]
     if revision != "":
-        cmd = cmd + " " + shell_quote(revision)
-    handle_git_result_simple(id, jj_run(cmd, repo_path), "git_show", "jj show", "jj_show")
+        if not is_safe_jj_arg(revision):
+            return make_error_response(id, -32602, "Invalid parameter: revision")
+        args.push("--")
+        args.push(revision)
+    handle_git_result_simple(id, jj_run_with_args(args, repo_path), "git_show", "jj show", "jj_show")
 
 # =============================================================================
 # Tool 9: git_blame -> jj file annotate
@@ -248,14 +275,19 @@ pub fn schema_git_blame() -> String:
     make_tool_schema_multi("git_blame", "[Git compat] Show file annotation (translates to jj file annotate)", props, required, true, false, true)
 
 pub fn handle_git_blame(id: String, body: String, repo_path: String) -> String:
-    val args = extract_arguments_dict(body)
-    val path = args.get("path") ?? ""
-    val revision = args.get("revision") ?? ""
+    val path = extract_nested_string(body, "arguments", "path")
+    val revision = extract_nested_string(body, "arguments", "revision")
     if path == "":
         return make_error_response(id, -32602, "Missing required parameter: path")
-    var cmd = "file annotate"
+    if not is_safe_jj_arg(path):
+        return make_error_response(id, -32602, "Invalid parameter: path")
+    var args: [String] = ["file", "annotate"]
     if revision != "":
-        cmd = cmd + " -r " + shell_quote(revision)
-    cmd = cmd + " " + shell_quote(path)
-    handle_git_result_simple(id, jj_run(cmd, repo_path), "git_blame", "jj file annotate", "jj_annotate")
+        if not is_safe_jj_arg(revision):
+            return make_error_response(id, -32602, "Invalid parameter: revision")
+        args.push("-r")
+        args.push(revision)
+    args.push("--")
+    args.push(path)
+    handle_git_result_simple(id, jj_run_with_args(args, repo_path), "git_blame", "jj file annotate", "jj_annotate")
 

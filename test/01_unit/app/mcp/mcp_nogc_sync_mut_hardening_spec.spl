@@ -1,0 +1,206 @@
+# Regression spec for src/app/mcp/nogc_sync_mut/** hardening & perf/mem fixes.
+use std.spec.{describe, it, expect}
+use app.mcp.nogc_sync_mut.jj.jj_runner.{JjResult, jj_run, jj_run_with_args, shell_quote, is_safe_jj_arg, is_safe_jj_remote_url, is_safe_jj_limit, parse_jj_multi_args, escape_jj_revset_string}
+use app.mcp.nogc_sync_mut.jj.helpers.{handle_jj_result, handle_jj_result_stdout, truncate_output}
+use app.mcp.nogc_sync_mut.jj.warning.{handle_git_result_simple}
+use app.mcp.nogc_sync_mut.jj.prompts.{get_prompt}
+use app.mcp.nogc_sync_mut.jj.resources.{read_resource}
+use app.mcp.nogc_sync_mut.jj.tools_jj.{handle_jj_tool}
+use app.mcp.nogc_sync_mut.jj.tools_git.{handle_git_tool}
+use app.mcp.nogc_sync_mut.dispatch.{DispatchRegistry, DispatchEntry, dispatch_wrap}
+use app.mcp.nogc_sync_mut.dap.mod.{BreakpointLocation, DapSessionState, dict_to_text, join_text}
+use app.mcp.nogc_sync_mut.handler_adapters.debug_log_adapter.{dispatch_debuglog_resource}
+use lib.common.privilege.id_path.{id_path_intern}
+use lib.common.privilege.principal.{Principal, PrincipalKind}
+use lib.common.privilege.authority_token.{AuthorityToken, AuthorityLevel, TrustSource, Scope}
+
+fn make_args_body(fields: text) -> text:
+    "{{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"params\":{{\"arguments\":{{" + fields + "}}}}}}"
+
+describe "mcp nogc_sync_mut jj_runner hardening":
+    it "shell_quote uses strict safe allowlist and escapes single quotes":
+        expect(shell_quote("")).to_equal("''")
+        expect(shell_quote("src/main.spl")).to_equal("src/main.spl")
+        expect(shell_quote("a*b")).to_equal("'a*b'")
+        expect(shell_quote("a?b")).to_equal("'a?b'")
+        expect(shell_quote("a[0]")).to_equal("'a[0]'")
+        expect(shell_quote("~root")).to_equal("'~root'")
+        expect(shell_quote("foo#bar")).to_equal("'foo#bar'")
+        expect(shell_quote("a{b,c}")).to_equal("'a{b,c}'")
+        expect(shell_quote("a!b")).to_equal("'a!b'")
+        expect(shell_quote("a\tb")).to_equal("'a\tb'")
+        expect(shell_quote("it's")).to_equal("'it'\\''s'")
+
+    it "validates safe args, remote URLs, limits, multi-args, and revset strings":
+        expect(is_safe_jj_arg("work/fix-1")).to_equal(true)
+        expect(is_safe_jj_arg("--config=foo=bar")).to_equal(false)
+        expect(is_safe_jj_arg("-r")).to_equal(false)
+        expect(is_safe_jj_arg("bad\u{0}arg")).to_equal(false)
+
+        expect(is_safe_jj_remote_url("https://github.com/org/repo.git")).to_equal(true)
+        expect(is_safe_jj_remote_url("git@github.com:org/repo.git")).to_equal(true)
+        expect(is_safe_jj_remote_url("ext::sh -c id")).to_equal(false)
+        expect(is_safe_jj_remote_url("EXT::id")).to_equal(false)
+        expect(is_safe_jj_remote_url("--upload-pack=id")).to_equal(false)
+        expect(is_safe_jj_remote_url("https://example.com\nfoo")).to_equal(false)
+        expect(is_safe_jj_remote_url("")).to_equal(false)
+
+        expect(is_safe_jj_limit("1")).to_equal(true)
+        expect(is_safe_jj_limit("20")).to_equal(true)
+        expect(is_safe_jj_limit("10000")).to_equal(true)
+        expect(is_safe_jj_limit("0")).to_equal(false)
+        expect(is_safe_jj_limit("-5")).to_equal(false)
+        expect(is_safe_jj_limit("10001")).to_equal(false)
+        expect(is_safe_jj_limit("10; id")).to_equal(false)
+        expect(is_safe_jj_limit("")).to_equal(false)
+
+        match parse_jj_multi_args("a.spl  b.spl\tc.spl"):
+            case Ok(items):
+                expect(items.len()).to_equal(3)
+                expect(items[0]).to_equal("a.spl")
+                expect(items[2]).to_equal("c.spl")
+            case Err(err):
+                expect(err).to_equal("")
+
+        match parse_jj_multi_args("a.spl --evil"):
+            case Ok(_):
+                expect("unexpected ok").to_equal("err")
+            case Err(err):
+                expect(err).to_contain("'-'")
+
+        expect(escape_jj_revset_string("a\") | all() | author(\"b")).to_equal("a\\\") | all() | author(\\\"b")
+
+    it "rejects shell metacharacters, unterminated quotes, NUL, and bad repo_path":
+        val r1 = jj_run("status; id", ".")
+        expect(r1.success).to_equal(false)
+        expect(r1.stderr).to_contain("metacharacter")
+
+        val r2 = jj_run("log $(whoami)", ".")
+        expect(r2.success).to_equal(false)
+        expect(r2.stderr).to_contain("metacharacter")
+
+        val r3 = jj_run("diff *", ".")
+        expect(r3.success).to_equal(false)
+        expect(r3.stderr).to_contain("metacharacter")
+
+        val r4 = jj_run("describe -m 'unterminated", ".")
+        expect(r4.success).to_equal(false)
+        expect(r4.stderr).to_contain("unterminated")
+
+        val r5 = jj_run_with_args(["status"], "--config=foo=bar")
+        expect(r5.success).to_equal(false)
+        expect(r5.stderr).to_contain("repo_path")
+
+        val r6 = jj_run_with_args(["status\u{0}bad"], ".")
+        expect(r6.success).to_equal(false)
+        expect(r6.stderr).to_contain("NUL")
+
+describe "mcp nogc_sync_mut jj/git tool validation and truncation":
+    it "rejects option injection and unsafe URLs/limits across tools":
+        val bm = handle_jj_tool("1", "jj_bookmark_create", make_args_body("\"name\":\"--force\""), ".")
+        expect(bm).to_contain("-32602")
+
+        val log_bad = handle_jj_tool("1", "jj_log", make_args_body("\"limit\":\"999999\""), ".")
+        expect(log_bad).to_contain("-32602")
+
+        val op_bad = handle_jj_tool("1", "jj_op_log", make_args_body("\"limit\":\"5; id\""), ".")
+        expect(op_bad).to_contain("-32602")
+
+        val clone_ext = handle_jj_tool("1", "jj_git_clone", make_args_body("\"url\":\"ext::sh -c id\""), ".")
+        expect(clone_ext).to_contain("-32602")
+
+        val gclone_ext = handle_git_tool("1", "git_clone", make_args_body("\"url\":\"EXT::id\""), ".")
+        expect(gclone_ext).to_contain("-32602")
+
+        val gremote_ext = handle_git_tool("1", "git_remote", make_args_body("\"action\":\"add\",\"name\":\"evil\",\"url\":\"ext::id\""), ".")
+        expect(gremote_ext).to_contain("-32602")
+
+        val glog_bad = handle_git_tool("1", "git_log", make_args_body("\"count\":\"-1\""), ".")
+        expect(glog_bad).to_contain("-32602")
+
+        val gmerge_bad = handle_git_tool("1", "git_merge", make_args_body("\"branches\":\"main --config=x=y\""), ".")
+        expect(gmerge_bad).to_contain("-32602")
+
+        val gwd_bad = handle_git_tool("1", "git_set_working_dir", make_args_body("\"path\":\"/tmp/a\\nb\""), ".")
+        expect(gwd_bad).to_contain("-32602")
+
+        val gwd_dash = handle_git_tool("1", "git_set_working_dir", make_args_body("\"path\":\"-repo\""), ".")
+        expect(gwd_dash).to_contain("-32602")
+
+        val file_dash = handle_jj_tool("1", "jj_file_show", make_args_body("\"path\":\"--help\""), ".")
+        expect(file_dash).to_contain("-32602")
+
+        val cfg_dash = handle_jj_tool("1", "jj_config_set", make_args_body("\"name\":\"--user\",\"value\":\"x\""), ".")
+        expect(cfg_dash).to_contain("-32602")
+
+    it "truncates oversized stdout and stderr in result helpers":
+        var big_parts: [text] = []
+        var i = 0
+        while i < 6000:
+            big_parts.push("0123456789")
+            i = i + 1
+        val big = big_parts.join("")
+        val ok_res = JjResult(stdout: big, stderr: "", exit_code: 0, success: true)
+        val err_res = JjResult(stdout: "", stderr: big, exit_code: 1, success: false)
+
+        val r_ok = handle_jj_result("1", ok_res)
+        expect(r_ok).to_contain("output truncated at 50000 chars")
+
+        val r_err = handle_jj_result("1", err_res)
+        expect(r_err).to_contain("output truncated at 50000 chars")
+
+        val r_std_err = handle_jj_result_stdout("1", err_res)
+        expect(r_std_err).to_contain("output truncated at 50000 chars")
+
+        val r_git_ok = handle_git_result_simple("1", ok_res, "git_status", "jj status", "jj_status")
+        expect(r_git_ok).to_contain("output truncated at 50000 chars")
+
+        val r_git_err = handle_git_result_simple("1", err_res, "git_status", "jj status", "jj_status")
+        expect(r_git_err).to_contain("output truncated at 50000 chars")
+
+describe "mcp nogc_sync_mut prompts, resources, dispatch, dap, adapters":
+    it "does not double-escape prompt content and rejects unknown resources":
+        val prompt = get_prompt("jj-workflow")
+        expect(prompt).to_contain("\\n")
+        expect(prompt.contains("\\\\n")).to_equal(false)
+        expect(read_resource("jj://unknown", ".")).to_equal("")
+
+    it "escapes JSON special chars in dispatch_wrap envelopes":
+        val reg = DispatchRegistry.new_for_test()
+        reg.register(DispatchEntry.echo(required: id_path_intern("id.user.public"), level: AuthorityLevel.Public))
+        val principal = Principal(kind: PrincipalKind.Local, id: "alice")
+        val token = AuthorityToken(
+            id_path: id_path_intern("id.user.public"),
+            level: AuthorityLevel.Public,
+            principal: principal,
+            trust_source: TrustSource.UserTrusted,
+            scope: Scope.persistent(),
+            issuer_sig: [1u8])
+        val ok_reply = dispatch_wrap(reg, "echo", ["a\"b\\c\nd\te"], token)
+        expect(ok_reply).to_contain("\"body\":\"a\\\"b\\\\c\\nd\\te\"")
+        val err_reply = dispatch_wrap(reg, "bad\"tool\nx", [], token)
+        expect(err_reply).to_contain("bad\\\"tool\\nx")
+        reg.register(DispatchEntry.leak_aws(required: id_path_intern("id.user.public"), level: AuthorityLevel.Public))
+        val gated = dispatch_wrap(reg, "leak_aws", [], token)
+        expect(gated).to_contain("REDACTED")
+        expect(gated).to_contain("\"status\":\"gated\"")
+
+    it "escapes JSON in dap dict_to_text, joins text, and manages breakpoints":
+        var d: {text: text} = {}
+        d["k\"1"] = "v\\1\n2\t3"
+        val encoded = dict_to_text(d)
+        expect(encoded).to_contain("\"k\\\"1\": \"v\\\\1\\n2\\t3\"")
+        expect(join_text([], ",")).to_equal("")
+        expect(join_text(["a", "b", "c"], ", ")).to_equal("a, b, c")
+
+        var st = DapSessionState(session_id: "s1", initialized: false, launched: false, terminated: false, next_breakpoint_id: 1, breakpoints: {})
+        val loc = BreakpointLocation(file: "a.spl", line: 42, column: None, condition: None)
+        val bp = st.add_breakpoint(loc)
+        expect(bp.id).to_equal(1)
+        expect(st.get_breakpoints("a.spl").len()).to_equal(1)
+        expect(st.remove_breakpoint("a.spl", 42)).to_equal(true)
+        expect(st.get_breakpoints("a.spl").len()).to_equal(0)
+
+    it "handles short or malformed debuglog URIs safely":
+        val res = dispatch_debuglog_resource("short")
+        expect(res).to_contain("Unknown debuglog query")
