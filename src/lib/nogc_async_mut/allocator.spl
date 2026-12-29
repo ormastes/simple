@@ -250,13 +250,15 @@ impl Allocator for ArenaAllocator:
             Some(ptr) - Aligned pointer
             nil - Arena full
         """
+        if size < 0 or align < 0:
+            return None
         # Align current offset
         val aligned_offset = align_up(self.offset, align)
 
-        # Check if allocation fits
-        val end_offset = aligned_offset + size
-        if end_offset > self.capacity:
+        # Check if allocation fits (overflow-safe)
+        if aligned_offset > self.capacity or size > self.capacity - aligned_offset:
             return None  # Arena full
+        val end_offset = aligned_offset + size
 
         # Allocate by bumping offset
         val ptr = buffer_offset(self.buffer, aligned_offset)
@@ -339,6 +341,14 @@ class PoolAllocator:
         Returns:
             Pool allocator
         """
+        if object_size <= 0 or capacity <= 0 or capacity > 9223372036854775807 / object_size:
+            return PoolAllocator(
+                buffer: [],
+                object_size: if object_size > 0: object_size else: 0,
+                capacity: 0,
+                free_list: None,
+                allocated_count: 0
+            )
         val total_size = object_size * capacity
         val buffer = sys_malloc(total_size, 8)
 
@@ -414,7 +424,8 @@ impl Allocator for PoolAllocator:
         # Push to free list
         ptr_write(ptr, self.free_list)
         self.free_list = Some(ptr)
-        self.allocated_count = self.allocated_count - 1
+        if self.allocated_count > 0:
+            self.allocated_count = self.allocated_count - 1
 
     fn reallocate(ptr: [u8], old_size: usize, new_size: usize, align: usize) -> [u8]?:
         """Pool doesn't support reallocation."""
@@ -485,8 +496,10 @@ class SlabAllocator:
             size: Requested size
 
         Returns:
-            Index of size class, or -1 if too large
+            Index of size class, or -1 if too large or negative
         """
+        if size < 0:
+            return -1
         for i in 0..self.size_classes.len():
             if size <= self.size_classes[i]:
                 return i as i32
@@ -611,14 +624,18 @@ fn memory_copy(dest: [u8], src: [u8], size: usize):
 # Alignment utilities
 fn align_up(value: usize, align: usize) -> usize:
     """Mock align_up: round value up to alignment boundary."""
-    if align == 0 or align == 1:
+    if align <= 1:
         value
     else:
         val remainder = value % align
         if remainder == 0:
             value
         else:
-            value + (align - remainder)
+            val pad = align - remainder
+            if value > 9223372036854775807 - pad:
+                9223372036854775807
+            else:
+                value + pad
 
 fn is_aligned(value: usize, align: usize) -> bool:
     """Mock is_aligned: check if value is aligned."""
@@ -661,7 +678,7 @@ fn next_power_of_2(n: usize) -> usize:
         n: Input value
 
     Returns:
-        Next power of 2 >= n
+        Next power of 2 >= n (capped at 2^62 to avoid signed i64 overflow)
 
     Example:
         next_power_of_2(10) == 16
@@ -669,6 +686,9 @@ fn next_power_of_2(n: usize) -> usize:
     """
     if n <= 1:
         return 1
+    val max_pow2: usize = 4611686018427387904
+    if n >= max_pow2:
+        return max_pow2
 
     var power: usize = 1
     while power < n:
@@ -684,7 +704,7 @@ fn is_power_of_2(n: usize) -> bool:
     Returns:
         true if n is power of 2
     """
-    n > 0 and (n and (n - 1)) == 0
+    n > 0 and (n & (n - 1)) == 0
 
 # ============================================================================
 # Exports

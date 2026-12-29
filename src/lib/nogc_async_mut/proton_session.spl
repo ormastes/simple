@@ -53,13 +53,19 @@ fn _proton_launch_handoff(ok: bool, error: text, app_id: text, compat_prefix: te
     ProtonLaunchHandoff(ok: ok, error: error, app_id: app_id, compat_prefix: compat_prefix, launch_command: launch_command, container_profile: container_profile, runtime_features: runtime_features, status: status)
 
 fn _join_args(args: [text]) -> text:
-    var joined = ""
-    for arg in args:
-        if joined == "":
-            joined = arg
-        else:
-            joined = joined + " " + arg
-    joined
+    args.join(" ")
+
+fn _has_control_or_shell_meta(s: text) -> bool:
+    s.contains("\0") or s.contains("\n") or s.contains("\r") or s.contains(";") or s.contains("|") or s.contains("&") or s.contains("`") or s.contains("$")
+
+fn _has_parent_traversal(path: text) -> bool:
+    if path == "..":
+        return true
+    if path.starts_with("../") or path.starts_with("..\\"):
+        return true
+    if path.ends_with("/..") or path.ends_with("\\.."):
+        return true
+    path.contains("/../") or path.contains("\\..\\") or path.contains("/..\\") or path.contains("\\../")
 
 fn _launch_command(executable_path: text, launch_args: [text]) -> text:
     val args = _join_args(launch_args)
@@ -74,14 +80,23 @@ pub fn proton_session_request_new(app_id: text, compat_prefix: text, executable_
 pub fn proton_session_request_gate(request: ProtonSessionRequest) -> text:
     if request.app_id == "":
         return "missing-app-id"
+    if _has_control_or_shell_meta(request.app_id):
+        return "invalid-app-id"
     if request.compat_prefix == "":
         return "missing-compat-prefix"
+    if _has_control_or_shell_meta(request.compat_prefix) or _has_parent_traversal(request.compat_prefix):
+        return "invalid-compat-prefix"
     if not request.compat_prefix.contains("steamapps/compatdata"):
         return "invalid-compat-prefix"
     if request.executable_path == "":
         return "missing-executable-path"
+    if _has_control_or_shell_meta(request.executable_path) or _has_parent_traversal(request.executable_path):
+        return "invalid-executable-path"
     if not request.executable_path.contains(".exe"):
         return "unsupported-executable"
+    for arg in request.launch_args:
+        if _has_control_or_shell_meta(arg):
+            return "invalid-launch-arg"
     "ready"
 
 pub fn proton_session_plan(request: ProtonSessionRequest, evidence: ProtonNonWineRuntimeEvidence) -> ProtonSessionPlan:
