@@ -1,6 +1,25 @@
 
-use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.process_ops.{shell, process_run_direct}
 use std.nogc_sync_mut.replay.vm.qemu_bridge.{qmp_monitor_command_json}
+
+fn _qemu_adapter_safe_socket(path: text) -> bool:
+    if path == "" or path.contains("\0") or path.contains("\n") or path.contains("\r") or path.contains(","):
+        return false
+    if path.contains("'") or path.contains("\"") or path.contains(";") or path.contains("|") or path.contains("`") or path.contains("$"):
+        return false
+    true
+
+fn _qemu_adapter_safe_name(name: text) -> bool:
+    if name == "" or name.len() > 128:
+        return false
+    for ch in name:
+        val ok = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_" or ch == "-" or ch == "."
+        if not ok:
+            return false
+    true
+
+fn _qemu_adapter_sh_quote(s: text) -> text:
+    "'" + s.replace("'", "'\\''") + "'"
 
 class QemuReplayAdapter:
     qmp_socket: text
@@ -27,32 +46,54 @@ class QemuReplayAdapter:
     # Send GDB MI "reverse-step" to the QEMU GDB stub on gdb_port.
     # Returns Ok on success or Err if GDB command fails.
     me fn reverse_step() -> Result<text, text>:
-        val cmd = "gdb --batch --ex 'target remote :{self.gdb_port}' --ex 'record full' --ex 'reverse-step' --ex 'quit' 2>&1"
-        val res = shell(cmd)
-        if res.exit_code == 0:
+        if self.gdb_port <= 0 or self.gdb_port > 65535:
+            return Err("invalid gdb_port: {self.gdb_port}")
+        val res = process_run_direct("gdb", [
+            "--batch",
+            "--ex", "target remote :{self.gdb_port}",
+            "--ex", "record full",
+            "--ex", "reverse-step",
+            "--ex", "quit"
+        ])
+        if res.2 == 0:
             Ok("reverse stepped")
         else:
-            Err("reverse-step failed (gdb_port={self.gdb_port}): {res.stderr.trim()}")
+            Err("reverse-step failed (gdb_port={self.gdb_port}): {res.1.trim()}")
 
     # Send GDB MI "reverse-continue" to the QEMU GDB stub on gdb_port.
     # Returns Ok on success or Err if GDB command fails.
     me fn reverse_continue() -> Result<text, text>:
-        val cmd = "gdb --batch --ex 'target remote :{self.gdb_port}' --ex 'record full' --ex 'reverse-continue' --ex 'quit' 2>&1"
-        val res = shell(cmd)
-        if res.exit_code == 0:
+        if self.gdb_port <= 0 or self.gdb_port > 65535:
+            return Err("invalid gdb_port: {self.gdb_port}")
+        val res = process_run_direct("gdb", [
+            "--batch",
+            "--ex", "target remote :{self.gdb_port}",
+            "--ex", "record full",
+            "--ex", "reverse-continue",
+            "--ex", "quit"
+        ])
+        if res.2 == 0:
             Ok("reverse continued")
         else:
-            Err("reverse-continue failed (gdb_port={self.gdb_port}): {res.stderr.trim()}")
+            Err("reverse-continue failed (gdb_port={self.gdb_port}): {res.1.trim()}")
 
     # Save a VM snapshot via QMP savevm command over qmp_socket.
     me fn save_vm_checkpoint(name: text):
+        if not _qemu_adapter_safe_socket(self.qmp_socket) or not _qemu_adapter_safe_name(name):
+            return
         val qmp_cmd = qmp_monitor_command_json("savevm {name}")
-        shell("echo '{qmp_cmd}' | socat - UNIX-CONNECT:{self.qmp_socket} 2>/dev/null")
+        val quoted_cmd = _qemu_adapter_sh_quote(qmp_cmd)
+        val quoted_sock = _qemu_adapter_sh_quote("UNIX-CONNECT:{self.qmp_socket}")
+        shell("printf '%s\\n' {quoted_cmd} | socat - {quoted_sock} 2>/dev/null")
 
     # Restore a VM snapshot via QMP loadvm command over qmp_socket.
     me fn restore_vm_checkpoint(name: text):
+        if not _qemu_adapter_safe_socket(self.qmp_socket) or not _qemu_adapter_safe_name(name):
+            return
         val qmp_cmd = qmp_monitor_command_json("loadvm {name}")
-        shell("echo '{qmp_cmd}' | socat - UNIX-CONNECT:{self.qmp_socket} 2>/dev/null")
+        val quoted_cmd = _qemu_adapter_sh_quote(qmp_cmd)
+        val quoted_sock = _qemu_adapter_sh_quote("UNIX-CONNECT:{self.qmp_socket}")
+        shell("printf '%s\\n' {quoted_cmd} | socat - {quoted_sock} 2>/dev/null")
 
     fn status() -> text:
         if self.recording:

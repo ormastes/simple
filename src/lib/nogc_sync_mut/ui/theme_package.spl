@@ -12,6 +12,7 @@ use common.ui.theme_manager.{ThemeManager}
 use common.ui.native_scalar_text.{ui_native_i64_text}
 use std.common.crypto.sha256.{sha256_text}
 use std.io_runtime.{dir_create_all, dir_exists, dir_remove_all, env_get, file_delete, file_exists, file_read, file_write, read_file, rename_path}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 
 val THEME_REGISTRY_PATH = "config/themes/theme.sdn"
 val THEME_CATALOG_OVERLAY_PATH = "config/themes/catalog_overlay.sdn"
@@ -459,12 +460,12 @@ fn _theme_asset_path(path: text) -> text:
     # Bundle launches (macOS .app, installed runtimes) do not run with the
     # repo root as CWD. Resolve theme assets against SIMPLE_ASSET_ROOT when
     # the CWD-relative path is absent.
-    if path == "":
-        return path
+    if path == "" or path.contains("\0") or path.contains(".."):
+        return ""
     if file_exists(path):
         return path
     val root = env_get("SIMPLE_ASSET_ROOT") ?? ""
-    if root == "":
+    if root == "" or root.contains("\0"):
         return path
     val joined = root + "/" + path
     if file_exists(joined):
@@ -515,49 +516,34 @@ fn _theme_text_less_than(a: text, b: text) -> bool:
     la < lb
 
 fn _sorted_unique_paths(paths: [text]) -> [text]:
+    var seen: Dict<text, bool> = {}
     var uniq: [text] = []
     for path in paths:
-        if path == "":
+        if path == "" or seen.has(path):
             continue
-        var seen = false
-        for existing in uniq:
-            if existing == path:
-                seen = true
-                break
-        if not seen:
-            uniq.push(path)
-    var sorted: [text] = []
-    while sorted.len() < uniq.len():
-        var has_best = false
-        var best = ""
-        for cand in uniq:
-            var already = false
-            for s in sorted:
-                if s == cand:
-                    already = true
-                    break
-            if already:
-                continue
-            if not has_best or _theme_text_less_than(cand, best):
-                best = cand
-                has_best = true
-        if not has_best:
-            break
-        sorted.push(best)
-    sorted
+        seen[path] = true
+        uniq.push(path)
+    var i: i64 = 1
+    while i < uniq.len():
+        val cur = uniq[i]
+        var j = i - 1
+        while j >= 0 and _theme_text_less_than(cur, uniq[j]):
+            uniq[j + 1] = uniq[j]
+            j = j - 1
+        uniq[j + 1] = cur
+        i = i + 1
+    uniq
 
 fn _source_manifest_sha256(paths: [text]) -> text:
-    var manifest = "theme-source-manifest-v1\n"
+    var parts: [text] = ["theme-source-manifest-v1\n"]
     for path in paths:
         val content = _read_if_exists(path)
         # Hash each source independently, then hash the sorted path/hash
         # manifest. This keeps the identity content-addressed without copying
         # whole CSS payloads into the manifest string.
         val content_sha256 = sha256_text(content)
-        manifest = (
-            manifest + ui_native_i64_text(path.len()) + ":" + path +
-            "\n" + content_sha256 + "\n"
-        )
+        parts.push(ui_native_i64_text(path.len()) + ":" + path + "\n" + content_sha256 + "\n")
+    val manifest = parts.join("")
     sha256_text(manifest)
 
 fn _theme_trim_text(value: text) -> text:
@@ -916,21 +902,22 @@ fn _wm_window_background_css(composed_css: text) -> text:
 # =========================================================================
 
 fn _chrome_strip_comments(css: text) -> text:
-    var out = ""
+    var parts: [text] = []
     var rest = css
     var guard = 0
     while guard < 100000:
         guard = guard + 1
         val start = rest.index_of("/*")
         if start < 0:
-            return out + rest
-        out = out + rest[0:start]
+            parts.push(rest)
+            return parts.join("")
+        parts.push(rest[0:start])
         val tail = rest[start + 2:]
         val finish = tail.index_of("*/")
         if finish < 0:
-            return out
+            return parts.join("")
         rest = tail[finish + 2:]
-    out
+    parts.join("")
 
 fn _chrome_split_top(value: text, separator: text) -> [text]:
     # Split at `separator` outside parentheses; empty parts are dropped.
@@ -1018,14 +1005,14 @@ fn _chrome_side_index(name: text) -> i64:
 fn _chrome_after_words(value: text, lead: i64) -> text:
     # The value without its first `lead` words (the colour of a border shorthand).
     val parts = _chrome_words(value)
-    var out = ""
-    var index = lead
+    if lead >= parts.len():
+        return ""
+    var kept: [text] = []
+    var index = if lead < 0: 0 else: lead
     while index < parts.len():
-        if out != "":
-            out = out + " "
-        out = out + parts[index]
+        kept.push(parts[index])
         index = index + 1
-    out
+    kept.join(" ")
 
 fn _chrome_longhand(key: text, raw: text, property: text) -> text:
     if key == property:
@@ -2493,10 +2480,10 @@ pub fn validate_theme_install_candidate(
         issues = _push_issue(issues, "candidate", "id.{id}", "cannot overwrite protected system theme id")
     if file_paths.len().to_i64() > MAX_THEME_PACKAGE_FILES:
         issues = _push_issue(issues, "candidate", "files", "theme package exceeds max file count ({MAX_THEME_PACKAGE_FILES})")
-    if total_bytes > MAX_THEME_PACKAGE_BYTES:
+    if total_bytes < 0 or total_bytes > MAX_THEME_PACKAGE_BYTES:
         issues = _push_issue(issues, "candidate", "size", "theme package exceeds max expanded size ({MAX_THEME_PACKAGE_BYTES} bytes)")
     for fp in file_paths:
-        if fp.starts_with("/") or fp.contains("..") or fp.contains("\\"):
+        if fp == "" or fp.starts_with("/") or fp.contains("..") or fp.contains("\\") or fp.contains("\0"):
             issues = _push_issue(issues, fp, "path", "unsafe path traversal or absolute path in theme package")
     val low = css_payload.to_lower()
     if low.contains("<script") or low.contains("javascript:"):
@@ -2546,6 +2533,8 @@ fn _is_safe_theme_id_token(id: text) -> bool:
     if id == "":
         return false
     if id.contains("/") or id.contains("\\") or id.contains("..") or id.contains(" ") or id.contains(":"):
+        return false
+    if id.contains("\0") or id.contains("\r") or id.contains("\n") or id.contains("\t") or id.contains("\"") or id.contains("'"):
         return false
     true
 
@@ -2601,22 +2590,12 @@ fn _remove_overlay_theme_sdn(existing_overlay: text, theme_id: text) -> text:
     lines.join("\n").trim() + "\n"
 
 fn _atomic_write_text_file(target_path: text, content: text) -> bool:
+    if target_path == "" or target_path.contains("\0"):
+        return false
     val parent = _parent_dir_of(target_path)
     if parent != "" and not dir_exists(parent):
         val _ = dir_create_all(parent)
-    val tmp_path = "{target_path}.staging.tmp"
-    if file_exists(tmp_path):
-        val _ = file_delete(tmp_path)
-    if not file_write(tmp_path, content):
-        return false
-    if file_exists(target_path):
-        val _ = file_delete(target_path)
-    if rename_path(tmp_path, target_path):
-        return true
-    val fallback_ok = file_write(target_path, content)
-    if file_exists(tmp_path):
-        val _ = file_delete(tmp_path)
-    fallback_ok
+    file_atomic_write(target_path, content)
 
 # reason: byte-size budget parameter for atomic user theme staging and validation
 @allow(primitive_api)
@@ -2639,23 +2618,31 @@ pub fn stage_and_validate_theme_package(
 
     var file_paths: [text] = []
     var total_bytes: i64 = 0
-    var payload_scan = ""
+    var payload_parts: [text] = []
     var has_manifest = false
     var manifest_sdn = ""
+    var size_overflow = false
     for asset in assets:
         file_paths.push(asset.relative_path)
-        total_bytes = total_bytes + asset.content.len()
-        payload_scan = "{payload_scan}\n{asset.content}"
+        val asset_size = asset.content.len().to_i64()
+        if asset_size < 0 or asset_size > MAX_THEME_PACKAGE_BYTES - total_bytes:
+            size_overflow = true
+        else:
+            total_bytes = total_bytes + asset_size
+        payload_parts.push(asset.content)
         if asset.relative_path == "theme.sdn":
             has_manifest = true
             manifest_sdn = asset.content
+    val payload_scan = payload_parts.join("\n")
 
     var issues = validate_theme_install_candidate(id, file_paths, total_bytes, payload_scan, false)
+    if size_overflow:
+        issues = _push_issue(issues, "candidate", "size", "theme package exceeds max expanded size ({MAX_THEME_PACKAGE_BYTES} bytes)")
     if not _is_safe_theme_id_token(id):
         issues = _push_issue(issues, "candidate", "id", "invalid characters in theme id '{id}'")
-    if clean_root == "":
+    if clean_root == "" or clean_root.contains("\0"):
         issues = _push_issue(issues, "candidate", "install_root", "install_root is required")
-    if max_bytes_override > 0 and total_bytes > max_bytes_override:
+    if max_bytes_override < 0 or (max_bytes_override > 0 and total_bytes > max_bytes_override):
         issues = _push_issue(issues, "candidate", "size", "theme package exceeds max_bytes_override ({max_bytes_override} bytes)")
     if not has_manifest:
         issues = _push_issue(issues, "candidate", "theme.sdn", "theme.sdn manifest is required in staged theme package")
