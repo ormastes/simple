@@ -6,10 +6,12 @@
 
 Direct MIR unit spec verifying `rc_text_release_v1` at `SIMPLE_NATIVE_TEXT_RC=3`
 for Wave 5F-31 (`native_http_serve_keeps_every_request_2026-12-30`):
-1. `rt_string_to_lower`, `rt_string_to_upper`, `rt_text_to_lower_ascii`,
-   `rt_text_to_upper_ascii`, and `rt_string_slice_fresh` share their fresh text
-   results via `rt_rc_share_fresh_value`, borrow their inputs without escaping
-   retains, and release at exit.
+1. `rt_string_slice_fresh` shares its fresh text result directly via
+   `rt_rc_share_fresh_value`, while `rt_string_to_lower`, `rt_string_to_upper`,
+   `rt_text_to_lower_ascii`, and `rt_text_to_upper_ascii` use the guarded
+   `res != arg0` fresh-share vs alias-retain split (safe across C, Rust,
+   Simple-core, and SIMD fallback paths); all borrow their inputs without
+   escaping retains and release at exit.
 2. `rt_io_tcp_write_text`, `rt_io_tcp_write`, `rt_io_tcp_write_bytes`, and
    `rt_simd_str_search` borrow their text / `[u8]` inputs without emitting an
    unpaired escaping `rt_rc_retain_value`.
@@ -55,7 +57,7 @@ fn call_op(name: text, origin: MirCallOrigin) -> MirOperand:
 
 fn call_inst(dest_id: i64, name: text, origin: MirCallOrigin, args: [MirOperand]) -> MirInst:
     val dest: LocalId? = if dest_id >= 0: Some(LocalId(id: dest_id)) else: None
-    MirInst(kind: MirInstKind.Call(dest, call_op(name, origin), args), span: nil)
+    MirInst(kind: MirInstKind.Call(dest, call_op(name, origin), args), span: None)
 
 fn make_single_block_fn(name: text, params: [MirType], locals: [MirLocal], insts: [MirInst]) -> MirFunction:
     MirFunction(
@@ -73,9 +75,9 @@ fn make_single_block_fn(name: text, params: [MirType], locals: [MirLocal], insts
         span: dummy_span(),
         generic_params: [],
         is_generic_template: false,
-        specialization_of: nil,
+        specialization_of: None,
         type_bindings: {},
-        layout_phase: nil,
+        layout_phase: None,
         is_kernel: false,
         gpu_target: "",
         gpu_backend_order: "",
@@ -99,9 +101,9 @@ fn make_blocks_fn(name: text, params: [MirType], locals: [MirLocal], blocks: [Mi
         span: dummy_span(),
         generic_params: [],
         is_generic_template: false,
-        specialization_of: nil,
+        specialization_of: None,
         type_bindings: {},
-        layout_phase: nil,
+        layout_phase: None,
         is_kernel: false,
         gpu_target: "",
         gpu_backend_order: "",
@@ -158,7 +160,7 @@ describe "rc_text_release_v1 stage 3 HTTP fresh births and borrows":
                 MirLocal(id: LocalId(id: 4), name: Some("alo"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
                 MirLocal(id: LocalId(id: 5), name: Some("ahi"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
                 MirLocal(id: LocalId(id: 6), name: Some("sl"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
-                MirLocal(id: LocalId(id: 7), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+                MirLocal(id: LocalId(id: 7), name: None, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
             ],
             [
                 call_inst(1, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
@@ -171,15 +173,17 @@ describe "rc_text_release_v1 stage 3 HTTP fresh births and borrows":
         )
         val out = rc_text_release_v1(f, 3, {}, true)
         expect(count_rc_calls(out, "rt_rc_retain_value", 1)).to_equal(0)
+        # Case-fold calls emit the guarded `res != arg0` fresh-share vs alias-retain split.
         expect(count_rc_calls(out, "rt_rc_share_fresh_value", 2)).to_equal(1)
         expect(count_rc_calls(out, "rt_rc_share_fresh_value", 3)).to_equal(1)
         expect(count_rc_calls(out, "rt_rc_share_fresh_value", 4)).to_equal(1)
         expect(count_rc_calls(out, "rt_rc_share_fresh_value", 5)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_retain_value", 2)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_retain_value", 3)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_retain_value", 4)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_retain_value", 5)).to_equal(1)
+        # rt_string_slice_fresh unconditionally allocates a fresh slice (no alias branch).
         expect(count_rc_calls(out, "rt_rc_share_fresh_value", 6)).to_equal(1)
-        expect(count_rc_calls(out, "rt_rc_retain_value", 2)).to_equal(0)
-        expect(count_rc_calls(out, "rt_rc_retain_value", 3)).to_equal(0)
-        expect(count_rc_calls(out, "rt_rc_retain_value", 4)).to_equal(0)
-        expect(count_rc_calls(out, "rt_rc_retain_value", 5)).to_equal(0)
         expect(count_rc_calls(out, "rt_rc_retain_value", 6)).to_equal(0)
         expect(count_rc_calls(out, "rt_rc_release_value", 2)).to_equal(1)
         expect(count_rc_calls(out, "rt_rc_release_value", 3)).to_equal(1)
@@ -196,7 +200,7 @@ describe "rc_text_release_v1 stage 3 HTTP fresh births and borrows":
                 MirLocal(id: LocalId(id: 1), name: Some("wire"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
                 MirLocal(id: LocalId(id: 2), name: Some("needle"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
                 MirLocal(id: LocalId(id: 3), name: Some("buf"), type_: u8_array_type(), kind: LocalKind.Var, is_ghost: false),
-                MirLocal(id: LocalId(id: 4), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+                MirLocal(id: LocalId(id: 4), name: None, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
             ],
             [
                 call_inst(1, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
@@ -225,7 +229,7 @@ describe "rc_text_release_v1 stage 3 HTTP fresh births and borrows":
                 MirLocal(id: LocalId(id: 1), name: Some("opt"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
                 MirLocal(id: LocalId(id: 2), name: Some("ok"), type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false),
                 MirLocal(id: LocalId(id: 3), name: Some("chunk"), type_: u8_array_type(), kind: LocalKind.Var, is_ghost: false),
-                MirLocal(id: LocalId(id: 4), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+                MirLocal(id: LocalId(id: 4), name: None, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
             ],
             [
                 MirBlock(
@@ -267,7 +271,7 @@ describe "rc_text_release_v1 stage 3 HTTP fresh births and borrows":
                 MirLocal(id: LocalId(id: 1), name: Some("opt"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
                 MirLocal(id: LocalId(id: 2), name: Some("ok"), type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false),
                 MirLocal(id: LocalId(id: 3), name: Some("peer"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
-                MirLocal(id: LocalId(id: 4), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+                MirLocal(id: LocalId(id: 4), name: None, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
             ],
             [
                 MirBlock(
@@ -308,7 +312,7 @@ describe "rc_text_release_v1 stage 3 HTTP fresh births and borrows":
             [
                 MirLocal(id: LocalId(id: 0), name: Some("n"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
                 MirLocal(id: LocalId(id: 1), name: Some("s"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
-                MirLocal(id: LocalId(id: 2), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+                MirLocal(id: LocalId(id: 2), name: None, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
             ],
             [
                 call_inst(1, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
