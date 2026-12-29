@@ -75,3 +75,15 @@ one developer guide (`doc/07_guide/crypto/secure_coding.md`) govern every choice
 text; its hashes come from `std.common.crypto`, never from a local copy. Vectors:
 `test/01_unit/lib/nogc_sync_mut/tls/tls12_key_derivation_spec.spl`.
 History: `doc/08_tracking/bug/tls12_helpers_wrong_or_aborting_2026-12-23.md`.
+
+## Array parameters and wipes in `src/lib/common/crypto` (2026-12-29)
+
+- A function that fills or wipes an array for its caller declares that parameter `mut`. Without it `simple run`
+  changes a copy and native code changes the caller's array, so a known-answer test passes natively and fails under
+  `run`, and a wipe helper silently clears nothing. The compiler names every such site: `W-PARAM-WRITE-NO-MUT`.
+  Record: `doc/08_tracking/bug/crypto_plain_array_param_writes_lost_under_run_2026-12-29.md`.
+- `sha512_bytes`, `sha384_bytes`, `sha512_256_bytes`, `sha256_bytes`, the HMACs over them and `Sha512Hasher` wipe
+  their own block, state, key block, pads and inner digest. The caller wipes only what it holds: its input, the
+  returned bytes, and a streaming hasher through `reset()`. The text forms (`hmac_sha512`, `sha512_text`, ...) leave a
+  byte copy of the key or data that nobody wipes: use the bytes forms for secrets.
+- A change there is checked natively by `test/01_unit/lib/crypto/native/secret_memory.shs <compiler>`.
