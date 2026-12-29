@@ -1643,6 +1643,8 @@ fn borrow_def_ok_with(func: &HirFunction, generic_ok: bool, extra_attr_ok: &dyn 
         && func.params.iter().all(|p| !p.inject)
 }
 
+const WFFI_CALL_I64: &str = "spl_wffi_call_i64";
+
 /// Build the S2 callee summary for one co-compiled module. `excluded` names
 /// the functions lowering may dispatch some other way (externs, function
 /// values, compatibility aliases).
@@ -1788,6 +1790,15 @@ pub(crate) fn compute_borrow_summary(
                 summary.params.insert(name.to_string(), params);
             }
         }
+    }
+    // `spl_wffi_call_i64(fptr, args, nargs)` copies the integers out of `args`
+    // and never keeps the list (`runtime/src/value/wsffi_native.rs`), so a
+    // caller may free it: every Metal call passes a fresh one. Only the extern
+    // itself qualifies, never a user function of that name.
+    if excluded(WFFI_CALL_I64) && !summary.shadows(WFFI_CALL_I64) {
+        summary
+            .params
+            .insert(WFFI_CALL_I64.to_string(), vec![None, Some(TypeId::I64), None]);
     }
     // Greatest fixpoint: drop a parameter passed on to a parameter that is not
     // (or no longer) borrowed. What remains reaches no keeping use through

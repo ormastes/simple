@@ -8,6 +8,8 @@
 #   var engine = Engine3D.create("My 3D Game", 800, 600)
 #   val node_id = engine.create_node("player")
 #   val mesh_id = engine.create_mesh_node("cube", cube_mesh, material)
+#   engine.render_scene(camera_id)
+#   val pixels = engine.renderer.get_pixels()
 #   engine.destroy()
 
 use std.common.engine.ids.{NodeId}
@@ -15,13 +17,16 @@ use std.common.engine.math3d.{Vec3, Quaternion}
 use std.nogc_async_mut.engine.scene.node3d.{Node3D, NodeStore3D}
 use std.nogc_async_mut.engine.component.registry3d.{ComponentRegistry3D, Component3D}
 use std.nogc_async_mut.engine.component.mesh.{MeshData}
-use std.nogc_async_mut.engine.render.material3d.{Material3D}
+use std.nogc_async_mut.engine.render.material3d.{Material3D, MaterialType3D}
+use std.nogc_async_mut.engine.render.post_process.{resolve_to_display}
+use std.nogc_async_mut.engine.render.reference_renderer3d.{ReferenceRenderer3D}
 use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
 use std.nogc_async_mut.engine.physics.config.{PhysicsConfig3D, default_physics_config_3d}
 use std.nogc_async_mut.engine.input.input_manager.{InputManager}
 use std.nogc_async_mut.engine.audio.audio_manager.{AudioManager}
 use std.nogc_async_mut.engine.audio.types.{AudioConfig, default_audio_config}
 use std.nogc_async_mut.engine.render.renderer3d.{ForwardRenderer3D}
+use std.nogc_async_mut.engine.render.types.{DrawStats}
 use std.nogc_async_mut.engine.resource.manager.{ResourceManager}
 use std.nogc_async_mut.io.window_sffi.{
     SdlEventLoop, Window,
@@ -46,6 +51,9 @@ class Engine3D:
     input: InputManager
     audio: AudioManager
     renderer: ForwardRenderer3D
+    # Draws PBR materials for render_scene. Set its textures, ambient light and
+    # shadow here. Its targets describe the last frame that had a PBR mesh.
+    reference: ReferenceRenderer3D
     resources: ResourceManager
     window_handle: i64
     event_loop_handle: i64
@@ -87,12 +95,21 @@ impl Engine3D:
         # Create window system
         val event_loop = window_create_event_loop()
         val window = window_create(event_loop, width, height, title)
+        Engine3D._assemble(width, height, physics_config, audio_config, window.handle, event_loop.handle)
 
-        # Create all subsystems
+    static fn create_headless(width: i64, height: i64) -> Engine3D:
+        """Create an engine without a window, with default configs.
+
+        Rendering works as usual. Read the result from renderer.get_pixels().
+        """
+        Engine3D._assemble(width, height, default_physics_config_3d(), default_audio_config(), 0, 0)
+
+    static fn _assemble(width: i64, height: i64, physics_config: PhysicsConfig3D, audio_config: AudioConfig, window_handle: i64, event_loop_handle: i64) -> Engine3D:
+        """Create every subsystem around existing window handles, 0 for none."""
         val nodes = NodeStore3D.create()
         val components = ComponentRegistry3D.create()
         val physics = PhysicsWorld3D.create(physics_config)
-        val input = InputManager.create(event_loop.handle)
+        val input = InputManager.create(event_loop_handle)
         val audio = AudioManager.create(audio_config)
         val renderer = ForwardRenderer3D.create(width, height)
         val resources = ResourceManager.create("assets")
@@ -104,9 +121,11 @@ impl Engine3D:
             input: input,
             audio: audio,
             renderer: renderer,
+            # Sized by the first frame that needs it
+            reference: ReferenceRenderer3D.create(0, 0),
             resources: resources,
-            window_handle: window.handle,
-            event_loop_handle: event_loop.handle
+            window_handle: window_handle,
+            event_loop_handle: event_loop_handle
         )
 
     # ========================================================================
@@ -167,6 +186,42 @@ impl Engine3D:
         node_id
 
     # ========================================================================
+    # Rendering
+    # ========================================================================
+
+    me render_scene(camera_node_id: NodeId) -> DrawStats:
+        """Clear and draw one frame into renderer's pixels.
+
+        PBR meshes go through the reference renderer and the display transform
+        at exposure 1. Phong and Unlit meshes, and the background, keep the
+        exact pixels of ForwardRenderer3D. Both kinds hide each other by depth.
+        """
+        self.renderer.clear()
+        if val Some(others) = _without_pbr_meshes(self.components):
+            self.renderer.render_scene(self.nodes, others, camera_node_id)
+            if self.reference.width != self.renderer.width or self.reference.height != self.renderer.height:
+                self.reference.resize(self.renderer.width, self.renderer.height)
+            # The whole scene, so that every mesh casts shadows and can be picked.
+            self.renderer.stats = self.reference.render_scene(self.nodes, self.components, camera_node_id)
+            self._copy_pbr_pixels()
+        else:
+            self.renderer.render_scene(self.nodes, self.components, camera_node_id)
+        self.renderer.get_stats()
+
+    me _copy_pbr_pixels():
+        """Take over each pixel whose nearest surface has a PBR material."""
+        val display = resolve_to_display(self.reference.color, 1.0, None)
+        for at in 0..display.len():
+            val slot = self.reference.object_slots[at]
+            if slot >= 0:
+                match self.reference.object_materials[slot]:
+                    MaterialType3D.PBR:
+                        self.renderer.pixels[at] = display[at]
+                        self.renderer.depth[at] = self.reference.depth[at]
+                    _:
+                        pass_dn
+
+    # ========================================================================
     # Lifecycle
     # ========================================================================
 
@@ -189,3 +244,25 @@ impl Engine3D:
         )
         window_destroy(window)
         window_destroy_event_loop(event_loop)
+
+fn _without_pbr_meshes(components: ComponentRegistry3D) -> ComponentRegistry3D?:
+    """Every component except PBR meshes. None if there is no PBR mesh."""
+    var others = ComponentRegistry3D.create()
+    var found = false
+    for key in components.entries.keys():
+        var kept: [Component3D] = []
+        for comp in components.entries[key]:
+            if _is_pbr_mesh(comp):
+                found = true
+            else:
+                kept.push(comp)
+        others.entries[key] = kept
+    if found: Some(others) else: None
+
+fn _is_pbr_mesh(component: Component3D) -> bool:
+    match component:
+        Component3D.Mesh(_, material):
+            match material.material_type:
+                MaterialType3D.PBR: true
+                _: false
+        _: false

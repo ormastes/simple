@@ -222,11 +222,13 @@ fn _rate_limit_client_key(peer_addr: text, headers: [(text, text)], trusted: [te
         return peer
     val parts = xff.split(",")
     var i = parts.len() - 1
-    while i >= 0:
+    var hops_checked: i64 = 0
+    while i >= 0 and hops_checked < 64:
         val hop = parts[i].trim()
         if hop != "" and not is_trusted_proxy(trusted, hop):
             return peer_limit_key(hop)
         i = i - 1
+        hops_checked = hops_checked + 1
     peer
 
 # ============================================================================
@@ -255,7 +257,12 @@ pub fn rate_limit_handler(request: HttpRequestData,
 
     val peer = _rate_limit_client_key(request.peer_addr, request.headers, server_config.trusted_proxies)
     val now_ms = _http_time_now_ms()
-    val max_tokens = config.requests_per_window + config.burst_size
+    val max_tokens: i64 = if config.requests_per_window < 0 or config.burst_size < 0:
+        0
+    elif config.burst_size > 9223372036854775807 - config.requests_per_window:
+        9223372036854775807
+    else:
+        config.requests_per_window + config.burst_size
     if max_tokens <= 0:
         val event = SecurityEvent.RateLimitHit(peer: peer, path: request.path)
         val entry = AuditEntry.new(
@@ -296,9 +303,10 @@ pub fn rate_limit_handler(request: HttpRequestData,
 
     if refill_tokens > 0:
         val current = store.tokens[idx]
-        var new_count = current + refill_tokens
-        if new_count > max_tokens:
-            new_count = max_tokens
+        val new_count = if refill_tokens > max_tokens - current:
+            max_tokens
+        else:
+            current + refill_tokens
         store.set_tokens(idx, new_count)
         store.set_last_refill(idx, now_ms)
 
@@ -389,14 +397,19 @@ impl RedisRateLimiter:
         Ok(now + ttl_sec * 1000)
 
 fn parse_count(s: text) -> i64:
-    """Parse a Redis counter string to i64."""
-    var result = 0
-    var i = 0
-    val len = s.length()
+    """Parse a Redis counter string to i64. Returns 0 on invalid or negative input."""
+    val len = s.byte_len()
+    if len == 0:
+        return 0
+    var result: i64 = 0
+    var i: i64 = 0
     while i < len:
-        val c = s.char_at(i)
-        val code = c.byte_at(0)
-        if code >= 48 and code <= 57:
-            result = result * 10 + (code - 48)
+        val code = s.byte_at(i).to_i64()
+        if code < 48 or code > 57:
+            return 0
+        val digit = code - 48
+        if result > (9223372036854775807 - digit) / 10:
+            return 9223372036854775807
+        result = result * 10 + digit
         i = i + 1
     result

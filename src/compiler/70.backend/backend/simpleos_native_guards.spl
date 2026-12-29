@@ -392,6 +392,51 @@ fn _extract_defined_strong_names_v1(obj: text) -> [text]:
         out.push(symbol.name)
     out
 
+fn _simpleos_normalize_module_init_name_v1(sym_name: text) -> text:
+    var name = sym_name
+    if name.starts_with("___module_init"):
+        name = name.substring(1)
+    if name == "__module_init" or name.starts_with("__module_init_"):
+        return name
+    ""
+
+pub fn simpleos_order_module_init_symbols_v1(discovered: [text], preferred_order: [text]) -> [text]:
+    """Order discovered `__module_init` / `__module_init_*` symbols by
+    `preferred_order` first (emitting only symbols concretely present in
+    `discovered`, deduplicated), followed by any remaining discovered symbols
+    sorted alphabetically.
+
+    Filtering `preferred_order` against `discovered` prevents undefined-symbol
+    references and stays compatible with cached `.o` files or objectless
+    modules. When `preferred_order` is empty, the result matches the legacy
+    sorted-by-name order."""
+    var allowed: {text: bool} = {}
+    var discovered_norm: [text] = []
+    for sym_name in discovered:
+        val name = _simpleos_normalize_module_init_name_v1(sym_name)
+        if name != "" and not allowed.has(name):
+            allowed[name] = true
+            discovered_norm.push(name)
+    if preferred_order.len() == 0:
+        discovered_norm.sort()
+        return discovered_norm
+    var ordered: [text] = []
+    var emitted: {text: bool} = {}
+    for pref_name in preferred_order:
+        val name = _simpleos_normalize_module_init_name_v1(pref_name)
+        if name != "" and allowed.has(name) and not emitted.has(name):
+            emitted[name] = true
+            ordered.push(name)
+    var remaining: [text] = []
+    for name in discovered_norm:
+        if not emitted.has(name):
+            emitted[name] = true
+            remaining.push(name)
+    remaining.sort()
+    for name in remaining:
+        ordered.push(name)
+    ordered
+
 fn simpleos_module_init_symbols(user_objects: [text]) -> [text]:
     """Collect defined `__module_init` / `__module_init_<prefix>` symbols
     across the user's compiled objects, sorted + deduped by name.
@@ -401,27 +446,21 @@ fn simpleos_module_init_symbols(user_objects: [text]) -> [text]:
     by commit 4aab3c435b7) and the discovery step of the seed linker's
     `generate_init_caller` (src/compiler_rust/compiler/src/pipeline/native_project/linker.rs:786-812),
     which sorts+dedups by symbol name rather than tracking a real dependency
-    graph -- there is no cross-module init ORDER guarantee beyond that, on
-    either backend. `extract_symbols_nm` already filters out undefined (U/u)
-    and weak (W/w/V/v) symbols, so only concretely DEFINED init functions are
-    collected here.
+    graph. `extract_symbols_nm` already filters out undefined (U/u) and weak
+    (W/w/V/v) symbols, so only concretely DEFINED init functions are collected
+    here.
 
-    Pure-Simple MIR lowering emits one init body per module for supported
-    direct-call `val`/`var` initializers and preserves their source order
-    inside that body. This collector still sorts separate module init symbols
-    by name; cross-module dependency ordering remains unsupported. See
-    doc/08_tracking/bug/native_multiple_module_initializers_declaration_order_2026-07-19.md."""
+    Callers that have a driver-computed topological import order pass it to
+    `simpleos_order_module_init_symbols_v1` so imported modules initialize
+    before their importers while keeping any extra/cached symbols sorted."""
     var seen: {text: bool} = {}
     var names: [text] = []
     for obj in user_objects:
         for sym_name in _extract_defined_strong_names_v1(obj):
-            var name = sym_name
-            if name.starts_with("___module_init"):
-                name = name.substring(1)
-            if name == "__module_init" or name.starts_with("__module_init_"):
-                if not seen.has(name):
-                    seen[name] = true
-                    names.push(name)
+            val name = _simpleos_normalize_module_init_name_v1(sym_name)
+            if name != "" and not seen.has(name):
+                seen[name] = true
+                names.push(name)
     names.sort()
     names
 

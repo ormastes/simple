@@ -117,14 +117,19 @@ pub fn generate_csrf_token_with_timestamp(config: CsrfConfig,
 fn _csrf_mac(config: CsrfConfig, session_id: text, timestamp: text) -> text:
     hmac_sha256(config.secret_key, "{session_id}|{timestamp}")
 
+val _MAX_CSRF_TOKEN_BYTES: i64 = 512
+
 fn _csrf_token_valid(config: CsrfConfig, session_id: text, token: text) -> bool:
     """True only for a token this server minted for `session_id`."""
     if config.secret_key == "":
         return false
-    val dot = token.index_of(".")
-    if dot <= 0:
+    val tlen = token.byte_len()
+    if tlen == 0 or tlen > _MAX_CSRF_TOKEN_BYTES:
         return false
-    val mac = token.slice(dot + 1, token.byte_len())
+    val dot = token.index_of(".")
+    if dot <= 0 or dot + 1 >= tlen:
+        return false
+    val mac = token.slice(dot + 1, tlen)
     constant_time_compare(mac, _csrf_mac(config, session_id, token.slice(0, dot)))
 
 # ============================================================================
@@ -167,7 +172,7 @@ pub fn csrf_handler(request: HttpRequestData,
 
     # Extract token from header
     val header_token = get_header_value(request.headers, config.token_header)
-    if header_token == "":
+    if header_token == "" or header_token.byte_len() > _MAX_CSRF_TOKEN_BYTES:
         log_csrf_violation(request, "missing CSRF header")
         return PhaseResult.Error(403, "CSRF validation failed")
 
@@ -217,7 +222,7 @@ pub fn get_cookie_value(headers: [(text, text)], cookie_name: text) -> text:
     """
     for header in headers:
         if header.0.lower() == "cookie":
-            val pairs = header.1.split("; ")
+            val pairs = header.1.split(";")
             for pair in pairs:
                 val eq_pos = pair.index_of("=")
                 if eq_pos > 0:
