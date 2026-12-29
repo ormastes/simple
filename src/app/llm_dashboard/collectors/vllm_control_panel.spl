@@ -24,6 +24,8 @@ pub fn collect_llm_dashboard_vllm_control_action(manifest_text: text, action: te
 
 pub fn collect_llm_dashboard_vllm_control_action_with_resources(manifest_text: text, action: text, pid: i64, vllm_available: bool, gpu_available: bool) -> LlmDashboardVllmControlPanel:
     val manifest = llm_runtime_manifest_from_text(manifest_text)
+    if _has_control_bytes(action):
+        return _panel("invalid", "rejected", "invalid_action", _public_pid(pid), "not_running", "unknown", "skipped", "invalid_action", 400, false)
     val selected = action.trim()
     if selected == "" or selected == "preflight":
         return _panel_from_runtime(llm_runtime_execute_dashboard_control(manifest, "preflight", -1, vllm_available, gpu_available))
@@ -33,15 +35,15 @@ pub fn collect_llm_dashboard_vllm_control_action_with_overrides(manifest_text: t
     collect_llm_dashboard_vllm_control_action_with_resources(_manifest_text_with_overrides(manifest_text, base_model, endpoint), action, pid, vllm_available, gpu_available)
 
 pub fn render_llm_dashboard_vllm_control_panel_text(panel: LlmDashboardVllmControlPanel) -> text:
-    "vLLM Controls action=" + _public_absence(panel.action) +
-        " status=" + _public_absence(panel.status) +
-        " reason=" + _public_absence(panel.reason) +
+    "vLLM Controls action=" + _sanitize_text(_public_absence(panel.action)) +
+        " status=" + _sanitize_text(_public_absence(panel.status)) +
+        " reason=" + _sanitize_text(_public_absence(panel.reason)) +
         " pid=" + _public_pid(panel.pid).to_text() +
-        " running=" + _public_absence(panel.running_status) +
-        " endpoint=" + _public_absence(panel.endpoint_status) +
-        " models=" + _public_absence(panel.models_status) +
+        " running=" + _sanitize_text(_public_absence(panel.running_status)) +
+        " endpoint=" + _sanitize_text(_public_absence(panel.endpoint_status)) +
+        " models=" + _sanitize_text(_public_absence(panel.models_status)) +
         " executor=" + _bool_text(panel.requires_runtime_executor) +
-        " controls=" + panel.controls.join(",")
+        " controls=" + _sanitize_text(panel.controls.join(","))
 
 pub fn render_llm_dashboard_vllm_control_panel_html(panel: LlmDashboardVllmControlPanel) -> text:
     "<section id=\"llm-vllm-control-panel\"><h2>vLLM Controls</h2><p>action=" +
@@ -104,10 +106,38 @@ fn _controls_for(status: text, pid: i64) -> [text]:
     controls
 
 fn _render_controls(controls: [text]) -> text:
-    var html = "<form id=\"llm-vllm-controls\" method=\"get\" action=\"/api/vllm/control\">"
+    var html = "<form id=\"llm-vllm-controls\" method=\"post\" action=\"/api/vllm/control\">"
     for control in controls:
         html = html + "<button name=\"action\" value=\"" + _html_escape(control) + "\">" + _html_escape(control) + "</button>"
     html + "</form>"
+
+fn _has_control_bytes(value: text) -> bool:
+    val n = value.byte_len()
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i).to_i64()
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _sanitize_text(value: text) -> text:
+    val n = value.byte_len()
+    var parts: [text] = []
+    var start = 0
+    var i = 0
+    while i < n:
+        val b = value.byte_at(i).to_i64()
+        if b < 32 or b == 127:
+            if i > start:
+                parts.push(value.slice(start, i))
+            start = i + 1
+        i = i + 1
+    if start == 0:
+        return value
+    if start < n:
+        parts.push(value.slice(start, n))
+    parts.join("")
 
 fn _public_absence(value: text) -> text:
     if value == "":
@@ -131,17 +161,21 @@ fn _json_bool(value: bool) -> text:
 
 fn _manifest_text_with_overrides(manifest_text: text, base_model: text, endpoint: text) -> text:
     var out = manifest_text
-    if base_model.trim() != "":
-        out = out + "\nbase_model=" + base_model.trim()
-    if endpoint.trim() != "":
-        out = out + "\nendpoint=" + endpoint.trim()
+    val safe_model = _sanitize_text(base_model).trim()
+    val safe_endpoint = _sanitize_text(endpoint).trim()
+    if safe_model != "":
+        out = out + "\nbase_model=" + safe_model
+    if safe_endpoint != "":
+        out = out + "\nendpoint=" + safe_endpoint
     out
 
 fn _html_escape(value: text) -> text:
-    var escaped = value.split("&").join("&amp;")
+    var escaped = _sanitize_text(value)
+    escaped = escaped.split("&").join("&amp;")
     escaped = escaped.split("<").join("&lt;")
     escaped = escaped.split(">").join("&gt;")
-    escaped.split("\"").join("&quot;")
+    escaped = escaped.split("\"").join("&quot;")
+    escaped.split("'").join("&#39;")
 
 export LlmDashboardVllmControlPanel
 export collect_llm_dashboard_vllm_control_preflight, collect_llm_dashboard_vllm_control_action, collect_llm_dashboard_vllm_control_action_with_resources, collect_llm_dashboard_vllm_control_action_with_overrides
