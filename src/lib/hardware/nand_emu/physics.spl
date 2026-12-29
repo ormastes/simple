@@ -40,7 +40,7 @@ fn ne_gauss_hash(x: i64) -> i64:
     """splitmix32 finalizer (doc §3.3) — deterministic 32-bit avalanche hash.
     All intermediates are masked to 32 bits so the mix is portable and never
     overflows into the sign bit (32-bit x 32-bit const < 2^62)."""
-    var z: i64 = (x + 0x9E3779B9) & 0xFFFFFFFF
+    var z: i64 = ((x & 0xFFFFFFFF) + 0x9E3779B9) & 0xFFFFFFFF
     z = ((z ^ (z >> 16)) * 0x21F0AAAD) & 0xFFFFFFFF
     z = ((z ^ (z >> 15)) * 0x735A2D97) & 0xFFFFFFFF
     z = (z ^ (z >> 15)) & 0xFFFFFFFF
@@ -56,12 +56,19 @@ fn ne_log10_milli(n: i64) -> i64:
     var decade: i64 = 0
     var lo: i64 = 1        # 10^decade
     var hi: i64 = 10       # 10^(decade+1)
-    while hi <= n:
+    while decade < 18 and hi <= n:
         decade = decade + 1
         lo = hi
-        hi = hi * 10
-    # lo <= n < hi, lo = 10^decade — linear interpolation inside the decade.
-    val frac_milli: i64 = ((n - lo) * 1000) / (hi - lo)
+        if decade < 18:
+            hi = hi * 10
+    if decade >= 18:
+        return 18000
+    # lo <= n < hi, lo = 10^decade — avoid (n - lo) * 1000 overflow for large decades.
+    val span: i64 = hi - lo
+    val frac_milli: i64 = if lo >= 1000:
+        (n - lo) / (span / 1000)
+    else:
+        ((n - lo) * 1000) / span
     decade * 1000 + frac_milli
 
 # ----------------------------------------------------------------------------
@@ -89,8 +96,9 @@ pub fn ne_gauss(sigma: i64, seed: i64) -> i64:
         return 0
     var s: f64 = 0.0
     var k: i64 = 0
+    val base_seed: i64 = seed & 0xFFFFFFFF
     while k < 12:
-        val h: i64 = ne_gauss_hash(seed + k * 0x9E3779B9)
+        val h: i64 = ne_gauss_hash((base_seed + k * 0x9E3779B9) & 0xFFFFFFFF)
         val u: f64 = ((h & 0xFFFF) as f64) / 65536.0
         s = s + u
         k = k + 1
@@ -129,8 +137,9 @@ pub fn ne_erase_cell(vt: i64, p: NeCellParams, pe_cycles: i64, seed: i64) -> i64
       floor_rise = erase_floor_coef * pe_cycles / 1000
       code       = erase_mean + floor_rise + gauss(sigma_eff, seed)
     clamped into the u8 code domain."""
-    val sigma_eff: i64 = p.erase_sigma + (p.wear_coef * (pe_cycles as f64) / 1000.0) as i64
-    val floor_rise: i64 = (p.erase_floor_coef * (pe_cycles as f64) / 1000.0) as i64
+    val safe_pe: i64 = if pe_cycles < 0: 0 else: pe_cycles
+    val sigma_eff: i64 = p.erase_sigma + (p.wear_coef * (safe_pe as f64) / 1000.0) as i64
+    val floor_rise: i64 = (p.erase_floor_coef * (safe_pe as f64) / 1000.0) as i64
     val base: i64 = p.erase_mean + floor_rise
     ne_clamp_code(base + ne_gauss(sigma_eff, seed))
 
@@ -147,10 +156,12 @@ pub fn ne_retention_delta(dt_s: f64, pe_cycles: i64, vt: i64, p: NeCellParams) -
 
     log10 uses the integer-decade approximation (ne_log10_milli, exact at powers
     of ten); the result is truncated toward zero as an integer Vt-code delta."""
-    if vt <= 128:
+    if vt <= 128 or dt_s <= 0.0:
         return 0
-    val log10v: f64 = (ne_log10_milli((1.0 + dt_s) as i64) as f64) / 1000.0
-    val wear: f64 = 1.0 + (pe_cycles as f64) / 1000.0
+    val safe_pe: i64 = if pe_cycles < 0: 0 else: pe_cycles
+    val dt_arg: i64 = if dt_s >= 1000000000000000000.0: 1000000000000000000 else: (1.0 + dt_s) as i64
+    val log10v: f64 = (ne_log10_milli(dt_arg) as f64) / 1000.0
+    val wear: f64 = 1.0 + (safe_pe as f64) / 1000.0
     val mag: f64 = p.ret_coef * log10v * wear
     val hi_factor: f64 = ((vt - 128) as f64) / 40.0
     (-(mag * hi_factor)) as i64
@@ -160,8 +171,10 @@ pub fn ne_disturb_delta(rd_count: i64, pd_count: i64, p: NeCellParams) -> i64:
     Appendix B). Disturb pushes cells UP (positive):
       delta = rd_coef * rd_count / 10000 + pd_coef * pd_count / 200
     rounded to the nearest Vt code. Monotonic non-decreasing in both counters."""
-    val rd: f64 = p.rd_coef * (rd_count as f64) / 10000.0
-    val pd: f64 = p.pd_coef * (pd_count as f64) / 200.0
+    val safe_rd: i64 = if rd_count < 0: 0 else: rd_count
+    val safe_pd: i64 = if pd_count < 0: 0 else: pd_count
+    val rd: f64 = p.rd_coef * (safe_rd as f64) / 10000.0
+    val pd: f64 = p.pd_coef * (safe_pd as f64) / 200.0
     ne_round_half(rd + pd)
 
 # ----------------------------------------------------------------------------

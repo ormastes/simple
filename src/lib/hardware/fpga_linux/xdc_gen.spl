@@ -7,7 +7,37 @@
 
 use std.nogc_sync_mut.io_runtime.{file_write_exact}
 
-extern fn rt_dir_create(path: text, recursive: bool) -> bool
+fn xdc_sanitize_comment(s: text) -> text:
+    s.replace("\r", " ").replace("\n", " ")
+
+fn xdc_is_safe_token(s: text) -> bool:
+    if s == "":
+        return false
+    var i = 0
+    while i < s.byte_len():
+        val ch = s.substring(i, i + 1)
+        val ok = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or
+            (ch >= "0" and ch <= "9") or ch == "_" or ch == "-" or
+            ch == "." or ch == "/" or ch == "[" or ch == "]"
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn xdc_sanitize_token(s: text) -> text:
+    if xdc_is_safe_token(s):
+        return s
+    var out: [text] = []
+    var i = 0
+    while i < s.byte_len():
+        val ch = s.substring(i, i + 1)
+        val ok = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or
+            (ch >= "0" and ch <= "9") or ch == "_" or ch == "-" or
+            ch == "." or ch == "/" or ch == "[" or ch == "]"
+        if ok:
+            out.push(ch)
+        i = i + 1
+    out.join("")
 
 # ============================================================================
 # Pin Assignment
@@ -29,15 +59,15 @@ impl PinAssignment:
 
     fn to_xdc() -> text:
         """Serialize this pin assignment to XDC format."""
-        val cmt = self.comment
-        val p = self.pin
-        val sig = self.signal
-        val ios = self.io_standard
+        val cmt = xdc_sanitize_comment(self.comment)
+        val p = xdc_sanitize_token(self.pin)
+        val sig = xdc_sanitize_token(self.signal)
+        val ios = xdc_sanitize_token(self.io_standard)
         var lines: [text] = []
         if cmt != "":
-            lines = lines.push("# {cmt}")
-        lines = lines.push("set_property PACKAGE_PIN {p} [get_ports {sig}]")
-        lines = lines.push("set_property IOSTANDARD {ios} [get_ports {sig}]")
+            lines.push("# {cmt}")
+        lines.push("set_property PACKAGE_PIN {p} [get_ports {sig}]")
+        lines.push("set_property IOSTANDARD {ios} [get_ports {sig}]")
         return lines.join("\n")
 
 # ============================================================================
@@ -53,19 +83,22 @@ pub struct ClockConstraint:
 impl ClockConstraint:
     static fn from_hz(name: text, hz: i64, pin: text) -> ClockConstraint:
         """Create a clock constraint from frequency in Hz."""
-        # period_ns = 1e9 / hz, stored as integer nanoseconds
-        var period = 0
+        # period_ns = 1e9 / hz, stored as integer nanoseconds (clamped >= 1 ns)
+        var period = 1
         if hz > 0:
-            period = 1000000000 / hz
+            val computed = 1000000000 / hz
+            period = if computed > 0: computed else: 1
         ClockConstraint(name: name, period_ns: period, pin: pin)
 
     fn to_xdc() -> text:
         """Serialize this clock constraint to XDC format."""
-        val half = self.period_ns / 2
-        val pns = self.period_ns
-        val nm = self.name
-        val pn = self.pin
-        "create_clock -period {pns}.000 -name {nm} -waveform {{0.000 {half}.000}} [get_ports {pn}]"
+        val pns = if self.period_ns > 0: self.period_ns else: 1
+        val half = pns / 2
+        val nm = xdc_sanitize_token(self.name)
+        val pn = xdc_sanitize_token(self.pin)
+        val open_b = "{"
+        val close_b = "}"
+        "create_clock -period {pns}.000 -name {nm} -waveform {open_b}0.000 {half}.000{close_b} [get_ports {pn}]"
 
 # ============================================================================
 # Timing Constraint
@@ -88,10 +121,10 @@ pub struct TimingConstraint:
 
 impl TimingConstraint:
     fn to_xdc() -> text:
-        val fp = self.from_pin
-        val tp = self.to_pin
+        val fp = xdc_sanitize_token(self.from_pin)
+        val tp = xdc_sanitize_token(self.to_pin)
         val vns = self.value_ns
-        val cmt = self.comment
+        val cmt = xdc_sanitize_comment(self.comment)
         var line = ""
         match self.kind:
             case MaxDelay:
@@ -136,7 +169,7 @@ impl XdcDocument:
 
     fn to_xdc() -> text:
         """Serialize the complete constraint document to XDC text."""
-        val bn = self.board_name
+        val bn = xdc_sanitize_comment(self.board_name)
         var lines: [text] = []
         lines = lines.push("## ============================================================================")
         lines = lines.push("## XDC Constraints for {bn}")
