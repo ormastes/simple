@@ -11,6 +11,40 @@ use std.nogc_sync_mut.tls.cipher.{tls_prf, tls_prf_hex}
 # to avoid NUL-byte truncation in wire data.
 
 # =============================================================================
+# PRIVATE VALIDATION HELPERS
+# =============================================================================
+
+val _HS_MAX_SESSION_ID_LEN = 32
+
+fn _hs_is_valid_hex(s: text) -> bool:
+    val n = s.byte_len()
+    if (n % 2) != 0:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val c = s.byte_at(i).to_i64()
+        val ok = (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _hs_is_valid_byte(v: i64) -> bool:
+    v >= 0 and v <= 255
+
+fn _hs_has_ext_type(extensions: [(i64, [i64])], ext_type: i64) -> bool:
+    for ext in extensions:
+        if ext[0] == ext_type:
+            return true
+    false
+
+fn _hs_has_ext_type_hex(extensions: [(i64, text)], ext_type: i64) -> bool:
+    for ext in extensions:
+        if ext[0] == ext_type:
+            return true
+    false
+
+# =============================================================================
 # HEX-SAFE HANDSHAKE MESSAGES
 # =============================================================================
 
@@ -30,9 +64,11 @@ fn build_handshake_message_hex(msg_type: i64, payload_hex: text) -> text:
 #   raw_hex: Hex-encoded handshake message
 # Returns: (type, length, payload_hex) tuple or nil on error
 fn parse_handshake_message_hex(raw_hex: text):
+    if not _hs_is_valid_hex(raw_hex):
+        return None
     val byte_count = hex_len(raw_hex)
     if byte_count < 4:
-        nil
+        None
     else:
         val msg_type = hex_byte_at(raw_hex, 0)
         val len_hi = hex_byte_at(raw_hex, 1)
@@ -41,7 +77,7 @@ fn parse_handshake_message_hex(raw_hex: text):
         val length = (len_hi * 65536) + (len_mid * 256) + len_lo
 
         if byte_count < (4 + length):
-            nil
+            None
         else:
             val payload_hex = hex_slice(raw_hex, 4, length)
             (msg_type, length, payload_hex)
@@ -55,55 +91,59 @@ fn parse_handshake_message_hex(raw_hex: text):
 #   extensions_hex: List of (type, data_hex) extension tuples
 # Returns: Hex-encoded ClientHello body
 fn build_client_hello_hex(version: i64, random_hex: text, session_id_hex: text, cipher_suites: [i64], extensions_hex: [(i64, text)]) -> text:
-    var result = u16_be_hex(version)
-    result = result + random_hex
+    var parts: [text] = []
+    parts.push(u16_be_hex(version))
+    parts.push(random_hex)
 
     # Session ID: length(1 byte) + data
     val sid_byte_len = hex_len(session_id_hex)
-    result = result + i64_to_hex_byte(sid_byte_len)
-    result = result + session_id_hex
+    parts.push(i64_to_hex_byte(sid_byte_len))
+    parts.push(session_id_hex)
 
     # Cipher suites: length(2 bytes) + suites(2 bytes each)
     val num_suites = cipher_suites.len()
     val suites_byte_len = num_suites * 2
-    result = result + u16_be_hex(suites_byte_len)
+    parts.push(u16_be_hex(suites_byte_len))
     var si = 0
     while si < num_suites:
-        result = result + u16_be_hex(cipher_suites[si])
+        parts.push(u16_be_hex(cipher_suites[si]))
         si = si + 1
 
     # Compression methods: length(1) + null(1)
-    result = result + i64_to_hex_byte(1)
-    result = result + i64_to_hex_byte(0)
+    parts.push(i64_to_hex_byte(1))
+    parts.push(i64_to_hex_byte(0))
 
     # Extensions (if any)
     val num_ext = extensions_hex.len()
     if num_ext > 0:
-        var ext_body = ""
+        var ext_parts: [text] = []
         var ei = 0
         while ei < num_ext:
             val ext_pair = extensions_hex[ei]
             val ext_type = ext_pair[0]
             val ext_data_hex = ext_pair[1]
-            ext_body = ext_body + u16_be_hex(ext_type)
-            ext_body = ext_body + u16_be_hex(hex_len(ext_data_hex))
-            ext_body = ext_body + ext_data_hex
+            ext_parts.push(u16_be_hex(ext_type))
+            ext_parts.push(u16_be_hex(hex_len(ext_data_hex)))
+            ext_parts.push(ext_data_hex)
             ei = ei + 1
-        result = result + u16_be_hex(hex_len(ext_body))
-        result = result + ext_body
+        val ext_body = ext_parts.join("")
+        parts.push(u16_be_hex(hex_len(ext_body)))
+        parts.push(ext_body)
     else:
         pass
 
-    result
+    parts.join("")
 
 # Parse ServerHello from hex-encoded data
 # Parameters:
 #   hex_data: Hex-encoded ServerHello payload
 # Returns: (version, random_hex, session_id_hex, cipher_suite, extensions_list) tuple or nil
 fn parse_server_hello_hex(hex_data: text):
+    if not _hs_is_valid_hex(hex_data):
+        return None
     val byte_count = hex_len(hex_data)
     if byte_count < 38:
-        nil
+        None
     else:
         val version_hi = hex_byte_at(hex_data, 0)
         val version_lo = hex_byte_at(hex_data, 1)
@@ -112,8 +152,10 @@ fn parse_server_hello_hex(hex_data: text):
         val random_hex = hex_slice(hex_data, 2, 32)
         val session_id_len = hex_byte_at(hex_data, 34)
 
-        if byte_count < (35 + session_id_len + 3):
-            nil
+        if session_id_len > _HS_MAX_SESSION_ID_LEN:
+            None
+        elif byte_count < (35 + session_id_len + 3):
+            None
         else:
             var session_id_hex = ""
             if session_id_len > 0:
@@ -126,9 +168,13 @@ fn parse_server_hello_hex(hex_data: text):
             val cipher_lo = hex_byte_at(hex_data, cipher_offset + 1)
             val cipher_suite = (cipher_hi * 256) + cipher_lo
 
-            # Compression method (1 byte) - skip
+            # Compression method (1 byte) - must be 0 in TLS 1.2+
+            val compression = hex_byte_at(hex_data, cipher_offset + 2)
+            if compression != 0:
+                return None
+
             val ext_offset = cipher_offset + 3
-            var extensions = []
+            var extensions: [(i64, text)] = []
 
             if byte_count > ext_offset:
                 val ext_hex = hex_slice(hex_data, ext_offset, byte_count - ext_offset)
@@ -158,10 +204,10 @@ fn build_finished_message_hex(verify_data_hex: text) -> text:
 #   hex_data: Hex-encoded Finished payload
 # Returns: Verify data hex (24 hex chars = 12 bytes) or nil
 fn parse_finished_message_hex(hex_data: text):
-    if hex_len(hex_data) == 12:
+    if hex_data.len() == 24 and _hs_is_valid_hex(hex_data):
         hex_data
     else:
-        nil
+        None
 
 # Build SNI extension as hex data
 # Parameters:
@@ -183,7 +229,9 @@ fn build_sni_extension_hex(hostname: text):
 #   hex_data: Hex-encoded extension data
 # Returns: List of (type, data_hex) extension tuples
 fn parse_extensions_hex(hex_data: text):
-    var extensions = []
+    var extensions: [(i64, text)] = []
+    if not _hs_is_valid_hex(hex_data):
+        return extensions
     val byte_count = hex_len(hex_data)
 
     if byte_count < 2:
@@ -192,17 +240,20 @@ fn parse_extensions_hex(hex_data: text):
         val ext_list_len_hi = hex_byte_at(hex_data, 0)
         val ext_list_len_lo = hex_byte_at(hex_data, 1)
         val ext_list_len = (ext_list_len_hi * 256) + ext_list_len_lo
+        val ext_end = 2 + ext_list_len
+        if ext_end > byte_count:
+            return []
         var offset = 2
 
-        var continue_parsing = offset < byte_count
+        var continue_parsing = offset < ext_end
         var loop_count = 0
         var max_loops = 100
 
         while continue_parsing and (loop_count < max_loops):
             loop_count = loop_count + 1
 
-            if (offset + 4) > byte_count:
-                continue_parsing = false
+            if (offset + 4) > ext_end:
+                return []
             else:
                 val ext_type_hi = hex_byte_at(hex_data, offset)
                 val ext_type_lo = hex_byte_at(hex_data, offset + 1)
@@ -214,14 +265,16 @@ fn parse_extensions_hex(hex_data: text):
 
                 offset = offset + 4
 
-                if (offset + ext_len) > byte_count:
-                    continue_parsing = false
+                if (offset + ext_len) > ext_end:
+                    return []
+                elif _hs_has_ext_type_hex(extensions, ext_type):
+                    return []
                 else:
                     val ext_data_hex = hex_slice(hex_data, offset, ext_len)
                     extensions.push((ext_type, ext_data_hex))
                     offset = offset + ext_len
 
-                    if offset >= byte_count:
+                    if offset >= ext_end:
                         continue_parsing = false
                     else:
                         pass
@@ -253,16 +306,18 @@ fn build_handshake_message(msg_type: i64, data: [i64]) -> (i64, i64, [i64]):
 fn parse_handshake_message(raw_data: [i64]) -> (i64, i64, [i64])?:
     val data_len = raw_data.len()
     if data_len < 4:
-        nil
+        None
     else:
         val msg_type = byte_at(raw_data, 0)
         val len_hi = byte_at(raw_data, 1)
         val len_mid = byte_at(raw_data, 2)
         val len_lo = byte_at(raw_data, 3)
+        if not _hs_is_valid_byte(msg_type) or not _hs_is_valid_byte(len_hi) or not _hs_is_valid_byte(len_mid) or not _hs_is_valid_byte(len_lo):
+            return None
         val length = (len_hi * 65536) + (len_mid * 256) + len_lo
 
         if data_len < (4 + length):
-            nil
+            None
         else:
             val payload = slice(raw_data, 4, 4 + length)
             (msg_type, length, payload)
@@ -324,27 +379,33 @@ fn build_client_hello(version: i64, random: [i64], session_id: [i64], cipher_sui
 fn parse_server_hello(data: [i64]) -> (i64, [i64], [i64], i64, [(i64, [i64])])?:
     val data_len = data.len()
     if data_len < 38:  # Minimum: 2 (version) + 32 (random) + 1 (session_id len) + 2 (cipher) + 1 (compression)
-        nil
+        None
     else:
         val version_hi = byte_at(data, 0)
         val version_lo = byte_at(data, 1)
-        val version = (version_hi * 256) + version_lo
-
-        val random = slice(data, 2, 34)
         val session_id_len = byte_at(data, 34)
+        if not _hs_is_valid_byte(version_hi) or not _hs_is_valid_byte(version_lo) or not _hs_is_valid_byte(session_id_len):
+            return None
+        val version = (version_hi * 256) + version_lo
+        val random = slice(data, 2, 34)
 
-        if data_len < (35 + session_id_len + 3):
-            nil
+        if session_id_len > _HS_MAX_SESSION_ID_LEN:
+            None
+        elif data_len < (35 + session_id_len + 3):
+            None
         else:
             val session_id = slice(data, 35, 35 + session_id_len)
             val cipher_offset = 35 + session_id_len
             val cipher_hi = byte_at(data, cipher_offset)
             val cipher_lo = byte_at(data, cipher_offset + 1)
+            val compression = byte_at(data, cipher_offset + 2)
+            if not _hs_is_valid_byte(cipher_hi) or not _hs_is_valid_byte(cipher_lo) or compression != 0:
+                return None
             val cipher_suite = (cipher_hi * 256) + cipher_lo
 
             # Compression method (1 byte) - always 0 in TLS 1.2+
             val ext_offset = cipher_offset + 3
-            var extensions = []
+            var extensions: [(i64, [i64])] = []
 
             if data_len > ext_offset:
                 extensions = parse_extensions(slice(data, ext_offset, data_len))
@@ -430,7 +491,7 @@ fn build_supported_groups_extension(groups: [i64]) -> (i64, [i64]):
 #   data: Extension data bytes
 # Returns: List of (type, data) extension tuples
 fn parse_extensions(data: [i64]) -> [(i64, [i64])]:
-    var extensions = []
+    var extensions: [(i64, [i64])] = []
     var offset = 0
     val data_len = data.len()
 
@@ -440,38 +501,46 @@ fn parse_extensions(data: [i64]) -> [(i64, [i64])]:
     else:
         val ext_list_len_hi = byte_at(data, 0)
         val ext_list_len_lo = byte_at(data, 1)
+        if not _hs_is_valid_byte(ext_list_len_hi) or not _hs_is_valid_byte(ext_list_len_lo):
+            return []
         val ext_list_len = (ext_list_len_hi * 256) + ext_list_len_lo
+        val ext_end = 2 + ext_list_len
+        if ext_end > data_len:
+            return []
         offset = 2
 
         # Parse individual extensions
-        var continue_parsing = offset < data_len
+        var continue_parsing = offset < ext_end
         var loop_count = 0
         var max_loops = 100
 
         while continue_parsing and (loop_count < max_loops):
             loop_count = loop_count + 1
 
-            if (offset + 4) > data_len:
-                continue_parsing = false
+            if (offset + 4) > ext_end:
+                return []
             else:
                 val ext_type_hi = byte_at(data, offset)
                 val ext_type_lo = byte_at(data, offset + 1)
-                val ext_type = (ext_type_hi * 256) + ext_type_lo
-
                 val ext_len_hi = byte_at(data, offset + 2)
                 val ext_len_lo = byte_at(data, offset + 3)
+                if not _hs_is_valid_byte(ext_type_hi) or not _hs_is_valid_byte(ext_type_lo) or not _hs_is_valid_byte(ext_len_hi) or not _hs_is_valid_byte(ext_len_lo):
+                    return []
+                val ext_type = (ext_type_hi * 256) + ext_type_lo
                 val ext_len = (ext_len_hi * 256) + ext_len_lo
 
                 offset = offset + 4
 
-                if (offset + ext_len) > data_len:
-                    continue_parsing = false
+                if (offset + ext_len) > ext_end:
+                    return []
+                elif _hs_has_ext_type(extensions, ext_type):
+                    return []
                 else:
                     val ext_data = slice(data, offset, offset + ext_len)
                     extensions.push((ext_type, ext_data))
                     offset = offset + ext_len
 
-                    if offset >= data_len:
+                    if offset >= ext_end:
                         continue_parsing = false
                     else:
                         pass
@@ -517,14 +586,11 @@ fn extension_type_name(ext_type: i64) -> text:
 #   ext_type: Extension type to find
 # Returns: Extension data or nil if not found
 fn find_extension(extensions: [(i64, [i64])], ext_type: i64) -> [i64]?:
-    var found = nil
     for ext in extensions:
         val current_type = ext[0]
         if current_type == ext_type:
-            found = ext[1]
-        else:
-            pass
-    found
+            return ext[1]
+    None
 
 # Compute verify data for Finished message
 # Parameters:

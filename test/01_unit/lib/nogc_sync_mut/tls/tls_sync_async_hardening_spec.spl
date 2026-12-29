@@ -1,0 +1,358 @@
+# Focused unit tests for TLS sync/async hardening and performance fixes.
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.nogc_sync_mut.tls.key_update.{
+    KeyUpdateResult,
+    tls13_key_update_parse,
+    tls13_key_update_emit,
+    tls13_key_update_emit_hex,
+    tls13_key_update_hkdf_label,
+    tls13_key_update_requires_response
+}
+use std.nogc_sync_mut.tls.utilities.{
+    i64_to_hex_byte,
+    hex_to_i64,
+    hex_byte_at,
+    hex_slice,
+    constant_time_compare_hex,
+    pad_to_length,
+    concat_bytes,
+    bytes_to_hex,
+    tls_sha256
+}
+use std.nogc_sync_mut.tls.record.{
+    parse_tls_record_hex,
+    parse_tls_record,
+    parse_alert_hex,
+    parse_alert
+}
+use std.nogc_sync_mut.tls.handshake.{
+    build_client_hello_hex,
+    parse_handshake_message_hex,
+    parse_handshake_message,
+    parse_server_hello_hex,
+    parse_server_hello,
+    parse_finished_message_hex,
+    parse_extensions,
+    parse_extensions_hex,
+    find_extension
+}
+use std.nogc_sync_mut.tls.cipher.{
+    tls_prf_sha256,
+    derive_keys,
+    derive_keys_hex
+}
+use std.nogc_sync_mut.tls.certificate.{TlsCertificate}
+use std.cert.x509_typed.{X509Cert}
+use std.nogc_async_mut.tls.ech.{
+    EchClientHelloType,
+    parse_ech_config_list,
+    parse_ech_config,
+    detect_ech_extension,
+    ech_grease_extension_data
+}
+
+fn _make_32_zeros() -> [i64]:
+    var out: [i64] = []
+    var i: i64 = 0
+    while i < 32:
+        out.push(0)
+        i = i + 1
+    out
+
+fn _make_valid_ech_config_list() -> [i64]:
+    # version=0xfe0d, length=12
+    # kem_id=0x0020, pk_len=1, pk=[0x42]
+    # max_name_len=64, name_len=1, name=['a'=97]
+    # suites_len=4, kdf=0x0001, aead=0x0001
+    val body: [i64] = [
+        0x00, 0x20,
+        0x00, 0x01, 0x42,
+        0x00, 0x40,
+        0x01, 97,
+        0x00, 0x04, 0x00, 0x01, 0x00, 0x01
+    ]
+    val body_len = body.len()
+    var cfg: [i64] = [0xfe, 0x0d, 0x00, body_len]
+    for b in body:
+        cfg.push(b)
+    var list: [i64] = [0x00, cfg.len()]
+    for b in cfg:
+        list.push(b)
+    list
+
+describe "TLS 1.3 KeyUpdate hardening":
+    it "parses valid requests and rejects invalid or wrong-length bodies":
+        match tls13_key_update_parse([0u8]):
+            KeyUpdateResult.Ok(msg):
+                expect(msg.request_update).to_equal(0)
+                expect(tls13_key_update_requires_response(msg)).to_equal(false)
+            KeyUpdateResult.Err(e):
+                fail("expected Ok(0), got: " + e)
+        match tls13_key_update_parse([1u8]):
+            KeyUpdateResult.Ok(msg):
+                expect(msg.request_update).to_equal(1)
+                expect(tls13_key_update_requires_response(msg)).to_equal(true)
+            KeyUpdateResult.Err(e):
+                fail("expected Ok(1), got: " + e)
+        match tls13_key_update_parse([2u8]):
+            KeyUpdateResult.Ok(_): fail("expected Err for value 2")
+            KeyUpdateResult.Err(_): expect(true).to_equal(true)
+        match tls13_key_update_parse([]):
+            KeyUpdateResult.Ok(_): fail("expected Err for empty body")
+            KeyUpdateResult.Err(_): expect(true).to_equal(true)
+
+    it "emits 5-byte KeyUpdate wire message and hex":
+        val emitted = tls13_key_update_emit(1)
+        expect(emitted.data.len()).to_equal(5)
+        expect(tls13_key_update_emit_hex(0)).to_equal("1800000100")
+        expect(tls13_key_update_emit_hex(1)).to_equal("1800000101")
+
+    it "builds RFC 8446 HkdfLabel with 17-byte 'tls13 traffic upd' label":
+        val lbl32 = tls13_key_update_hkdf_label(32)
+        expect(lbl32.len()).to_equal(21)
+        expect(lbl32[0].to_i64()).to_equal(0)
+        expect(lbl32[1].to_i64()).to_equal(32)
+        expect(lbl32[2].to_i64()).to_equal(17)
+        expect(lbl32[3].to_i64()).to_equal(116)   # 't'
+        expect(lbl32[19].to_i64()).to_equal(100)  # 'd'
+        expect(lbl32[20].to_i64()).to_equal(0)    # empty context
+
+        val lbl48 = tls13_key_update_hkdf_label(48)
+        expect(lbl48.len()).to_equal(21)
+        expect(lbl48[0].to_i64()).to_equal(0)
+        expect(lbl48[1].to_i64()).to_equal(48)
+
+        expect(tls13_key_update_hkdf_label(0).len()).to_equal(0)
+        expect(tls13_key_update_hkdf_label(-1).len()).to_equal(0)
+        expect(tls13_key_update_hkdf_label(65536).len()).to_equal(0)
+
+describe "TLS hex encoding bounds and correctness":
+    it "masks negative values correctly in i64_to_hex_byte":
+        expect(i64_to_hex_byte(-2)).to_equal("fe")
+        expect(i64_to_hex_byte(-1)).to_equal("ff")
+        expect(i64_to_hex_byte(256)).to_equal("00")
+        expect(i64_to_hex_byte(0)).to_equal("00")
+
+    it "bounds hex_to_i64, hex_byte_at, and hex_slice":
+        expect(hex_to_i64("")).to_equal(0)
+        expect(hex_to_i64("a")).to_equal(0)
+        expect(hex_to_i64("2a")).to_equal(42)
+
+        expect(hex_byte_at("abcd", -1)).to_equal(0)
+        expect(hex_byte_at("abcd", 2)).to_equal(0)
+        expect(hex_byte_at("abc", 1)).to_equal(0)
+        expect(hex_byte_at("abcd", 1)).to_equal(0xcd)
+
+        expect(hex_slice("abcd", -1, 2)).to_equal("")
+        expect(hex_slice("abcd", 5, 2)).to_equal("")
+        expect(hex_slice("abcd", 0, 0)).to_equal("")
+        expect(hex_slice("abcd", 1, 5)).to_equal("cd")
+
+    it "rejects invalid and odd-length hex in constant_time_compare_hex":
+        expect(constant_time_compare_hex("zz", "00")).to_equal(false)
+        expect(constant_time_compare_hex("ab", "abc")).to_equal(false)
+        expect(constant_time_compare_hex("0aFF", "0aff")).to_equal(true)
+        expect(constant_time_compare_hex("0a00", "0a01")).to_equal(false)
+
+    it "does not alias inputs in pad_to_length and concat_bytes":
+        val src: [i64] = [1, 2]
+        val padded = pad_to_length(src, 4)
+        val joined = concat_bytes(src, [3, 4])
+        expect(src).to_equal([1, 2])
+        expect(padded).to_equal([1, 2, 0, 0])
+        expect(joined).to_equal([1, 2, 3, 4])
+
+    it "computes FIPS 180-4 SHA-256 for abc":
+        expect(bytes_to_hex(tls_sha256([97, 98, 99]))).to_equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+describe "TLS record bounds":
+    it "rejects invalid hex, content type, and oversized length in parse_tls_record_hex":
+        expect(parse_tls_record_hex("1603030001zz").?).to_equal(false)
+        expect(parse_tls_record_hex("1603030001a").?).to_equal(false)
+        expect(parse_tls_record_hex("1303030000").?).to_equal(false)   # content_type 19
+        expect(parse_tls_record_hex("1803030000").?).to_equal(false)   # content_type 24
+        expect(parse_tls_record_hex("1603034801").?).to_equal(false)   # length 18433 > 18432
+        expect(parse_tls_record_hex("1603030002aabb").?).to_equal(true)
+
+    it "rejects out-of-range header bytes, invalid content type, and oversized length in parse_tls_record":
+        expect(parse_tls_record([22, 3, 3, 0, -1]).?).to_equal(false)
+        expect(parse_tls_record([19, 3, 3, 0, 0]).?).to_equal(false)
+        expect(parse_tls_record([22, 3, 3, 0x48, 0x01]).?).to_equal(false)
+        expect(parse_tls_record([22, 3, 3, 0, 1, 99]).?).to_equal(true)
+
+    it "validates alert hex and bytes":
+        expect(parse_alert_hex("02zz").?).to_equal(false)
+        expect(parse_alert_hex("022").?).to_equal(false)
+        expect(parse_alert_hex("0228").?).to_equal(true)
+        expect(parse_alert([-1, 0]).?).to_equal(false)
+        expect(parse_alert([2, 256]).?).to_equal(false)
+        expect(parse_alert([2, 40]).?).to_equal(true)
+
+describe "TLS handshake and extension bounds":
+    it "rejects invalid hex and out-of-range headers in handshake message parsers":
+        expect(parse_handshake_message_hex("01000001zz").?).to_equal(false)
+        expect(parse_handshake_message_hex("0100000").?).to_equal(false)
+        expect(parse_handshake_message([1, 0, 0, -1]).?).to_equal(false)
+        expect(parse_handshake_message([1, 0, 0, 1, 42]).?).to_equal(true)
+
+    it "builds ClientHello hex with extensions":
+        val ch = build_client_hello_hex(0x0303, "00".repeat(32), "", [0xc02f], [(0x0017, "")])
+        expect(ch).to_start_with("0303")
+        expect(ch).to_end_with("000400170000")
+
+    it "rejects invalid session_id_len and compression in ServerHello":
+        var sh = [0x03, 0x03]
+        for b in _make_32_zeros():
+            sh.push(b)
+        sh.push(0)       # session_id_len = 0
+        sh.push(0xc0)    # cipher hi
+        sh.push(0x2f)    # cipher lo
+        sh.push(0)       # compression = 0
+        expect(parse_server_hello(sh).?).to_equal(true)
+
+        var bad_comp = sh.slice(0, sh.len() - 1)
+        bad_comp.push(1) # compression = 1
+        expect(parse_server_hello(bad_comp).?).to_equal(false)
+
+        var bad_sid: [i64] = [0x03, 0x03]
+        for b in _make_32_zeros():
+            bad_sid.push(b)
+        bad_sid.push(33) # > 32
+        for b in _make_32_zeros():
+            bad_sid.push(b)
+        bad_sid.push(0)
+        bad_sid.push(0xc0)
+        bad_sid.push(0x2f)
+        bad_sid.push(0)
+        expect(parse_server_hello(bad_sid).?).to_equal(false)
+
+        val ok_sh = "0303" + "00".repeat(32) + "00c02f00"
+        expect(parse_server_hello_hex(ok_sh).?).to_equal(true)
+        val bad_sh_comp = "0303" + "00".repeat(32) + "00c02f01"
+        expect(parse_server_hello_hex(bad_sh_comp).?).to_equal(false)
+        val bad_sh_sid = "0303" + "00".repeat(32) + "21" + "00".repeat(33) + "c02f00"
+        expect(parse_server_hello_hex(bad_sh_sid).?).to_equal(false)
+        expect(parse_server_hello_hex("0303" + "zz".repeat(36)).?).to_equal(false)
+
+        var neg_sid: [i64] = [0x03, 0x03]
+        for b in _make_32_zeros():
+            neg_sid.push(b)
+        neg_sid.push(-5)
+        neg_sid.push(0xc0)
+        neg_sid.push(0x2f)
+        neg_sid.push(0)
+        expect(parse_server_hello(neg_sid).?).to_equal(false)
+
+    it "rejects invalid and odd hex in parse_finished_message_hex":
+        expect(parse_finished_message_hex("zzzzzzzzzzzzzzzzzzzzzzzz").?).to_equal(false)
+        expect(parse_finished_message_hex("00112233445566778899aabb0").?).to_equal(false)
+        expect(parse_finished_message_hex("00112233445566778899aabb").?).to_equal(true)
+
+    it "enforces ext_list_len and rejects duplicate or truncated extensions":
+        # Trailing bytes past ext_list_len=0 must not be parsed
+        expect(parse_extensions([0, 0, 0, 23, 0, 0]).len()).to_equal(0)
+        expect(parse_extensions_hex("000000170000").len()).to_equal(0)
+        # Truncated ext_list_len=10 with only 4 bytes following
+        expect(parse_extensions([0, 10, 0, 23, 0, 0]).len()).to_equal(0)
+        expect(parse_extensions_hex("000a00170000").len()).to_equal(0)
+        # Duplicate extension type 23
+        expect(parse_extensions([0, 8, 0, 23, 0, 0, 0, 23, 0, 0]).len()).to_equal(0)
+        expect(parse_extensions_hex("00080017000000170000").len()).to_equal(0)
+        # First-match semantics in find_extension
+        val exts: [(i64, [i64])] = [(16, [1]), (16, [2])]
+        expect(find_extension(exts, 16).unwrap()).to_equal([1])
+
+describe "TLS cipher PRF and key derivation bounds":
+    it "handles non-positive, oversized, and >640-byte PRF lengths":
+        expect(tls_prf_sha256([1, 2], [3, 4], 0).len()).to_equal(0)
+        expect(tls_prf_sha256([1, 2], [3, 4], -5).len()).to_equal(0)
+        expect(tls_prf_sha256([1, 2], [3, 4], 32769).len()).to_equal(0)
+        expect(tls_prf_sha256([1, 2], [3, 4], 700).len()).to_equal(700)
+
+    it "rejects negative lengths in derive_keys and derive_keys_hex":
+        val k = derive_keys([1, 2], _make_32_zeros(), _make_32_zeros(), -1, 16, 4)
+        expect(k.0.len()).to_equal(0)
+        expect(k.2.len()).to_equal(0)
+        val kh = derive_keys_hex("0102", "00".repeat(32), "00".repeat(32), 0, -16, 4)
+        expect(kh.2).to_equal("")
+
+describe "TLS ECH bounds and state validation":
+    it "parses a valid ECH config list":
+        val valid = _make_valid_ech_config_list()
+        val parsed = parse_ech_config_list(valid)
+        match parsed:
+            Some(list):
+                expect(list.configs.len()).to_equal(1)
+                expect(list.configs[0].contents.public_name).to_equal("a")
+                expect(list.configs[0].contents.cipher_suites.len()).to_equal(1)
+            None:
+                fail("expected valid ECH config list to parse")
+
+    it "rejects odd suites_len, trailing config bytes, and NUL in public_name":
+        val odd_suites: [i64] = [0, 14, 0xfe, 0x0d, 0, 10, 0, 1, 0, 1, 9, 0, 1, 1, 97, 0, 2, 1, 2, 3, 4]
+        expect(parse_ech_config_list(odd_suites).?).to_equal(false)
+        # Trailing unparsed byte inside config (length inflated by 1)
+        var inflated = _make_valid_ech_config_list()
+        inflated[1] = inflated[1] + 1
+        inflated[5] = inflated[5] + 1
+        inflated.push(0x99)
+        expect(parse_ech_config_list(inflated).?).to_equal(false)
+        # NUL byte in public_name
+        var nul_name = _make_valid_ech_config_list()
+        nul_name[14] = 0
+        expect(parse_ech_config_list(nul_name).?).to_equal(false)
+        # Negative offset
+        expect(parse_ech_config(nul_name, -1).?).to_equal(false)
+
+    it "validates ECH extension type, Inner length, and Outer enc_len bounds":
+        # Invalid ech_type_byte = 2
+        val bad_type: [i64] = [0, 14, 0xfe, 0x0d, 0, 10, 2, 0, 1, 0, 1, 0, 0, 0, 1, 2]
+        expect(detect_ech_extension(bad_type).?).to_equal(false)
+        # Inner with trailing byte (ext_data_len = 2 != 1)
+        val bad_inner: [i64] = [0, 6, 0xfe, 0x0d, 0, 2, 1, 0]
+        expect(detect_ech_extension(bad_inner).?).to_equal(false)
+        # Valid Inner (ext_data_len = 1)
+        val ok_inner: [i64] = [0, 5, 0xfe, 0x0d, 0, 1, 1]
+        match detect_ech_extension(ok_inner):
+            Some(p):
+                match p.ech_type:
+                    case EchClientHelloType.Inner: expect(true).to_equal(true)
+                    case EchClientHelloType.Outer: fail("expected Inner")
+            None:
+                fail("expected valid Inner ECH extension")
+        # Outer where enc_len=10 overflows ext_data_len=10 into trailing extension bytes
+        val bad_enc: [i64] = [
+            0, 20,
+            0xfe, 0x0d, 0, 10,
+            0, 0, 1, 0, 1, 0, 0, 10, 1, 2,
+            0, 23, 0, 0, 0, 0
+        ]
+        expect(detect_ech_extension(bad_enc).?).to_equal(false)
+
+    it "builds GREASE ECH extension when given >= 10 bytes":
+        expect(ech_grease_extension_data([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).len()).to_equal(74)
+
+describe "TLS certificate is_self_signed":
+    it "returns false when both subject and issuer CN are empty":
+        val empty_x509 = X509Cert(
+            version: 2,
+            serial: [],
+            sig_alg_oid: [],
+            issuer: [],
+            not_before_unix: 0,
+            not_after_unix: 0,
+            subject: [],
+            spki_alg_oid: [],
+            spki_params: [],
+            spki_key: [],
+            extensions: [],
+            sig_value: [],
+            signed: [],
+            sig_alg: [],
+            spki: []
+        )
+        val no_cn = TlsCertificate(raw_der: "", parsed: empty_x509, subject_cn: "", issuer_cn: "")
+        expect(no_cn.is_self_signed()).to_equal(false)
+        val same_cn = TlsCertificate(raw_der: "", parsed: empty_x509, subject_cn: "example.com", issuer_cn: "example.com")
+        expect(same_cn.is_self_signed()).to_equal(true)
