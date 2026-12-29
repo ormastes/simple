@@ -328,6 +328,7 @@ use simple_runtime::value::{
     rt_lexer_source_set as sffi_lexer_source_set, rt_lexer_source_slice as sffi_lexer_source_slice,
     rt_env_remove as sffi_env_remove, rt_env_set as sffi_env_set, rt_env_temp as sffi_env_temp,
     rt_set_debug_mode as sffi_set_debug_mode, rt_set_macro_trace as sffi_set_macro_trace,
+    rt_package_host_evidence as sffi_package_host_evidence,
     rt_platform_name as sffi_platform_name, rt_term_enable_ansi as sffi_term_enable_ansi,
 };
 use simple_runtime::value::sffi::config::{
@@ -3056,6 +3057,19 @@ pub fn rt_process_piped_exit_status_value(args: &[Value]) -> Result<Value, Compi
 pub fn rt_platform_name(_args: &[Value]) -> Result<Value, CompileError> {
     unsafe {
         let result = sffi_platform_name();
+        Ok(runtime_to_value(result))
+    }
+}
+
+/// Get native package host evidence string
+///
+/// Callable from Simple as: `rt_package_host_evidence()`
+///
+/// # Returns
+/// * String: "<triple>|<arch>|<libc>|<libc_version>" or "" when unsupported
+pub fn rt_package_host_evidence(_args: &[Value]) -> Result<Value, CompileError> {
+    unsafe {
+        let result = sffi_package_host_evidence();
         Ok(runtime_to_value(result))
     }
 }

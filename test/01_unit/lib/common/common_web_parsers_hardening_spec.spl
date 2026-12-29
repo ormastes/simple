@@ -1,0 +1,232 @@
+# Focused unit spec for Batch 75 Lane S47 hardening across common web parsers.
+
+use std.spipe.*
+use std.common.hpack.varint.{decode_prefix_int}
+use std.common.hpack.dynamic_table.{
+    dynamic_table_new,
+    dynamic_table_insert,
+    dynamic_table_resize,
+}
+use std.common.hpack.huffman_h2.{hpack_huffman_encode, hpack_huffman_decode}
+use std.common.html.character_references.{decode_character_references}
+use std.common.css.supports.{supports_registry_empty, evaluate_supports_condition}
+use std.common.css.media_query.{media_environment_screen, evaluate_media_query}
+use std.common.css.length.{length_context_no_percent, parse_length_px}
+use std.common.css.shorthand.{split_css_components}
+use std.common.cert.x509_typed.{x509_parse_pem, x509_parse_der, X509ParseResult}
+use std.common.elf.elf_image_v1.{
+    ELF_IMAGE_HEADER_BYTES_V1,
+    ELF_IMAGE_SHDR_BYTES_V1,
+    ElfImageHeaderV1,
+    ElfImageSectionV1,
+    elf_image_sections_v1,
+    elf_image_section_bytes_v1,
+    elf_image_first_load_vaddr_v1,
+}
+use std.common.c_parser.c_preprocessor.{c_preprocess}
+use std.common.js.types.js_types.{JsValue, JsObject, JsProperty}
+use std.common.js.builtins.json.{json_parse, escape_json_string}
+use std.common.js.builtins.object.{object_assign, array_join}
+use std.common.js.builtins.regexp.{RegExpObj, regexp_test, rx_compile}
+use std.common.js.builtins.string.{string_repeat, string_replaceAll}
+use std.common.js.builtins.typed_array.{
+    TypedArrayKind,
+    arraybuffer_new,
+    arraybuffer_slice,
+    typed_array_new,
+    typed_array_new_with_offset,
+    typed_array_get,
+    typed_array_set,
+    typed_array_copyWithin,
+    dataview_new,
+    dataview_getInt32,
+}
+use std.common.js.engine.js_error.{JsLogger, LogLevel}
+use std.common.js.engine.parser.{JsParser}
+use std.common.js.node.path_module.{path_dirname}
+
+fn _repeat_str(s: text, count: i64) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < count:
+        parts.push(s)
+        i = i + 1
+    parts.join("")
+
+fn _minimal_elf_bytes() -> [u8]:
+    var bytes: [u8] = []
+    var i: i64 = 0
+    while i < ELF_IMAGE_HEADER_BYTES_V1:
+        bytes.push(0u8)
+        i = i + 1
+    bytes[0] = 127u8
+    bytes[1] = 69u8
+    bytes[2] = 76u8
+    bytes[3] = 70u8
+    bytes[4] = 2u8
+    bytes[5] = 1u8
+    bytes
+
+describe "common web parsers hardening":
+    describe "hpack":
+        it "rejects invalid varint prefix width":
+            expect(decode_prefix_int([0u8], 0, 0).is_err()).to_equal(true)
+            expect(decode_prefix_int([0u8], 0, 9).is_err()).to_equal(true)
+
+        it "clamps negative dynamic table size and uses byte_len":
+            val neg = dynamic_table_new(-100)
+            expect(neg.max_size).to_equal(0)
+            val t0 = dynamic_table_new(100)
+            val t1 = dynamic_table_insert(t0, "k", "é")
+            expect(t1.current_size).to_equal(35)
+            val t2 = dynamic_table_resize(t1, -5)
+            expect(t2.max_size).to_equal(0)
+            expect(t2.current_size).to_equal(0)
+
+        it "roundtrips huffman bytes":
+            val raw: [u8] = [104u8, 101u8, 108u8, 108u8, 111u8]
+            val enc = hpack_huffman_encode(raw)
+            val dec = hpack_huffman_decode(enc, 0, enc.len())
+            expect(dec.is_ok()).to_equal(true)
+            expect(dec.unwrap().len()).to_equal(5)
+
+    describe "html":
+        it "decodes named and numeric character references":
+            expect(decode_character_references("&amp;&#233;&lt;")).to_equal("&é<")
+
+    describe "css":
+        it "bounds supports condition nesting depth":
+            val deep = _repeat_str("(", 80) + "display: flex" + _repeat_str(")", 80)
+            val res = evaluate_supports_condition(deep, supports_registry_empty())
+            expect(res).to_be_nil()
+
+        it "bounds media query nesting depth":
+            val deep = _repeat_str("(", 80) + "min-width: 10px" + _repeat_str(")", 80)
+            val res = evaluate_media_query(deep, media_environment_screen(800.0, 600.0))
+            expect(res).to_be_nil()
+
+        it "rejects bare dot and deeply nested calc":
+            val ctx = length_context_no_percent(16.0, 16.0)
+            expect(parse_length_px(".", ctx).ok).to_equal(false)
+            val deep = "calc(" + _repeat_str("(", 80) + "1px" + _repeat_str(")", 80) + ")"
+            expect(parse_length_px(deep, ctx).ok).to_equal(false)
+
+        it "splits css components":
+            val parts = split_css_components("1px solid rgb(1, 2, 3)")
+            expect(parts.len()).to_equal(3)
+
+    describe "cert":
+        it "rejects overlapping pem markers":
+            val res = x509_parse_pem("-----BEGIN CERTIFICATE-----END CERTIFICATE-----")
+            match res:
+                X509ParseResult.Err(_): expect(true).to_equal(true)
+                X509ParseResult.Ok(_): expect(false).to_equal(true)
+
+        it "rejects truncated der":
+            val res = x509_parse_der([0x30u8])
+            match res:
+                X509ParseResult.Err(_): expect(true).to_equal(true)
+                X509ParseResult.Ok(_): expect(false).to_equal(true)
+
+    describe "elf":
+        it "rejects overflowing section and segment bounds":
+            val bytes = _minimal_elf_bytes()
+            val hdr = ElfImageHeaderV1(
+                e_type: 2,
+                e_machine: 62,
+                e_entry: 0,
+                e_phoff: 9223372036854775800,
+                e_phnum: 4,
+                e_phentsize: 56,
+                e_shoff: 9223372036854775800,
+                e_shnum: 4,
+                e_shentsize: ELF_IMAGE_SHDR_BYTES_V1,
+                e_shstrndx: 0,
+            )
+            expect(elf_image_sections_v1(bytes, hdr).len()).to_equal(0)
+            val sec = ElfImageSectionV1(
+                sh_name: 0,
+                sh_type: 1,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: 9223372036854775800,
+                sh_size: 100,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 1,
+                sh_entsize: 0,
+            )
+            expect(elf_image_section_bytes_v1(bytes, sec)).to_be_nil()
+            expect(elf_image_first_load_vaddr_v1(bytes)).to_be_nil()
+
+    describe "c_parser":
+        it "bounds preprocessor conditional nesting":
+            val src = _repeat_str("#ifdef FOO\n", 140)
+            val (_, _, errors) = c_preprocess(src, {})
+            expect(errors.len()).to_be_greater_than(0)
+
+    describe "js":
+        it "rejects malformed json without hanging and caps depth":
+            expect(json_parse("[x]").is_err()).to_equal(true)
+            expect(json_parse('{"a":x}').is_err()).to_equal(true)
+            expect(json_parse('{foo}').is_err()).to_equal(true)
+            val deep = _repeat_str("[", 150) + _repeat_str("]", 150)
+            expect(json_parse(deep).is_err()).to_equal(true)
+
+        it "escapes control characters in json strings":
+            val ctrl = 8.chr() + 12.chr() + 1.chr()
+            expect(escape_json_string(ctrl)).to_equal('\b\f\u0001')
+
+        it "blocks prototype-polluting keys in object_assign":
+            var target = JsObject.create(1)
+            var source = JsObject.create(2)
+            source.properties.push(JsProperty.data(key: "__proto__", value: JsValue.Number(v: 1.0)))
+            source.properties.push(JsProperty.data(key: "constructor", value: JsValue.Number(v: 2.0)))
+            source.properties.push(JsProperty.data(key: "prototype", value: JsValue.Number(v: 3.0)))
+            source.properties.push(JsProperty.data(key: "safe", value: JsValue.Number(v: 4.0)))
+            val out = object_assign(target, [source])
+            expect(out.properties.len()).to_equal(1)
+            expect(out.properties[0].key).to_equal("safe")
+
+        it "bounds regexp nesting and quantifier integer overflow":
+            val deep_pat = _repeat_str("(", 80) + "a" + _repeat_str(")", 80)
+            val prog = rx_compile(deep_pat, false, false)
+            expect(prog.nodes.len()).to_be_greater_than(0)
+            val re = RegExpObj.create('a{99999999999999999999}', "")
+            expect(regexp_test(re, "a")).to_equal(false)
+
+        it "caps string_repeat and handles string_replaceAll":
+            expect(string_repeat("a", 100000000)).to_equal("")
+            expect(string_replaceAll("a-b-a", "a", "x")).to_equal("x-b-x")
+
+        it "guards arraybuffer and typed array bounds":
+            val neg = arraybuffer_new(-10)
+            expect(neg.byte_length).to_equal(0)
+            val buf = arraybuffer_new(4)
+            expect(arraybuffer_slice(buf, 3, 1).byte_length).to_equal(0)
+            val bad_view = typed_array_new_with_offset(buf, TypedArrayKind.Uint32, 3, 10)
+            expect(bad_view.length).to_equal(0)
+            val dv = dataview_new(buf, 0, 4)
+            expect(dataview_getInt32(dv, buf, 2)).to_equal(0)
+            var mut_buf = arraybuffer_new(4)
+            val view = typed_array_new(mut_buf, TypedArrayKind.Uint8)
+            view.typed_array_set(mut_buf, 0, JsValue.Number(v: 10.0))
+            view.typed_array_set(mut_buf, 1, JsValue.Number(v: 20.0))
+            view.typed_array_set(mut_buf, 2, JsValue.Number(v: 30.0))
+            view.typed_array_set(mut_buf, 3, JsValue.Number(v: 40.0))
+            view.typed_array_copyWithin(mut_buf, 2, 0, 4)
+            match typed_array_get(view, mut_buf, 2):
+                JsValue.Number(v): expect(v).to_equal(10.0)
+                _: expect(false).to_equal(true)
+
+        it "bounds js parser nesting depth":
+            val logger = JsLogger(level: LogLevel.Error)
+            val deep = _repeat_str("(", 50) + "1" + _repeat_str(")", 50)
+            var p = JsParser.create(deep, logger)
+            expect(p.parse_program().is_err()).to_equal(true)
+
+        it "handles utf8 paths in path_dirname":
+            val res = path_dirname([JsValue.String(v: "/café/file.txt")])
+            match res:
+                JsValue.String(v): expect(v).to_equal("/café")
+                _: expect(false).to_equal(true)

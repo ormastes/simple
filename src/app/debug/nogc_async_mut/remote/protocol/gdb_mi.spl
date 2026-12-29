@@ -20,11 +20,35 @@ fn _gdb_has_ctrl(value: text) -> bool:
     value.contains("\0") or value.contains("\r") or value.contains("\n")
 
 fn _gdb_valid_host(host: text) -> bool:
-    if host.trim() == "":
+    val n = host.byte_len()
+    if n == 0:
         return false
-    if _gdb_has_ctrl(host) or host.contains(" ") or host.contains("\t"):
+    val first = host.byte_at(0)
+    # Reject leading '-' (option injection) and '|' (GDB pipe target).
+    if first == 45 or first == 124:
         return false
+    var i = 0
+    while i < n:
+        val b = host.byte_at(i)
+        val is_lower = b >= 97 and b <= 122
+        val is_upper = b >= 65 and b <= 90
+        val is_digit = b >= 48 and b <= 57
+        val is_punct = b == 46 or b == 95 or b == 58 or b == 45 or b == 91 or b == 93
+        if not (is_lower or is_upper or is_digit or is_punct):
+            return false
+        i = i + 1
     true
+
+fn _gdb_split_complete_lines(buf: text) -> ([text], text):
+    val parts = buf.split("\n")
+    if parts.len() <= 1:
+        return ([], buf)
+    var complete: [text] = []
+    var i = 0
+    while i < parts.len() - 1:
+        complete.push(parts[i])
+        i = i + 1
+    (complete, parts[parts.len() - 1])
 
 fn _gdb_which(binary: text) -> text:
     val (stdout, _, exit_code) = process_run("which", [binary])
@@ -166,7 +190,8 @@ class GdbMiClient:
                 if buf.byte_len() + chunk.byte_len() > GDB_MI_MAX_READ_BUF:
                     return Err("GDB MI output buffer exceeded limit")
                 buf = buf + chunk
-                val lines = buf.split("\n")
+                val (lines, remainder) = _gdb_split_complete_lines(buf)
+                buf = remainder
                 for line in lines:
                     val trimmed = line.trim()
                     if not trimmed.contains("^"):
@@ -193,8 +218,6 @@ class GdbMiClient:
                         val msg = data.get("msg") ?? "unknown GDB error"
                         return Err("GDB error: {msg}")
                     return Ok(data)
-                if lines.len() > 0:
-                    buf = lines[lines.len() - 1]
             else:
                 thread_sleep_ms(10)
             iters = iters + 1

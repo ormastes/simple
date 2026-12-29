@@ -74,6 +74,11 @@ class Vm:
 
     me run() -> JsBrowserResult<JsValue>:
         while self.frames.len() > 0:
+            if self.stack.len() > self.max_stack:
+                return Err(js_script_error("VM stack overflow"))
+            val cur_frame = self.current_frame()
+            if cur_frame.ip < 0 or cur_frame.ip >= cur_frame.chunk.ops.len():
+                return Err(js_script_error("VM instruction pointer out of bounds"))
             val op = self.read_op()
             match op:
                 OpCode.LoadConst(idx):
@@ -176,11 +181,15 @@ class Vm:
                     self.push(_js_neg(operand))
 
                 OpCode.Jump(offset):
+                    if offset < 0 or offset > self.current_frame().chunk.ops.len():
+                        return Err(js_script_error("VM jump target out of bounds"))
                     self._set_ip(offset)
 
                 OpCode.JumpIfFalse(offset):
                     val cond = self.pop()
                     if not _is_truthy(cond):
+                        if offset < 0 or offset > self.current_frame().chunk.ops.len():
+                            return Err(js_script_error("VM jump target out of bounds"))
                         self._set_ip(offset)
 
                 OpCode.Call(argc):
@@ -201,6 +210,8 @@ class Vm:
                                     self.push(result)
                                 nil:
                                     self.logger.debug("Calling function id {id}")
+                                    if self.frames.len() >= self.max_frames:
+                                        return Err(js_script_error("Maximum call stack size exceeded"))
                                     # For user-defined functions: collect args, set up frame
                                     # The function chunk is stored in the function_chunks list
                                     if id >= 0 and id < self.function_chunks.len():
