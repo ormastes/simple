@@ -910,17 +910,16 @@ impl MirLowering:
             if val arr_hir = self.find_local_hir_type(local.id):
                 match arr_hir.kind:
                     case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
-                        if self.array_elem_needs_unit_or_opt_render_v1(elem) and self.enum_payload_element_renderable_v1(elem):
-                            val elem_arr_str = self.render_enum_payload_array_elements_v1(local, elem, debug)
+                        if self.enum_payload_element_renderable_v1(elem):
+                            val elem_arr_str = self.render_enum_payload_slot_text(local, arr_hir, false, debug)
                             self.mark_tagged_text_local(elem_arr_str.id)
                             self.fresh_text_temps[elem_arr_str.id] = true
                             return mir_operand_copy(elem_arr_str)
-                    case HirTypeKind.Dict(dk, dv):
-                        if self.dict_needs_typed_render_v1(dk, dv):
-                            val dict_str = self.render_typed_dict_text_v1(local, dk, dv, debug)
-                            self.mark_tagged_text_local(dict_str.id)
-                            self.fresh_text_temps[dict_str.id] = true
-                            return mir_operand_copy(dict_str)
+                    case HirTypeKind.Dict(_, _):
+                        val dict_str = self.render_enum_payload_slot_text(local, arr_hir, false, debug)
+                        self.mark_tagged_text_local(dict_str.id)
+                        self.fresh_text_temps[dict_str.id] = true
+                        return mir_operand_copy(dict_str)
                     case _: ()
             self.emit_enum_name_registrations_v1(local)
             val agg_op = MirOperand(kind: MirOperandKind.Const(
@@ -955,18 +954,16 @@ impl MirLowering:
                 case MirTypeKind.Tuple(field_types):
                     # AOT tuples have no runtime type tag (bare rt_alloc
                     # block, no rt_tuple_* runtime API) -- render
-                    # "(a, b, ...)" at COMPILE TIME via coerce_tuple_to_raw_str
-                    # below (mirrors the array-literal `.join()` lowering's
-                    # element splice). For `{t:?}` debug formatting, delegate
-                    # to render_tuple_from_word_v1 so unit/Optional elements
-                    # keep their debug form.
-                    if debug:
-                        if val tuple_hir = self.find_local_hir_type(local.id):
-                            match tuple_hir.kind:
-                                case HirTypeKind.Tuple(members):
-                                    if members.len() == field_types.len():
-                                        return mir_operand_copy(self.render_tuple_from_word_v1(local, members, true))
-                                case _: ()
+                    # "(a, b, ...)" via render_tuple_from_word_v1 when the
+                    # static HIR member types are known (tagged, temp-freed,
+                    # recursive over structs/dicts/Results/Optionals), else
+                    # fall back to coerce_tuple_to_raw_str.
+                    if val tuple_hir = self.find_local_hir_type(local.id):
+                        match tuple_hir.kind:
+                            case HirTypeKind.Tuple(members):
+                                if members.len() == field_types.len():
+                                    return mir_operand_copy(self.render_tuple_from_word_v1(local, members, debug))
+                            case _: ()
                     return mir_operand_copy(self.coerce_tuple_to_raw_str(local, field_types))
                 case MirTypeKind.Unit:
                     return mir_operand_copy(self.emit_interpolation_segment("()"))
@@ -992,6 +989,31 @@ impl MirLowering:
                         return mir_operand_copy(enum_any_local)
                     return mir_operand_copy(local)
                 case MirTypeKind.Struct(sym):
+                    if val found_struct_hir = self.find_local_hir_type(local.id):
+                        if self.nominal_interp_label(found_struct_hir) != "":
+                            return mir_operand_copy(self.render_enum_payload_slot_text(local, found_struct_hir, false, debug))
+                    if sym.is_valid():
+                        val sym_kind_check = enum_payload_nominal_kind(sym, self.symbols)
+                        if sym_kind_check == 1 or sym_kind_check == 2:
+                            val synth_struct_hir = HirType(kind: HirTypeKind.Named(sym, []), span: Span.empty())
+                            return mir_operand_copy(self.render_enum_payload_slot_text(local, synth_struct_hir, false, debug))
+                    val sv_rec_opt = self.struct_value_syms.get(local.id)
+                    var rec_raw_name = if sv_rec_opt != None: (sv_rec_opt ?? "") else: ""
+                    if rec_raw_name == "":
+                        rec_raw_name = self.mir_struct_symbol_name(sym)
+                    if rec_raw_name != "":
+                        val sv_rec_key = self.declared_struct_layout_key(rec_raw_name)
+                        if sv_rec_key != "" and self.struct_field_order.contains_key(sv_rec_key):
+                            var sv_rec_sym = self.struct_symbol_for_layout_key(sv_rec_key)
+                            if sv_rec_sym == None:
+                                val sv_lookup = self.symbols.lookup_or_invalid(concat_bare_nominal_name_v1(rec_raw_name))
+                                if sv_lookup.is_valid():
+                                    val sv_lk = enum_payload_nominal_kind(sv_lookup, self.symbols)
+                                    if sv_lk == 1 or sv_lk == 2:
+                                        sv_rec_sym = Some(sv_lookup)
+                            if val found_sv_sym = sv_rec_sym:
+                                val synth_sv_hir = HirType(kind: HirTypeKind.Named(found_sv_sym, []), span: Span.empty())
+                                return mir_operand_copy(self.render_enum_payload_slot_text(local, synth_sv_hir, false, debug))
                     var struct_label = self.local_nominal_interp_label(local)
                     if struct_label == "":
                         val sv_opt = self.struct_value_syms.get(local.id)
@@ -1033,6 +1055,27 @@ impl MirLowering:
                             self.mark_tagged_text_local(op_rt_local.id)
                             return mir_operand_copy(op_rt_local)
                         return mir_operand_copy(local)
+                    if val found_opaque_hir = self.find_local_hir_type(local.id):
+                        if self.nominal_interp_label(found_opaque_hir) != "":
+                            return mir_operand_copy(self.render_enum_payload_slot_text(local, found_opaque_hir, false, debug))
+                    var opaque_rec_raw = opaque_name
+                    var opaque_rec_key = self.declared_struct_layout_key(opaque_name)
+                    if opaque_rec_key == "" or not self.struct_field_order.contains_key(opaque_rec_key):
+                        val sv_op_rec = self.struct_value_syms.get(local.id)
+                        if sv_op_rec != None:
+                            opaque_rec_raw = sv_op_rec ?? ""
+                            opaque_rec_key = self.declared_struct_layout_key(opaque_rec_raw)
+                    if opaque_rec_key != "" and self.struct_field_order.contains_key(opaque_rec_key):
+                        var op_rec_sym = self.struct_symbol_for_layout_key(opaque_rec_key)
+                        if op_rec_sym == None:
+                            val op_lookup = self.symbols.lookup_or_invalid(concat_bare_nominal_name_v1(opaque_rec_raw))
+                            if op_lookup.is_valid():
+                                val op_lk = enum_payload_nominal_kind(op_lookup, self.symbols)
+                                if op_lk == 1 or op_lk == 2:
+                                    op_rec_sym = Some(op_lookup)
+                        if val found_op_sym = op_rec_sym:
+                            val synth_op_hir = HirType(kind: HirTypeKind.Named(found_op_sym, []), span: Span.empty())
+                            return mir_operand_copy(self.render_enum_payload_slot_text(local, synth_op_hir, false, debug))
                     var opaque_label = self.local_nominal_interp_label(local)
                     if opaque_label == "":
                         val op_bare = concat_bare_nominal_name_v1(opaque_name)
@@ -1238,9 +1281,8 @@ impl MirLowering:
                     val unit_txt = self.render_unit_interp_text_v1(field_local, member_unit_layout, false, Some(member_hir))
                     field_raw = self.bootstrap_coerce_to_raw_str(unit_txt)
                 elif member_label != "":
-                    var b_lbl = self.builder
-                    field_raw = b_lbl.emit_const_str(member_label)
-                    self.builder = b_lbl
+                    val rec_txt = self.render_enum_payload_slot_text(field_local, member_hir, false, false)
+                    field_raw = self.bootstrap_coerce_to_raw_str(rec_txt)
                 elif member_enum_owner >= 0:
                     val enum_txt = self.render_enum_interp_text(field_local, member_enum_owner, Some(member_hir))
                     field_raw = self.bootstrap_coerce_to_raw_str(enum_txt)
