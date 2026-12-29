@@ -7,10 +7,10 @@ issuer, audience, authorized party (`azp`), required timestamps (`exp`, `iat`, `
 and transaction `nonce`.
 """
 
+use std.common.crypto.constant_time.{constant_time_compare}
 use std.common.json.value.{json_value_field, json_value_has, json_value_items}
 use std.common.jwt.decode.{json_audience_has, json_check_text_members, json_parse_claims, json_parse_unique_object, json_value_plain_text}
 use std.common.jwt.claims.{get_claim, numeric_date_seconds}
-use std.common.jwt.encode.{base64url_decode}
 use std.common.jwt.verify.{verify_jwt_with_jwks}
 
 # ============================================================================
@@ -63,6 +63,13 @@ pub struct IdTokenClaims:
             email: email_val,
             name: name_val
         ))
+
+fn _sat_add_i64(a: i64, b: i64) -> i64:
+    if b > 0 and a > 9223372036854775807 - b:
+        return 9223372036854775807
+    if b < 0 and a < -9223372036854775808 - b:
+        return -9223372036854775808
+    a + b
 
 fn _id_token_time(raw: text, round_up: bool) -> Result<i64, text>:
     val seconds = match numeric_date_seconds(raw, round_up):
@@ -130,32 +137,37 @@ impl IdTokenValidator:
             val name = json_value_plain_text(entry)
             if name == "" or (name != self.expected_audience and not self.trusted_audiences.contains(name)):
                 return Err("audience {name} is not trusted")
-        if expected_nonce != "" and claims.nonce != expected_nonce:
+        if self.clock_skew_seconds < 0:
+            return Err("invalid negative clock skew")
+        if expected_nonce != "" and not constant_time_compare(claims.nonce, expected_nonce):
             return Err("OIDC nonce mismatch")
 
-        if now_seconds >= claims.expiry + self.clock_skew_seconds:
+        if now_seconds >= _sat_add_i64(claims.expiry, self.clock_skew_seconds):
             return Err("ID token expired at {claims.expiry}, current time {now_seconds}")
-        if claims.issued_at > now_seconds + self.clock_skew_seconds:
+        if claims.issued_at > _sat_add_i64(now_seconds, self.clock_skew_seconds):
             return Err("ID token issued_at {claims.issued_at} is in the future")
         if nbf_raw != "":
             val nbf_val = _id_token_time(nbf_raw, true)?
-            if now_seconds + self.clock_skew_seconds < nbf_val:
+            if _sat_add_i64(now_seconds, self.clock_skew_seconds) < nbf_val:
                 return Err("ID token not valid before {nbf_val}")
 
         Ok(claims)
 
     pub fn validate_claims(claims: IdTokenClaims) -> Result<(), text>:
-        """Check issuer, audience, and expiration of claims built by hand."""
+        """Check issuer, subject, audience, and expiration of claims built by hand."""
+        if self.clock_skew_seconds < 0:
+            return Err("invalid negative clock skew")
         if claims.issuer != self.expected_issuer:
             return Err("issuer mismatch: expected {self.expected_issuer}, got {claims.issuer}")
-
-        if claims.audience != self.expected_audience:
+        if claims.subject == "":
+            return Err("missing required claim: sub")
+        if self.expected_audience == "" or claims.audience != self.expected_audience:
             return Err("audience mismatch: expected {self.expected_audience}, got {claims.audience}")
 
         if claims.expiry <= 0:
             return Err("token has no expiry")
         val now = _now_seconds()?
-        if now >= claims.expiry + self.clock_skew_seconds:
+        if now >= _sat_add_i64(claims.expiry, self.clock_skew_seconds):
             return Err("token expired at {claims.expiry}, current time {now}")
 
         Ok(())
