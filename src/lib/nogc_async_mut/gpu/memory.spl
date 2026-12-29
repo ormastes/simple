@@ -15,6 +15,8 @@ use std.nogc_async_mut.torch.sffi.{
 use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free, rt_ptr_read_i32, rt_ptr_write_i64}
 use std.common.binary_io.{f32_from_bits}
 
+val _GPU_MAX_I64: i64 = 9223372036854775807
+
 class GpuArray<T>:
     backend: GpuBackend
     device_id: i64
@@ -23,6 +25,8 @@ class GpuArray<T>:
     host_buf: [f32]          # CPU/None_ backend store — gives upload/download round-trip parity with GPU backends
 
     fn size_bytes() -> i64:
+        if self.count <= 0 or self.count > _GPU_MAX_I64 / 4:
+            return 0
         self.count * 4
 
     me upload(data: [f32]) -> bool:
@@ -36,12 +40,14 @@ class GpuArray<T>:
             On CPU/None_ backend the data is stored host-side so that
             download() round-trips identically to the GPU backends.
         """
-        if data.len() != self.count:
+        if self.count < 0 or data.len() != self.count:
             eprint("GpuArray.upload: size mismatch — expected " + self.count.to_text() + " got " + data.len().to_text())
             return false
 
         match self.backend:
             case GpuBackend.Cuda:
+                if self.count == 0 or self.count > _GPU_MAX_I64 / 8:
+                    return false
                 var host_f64: [f64] = []
                 var i = 0
                 while i < data.len():
@@ -130,7 +136,7 @@ class GpuArray<T>:
                     return empty
 
                 val buffer_size = self.count
-                if buffer_size <= 0:
+                if buffer_size <= 0 or buffer_size > _GPU_MAX_I64 / 4:
                     rt_torch_free(cpu_handle)
                     var empty: [f32] = []
                     return empty
@@ -149,9 +155,10 @@ class GpuArray<T>:
                     var empty: [f32] = []
                     return empty
 
+                val read_count = if copied < buffer_size: copied else: buffer_size
                 var result: [f32] = []
                 var i = 0
-                while i < copied:
+                while i < read_count:
                     val bits = rt_ptr_read_i32(raw_ptr, i * 4)
                     result.push(f32_from_bits(bits as u32))
                     i = i + 1
@@ -242,14 +249,23 @@ class GpuArray<T>:
             rt_torch_free(self.torch_handle)
 
 fn gpu_alloc<T>(gpu: Gpu, count: i64) -> GpuArray<T>:
+    val safe_count = if count > 0: count else: 0
     match gpu.backend:
         case GpuBackend.Cuda:
-            val cpu_handle = rt_torch_tensor_zeros([count])
+            if safe_count == 0 or safe_count > _GPU_MAX_I64 / 8:
+                return GpuArray(
+                    backend: GpuBackend.Cuda,
+                    device_id: gpu.device_id,
+                    count: 0,
+                    torch_handle: 0,
+                    host_buf: []
+                )
+            val cpu_handle = rt_torch_tensor_zeros([safe_count])
             if spl_i64_is_zero(cpu_handle) != 0:
                 return GpuArray(
                     backend: GpuBackend.Cuda,
                     device_id: gpu.device_id,
-                    count: count,
+                    count: safe_count,
                     torch_handle: 0,
                     host_buf: []
                 )
@@ -259,7 +275,7 @@ fn gpu_alloc<T>(gpu: Gpu, count: i64) -> GpuArray<T>:
             GpuArray(
                 backend: GpuBackend.Cuda,
                 device_id: gpu.device_id,
-                count: count,
+                count: safe_count,
                 torch_handle: gpu_handle,
                 host_buf: []
             )
@@ -268,13 +284,13 @@ fn gpu_alloc<T>(gpu: Gpu, count: i64) -> GpuArray<T>:
             # returns `count` zeros on both paths.
             var zeros: [f32] = []
             var i = 0
-            while i < count:
+            while i < safe_count:
                 zeros.push(0.0f32)
                 i = i + 1
             GpuArray(
                 backend: GpuBackend.None_,
                 device_id: -1,
-                count: count,
+                count: safe_count,
                 torch_handle: 0,
                 host_buf: zeros
             )

@@ -52,31 +52,34 @@ fn make_deterministic_plan(
 
 fn request_signature(requests: [PlacementRequest], budget: PlacementBudget) -> text:
     val sorted = _stable_sort_requests(requests)
-    var seed = budget.device_bytes.to_text()
-    seed = seed + "|" + budget.host_pinned_bytes.to_text()
-    seed = seed + "|" + budget.host_hot_bytes.to_text()
-    seed = seed + "|" + budget.staging_bytes.to_text()
-    seed = seed + "|" + budget.driver_queue_bytes.to_text()
-    seed = seed + "|" + budget.manifest_cache_bytes.to_text()
-    seed = seed + "|" + budget.runtime_base_bytes.to_text()
-    seed = seed + "|reqs=" + sorted.len().to_text()
+    var parts: [text] = [
+        budget.device_bytes.to_text(),
+        "|", budget.host_pinned_bytes.to_text(),
+        "|", budget.host_hot_bytes.to_text(),
+        "|", budget.staging_bytes.to_text(),
+        "|", budget.driver_queue_bytes.to_text(),
+        "|", budget.manifest_cache_bytes.to_text(),
+        "|", budget.runtime_base_bytes.to_text(),
+        "|reqs=", sorted.len().to_text()
+    ]
 
     var i = 0
     while i < sorted.len():
         val req = sorted[i]
-        seed = seed + "|" + req.object.object_slot.to_text()
-        seed = seed + "/"
-        seed = seed + req.object.generation.to_text()
-        seed = seed + ":"
-        seed = seed + req.expected_reuse_distance.to_text()
-        seed = seed + ":"
-        seed = seed + req.transfer_cost_hint.value.to_text()
-        seed = seed + ":"
-        seed = seed + request_retain_score(req).to_text()
-        seed = seed + ":"
-        seed = seed + req.affinity_group.value.to_text()
+        parts.push("|")
+        parts.push(req.object.object_slot.to_text())
+        parts.push("/")
+        parts.push(req.object.generation.to_text())
+        parts.push(":")
+        parts.push(req.expected_reuse_distance.to_text())
+        parts.push(":")
+        parts.push(req.transfer_cost_hint.value.to_text())
+        parts.push(":")
+        parts.push(request_retain_score(req).to_text())
+        parts.push(":")
+        parts.push(req.affinity_group.value.to_text())
         i = i + 1
-    seed
+    parts.join("")
 
 fn make_plan_from_requests(requests: PlacementRequestArenaRef, budget: PlacementBudget) -> PlacementPlan:
     val synthetic = _synthesize_plan_requests(requests)
@@ -118,14 +121,21 @@ fn _estimate_cost(requests: [PlacementRequest], budget: PlacementBudget) -> Cost
         i = i + 1
 
     val effective_count = if request_count == 0: 1 else: request_count
+    val dev_b: u64 = if budget.device_bytes > 0: budget.device_bytes as u64 else: 0u64
+    val stg_b: u64 = if budget.staging_bytes > 0: budget.staging_bytes as u64 else: 0u64
+    val hot_b: u64 = if budget.host_hot_bytes > 0: budget.host_hot_bytes as u64 else: 0u64
+    val drv_b: u64 = if budget.driver_queue_bytes > 0: budget.driver_queue_bytes as u64 else: 0u64
+    val pin_b: u64 = if budget.host_pinned_bytes > 0: budget.host_pinned_bytes as u64 else: 0u64
+    val base_b: u64 = if budget.runtime_base_bytes > 0: budget.runtime_base_bytes as u64 else: 0u64
+    val man_b: u64 = if budget.manifest_cache_bytes > 0: budget.manifest_cache_bytes as u64 else: 0u64
     val normalized_host_to_device = if request_count == 0:
-        budget.staging_bytes
+        stg_b
     else:
-        host_to_device_bytes % (budget.device_bytes + budget.staging_bytes + 1)
+        host_to_device_bytes % (dev_b + stg_b + 1u64)
     val normalized_device_to_host = if request_count == 0:
-        budget.host_pinned_bytes
+        pin_b
     else:
-        device_to_host_bytes % (budget.host_hot_bytes + budget.driver_queue_bytes + 1)
+        device_to_host_bytes % (hot_b + drv_b + 1u64)
 
     val confidence_milli = if budget.runtime_base_bytes > 0:
         900
@@ -135,13 +145,13 @@ fn _estimate_cost(requests: [PlacementRequest], budget: PlacementBudget) -> Cost
         500
 
     CostEstimate(
-        cpu_work: cpu_work + budget.runtime_base_bytes as u64,
-        simd_work: simd_work + budget.host_pinned_bytes as u64,
-        gpu_work: gpu_work + budget.host_hot_bytes as u64,
+        cpu_work: cpu_work + base_b,
+        simd_work: simd_work + pin_b,
+        gpu_work: gpu_work + hot_b,
         host_to_device_bytes: normalized_host_to_device,
         device_to_host_bytes: normalized_device_to_host,
-        ssd_read_bytes: ssd_read_bytes + budget.driver_queue_bytes,
-        ssd_write_bytes: ssd_write_bytes + budget.manifest_cache_bytes,
+        ssd_read_bytes: ssd_read_bytes + drv_b,
+        ssd_write_bytes: ssd_write_bytes + man_b,
         synchronization_points: if effective_count > 1: effective_count as u32 else: 1,
         predicted_latency_us: if predicted_latency_us == 0: 0 else: predicted_latency_us,
         confidence_milli: confidence_milli
