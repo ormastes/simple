@@ -819,3 +819,193 @@ fn probe() -> i64:
 "#;
     assert_eq!(run_jit_function(source, "probe"), 0);
 }
+
+/// seed_jit_accepts_accessor_argument_other_int_type_2026-12-23:
+/// Decision 21 amendment 1: `f(bytes.pop())` with `bytes: [u8]` into `i64` (or
+/// any other plain type, or a type alias of a plain type) must be refused at
+/// HIR lowering, while aliases of optional types remain accepted.
+#[test]
+fn accessor_argument_other_int_type_and_type_alias_are_refused() {
+    for (label, source, want_fragment) in [
+        (
+            "u8_pop_into_i64",
+            "fn take(n: i64) -> i64:\n    n + 1\nfn main() -> i64:\n    var bytes: [u8] = [5]\n    take(bytes.pop())\n",
+            "optional 'i64?' value from `.pop()` into non-optional parameter (declared 'i64')",
+        ),
+        (
+            "u8_first_into_i64",
+            "fn take(n: i64) -> i64:\n    n + 1\nfn main() -> i64:\n    val bytes: [u8] = [5]\n    take(bytes.first())\n",
+            "optional 'i64?' value from `.first()` into non-optional parameter (declared 'i64')",
+        ),
+        (
+            "u8_last_into_i64",
+            "fn take(n: i64) -> i64:\n    n + 1\nfn main() -> i64:\n    val bytes: [u8] = [5]\n    take(bytes.last())\n",
+            "optional 'i64?' value from `.last()` into non-optional parameter (declared 'i64')",
+        ),
+        (
+            "alias_of_i64_same_elem",
+            "type Count = i64\nfn take(n: Count) -> i64:\n    n + 1\nfn main() -> i64:\n    var xs: [i64] = [5]\n    take(xs.pop())\n",
+            "optional 'i64?' value from `.pop()` into non-optional parameter (declared 'i64')",
+        ),
+        (
+            "alias_of_i64_other_elem",
+            "type Count = i64\nfn take(n: Count) -> i64:\n    n + 1\nfn main() -> i64:\n    var bytes: [u8] = [5]\n    take(bytes.pop())\n",
+            "optional 'i64?' value from `.pop()` into non-optional parameter (declared 'i64')",
+        ),
+        (
+            "forward_alias_of_i64",
+            "type Count = i64\nfn main() -> i64:\n    var bytes: [u8] = [5]\n    later(bytes.last())\nfn later(n: Count) -> i64:\n    n + 1\n",
+            "optional 'i64?' value from `.last()` into non-optional parameter (declared 'i64')",
+        ),
+        (
+            "method_alias_of_i64",
+            "type Count = i64\nstruct Sink:\n    k: i64\n    fn take(n: Count) -> i64:\n        n + 1\nfn main() -> i64:\n    var bytes: [u8] = [5]\n    Sink(k: 0).take(bytes.pop())\n",
+            "optional 'i64?' value from `.pop()` into non-optional parameter (declared 'i64')",
+        ),
+        (
+            "u8_pop_into_f64",
+            "fn take_f(x: f64) -> f64:\n    x + 1.0\nfn main() -> i64:\n    var bytes: [u8] = [5]\n    take_f(bytes.pop()) as i64\n",
+            "optional 'f64?' value from `.pop()` into non-optional parameter (declared 'f64')",
+        ),
+        (
+            "f64_pop_into_f32",
+            "fn take_f32(x: f32) -> f32:\n    x\nfn main() -> i64:\n    var fs: [f64] = [2.5]\n    take_f32(fs.pop()) as i64\n",
+            "optional 'f32?' value from `.pop()` into non-optional parameter (declared 'f32')",
+        ),
+        (
+            "alias_of_f64_u8_pop",
+            "type Real = f64\nfn take_r(x: Real) -> f64:\n    x + 1.0\nfn main() -> i64:\n    var bytes: [u8] = [5]\n    take_r(bytes.pop()) as i64\n",
+            "optional 'f64?' value from `.pop()` into non-optional parameter (declared 'f64')",
+        ),
+    ] {
+        let ast = Parser::new(source).parse().expect(label);
+        let err = hir::lower(&ast)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: expected compile error, got Ok"))
+            .to_string();
+        assert!(err.contains(want_fragment), "{label}: got {err}");
+    }
+
+    let opt_alias_source = r#"
+type MaybeCount = i64?
+fn accept(n: MaybeCount) -> i64:
+    n ?? 9
+fn main() -> i64:
+    var full: [i64] = [5]
+    var empty: [i64] = []
+    accept(full.pop()) * 10 + accept(empty.pop())
+"#;
+    assert_eq!(run_jit(opt_alias_source), 59);
+
+    let unwrapped_source = r#"
+type Count = i64
+fn take(n: Count) -> i64:
+    n + 1
+fn main() -> i64:
+    var bytes: [u8] = [5u8]
+    val a = take(bytes.pop().unwrap() as i64)
+    val b = take((bytes.pop() ?? 2u8) as i64)
+    a * 10 + b
+"#;
+    assert_eq!(run_jit(unwrapped_source), 63);
+
+    let opt_float_cross_source = r#"
+type MaybeReal = f64?
+fn take_opt_f(x: f64?) -> f64:
+    x ?? 9.5
+fn take_opt_alias(x: MaybeReal) -> f64:
+    x ?? 9.5
+fn take_opt_f32(x: f32?) -> f32:
+    x ?? 9.5f32
+fn main() -> i64:
+    var full_u8: [u8] = [5u8]
+    var empty_u8: [u8] = []
+    var full_u8_b: [u8] = [7u8]
+    var empty_u8_b: [u8] = []
+    var full_f64: [f64] = [3.5]
+    var empty_f64: [f64] = []
+    var bad: i64 = 0
+    if take_opt_f(full_u8.pop()) != 5.0: bad = bad + 1
+    if take_opt_f(empty_u8.pop()) != 9.5: bad = bad + 2
+    if take_opt_alias(full_u8_b.pop()) != 7.0: bad = bad + 4
+    if take_opt_alias(empty_u8_b.pop()) != 9.5: bad = bad + 8
+    if take_opt_f32(full_f64.pop()) != 3.5f32: bad = bad + 16
+    if take_opt_f32(empty_f64.pop()) != 9.5f32: bad = bad + 32
+    bad
+"#;
+    assert_eq!(run_jit(opt_float_cross_source), 0);
+}
+
+/// seed_compiled_kernel_launch_does_nothing_2026-12-23:
+/// `kernel<<<grid: g, block: b>>>(args)` must lower to `gpu_launch_emulated`
+/// and execute every work-item in JIT, and refuse missing launcher / bad dims.
+#[test]
+fn kernel_launch_executes_emulated_work_items_in_jit() {
+    let source = r#"
+var _acc: i64 = 0
+var _exec_gx: i64 = 0
+var _exec_lx: i64 = 0
+fn gpu_launch_emulated(grid: (i64, i64, i64), block: (i64, i64, i64), kernel: fn()) -> i64:
+    val (gx, gy, gz) = grid
+    val (bx, by, bz) = block
+    var count: i64 = 0
+    var cx: i64 = 0
+    while cx < gx * gy * gz:
+        _exec_gx = cx
+        var tx: i64 = 0
+        while tx < bx * by * bz:
+            _exec_lx = tx
+            kernel()
+            count = count + 1
+            tx = tx + 1
+        cx = cx + 1
+    count
+fn mark(out: [i64], tag: i64):
+    _acc = _acc + out[0] + tag + _exec_gx * 10 + _exec_lx
+fn main() -> i64:
+    val out: [i64] = [100]
+    val n1 = mark<<<grid: 1, block: 2>>>(out, 7)
+    val n2 = mark<<<grid: (2, 1, 1), block: (2, 1, 1)>>>(out, 1)
+    n1 * 10000 + n2 * 1000 + _acc
+"#;
+    // First launch: 2 items: (100+7+0) + (100+7+1) = 215
+    // Second launch: 4 items: (100+1+0)+(100+1+1)+(100+1+10)+(100+1+11) = 426
+    // Total _acc = 641; n1 = 2, n2 = 4 -> 24641
+    assert_eq!(run_jit(source), 24641);
+
+    let missing_launcher = r#"
+fn mark(tag: i64):
+    pass_dn
+fn main() -> i64:
+    mark<<<grid: 1, block: 2>>>(7)
+    0
+"#;
+    let ast = Parser::new(missing_launcher).parse().expect("parse missing launcher");
+    let err = hir::lower(&ast).expect_err("must reject launch without gpu_launch_emulated").to_string();
+    assert!(err.contains("gpu_launch_emulated"), "unexpected error: {err}");
+
+    let bad_grid = r#"
+fn gpu_launch_emulated(grid: (i64, i64, i64), block: (i64, i64, i64), kernel: fn()) -> i64:
+    0
+fn mark():
+    pass_dn
+fn main() -> i64:
+    mark<<<grid: "bad", block: 2>>>()
+    0
+"#;
+    let ast = Parser::new(bad_grid).parse().expect("parse bad grid");
+    let err = hir::lower(&ast).expect_err("must reject non-int/non-3tuple grid").to_string();
+    assert!(err.contains("grid must be an int or a 3-tuple of ints"), "unexpected error: {err}");
+
+    for (label, slot_expr, want) in [
+        ("neg_shared", "shared: -1", "shared slot must be a non-negative int byte count"),
+        ("neg_stream", "stream: -1", "stream slot must be a non-negative int handle or CudaStream"),
+    ] {
+        let src = format!(
+            "fn gpu_launch_emulated(grid: (i64, i64, i64), block: (i64, i64, i64), kernel: fn()) -> i64:\n    0\nfn mark():\n    pass_dn\nfn main() -> i64:\n    mark<<<grid: 1, block: 2, {slot_expr}>>>()\n    0\n"
+        );
+        let ast = Parser::new(&src).parse().expect(label);
+        let err = hir::lower(&ast).expect_err(label).to_string();
+        assert!(err.contains(want), "{label}: unexpected error: {err}");
+    }
+}

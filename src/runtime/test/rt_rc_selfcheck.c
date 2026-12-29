@@ -391,6 +391,78 @@ int main(int argc, char** argv) {
               "empty rc table early returns cleanly on retain/release");
     }
 
+    printf("(m) RtCoreRcWalk inline stack fast path, boundary=16, spill>16, empty leaf fast path\n");
+    {
+        /* Empty array and empty dict leaf fast path (with cycle check on and off). */
+        int64_t empty_a = arr();
+        int64_t empty_d = rt_dict_new(0);
+        int64_t before = rt_heap_registry_count();
+        set_cycle_check(1);
+        check(rt_rc_share_fresh_value(empty_a) == 1 && rt_rc_count(empty_a) == 1,
+              "empty array shares via leaf fast path with SIMPLE_RC_CYCLE_CHECK=1");
+        check(rt_rc_share(empty_d) == 1 && rt_rc_count(empty_d) == 1,
+              "empty dict shares via leaf fast path with SIMPLE_RC_CYCLE_CHECK=1");
+        set_cycle_check(0);
+        check(rt_rc_release_value(empty_a) == 1 && rt_rc_release(empty_d) == 1 &&
+              rt_heap_registry_count() == before - 2,
+              "empty array and empty dict release cleanly");
+
+        /* Exact inline boundary (16 nodes: 1 root + 15 rc-root string children) in rt_rc_release_value. */
+        before = rt_heap_registry_count();
+        int64_t exact16 = arr();
+        for (int i = 0; i < 15; i++) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "inline-exact-%02d", i);
+            int64_t s = mkstr(buf);
+            rt_rc_share_fresh_value(s);
+            push(exact16, s);
+        }
+        check(rt_rc_share_fresh_value(exact16) == 1 && rt_rc_count(exact16) == 1,
+              "16-node array shares cleanly");
+        check(rt_rc_release_value(exact16) == 1 && rt_heap_registry_count() == before,
+              "16-node inline walk releases root + 15 rc children without heap spill");
+
+        /* Spill across RT_CORE_RC_WALK_INLINE_CAP (40 nodes: 1 root + 39 rc-root children,
+         * including duplicate references to verify dedup across inline->heap spill). */
+        before = rt_heap_registry_count();
+        int64_t spill40 = arr();
+        int64_t shared_dup = mkstr("spill-shared-dup-node");
+        rt_rc_share_fresh_value(shared_dup);
+        rt_rc_retain_value(shared_dup); /* extra count so it survives spill40 release */
+        for (int i = 0; i < 39; i++) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "spill-node-%03d", i);
+            int64_t s = mkstr(buf);
+            rt_rc_share_fresh_value(s);
+            push(spill40, s);
+        }
+        push(spill40, shared_dup);
+        check(rt_rc_share_fresh_value(spill40) == 1, "40+ node array shares cleanly");
+        check(rt_rc_release_value(spill40) == 1 && rt_rc_count(shared_dup) == 1 &&
+              rt_heap_registry_count() == before + 1,
+              "40+ node spilled walk frees root + 39 children and preserves retained dup");
+        check(rt_rc_release_value(shared_dup) == 1 && rt_heap_registry_count() == before,
+              "retained dup releases cleanly afterwards");
+
+        /* Spill inside transient scope share (core_rc_collect owned > 16 nodes). */
+        check(rt_transient_array_scope_begin() == 1, "scope begin for spilled transient graph");
+        int64_t t_root = arr();
+        int64_t t_last = 0;
+        for (int i = 0; i < 24; i++) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "transient-spill-%02d", i);
+            t_last = mkstr(buf);
+            push(t_root, t_last);
+        }
+        check(rt_rc_share(t_root) == 1, "25-node transient graph shares across inline->heap spill");
+        int64_t before_end = rt_heap_registry_count();
+        check(rt_transient_array_scope_end() == 1, "scope end after spilled share");
+        check(rt_heap_registry_count() == before_end && rt_string_len(t_last) == 18,
+              "all 25 spilled nodes untagged and survive scope end");
+        check(rt_rc_release(t_root) == 1 && rt_heap_registry_count() == before_end - 25,
+              "spilled graph releases all 25 nodes");
+    }
+
     if (failures) printf("SELFCHECK FAILED (%d failures)\n", failures);
     else printf("SELFCHECK PASSED (0 failures)\n");
     return failures ? 1 : 0;

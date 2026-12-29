@@ -160,7 +160,7 @@ fn _i64_to_u8(arr: [i64]) -> [u8]:
 
 # Zeroize a [u8] buffer in place (overwrite every byte with 0). Portable
 # overwrite idiom; see the module header for why secure_memory is not used.
-fn _zeroize_u8(buf: [u8]) -> bool:
+fn _zeroize_u8(mut buf: [u8]) -> bool:
     var i = 0
     val n = buf.len()
     while i < n:
@@ -174,7 +174,7 @@ fn _zeroize_u8(buf: [u8]) -> bool:
     residual == 0
 
 # Zeroize an [i64] buffer in place (overwrite every slot with 0).
-fn _zeroize_i64(buf: [i64]) -> bool:
+fn _zeroize_i64(mut buf: [i64]) -> bool:
     var i = 0
     val n = buf.len()
     while i < n:
@@ -188,7 +188,7 @@ fn _zeroize_i64(buf: [i64]) -> bool:
     residual == 0
 
 # Append src[0,n) onto dst (both [u8] byte buffers).
-fn _append_u8(dst: [u8], src: [u8], n: i64) -> [u8]:
+fn _append_u8(mut dst: [u8], src: [u8], n: i64) -> [u8]:
     var i = 0
     while i < n:
         dst.push(src[i])
@@ -522,8 +522,13 @@ fn sqlcipher4_page_open_key(secret_ref: text, file_salt: [u8]) -> Result<CodecSe
                 open: true,
                 secret_material: material))
 
+# A record, not a tuple: under `run` a wipe of a tuple element clears a copy.
+struct _SessionKeys:
+    page_key: [u8]
+    hmac_key: [u8]
+
 # Unpack a session's opaque material into wipeable key copies.
-fn _session_keys(session: CodecSessionV1) -> Result<([u8], [u8]), Sqlcipher4Error>:
+fn _session_keys(session: CodecSessionV1) -> Result<_SessionKeys, Sqlcipher4Error>:
     if not session.open:
         return Err(Sqlcipher4Error.MissingSecret(detail: "codec session is closed"))
     val material = session.secret_material
@@ -536,16 +541,16 @@ fn _session_keys(session: CodecSessionV1) -> Result<([u8], [u8]), Sqlcipher4Erro
         page_key.push(material[SQLCIPHER4_PAGE1_SALT_BYTES + i])
         hmac_key.push(material[SQLCIPHER4_PAGE1_SALT_BYTES + 32 + i])
         i = i + 1
-    Ok((page_key, hmac_key))
+    Ok(_SessionKeys(page_key: page_key, hmac_key: hmac_key))
 
 fn sqlcipher4_page_decode_with_session(page_no: i64, page: [u8], session: CodecSessionV1) -> Result<[u8], Sqlcipher4Error>:
     match _session_keys(session):
         case Err(e):
             Err(e)
         case Ok(keys):
-            val result = sqlcipher4_decode_page(page_no, page, keys.0, keys.1)
-            _zeroize_u8(keys.0)
-            _zeroize_u8(keys.1)
+            val result = sqlcipher4_decode_page(page_no, page, keys.page_key, keys.hmac_key)
+            _zeroize_u8(keys.page_key)
+            _zeroize_u8(keys.hmac_key)
             result
 
 fn sqlcipher4_page_encode_with_session(page_no: i64, plaintext_page: [u8], session: CodecSessionV1, rng: fn(i64) -> [u8]) -> Result<[u8], Sqlcipher4Error>:
@@ -557,12 +562,12 @@ fn sqlcipher4_page_encode_with_session(page_no: i64, plaintext_page: [u8], sessi
             # without fresh IVs is forbidden); it comes from the caller's rng.
             val iv16 = rng(SQLCIPHER4_IV_BYTES)
             if iv16.len() != SQLCIPHER4_IV_BYTES:
-                _zeroize_u8(keys.0)
-                _zeroize_u8(keys.1)
+                _zeroize_u8(keys.page_key)
+                _zeroize_u8(keys.hmac_key)
                 return Err(Sqlcipher4Error.CorruptPage(detail: "rng returned {iv16.len()} bytes, profile requires a {SQLCIPHER4_IV_BYTES}-byte IV"))
-            val result = sqlcipher4_encode_page(Sqlcipher4PageNo(value: page_no), plaintext_page, iv16, keys.0, keys.1)
-            _zeroize_u8(keys.0)
-            _zeroize_u8(keys.1)
+            val result = sqlcipher4_encode_page(Sqlcipher4PageNo(value: page_no), plaintext_page, iv16, keys.page_key, keys.hmac_key)
+            _zeroize_u8(keys.page_key)
+            _zeroize_u8(keys.hmac_key)
             result
 
 # Release a session: zeroize the opaque material buffer in place (the list

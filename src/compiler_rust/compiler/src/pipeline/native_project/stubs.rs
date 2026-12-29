@@ -1425,60 +1425,117 @@ or set {}=1 to bypass at your own risk.",
             simple_symbols.insert(mangled.clone());
         }
     }
-    // A bare trait-method name (`implementation_identity`) reaches the link when
-    // a method call on an erased/trait receiver was lowered by NAME. No object
-    // defines a bare method symbol, so unless a real definition is aliasable the
-    // fabricated body would return nil for every call. Treat it like any other
-    // internal Simple symbol with no implementation: refuse by default.
-    // doc/08_tracking/bug/trait_receiver_cross_unit_bare_call_stubbed_2026-10-20.md
-    let is_unresolved_trait_method = |sym: &str| {
-        let bare = if target.os == TargetOS::MacOS { sym.strip_prefix('_').unwrap_or(sym) } else { sym };
-        imports.trait_method_names.contains(bare) && resolve_defined_suffix_alias(sym, &defined).is_none()
+    let is_legacy_rt_trampoline = |sym: &str| {
+        let bare = sym.strip_prefix('_').unwrap_or(sym);
+        let rt_sym = format!("_rt_{}", bare);
+        matches!(
+            bare,
+            "array_len"
+                | "array_new"
+                | "array_get"
+                | "array_set"
+                | "array_append"
+                | "array_push"
+                | "array_pop"
+                | "array_slice"
+                | "array_contains"
+                | "string_new"
+                | "string_len"
+                | "string_concat"
+                | "string_eq"
+                | "string_slice"
+                | "string_char_at"
+                | "string_data"
+                | "string_split"
+                | "string_replace"
+                | "string_find"
+                | "string_rfind"
+                | "alloc"
+                | "free"
+                | "print_str"
+                | "println_str"
+                | "print_value"
+                | "println_value"
+        ) && defined.contains(&rt_sym)
     };
-    let internal_missing: Vec<String> = needs_stub
+    let has_real_trampoline_target = |sym: &str| {
+        if cfg!(target_os = "macos") && sym.starts_with("___builtin_") {
+            return true;
+        }
+        let resolved_alias = if target.os == TargetOS::Windows {
+            resolve_windows_compat_alias(sym, &defined)
+        } else {
+            resolve_defined_suffix_alias(sym, &defined)
+        };
+        resolved_alias.is_some() || is_legacy_rt_trampoline(sym)
+    };
+    // FAIL CLOSED on every symbol that has no real definition or trampoline
+    // target and would otherwise be fabricated into `asm_ret_nil` (returning
+    // the tagged-nil sentinel 3). This catches both declared-but-unimplemented
+    // symbols (externs, bare trait methods) AND calls to names that no module
+    // defines or declares (e.g. missing exports or wrong-module imports).
+    // Under bootstrap/stub-missing-runtime lanes, genuinely missing `rt_*`
+    // runtime helpers stay exempt so incomplete bootstrap runtimes can still
+    // link, while undefined non-runtime user symbols still fail closed.
+    let fabricated_missing: Vec<String> = needs_stub
         .iter()
-        .filter(|sym| simple_symbols.contains(*sym) || is_unresolved_trait_method(sym))
+        .filter(|sym| plat_config.is_valid_asm_label(sym))
+        .filter(|sym| !has_real_trampoline_target(sym))
+        .filter(|sym| !(stub_missing_runtime && is_runtime_owned_symbol(sym)))
         .cloned()
         .collect();
 
-    let is_bootstrap = std::env::var("SIMPLE_BOOTSTRAP").as_deref() == Ok("1");
     let strict_no_stub_fallback = require_real_providers
         || std::env::var("SIMPLE_NO_STUB_FALLBACK").as_deref() == Ok("1");
     let is_freestanding = effective_target().os == simple_common::target::TargetOS::None;
-    if !is_bootstrap && !strict_no_stub_fallback && !is_freestanding && !internal_missing.is_empty() {
-        // FAIL CLOSED. These are Simple-level symbols (including `extern fn`
-        // declarations) with no implementation anywhere in the linked object
-        // set, the runtime libraries, or the system libraries. This hosted path
-        // fabricates ASSEMBLY (`_stubs.s`), not C: `asm_helpers::asm_ret_nil`
-        // emits `movq $3, %rax; retq` on x86_64 -- the TAGGED-NIL sentinel 3,
-        // not 0. Fabricating that body produced a binary that ran and printed
-        // garbage with exit 0 — a silent wrong answer, not a build. The
-        // freestanding path guards this with `check_fabricated_stub_ratchet`;
-        // this hosted path only ever warned, so the ratchet never saw these
-        // symbols. Escape hatch mirrors the freestanding one.
+    if !strict_no_stub_fallback && !is_freestanding && !fabricated_missing.is_empty() {
+        // FAIL CLOSED. These are unresolved symbols (including `extern fn`
+        // declarations, bare trait-method names, and calls to undefined names
+        // that no module defines) with no implementation anywhere in the linked
+        // object set, the runtime libraries, or the system libraries. This
+        // hosted path fabricates ASSEMBLY (`_stubs.s`), not C:
+        // `asm_helpers::asm_ret_nil` emits `movq $3, %rax; retq` on x86_64 --
+        // the TAGGED-NIL sentinel 3, not 0. Fabricating that body produced a
+        // binary that ran and printed garbage with exit 0 -- a silent wrong
+        // answer, not a build. Escape hatch mirrors the freestanding one.
         let allow = std::env::var("SIMPLE_ALLOW_INTERNAL_STUBS").as_deref() == Ok("1");
-        let preview = internal_missing.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
-        let ellipsis = if internal_missing.len() > 12 { " ..." } else { "" };
+        let preview = fabricated_missing.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
+        let ellipsis = if fabricated_missing.len() > 12 { " ..." } else { "" };
         if allow {
             eprintln!(
-                "Warning: {} internal Simple symbol(s) will be stubbed: {}{}",
-                internal_missing.len(),
+                "Warning: {} unresolved symbol(s) will be stubbed: {}{}",
+                fabricated_missing.len(),
                 preview,
                 ellipsis
             );
         } else {
-            return Err(format!(
-                "{} internal Simple symbol(s) have no implementation and would be \
-fabricated as weak stubs returning the tagged-nil sentinel 3: {}{}\n\
-  An `extern fn` (or other Simple declaration) with no definition in any linked \
+            let mut declared_note = String::new();
+            let has_declared_or_trait = fabricated_missing.iter().any(|sym| {
+                let bare = if target.os == TargetOS::MacOS {
+                    sym.strip_prefix('_').unwrap_or(sym)
+                } else {
+                    sym
+                };
+                simple_symbols.contains(sym) || imports.trait_method_names.contains(bare)
+            });
+            if has_declared_or_trait {
+                declared_note.push_str(
+                    " An `extern fn` (or other Simple declaration) with no definition in any linked \
 object, runtime library, or system library cannot be linked into a correct \
 binary. A bare trait-method name means a method call on an untyped or \
-trait-typed receiver was lowered by name with no implementation in the link. \
-Implement the symbol, or set SIMPLE_ALLOW_INTERNAL_STUBS=1 to restore \
-the old fabricating behaviour.",
-                internal_missing.len(),
+trait-typed receiver was lowered by name with no implementation in the link.",
+                );
+            }
+            return Err(format!(
+                "{} unresolved symbol(s) have no implementation and would be \
+fabricated as weak stubs returning the tagged-nil sentinel 3: {}{}\n\
+  No linked object, runtime library, or system library defines these symbol(s).{}\n\
+  Fix the missing definition/export/import, or set SIMPLE_ALLOW_INTERNAL_STUBS=1 \
+to restore the old fabricating behaviour.",
+                fabricated_missing.len(),
                 preview,
-                ellipsis
+                ellipsis,
+                declared_note
             ));
         }
     }
@@ -1791,38 +1848,9 @@ the old fabricating behaviour.",
                 continue;
             }
 
-            let bare = sym.strip_prefix('_').unwrap_or(sym.as_str());
-            let rt_sym = format!("_rt_{}", bare);
-            if matches!(
-                bare,
-                "array_len"
-                    | "array_new"
-                    | "array_get"
-                    | "array_set"
-                    | "array_append"
-                    | "array_push"
-                    | "array_pop"
-                    | "array_slice"
-                    | "array_contains"
-                    | "string_new"
-                    | "string_len"
-                    | "string_concat"
-                    | "string_eq"
-                    | "string_slice"
-                    | "string_char_at"
-                    | "string_data"
-                    | "string_split"
-                    | "string_replace"
-                    | "string_find"
-                    | "string_rfind"
-                    | "alloc"
-                    | "free"
-                    | "print_str"
-                    | "println_str"
-                    | "print_value"
-                    | "println_value"
-            ) && defined.contains(&rt_sym)
-            {
+            if is_legacy_rt_trampoline(sym) {
+                let bare = sym.strip_prefix('_').unwrap_or(sym.as_str());
+                let rt_sym = format!("_rt_{}", bare);
                 asm_code.push_str(&plat_config.generate_builtin_trampoline_asm(sym, jmp_prefix, &rt_sym));
                 continue;
             }

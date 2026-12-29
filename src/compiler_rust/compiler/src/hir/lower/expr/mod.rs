@@ -228,15 +228,53 @@ impl Lowerer {
         Ok((args_hir, true))
     }
 
-    /// `f(a.pop())` into a parameter of the plain type `T`: refused, also for a
-    /// full array (decision 21, amendment 1). The text is the one of the
-    /// self-hosted MIR (`call_arg_optional_into_non_optional_message`). A join
-    /// with a nil arm is refused here too: a plain `bool` read it as "present".
+    /// Resolve a declared type name to a `TypeId`, following any recorded
+    /// `type Alias = Target` mapping transitively.
+    pub(super) fn lookup_type_resolving_alias(&self, name: &str) -> Option<TypeId> {
+        self.module.types.lookup(name).or_else(|| {
+            self.resolve_type_alias(name)
+                .and_then(|target| self.module.types.lookup(target))
+        })
+    }
+
+    /// True when `param` is a plain non-optional parameter type (number, bool,
+    /// char, text, declared struct/class/unit/bitfield, or non-`Option` enum)
+    /// that cannot accept an un-unwrapped optional accessor result.
+    fn is_plain_non_optional_accessor_slot(&self, param: TypeId) -> bool {
+        if param == TypeId::ANY || self.is_optional_source_type(param) {
+            return false;
+        }
+        match self.module.types.get(param) {
+            Some(
+                HirType::Int { .. }
+                | HirType::Float { .. }
+                | HirType::Bool
+                | HirType::Char
+                | HirType::String
+                | HirType::Struct { .. }
+                | HirType::UnitType { .. }
+                | HirType::Bitfield { .. },
+            ) => true,
+            Some(HirType::Enum { name, .. }) => name != "Option",
+            _ => false,
+        }
+    }
+
+    /// `f(a.pop())` into a parameter of a plain non-optional type `T`: refused,
+    /// also for a full array and across numeric widths (e.g. `[u8].pop()` into
+    /// `i64` or an alias of a plain type; decision 21, amendment 1). The text
+    /// is the one of the self-hosted MIR (`call_arg_optional_into_non_optional_message`).
+    /// A join with a nil arm is refused here too: a plain `bool` read it as "present".
     pub(super) fn reject_accessor_argument(&self, param: TypeId, arg: &HirExpr, index: usize, callee: &str) -> LowerResult<()> {
         self.reject_nil_join_for_scalar_slot(param, arg, &format!("argument {} of `{callee}`", index + 1))?;
         let HirExprKind::MethodCall { method, args, .. } = &arg.kind else { return Ok(()) };
         let element = self.option_payload(arg.ty).unwrap_or(arg.ty);
-        if !args.is_empty() || param == TypeId::ANY || param != element || !self.is_slot_yielding_array_accessor(arg) {
+        if !args.is_empty()
+            || param == TypeId::ANY
+            || self.is_optional_source_type(param)
+            || !self.is_slot_yielding_array_accessor(arg)
+            || (param != element && !self.is_plain_non_optional_accessor_slot(param))
+        {
             return Ok(());
         }
         let name = self.type_display_name(param);
@@ -267,6 +305,106 @@ impl Lowerer {
         expr
     }
 
+    /// Lift a direct scalar array accessor (`bytes.pop()`, `xs.first()`,
+    /// `xs.last()`) into an optional slot `slot` with payload `payload`.
+    /// When the element type matches `payload`, retyping the accessor suffices;
+    /// when a cross-width/numeric conversion is required (e.g. `[u8].pop()`
+    /// into `f64?`, `[f64].pop()` into `f32?`, or `[u8].pop()` into `i64?`),
+    /// preserve absence (`nil`) and cast only a present payload so an empty
+    /// array never casts the tagged-NIL sentinel `3` into `3.0`.
+    fn lift_scalar_accessor_to_optional_slot(
+        &mut self,
+        mut expr: HirExpr,
+        slot: TypeId,
+        payload: TypeId,
+        ctx: &mut FunctionContext,
+    ) -> HirExpr {
+        let is_int = |ty: TypeId| {
+            matches!(
+                ty,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+            )
+        };
+        let is_float = |ty: TypeId| matches!(ty, TypeId::F32 | TypeId::F64);
+        let elem_ty = self.option_payload(expr.ty).unwrap_or(expr.ty);
+        let cross_numeric = self.is_scalar_array_accessor(&expr)
+            && elem_ty != payload
+            && ((is_float(payload) && (is_int(elem_ty) || is_float(elem_ty)))
+                || (is_int(payload) && is_int(elem_ty)));
+        if cross_numeric {
+            let opt_elem = self.module.types.register_optional(elem_ty);
+            expr.ty = opt_elem;
+            let local_idx = ctx.add_local(
+                format!("__acc_opt_cast_{}", ctx.locals.len()),
+                opt_elem,
+                ast::Mutability::Immutable,
+            );
+            let local_ref = HirExpr {
+                kind: HirExprKind::Local(local_idx),
+                ty: opt_elem,
+            };
+            let is_some = HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_is_some".to_string(),
+                    args: vec![local_ref.clone()],
+                },
+                ty: TypeId::BOOL,
+            };
+            let unwrapped = HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_unwrap_or_self".to_string(),
+                    args: vec![local_ref],
+                },
+                ty: elem_ty,
+            };
+            let casted = HirExpr {
+                kind: HirExprKind::Cast {
+                    expr: Box::new(unwrapped),
+                    target: payload,
+                },
+                ty: payload,
+            };
+            let some_expr = HirExpr {
+                kind: HirExprKind::Call {
+                    func: Box::new(HirExpr {
+                        kind: HirExprKind::Global("Some".to_string()),
+                        ty: TypeId::ANY,
+                    }),
+                    args: vec![casted],
+                },
+                ty: slot,
+            };
+            let body = HirExpr {
+                kind: HirExprKind::If {
+                    condition: Box::new(is_some),
+                    then_branch: Box::new(some_expr),
+                    else_branch: Some(Box::new(HirExpr {
+                        kind: HirExprKind::Nil,
+                        ty: slot,
+                    })),
+                },
+                ty: slot,
+            };
+            return HirExpr {
+                kind: HirExprKind::LetIn {
+                    local_idx,
+                    value: Box::new(expr),
+                    body: Box::new(body),
+                },
+                ty: slot,
+            };
+        }
+        self.retype_accessor_values(&mut expr, slot, payload);
+        expr
+    }
+
     /// `expr` as the value of a `T?` place known only by its row (no `TypeId`):
     /// a narrowed name gives its Option back, `a.pop()` stays absent. A type
     /// parameter's `A?` (no known `inner` type) reads a tagged word, not the raw
@@ -280,6 +418,12 @@ impl Lowerer {
         if self.yields_array_accessor(&expr) {
             let payload = self.option_payload(expr.ty).unwrap_or(expr.ty);
             let erased = inner.is_none_or(|ty| ty == TypeId::ANY);
+            if !erased {
+                if let Some(target_payload) = inner {
+                    let slot = self.module.types.register_optional(target_payload);
+                    return self.lift_scalar_accessor_to_optional_slot(expr, slot, target_payload, ctx);
+                }
+            }
             let slot = self.module.types.register_optional(if erased { TypeId::ANY } else { payload });
             self.retype_accessor_values(&mut expr, slot, payload);
         }
@@ -1017,6 +1161,23 @@ impl Lowerer {
             Expr::UnwrapOrReturn { expr, default } => self.lower_unwrap_or_return(expr, default, ctx),
             // Range expression: start..end or start..=end
             Expr::Range { start, end, bound } => self.lower_range(start.as_deref(), end.as_deref(), *bound, ctx),
+            // CUDA kernel launch: kernel<<<grid: g, block: b[, stream: s][, shared: n]>>>(args)
+            Expr::KernelLaunch {
+                kernel,
+                grid,
+                block,
+                stream,
+                shared,
+                args,
+            } => self.lower_kernel_launch(
+                kernel,
+                grid,
+                block,
+                stream.as_deref(),
+                shared.as_deref(),
+                args,
+                ctx,
+            ),
             // Functional update expression: target->method(args)
             Expr::FunctionalUpdate { target, method, args } => {
                 let (mut stmts, target_hir) = self.lower_functional_update_parts(target, method, args, ctx)?;
@@ -1215,12 +1376,12 @@ impl Lowerer {
             let mut expr = Self::narrowed_view_retarget(expr, true, ctx);
             // `a.pop()` into a `T?` place: absent stays absent.
             // A type parameter's `A?` is erased, the value keeps its own type.
-            match self.option_payload(slot) {
+            match self
+                .option_payload(slot)
+                .or_else(|| self.optional_enum_payload_inner(slot))
+            {
                 Some(TypeId::ANY) => self.optional_slot_value(expr, None, ctx),
-                Some(payload) => {
-                    self.retype_accessor_values(&mut expr, slot, payload);
-                    expr
-                }
+                Some(payload) => self.lift_scalar_accessor_to_optional_slot(expr, slot, payload, ctx),
                 None => expr,
             }
         } else if matches!(
@@ -2968,8 +3129,14 @@ impl Lowerer {
                     let Some(param) = params.get(slot) else {
                         continue;
                     };
-                    if param.is_optional {
-                        let inner = param.type_name.as_deref().and_then(|n| self.module.types.lookup(n));
+                    let resolved_ty = param
+                        .type_name
+                        .as_deref()
+                        .and_then(|n| self.lookup_type_resolving_alias(n));
+                    if param.is_optional || resolved_ty.is_some_and(|ty| self.is_optional_source_type(ty)) {
+                        let inner = resolved_ty
+                            .and_then(|ty| self.option_payload(ty))
+                            .or(resolved_ty);
                         *arg = self.optional_slot_value(arg.clone(), inner, ctx);
                     } else if param.is_dyn_trait
                         || self.is_non_optional_trait_method_param(&trait_key, slot)
@@ -2979,11 +3146,7 @@ impl Lowerer {
                             .is_some_and(|n| self.module.trait_infos.contains_key(n))
                     {
                         *arg = self.narrowed_value_for_trait_slot(arg.clone(), ctx);
-                    } else if let Some(slot_ty) = param
-                        .type_name
-                        .as_deref()
-                        .and_then(|n| self.module.types.lookup(n))
-                    {
+                    } else if let Some(slot_ty) = resolved_ty {
                         self.reject_accessor_argument(slot_ty, arg, slot, &trait_key)?;
                         *arg = self.narrowed_value_for_slot(arg.clone(), slot_ty, ctx);
                     }

@@ -498,6 +498,24 @@ mod tests {
     }
 
     #[test]
+    fn family_facade_resolves_to_its_owner_not_to_itself() {
+        let dir = create_test_project();
+        let lib = dir.path().join("src/lib");
+        let owner = lib.join("sffi/env_core.spl");
+        let facade = lib.join("nogc_sync_mut/sffi/env_core.spl");
+        for file in [&owner, &facade] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "fn env_get(): 1").unwrap();
+        }
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), lib.clone());
+        let path = ModulePath::new(vec!["std".into(), "sffi".into(), "env_core".into()]);
+        assert_eq!(resolver.resolve(&path, &facade).unwrap().path, owner);
+        // A sibling of the family still gets the facade of its family.
+        let sibling = lib.join("nogc_sync_mut/sosix/env_read.spl");
+        assert_eq!(resolver.resolve(&path, &sibling).unwrap().path, facade);
+    }
+
+    #[test]
     fn test_resolve_stdlib_package_aliases_from_family_root() {
         let dir = create_test_project();
         let src = dir.path().join("src");

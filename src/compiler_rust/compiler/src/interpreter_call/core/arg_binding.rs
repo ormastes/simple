@@ -324,18 +324,43 @@ fn reject_accessor_arg(
     enums: &Enums,
 ) -> Result<(), CompileError> {
     let Some((receiver, method)) = accessor_call(arg) else { return Ok(()) };
-    let declared = match declared {
-        Type::Capability { inner, .. } => inner.as_ref(),
-        other => other,
-    };
-    // A plain type: a number, bool, text, or a declared class or enum. An
-    // optional, `any` and a type parameter take the value as it is.
+    fn peel_capability(ty: &Type) -> &Type {
+        match ty {
+            Type::Capability { inner, .. } => inner.as_ref(),
+            other => other,
+        }
+    }
+    let resolved = crate::interpreter::resolve_declared_type_alias(peel_capability(declared));
+    let declared = peel_capability(&resolved);
+    // A plain type: a number, bool, char, text, or a declared class or non-Option
+    // enum (after resolving type aliases). An optional, `any`, and a type
+    // parameter take the value as it is.
     let Type::Simple(name) = declared else { return Ok(()) };
-    let plain = matches!(
-        name.as_str(),
-        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "bool" | "text"
-    ) || classes.contains_key(name)
-        || enums.contains_key(name);
+    let plain = name != "Option"
+        && (matches!(
+            name.as_str(),
+            "i8" | "i16"
+                | "i32"
+                | "i64"
+                | "isize"
+                | "int"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "usize"
+                | "uint"
+                | "f32"
+                | "f64"
+                | "float"
+                | "bool"
+                | "char"
+                | "text"
+                | "str"
+                | "String"
+        ) || classes.contains_key(name)
+            || enums.contains_key(name)
+            || crate::interpreter::GLOBAL_ENUMS.with(|cell| cell.borrow().contains_key(name)));
     if !plain || !names_an_array(receiver, env) {
         return Ok(());
     }
