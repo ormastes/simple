@@ -1,0 +1,141 @@
+# Purpose and audience: executable evidence for physics and game authors that a
+# pre-fractured body breaks into bounded, momentum-preserving pieces.
+# @req REQ-SSPEC-LIB
+"""
+# ChunkCluster — bounded pre-fractured breakage
+
+A cluster is one rigid body made of chunks and bonds. A strike breaks the bonds
+of the struck chunk whose threshold is below the impulse; `split` then divides
+the body into connected components, at most `max_new_bodies` of them new.
+
+Fixture: four chunks in a row at x = 0, 1, 2, 3 with masses 1, 2, 3, 4 and
+bonds 0-1 (5 N s), 1-2 (10 N s), 2-3 (5 N s). Total mass 10, centre x = 2.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.math.{math_abs}
+use std.nogc_async_mut.engine.physics.destruction.{ChunkCluster, ClusterMotion, ClusterPiece}
+
+fn near(actual: f64, expected: f64) -> bool:
+    math_abs(actual - expected) < 0.000000001
+
+fn row() -> ChunkCluster:
+    var cluster = ChunkCluster.create()
+    val _ = cluster.add_chunk(0.0, 0.0, 0.0, 1.0)
+    val _ = cluster.add_chunk(1.0, 0.0, 0.0, 2.0)
+    val _ = cluster.add_chunk(2.0, 0.0, 0.0, 3.0)
+    val _ = cluster.add_chunk(3.0, 0.0, 0.0, 4.0)
+    val _ = cluster.add_bond(0, 1, 5.0)
+    val _ = cluster.add_bond(1, 2, 10.0)
+    val _ = cluster.add_bond(2, 3, 5.0)
+    cluster
+
+# Centre of mass at (10, 0, 0), turned 90 degrees about z so that the row runs
+# along +y, moving at (1, 0, 0) and spinning at 2 rad/s about z.
+fn spinning() -> ClusterMotion:
+    ClusterMotion(
+        x: 10.0, y: 0.0, z: 0.0,
+        rot_w: 0.7071067811865476, rot_x: 0.0, rot_y: 0.0, rot_z: 0.7071067811865476,
+        vel_x: 1.0, vel_y: 0.0, vel_z: 0.0,
+        ang_x: 0.0, ang_y: 0.0, ang_z: 2.0
+    )
+
+describe "ChunkCluster":
+    it "breaks only the struck chunk's bonds above their threshold":
+        # @req REQ-SSPEC-LIB
+        step("Strike chunk 2 with exactly 5, then 7, then 20")
+        var cluster = row()
+        # oracle: chunk 2 has bonds of 10 and 5; a bond holds at its threshold
+        expect(cluster.strike(2, 5.0)).to_equal(0)
+        expect(cluster.split(spinning(), 8).len()).to_equal(1)
+        expect(cluster.strike(2, 7.0)).to_equal(1)
+        expect(cluster.strike(2, 7.0)).to_equal(0)
+        expect(cluster.strike(2, 20.0)).to_equal(1)
+        val pieces = cluster.split(spinning(), 8)
+        # oracle: 0-1 survives; 2 and 3 are single
+        expect(pieces.len()).to_equal(3)
+        expect(pieces[0].chunks).to_equal([0, 1])
+        expect(pieces[1].chunks).to_equal([2])
+        expect(pieces[2].chunks).to_equal([3])
+
+    it "gives each piece the velocity field of the body":
+        # @req REQ-SSPEC-LIB
+        step("Strike chunk 1 of the turned, spinning row so that both its bonds break")
+        var cluster = row()
+        expect(cluster.strike(1, 20.0)).to_equal(2)
+        val pieces = cluster.split(spinning(), 8)
+        expect(pieces.len()).to_equal(3)
+        # oracle: chunk k sits at y = k - 2; v = (1 - 2 y, 0, 0)
+        #   piece {0}: y = -2, vx = 5; {1}: y = -1, vx = 3
+        #   {2,3}: y = (3*0 + 4*1)/7 = 4/7, vx = 1 - 8/7 = -1/7
+        expect(near(pieces[0].motion.x, 10.0)).to_equal(true)
+        expect(near(pieces[0].motion.y, -2.0)).to_equal(true)
+        expect(near(pieces[0].motion.vel_x, 5.0)).to_equal(true)
+        expect(near(pieces[0].motion.vel_y, 0.0)).to_equal(true)
+        expect(near(pieces[1].motion.y, -1.0)).to_equal(true)
+        expect(near(pieces[1].motion.vel_x, 3.0)).to_equal(true)
+        expect(near(pieces[2].motion.y, 4.0 / 7.0)).to_equal(true)
+        expect(near(pieces[2].motion.vel_x, -1.0 / 7.0)).to_equal(true)
+        expect(pieces[2].motion.ang_z).to_equal(2.0)
+
+        step("Add up mass and momentum")
+        var mass = 0.0
+        var px = 0.0
+        var py = 0.0
+        for p in pieces:
+            mass = mass + p.mass
+            px = px + p.mass * p.motion.vel_x
+            py = py + p.mass * p.motion.vel_y
+        # oracle: total mass 10 moving at (1, 0)
+        expect(near(mass, 10.0)).to_equal(true)
+        expect(near(px, 10.0)).to_equal(true)
+        expect(near(py, 0.0)).to_equal(true)
+
+    it "caps new bodies and releases the rest on the next split":
+        # @req REQ-SSPEC-LIB
+        step("Break every bond but allow one new body per split")
+        var cluster = row()
+        val _ = cluster.strike(1, 20.0)
+        val _ = cluster.strike(2, 20.0)
+        val first = cluster.split(spinning(), 1)
+        # oracle: chunk 0 keeps the body, chunk 1 leaves, 2 and 3 wait with 0
+        expect(first.len()).to_equal(2)
+        expect(first[0].chunks).to_equal([0, 2, 3])
+        expect(first[1].chunks).to_equal([1])
+        # oracle: 1*5 at y -2, 3*1 at y 0, 4*(-1) at y 1: mass 8, momentum 5+3-4 = 4
+        expect(near(first[0].mass, 8.0)).to_equal(true)
+        expect(near(first[0].motion.vel_x, 0.5)).to_equal(true)
+        expect(near(first[0].mass * first[0].motion.vel_x + first[1].mass * first[1].motion.vel_x, 10.0)).to_equal(true)
+
+        step("Split the remaining body twice, then once more with nothing to do")
+        val second = cluster.split(first[0].motion, 1)
+        expect(second[0].chunks).to_equal([0, 3])
+        expect(second[1].chunks).to_equal([2])
+        # oracle: chunk 2 still has the velocity it had in the original body
+        expect(near(second[1].motion.vel_x, 1.0)).to_equal(true)
+        val third = cluster.split(second[0].motion, 1)
+        expect(third[0].chunks).to_equal([0])
+        expect(third[1].chunks).to_equal([3])
+        expect(near(third[1].motion.vel_x, -1.0)).to_equal(true)
+        expect(cluster.split(third[0].motion, 1).len()).to_equal(1)
+
+    it "creates no body when the cap is zero":
+        # @req REQ-SSPEC-LIB
+        step("Break the row with a cap of 0")
+        var cluster = row()
+        val _ = cluster.strike(1, 20.0)
+        val pieces = cluster.split(spinning(), 0)
+        expect(pieces.len()).to_equal(1)
+        expect(pieces[0].chunks).to_equal([0, 1, 2, 3])
+        expect(near(pieces[0].motion.vel_x, 1.0)).to_equal(true)
+
+    it "rejects invalid bonds":
+        # @req REQ-SSPEC-LIB
+        step("Use an unknown chunk, a self bond and a zero threshold")
+        var cluster = row()
+        expect(cluster.add_bond(0, 4, 1.0)).to_equal(false)
+        expect(cluster.add_bond(-1, 0, 1.0)).to_equal(false)
+        expect(cluster.add_bond(1, 1, 1.0)).to_equal(false)
+        expect(cluster.add_bond(0, 1, 0.0)).to_equal(false)
+        # oracle: only the three fixture bonds exist
+        expect(cluster.bonds.len()).to_equal(3)
