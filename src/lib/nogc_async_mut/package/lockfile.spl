@@ -1,6 +1,7 @@
 # Lockfile Parser and Generator
 # Handles simple.lock file operations
 
+use std.common.convert.{try_parse_int}
 use std.common.format.{format_zero_pad}
 use std.io.{file_read, time_now_unix_micros, timestamp_year, timestamp_month, timestamp_day, timestamp_hour, timestamp_minute, timestamp_second}
 use std.package_sffi.{path_exists}
@@ -24,8 +25,46 @@ fn parse_lockfile_file(path: text) -> Result<Lockfile, text>:
         case Err(_):
             Err("Failed to read lockfile: {path}")
 
+fn _is_ascii_digits(s: text) -> bool:
+    if s.is_empty():
+        return false
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
+
+fn _is_ascii_hex_byte(b: i64) -> bool:
+    (b >= 48 and b <= 57) or (b >= 97 and b <= 102) or (b >= 65 and b <= 70)
+
+fn _has_control_bytes(s: text) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 0 or b == 10 or b == 13:
+            return true
+        i = i + 1
+    false
+
+fn _sanitize_sdn_field(s: text) -> text:
+    if not _has_control_bytes(s):
+        return s
+    var parts: [text] = []
+    for ch in s:
+        if ch == "\0" or ch == "\r" or ch == "\n":
+            parts.push(" ")
+        else:
+            parts.push(ch)
+    parts.join("")
+
 fn parse_lockfile_string(content: text) -> Result<Lockfile, text>:
     """Parse a lockfile from SDN string"""
+    if content.contains("\0"):
+        return Err("Lockfile contains invalid null byte")
     var version = 1
     var generated = ""
     var in_packages = false
@@ -39,6 +78,14 @@ fn parse_lockfile_string(content: text) -> Result<Lockfile, text>:
 
         if line.starts_with("lockfile_version:"):
             val v = line.substring("lockfile_version:".len()).trim()
+            if not _is_ascii_digits(v):
+                return Err("Invalid lockfile version: {v}")
+            val parsed_ver = try_parse_int(v)
+            match parsed_ver:
+                Some(_):
+                    pass
+                None:
+                    return Err("Lockfile version out of range: {v}")
             version = v.to_int() ?? 1
             continue
 
@@ -82,13 +129,17 @@ fn parse_lockfile_string(content: text) -> Result<Lockfile, text>:
                 dependencies = parse_deps_cell(value)
             i = i + 1
 
+        if name == "":
+            return Err("Lockfile package entry has empty name")
+        if _has_control_bytes(name) or _has_control_bytes(source) or _has_control_bytes(checksum):
+            return Err("Lockfile package entry contains invalid control byte")
         val (ok, ver_opt, err) = parse_version(version_str)
         if not ok:
             return Err("Invalid version for '{name}': {err}")
         val version = match ver_opt:
             Some(value):
                 value
-            nil:
+            None:
                 return Err("Invalid version for '{name}': missing parsed version")
         packages.push(LockedPackage(
             name: name,
@@ -206,14 +257,17 @@ fn lockfile_to_string(lockfile: Lockfile) -> text:
         "# Do not edit manually",
         "",
         "lockfile_version: {lockfile.version}",
-        "generated: {lockfile.generated}",
+        "generated: {_sanitize_sdn_field(lockfile.generated)}",
         "",
         "packages |name, version, source, checksum, deps|"
     ]
 
     for pkg in lockfile.packages:
         val deps_str = format_dependencies_array(pkg.dependencies)
-        parts.push("  {pkg.name}, {pkg.version.to_string()}, {pkg.source}, {pkg.checksum}, {deps_str}")
+        val safe_name = _sanitize_sdn_field(pkg.name)
+        val safe_source = _sanitize_sdn_field(pkg.source)
+        val safe_checksum = _sanitize_sdn_field(pkg.checksum)
+        parts.push("  {safe_name}, {pkg.version.to_string()}, {safe_source}, {safe_checksum}, {deps_str}")
 
     parts.join("\n") + "\n"
 
@@ -222,7 +276,10 @@ fn format_dependencies_array(deps: [text]) -> text:
     if deps.is_empty():
         return "[]"
 
-    "[" + deps.join(", ") + "]"
+    var safe: [text] = []
+    for dep in deps:
+        safe.push(_sanitize_sdn_field(dep))
+    "[" + safe.join(", ") + "]"
 
 fn write_lockfile(lockfile: Lockfile, path: text) -> Result<(), text>:
     """Write lockfile to disk atomically (CRITICAL - dependency management!)"""
@@ -248,8 +305,14 @@ fn validate_lockfile(lockfile: Lockfile) -> bool:
         - All dependency references exist
         - No circular dependencies
     """
-    # Check all packages have checksums
+    # Check all packages have valid, unique names and checksums
+    var seen_names: [text] = []
     for pkg in lockfile.packages:
+        if pkg.name == "" or _has_control_bytes(pkg.name):
+            return false
+        if seen_names.contains(pkg.name):
+            return false
+        seen_names.push(pkg.name)
         if not validate_checksum(pkg.checksum):
             return false
 
@@ -263,13 +326,19 @@ fn validate_lockfile(lockfile: Lockfile) -> bool:
     true
 
 fn validate_checksum(checksum: text) -> bool:
-    """Validate checksum format (must be sha256:hex)"""
+    """Validate checksum format (must be sha256:<64 hex chars>)"""
     if not checksum.starts_with("sha256:"):
         return false
 
-    # Check length (sha256: + 64 hex chars = 71)
-    if checksum.len() < 71:
+    # Check exact length (sha256: + 64 hex chars = 71)
+    if checksum.byte_len() != 71:
         return false
+
+    var i: i64 = 7
+    while i < 71:
+        if not _is_ascii_hex_byte(checksum.byte_at(i)):
+            return false
+        i = i + 1
 
     true
 
