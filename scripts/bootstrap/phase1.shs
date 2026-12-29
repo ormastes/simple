@@ -306,6 +306,22 @@ fi
 # Phase 1 is receipt-free: ensure no ambient receipt triggers Stage 2/4 validation.
 unset SIMPLE_BOOTSTRAP_REASON_RECEIPT || true
 
+p1_bls_helper="$script_dir/bootstrap-local-scheduler.shs"
+if [ -n "${SIMPLE_LOCAL_SCHEDULER_DIR:-}" ] && [ -r "$p1_bls_helper" ]; then
+  . "$p1_bls_helper"
+  p1_est_ram_mib=$((max_rss_kib / 1024))
+  bls_acquire_phase_grant "$repo_root" phase1 rust_seed "${jobs:-4}" "$p1_est_ram_mib" \
+    "${p1_resolved_output:-}" "${p1_resolved_output:+$p1_resolved_output/phase1-scheduler-grant.sdn}" 60000 || exit $?
+  if [ "${BLS_GRANT_HELD:-0}" -eq 1 ]; then
+    if [ -z "$jobs" ] || [ "$BLS_ADMITTED_JOBS" -lt "$jobs" ]; then
+      jobs=$BLS_ADMITTED_JOBS
+    fi
+    trap 'bls_release_phase_grant 129 signal 0; exit 129' HUP
+    trap 'bls_release_phase_grant 130 cancelled 0; exit 130' INT
+    trap 'bls_release_phase_grant 143 cancelled 0; exit 143' TERM
+  fi
+fi
+
 # bootstrap_seed_handoff_publish uses noclobber (set -C) to prevent racing
 # writers, so clear any stale regular-file handoff from an earlier Phase 1 run.
 if [ -n "$p1_resolved_output" ] &&
@@ -336,6 +352,12 @@ if [ -z "${SIMPLE_BOOTSTRAP_SESSION_ID+x}${SIMPLE_BOOTSTRAP_SESSION_EXEC+x}" ] &
 else
   build_delegate_args sh "$script_dir/bootstrap-from-scratch.sh"
   rc=$?
+fi
+if [ "${BLS_GRANT_HELD:-0}" -eq 1 ]; then
+  trap - HUP INT TERM
+  _p1_term=exited
+  [ "$rc" -eq 0 ] || _p1_term=error
+  bls_release_phase_grant "$rc" "$_p1_term" 0
 fi
 [ "$rc" -eq 0 ] || exit "$rc"
 

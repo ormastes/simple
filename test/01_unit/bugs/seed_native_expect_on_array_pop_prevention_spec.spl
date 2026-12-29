@@ -1,0 +1,60 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_method.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: native expect(msg) on array accessors, enums, structs, Option, and Result under core-c-bootstrap
+
+Prevention spec for `seed_native_expect_on_array_pop_undefined_rt_expect_or_trap_2026-12-24`:
+Verifies every positive and negative case recorded in investigation logs 1 and 2 on both
+Cranelift and LLVM native builds with `--runtime-bundle=core-c-bootstrap`:
+- `[u8].pop().expect`, `[i64].pop().expect`, empty `.pop().expect` trap
+- `Color?.expect`, `Result<Color, text>.expect` (Ok and Err trap), `Result<i64, text>.expect`
+- `[Color].first/last/pop().expect` (no unresolved `rt_expect_or_trap` or `Enum.expect`)
+- `[Pair].first/last/pop().expect` and empty `[Pair].last().expect` trap (no crash)
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_delete, getpid}
+
+val POS_MATRIX_FIXTURE = "test/fixtures/repro/boot_seed/native_expect_matrix.spl"
+val NEG_EMPTY_POP_FIXTURE = "test/fixtures/repro/boot_seed/native_expect_empty_pop.spl"
+val NEG_RES_ERR_FIXTURE = "test/fixtures/repro/boot_seed/native_expect_err_result.spl"
+val NEG_EMPTY_PAIR_FIXTURE = "test/fixtures/repro/boot_seed/native_expect_empty_pair.spl"
+
+fn compile_and_run_core_c_fixture(backend: text, tag: text, fixture: text) -> (i64, text, text):
+    val out_bin = "/tmp/seed_native_expect_pop_prev_{getpid()}_{backend}_{tag}"
+    val (co, ce, c_rc) = process_run(
+        simple_binary(),
+        ["compile", "--native", "--backend={backend}", "--runtime-bundle=core-c-bootstrap", "-o", out_bin, fixture]
+    )
+    if c_rc != 0:
+        return (1000 + c_rc, co.trim(), ce.trim())
+    val (ro, re, r_rc) = process_run(out_bin, [])
+    file_delete(out_bin)
+    (r_rc, ro.trim(), re.trim())
+
+describe "Seed native array accessor, enum, struct, and Result expect under core-c-bootstrap (prevention)":
+    it "handles u8/i64/enum/struct array accessors and Option/Result expect on Cranelift and LLVM":
+        val expected = "u8=3 i64=20 c1=2 c2=60 i1=99 cf=1 cl=6 cp=6 pf=11:one pl=22:two pp=22:two"
+
+        val (c_rc, c_out, _c_err) = compile_and_run_core_c_fixture("cranelift", "pos", POS_MATRIX_FIXTURE)
+        expect(c_rc).to_equal(0)
+        expect(c_out).to_equal(expected)
+
+        val (l_rc, l_out, _l_err) = compile_and_run_core_c_fixture("llvm", "pos", POS_MATRIX_FIXTURE)
+        expect(l_rc).to_equal(0)
+        expect(l_out).to_equal(expected)
+
+    it "traps cleanly with the caller message on empty array pop/last and Err Result on Cranelift and LLVM":
+        for backend in ["cranelift", "llvm"]:
+            val (p_rc, p_out, p_err) = compile_and_run_core_c_fixture(backend, "neg_pop", NEG_EMPTY_POP_FIXTURE)
+            expect(p_rc).to_equal(1)
+            expect("{p_out} {p_err}").to_contain("empty int pop")
+
+            val (r_rc, r_out, r_err) = compile_and_run_core_c_fixture(backend, "neg_res", NEG_RES_ERR_FIXTURE)
+            expect(r_rc).to_equal(1)
+            expect("{r_out} {r_err}").to_contain("res color err msg")
+
+            val (s_rc, s_out, s_err) = compile_and_run_core_c_fixture(backend, "neg_pair", NEG_EMPTY_PAIR_FIXTURE)
+            expect(s_rc).to_equal(1)
+            expect("{s_out} {s_err}").to_contain("empty pair last")

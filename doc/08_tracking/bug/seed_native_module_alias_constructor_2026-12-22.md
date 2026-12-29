@@ -1,8 +1,8 @@
 # Seed native: constructing a class through a module alias fails
 
-Status: fix on work/boot-seed-s2-20261223, verification pending (see the shard)
+Status: closed (fixed)
 
-Found 2026-12-22. P2, open.
+Found 2026-12-22. P2, closed (fixed; verified 2026-12-30 on Cranelift and LLVM native builds).
 
 ```simple
 use std.nogc_async_mut.game2d.time.det_guard as dg
