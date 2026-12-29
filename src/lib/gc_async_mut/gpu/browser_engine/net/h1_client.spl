@@ -408,7 +408,7 @@ class H1Client:
             rt_io_tcp_set_write_timeout(conn.tcp_fd, write_budget)
         val written = unsafe(capabilities: [ffi]):
             rt_io_tcp_write_text(conn.tcp_fd, request_bytes)
-        if not h1_write_complete(written, request_bytes.len()):
+        if not h1_write_complete(written, request_bytes.byte_len()):
             val _ = unsafe(capabilities: [ffi]):
                 rt_io_tcp_close(conn.tcp_fd)
             return Err(network_error("h1: incomplete TCP write for {conn.host}:{conn.port}"))
@@ -446,7 +446,7 @@ class H1Client:
             ):
                 Ok(count): count
                 Err(_): -1
-            if not h1_write_complete(written, request_bytes.len()):
+            if not h1_write_complete(written, request_bytes.byte_len()):
                 val _ = tls_conn.close()
                 return Err(network_error("h1: incomplete TLS write for {conn.host}:{conn.port}"))
             val read_result = read_tls_response_bytes(tls_conn, deadline_ms)
@@ -481,6 +481,23 @@ class H1Client:
 
 # --- Request serialization ---
 
+fn _h1_is_safe_header_line(value: text) -> bool:
+    not (value.contains("\0") or value.contains("\r") or value.contains("\n"))
+
+fn _h1_is_safe_method_token(method: text) -> bool:
+    val n = method.byte_len()
+    if n == 0:
+        return false
+    var i = 0
+    while i < n:
+        val b = method.byte_at(i)
+        val alpha = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        val digit = b >= 48 and b <= 57
+        if not (alpha or digit or b == 45 or b == 95):
+            return false
+        i = i + 1
+    true
+
 fn build_request_bytes(req: FetchRequest) -> text:
     # Build an HTTP/1.1 request string from a FetchRequest.
     # Format:
@@ -489,7 +506,8 @@ fn build_request_bytes(req: FetchRequest) -> text:
     #   [headers]\r\n
     #   \r\n
     #   [body]
-    val method = req.method.to_upper()
+    val raw_method = req.method.to_upper()
+    val method = if _h1_is_safe_method_token(raw_method): raw_method else: "GET"
     val request_target = req.url.request_target()
 
     var result = "{method} {request_target} HTTP/1.1\r\n"
@@ -500,6 +518,8 @@ fn build_request_bytes(req: FetchRequest) -> text:
     var has_accept = false
     var has_accept_encoding = false
     for raw_header in req.headers.split("\r\n"):
+        if not _h1_is_safe_header_line(raw_header):
+            continue
         val header = raw_header.trim()
         val colon = header.index_of(":")
         if colon <= 0:
@@ -722,12 +742,16 @@ fn h1_decode_content_encoding(body: [u8], header_value: text) -> Result<H1Decode
     val tokens = header_value.split(",")
     var cur = body
     var changed = false
+    var layers = 0
     var i = tokens.len() - 1
     while i >= 0:
         val token = net_ascii_lower(tokens[i].trim())
         i = i - 1
         if token == "" or token == "identity":
             continue
+        layers = layers + 1
+        if layers > 5:
+            return Err(parse_error("h1: Content-Encoding chain exceeds maximum depth"))
         cur = h1_decode_one_encoding(token, cur)?
         changed = true
     Ok(H1Decoded(body: cur, changed: changed))
@@ -830,6 +854,12 @@ fn read_response_body_bytes(raw_body: [u8], headers: [Pair<text, text>]) -> Resu
     # Supports Content-Length and chunked transfer encoding. Both are BYTE
     # counts per RFC 7230, so this operates on [u8] directly (see the
     # byte-vs-char note on parse_http_response_bytes above).
+    var te_count = 0
+    for header in headers:
+        if net_ascii_lower("{header.first}") == "transfer-encoding":
+            te_count = te_count + 1
+    if te_count > 1:
+        return Err(parse_error("h1: duplicate Transfer-Encoding"))
     val transfer_encoding = find_header(headers, "transfer-encoding")
     val content_length: i64 = h1_content_length(headers)?
     if val te = transfer_encoding:
