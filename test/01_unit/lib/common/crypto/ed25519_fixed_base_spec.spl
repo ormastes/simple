@@ -1,0 +1,79 @@
+# @tag: unit, lib, crypto, ed25519
+# @cover src/lib/common/crypto/ed25519.spl
+# @cover src/lib/common/crypto/ed25519_field.spl
+# @cover src/lib/common/crypto/ed25519_base_table.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Ed25519 base-point comb and dedicated square
+
+Both replace a slower general routine, so both are compared with that routine: the comb with
+`ed_scalar_mul` on the base point, the square with the general multiply.
+"""
+
+use std.spec.*
+use std.common.crypto.ed25519.{_ed25519_base_point, ed_point_encode, ed_scalar_mul, ed_scalar_mul_basepoint}
+use std.common.crypto.ed25519_field.{_x25519_fe_mul_at, _x25519_fe_sq_at}
+
+fn same_as_general(scalar: [u8]) -> bool:
+    ed_point_encode(ed_scalar_mul_basepoint(scalar)) == ed_point_encode(ed_scalar_mul(scalar, _ed25519_base_point()))
+
+fn single_bit_scalars_agree() -> bool:
+    for tooth in 0..8:
+        var scalar = [0u8; 32]
+        scalar[tooth * 4] = 1u8
+        if not same_as_general(scalar):
+            return false
+    true
+
+fn table_entries_agree() -> bool:
+    # Byte groups 0..8, 8..16, 16..24 and 24..32 are the bits of m, so every column of both tables selects entry m.
+    for m in 0..16:
+        var scalar = [0u8; 32]
+        for i in 0..32:
+            if ((m >> (i / 8)) & 1) == 1:
+                scalar[i] = 0xFFu8
+        if not same_as_general(scalar):
+            return false
+    true
+
+fn mixed_scalars_agree() -> bool:
+    for n in 0..4:
+        var scalar = [0u8; 32]
+        for i in 0..32:
+            scalar[i] = ((i * 37 + n * 101 + i * i * 11 + 5) % 256).to_u8()
+        if not same_as_general(scalar):
+            return false
+    true
+
+fn square_same_as_multiply(n: i64) -> bool:
+    var ws = [0u64; 30]
+    for i in 0..10:
+        # n == 0 is the largest value _ed_point_double_ws squares: a sum of two carried elements.
+        ws[i] = if n == 0: 0x8000001u64 else: ((i * 7919 + n * 104729) * 6151 % 0x8000000).to_u64()
+    _x25519_fe_mul_at(ws, 10, 0, 0)
+    _x25519_fe_sq_at(ws, 20, 0)
+    var same = true
+    for i in 0..10:
+        if ws[20 + i] != ws[10 + i]:
+            same = false
+    same
+
+fn squares_agree() -> bool:
+    for n in 0..6:
+        if not square_same_as_multiply(n):
+            return false
+    true
+
+describe "Ed25519 fixed-base multiplication":
+    it "agrees with the general multiply on a single bit in each of the eight comb teeth":
+        expect(single_bit_scalars_agree()).to_equal(true)
+
+    it "agrees when every column selects the same table entry, for all sixteen":
+        expect(table_entries_agree()).to_equal(true)
+
+    it "agrees on mixed scalars":
+        expect(mixed_scalars_agree()).to_equal(true)
+
+describe "Ed25519 field square":
+    it "gives the same limbs as the general multiply, up to the largest uncarried input":
+        expect(squares_agree()).to_equal(true)
