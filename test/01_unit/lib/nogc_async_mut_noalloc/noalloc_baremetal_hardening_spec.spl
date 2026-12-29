@@ -1,0 +1,250 @@
+use std.spec.step
+use std.nogc_async_mut_noalloc.baremetal.allocator.{
+    BumpAllocator, align_up, sat_sub, FixedBlockAllocator, FreeListAllocator
+}
+use std.nogc_async_mut_noalloc.baremetal.kevent.{
+    kevent_create, kevent_set, kevent_reset, kevent_wait
+}
+use std.nogc_async_mut_noalloc.baremetal.namespace.{
+    NsFlags, namespace_create, namespace_lookup, namespace_drop
+}
+use std.nogc_async_mut_noalloc.baremetal.process_table.{
+    process_table_alloc_pid, process_table_register, process_table_lookup, process_table_reap
+}
+use std.nogc_async_mut_noalloc.baremetal.vm_fault.{
+    VmaKind, vm_fault_register_vma, vm_fault_unregister_vma, vm_fault_handle
+}
+use std.nogc_async_mut_noalloc.baremetal.mmio_reg.{
+    MmioField, mmio_field, mmio_field_mask, reg_field_read, reg_field_write,
+    mmio_test_shim, mmio_test_shim_clear
+}
+use std.nogc_async_mut_noalloc.baremetal.semihost_transport.{
+    next_power_of_2, semihost_buffer_init, semihost_buffer_enqueue,
+    semihost_send_bytes, semihost_writec_range
+}
+use std.nogc_async_mut_noalloc.baremetal.interrupt_policy.{
+    BaremetalInterruptConfig, baremetal_interrupt_vector_in_range
+}
+use std.nogc_async_mut_noalloc.baremetal.common.string_extract.{
+    bytes_equal, bytes_find, bytes_copy_slice, parse_dec, parse_hex
+}
+use std.nogc_async_mut_noalloc.baremetal.common.backend_render_receipt.{
+    BackendRenderReceiptHeader, backend_render_receipt_header_valid,
+    BACKEND_RENDER_RECEIPT_VERSION
+}
+use std.nogc_async_mut_noalloc.baremetal.riscv.dtb_gen.{
+    read_be32, write_be32
+}
+use std.nogc_async_mut_noalloc.baremetal.riscv.plic.{
+    PlicContext, plic_complete
+}
+use std.nogc_async_mut_noalloc.baremetal.riscv_common.memory.{
+    FlatMemory
+}
+use std.nogc_async_mut_noalloc.baremetal.riscv_common.pmp.{
+    pmp_napot_addr, pmp_addr_csr, pmp_cfg_csr, pmp_cfg_value,
+    CSR_PMPADDR0, CSR_PMPCFG0
+}
+use std.nogc_async_mut_noalloc.baremetal.riscv_common.decode.{
+    bits, sign_extend
+}
+use std.nogc_async_mut_noalloc.baremetal.riscv_common.xlen.{
+    XlenConfig
+}
+
+describe "allocator hardening":
+    it "guards align_up against zero, non-power-of-two, and u64 overflow":
+        step("check valid and invalid alignments")
+        expect(align_up(0u64, 8u64)).to_equal(0u64)
+        expect(align_up(13u64, 8u64)).to_equal(16u64)
+        expect(align_up(13u64, 0u64)).to_equal(0u64)
+        expect(align_up(13u64, 6u64)).to_equal(0u64)
+        expect(align_up(0xFFFFFFFFFFFFFFFFu64, 8u64)).to_equal(0u64)
+
+    it "guards BumpAllocator against overflow and invalid alignment":
+        step("check BumpAllocator alloc boundaries")
+        var bump = BumpAllocator(base: 0x1000u64, size: 64u64, offset: 0u64, allocated: 0u64)
+        expect(bump.alloc(0xFFFFFFFFFFFFFFFFu64)).to_equal(0u64)
+        expect(bump.alloc_aligned(16u64, 0u64)).to_equal(0u64)
+        expect(bump.alloc_aligned(16u64, 3u64)).to_equal(0u64)
+        expect(bump.alloc(16u64)).to_equal(0x1000u64)
+        expect(bump.remaining()).to_equal(48u64)
+        bump.offset = 100u64
+        expect(bump.remaining()).to_equal(0u64)
+        expect(bump.alloc(8u64)).to_equal(0u64)
+
+    it "rejects invalid FreeListAllocator and FixedBlockAllocator sizes":
+        step("check FreeListAllocator size guards and FixedBlockAllocator block_size guard")
+        var fl = FreeListAllocator(base: 0x1000u64, size: 8u64, free_list: 1u64, allocated: 0u64, num_blocks: 1u64)
+        fl.init()
+        expect(fl.free_list).to_equal(0u64)
+        expect(fl.num_blocks).to_equal(0u64)
+        var fl_huge = FreeListAllocator(base: 0x1000u64, size: 0x100000000u64, free_list: 1u64, allocated: 0u64, num_blocks: 1u64)
+        fl_huge.init()
+        expect(fl_huge.free_list).to_equal(0u64)
+        var pool = FixedBlockAllocator(base: 0x2000u64, block_size: 4u64, capacity: 4u64, free_list: 1u64, allocated: 0u64)
+        pool.init()
+        expect(pool.free_list).to_equal(0u64)
+        expect(sat_sub(1u64, 5u64)).to_equal(0u64)
+
+describe "kevent bounds hardening":
+    it "rejects out-of-range handles safely":
+        step("exercise kevent valid handle and out-of-range handles")
+        val h = kevent_create(true)
+        expect(h).to_be_greater_than(0)
+        kevent_set(h)
+        expect(kevent_wait(h, 0)).to_equal("signaled")
+        expect(kevent_wait(h, 0)).to_equal("timeout")
+        kevent_set(0)
+        kevent_set(999999)
+        kevent_reset(0)
+        kevent_reset(999999)
+        expect(kevent_wait(0, 0)).to_equal("timeout")
+        expect(kevent_wait(999999, 0)).to_equal("timeout")
+
+describe "namespace and process_table hardening":
+    it "reuses tombstoned namespace slots":
+        step("create, drop, and recreate namespace")
+        val ns1 = namespace_create(NsFlags.pid)
+        expect(ns1).to_be_greater_than(0u64)
+        expect(namespace_lookup(ns1).is_some).to_equal(true)
+        namespace_drop(ns1)
+        expect(namespace_lookup(ns1).is_some).to_equal(false)
+        val ns2 = namespace_create(NsFlags.net)
+        expect(ns2).to_be_greater_than(ns1)
+        expect(namespace_lookup(ns2).is_some).to_equal(true)
+        namespace_drop(ns2)
+
+    it "rejects non-positive pids and updates duplicates in place":
+        step("check process_table registration bounds")
+        process_table_register(0, 1u64, 1u64)
+        process_table_register(-5, 1u64, 1u64)
+        expect(process_table_lookup(0).is_some).to_equal(false)
+        expect(process_table_lookup(-5).is_some).to_equal(false)
+        val pid = process_table_alloc_pid()
+        process_table_register(pid, 10u64, 20u64)
+        expect(process_table_lookup(pid).is_some).to_equal(true)
+        process_table_register(pid, 30u64, 40u64)
+        val entry = process_table_lookup(pid)
+        expect(entry.is_some).to_equal(true)
+        expect(entry.value.asid).to_equal(30u64)
+        process_table_reap(pid)
+        expect(process_table_lookup(pid).is_some).to_equal(false)
+
+describe "vm_fault overflow hardening":
+    it "rejects VMA ranges that wrap u64":
+        step("register overflowing and valid VMAs")
+        expect(vm_fault_register_vma(0xFFFFFFFFFFFFF000u64, 0x2000u64, VmaKind.anonymous)).to_equal(false)
+        expect(vm_fault_register_vma(0x1000u64, 0u64, VmaKind.anonymous)).to_equal(false)
+        expect(vm_fault_register_vma(0x40000000u64, 0x1000u64, VmaKind.guard)).to_equal(true)
+        expect(vm_fault_handle(0x40000000u64, false)).to_equal("kill")
+        expect(vm_fault_handle(0x40001000u64, false)).to_equal("unhandled")
+        vm_fault_unregister_vma(0x40000000u64, 0x1000u64)
+        expect(vm_fault_handle(0x40000000u64, false)).to_equal("unhandled")
+
+describe "mmio_reg hardening":
+    it "guards field mask and access against out-of-range bit positions":
+        step("check invalid MmioField structs")
+        val bad_lo = MmioField(lo: 32u32, width: 1u32)
+        val bad_sum = MmioField(lo: 0xFFFFFFFFu32, width: 1u32)
+        expect(mmio_field_mask(bad_lo)).to_equal(0u32)
+        expect(mmio_field_mask(bad_sum)).to_equal(0u32)
+        expect(mmio_field_mask(mmio_field(4u32, 4u32))).to_equal(0xF0u32)
+        mmio_test_shim([0x1000u64], [0x1234u32])
+        expect(reg_field_read(0x1000u64, bad_lo)).to_equal(0u32)
+        reg_field_write(0x1000u64, bad_lo, 1u32)
+        mmio_test_shim_clear()
+
+describe "semihost_transport hardening":
+    it "clamps next_power_of_2 against i32 overflow and rejects negative lengths":
+        step("check next_power_of_2 and send_bytes boundaries")
+        expect(next_power_of_2(0)).to_equal(1)
+        expect(next_power_of_2(-10)).to_equal(1)
+        expect(next_power_of_2(0x40000001)).to_equal(0x40000000)
+        expect(next_power_of_2(0x7FFFFFFF)).to_equal(0x40000000)
+        expect(semihost_writec_range(0, -5)).to_equal(0)
+        expect(semihost_send_bytes(0, -5)).to_equal(0)
+        semihost_buffer_enqueue(65)
+        semihost_buffer_init(0)
+
+describe "string_extract bounds and overflow hardening":
+    it "rejects negative offsets and out-of-bounds slices":
+        step("check bytes_equal, bytes_find, and bytes_copy_slice")
+        val buf = [0x31, 0x32, 0x33, 0x34]
+        val pat = [0x32, 0x33]
+        expect(bytes_equal(buf, -1, pat, 0, 2)).to_equal(false)
+        expect(bytes_equal(buf, 1, pat, 0, 2)).to_equal(true)
+        expect(bytes_equal(buf, 3, pat, 0, 2)).to_equal(false)
+        expect(bytes_find(buf, -1, 4, pat, 2)).to_equal(-1)
+        expect(bytes_find(buf, 0, 99, pat, 2)).to_equal(-1)
+        expect(bytes_find(buf, 0, 4, pat, 5)).to_equal(-1)
+        expect(bytes_find(buf, 0, 4, pat, 2)).to_equal(1)
+        var dst = [0, 0]
+        expect(bytes_copy_slice(buf, -1, 2, dst, 2)).to_equal(0)
+        expect(bytes_copy_slice(buf, 0, 4, dst, 10)).to_equal(2)
+        expect(dst[0]).to_equal(0x31)
+        expect(dst[1]).to_equal(0x32)
+
+    it "guards parse_dec and parse_hex against negative bounds and overflow":
+        step("check parse_dec and parse_hex edge cases")
+        val dec_buf = [0x34, 0x32]
+        expect(parse_dec(dec_buf, -1, 2)).to_equal(0)
+        expect(parse_dec(dec_buf, 0, 99)).to_equal(42)
+        val huge_dec = [0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39]
+        expect(parse_dec(huge_dec, 0, 20)).to_be_greater_than(0)
+        val hex_buf = [0x30, 0x78, 0x41, 0x42]
+        expect(parse_hex(hex_buf, -1, 4)).to_equal(0)
+        expect(parse_hex(hex_buf, 0, 99)).to_equal(0xAB)
+        val short_hex = [0x30]
+        expect(parse_hex(short_hex, 0, 1)).to_equal(0)
+
+describe "backend_render_receipt, interrupt_policy, dtb_gen, plic, and riscv_common hardening":
+    it "rejects overflowing stride in BackendRenderReceiptHeader":
+        step("verify header validation with huge width")
+        val hdr = BackendRenderReceiptHeader(
+            version: BACKEND_RENDER_RECEIPT_VERSION,
+            arch_code: 1u32,
+            runtime_code: 1u32,
+            backend_code: 1u32,
+            firmware_hash_word0: 1u64,
+            firmware_hash_word1: 0u64,
+            firmware_hash_word2: 0u64,
+            firmware_hash_word3: 0u64,
+            boot_id: 1u64,
+            frame_id: 1u64,
+            surface_handle: 1u64,
+            width: 0x40000000u32,
+            height: 1u32,
+            stride: 4u32,
+            format_code: 1u32
+        )
+        expect(backend_render_receipt_header_valid(hdr)).to_equal(false)
+
+    it "guards interrupt vector range, dtb read/write bounds, and plic context":
+        step("check interrupt_policy, dtb_gen, and plic guards")
+        val cfg = BaremetalInterruptConfig(controller: 1, base_addr: 0u32, vector_base: 16, max_vectors: 0)
+        expect(baremetal_interrupt_vector_in_range(cfg, 16)).to_equal(false)
+        val small: [u8] = [1u8, 2u8]
+        expect(read_be32(small, 0u64)).to_equal(0u64)
+        expect(write_be32(small, 0u64, 0x11223344u64)).to_equal(0u64)
+        val ctx = PlicContext(hart_id: -3, privilege: "S")
+        expect(ctx.to_id()).to_equal(1)
+        plic_complete(ctx, 0)
+        plic_complete(ctx, 2000)
+
+    it "guards FlatMemory, PMP, decode, and xlen boundaries":
+        step("check FlatMemory size, PMP guards, decode bits/sign_extend, and xlen sign_extend_imm")
+        val mem = FlatMemory.create(0x1000, -10)
+        expect(mem.size).to_equal(0)
+        expect(mem.in_range(0x1000)).to_equal(false)
+        expect(pmp_napot_addr(0x1000u64, 0u64)).to_equal(0x400u64)
+        expect(pmp_addr_csr(-1)).to_equal(CSR_PMPADDR0)
+        expect(pmp_cfg_csr(-1, 64)).to_equal(CSR_PMPCFG0)
+        expect(pmp_cfg_value(-1, 64, 0xFFu64)).to_equal(0u64)
+        expect(bits(0xFF, 2, 5)).to_equal(0)
+        expect(bits(0xFF, 100, 0)).to_equal(0)
+        expect(sign_extend(0x55, 0)).to_equal(0x55)
+        expect(sign_extend(0x55, 64)).to_equal(0x55)
+        val xc = XlenConfig.rv32()
+        expect(xc.sign_extend_imm(0x1234, 0)).to_equal(0x1234)
+        expect(xc.sign_extend_imm(0x1234, 64)).to_equal(0x1234)
