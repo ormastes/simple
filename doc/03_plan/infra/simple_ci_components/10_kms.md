@@ -8,7 +8,7 @@
 Observed links keep their `76003171` pin. The chosen baseline is release `2224c8a5`.
 
 - The KMS client (`std.nogc_sync_mut.security.kms`) and verify library (`std.common.ci.verify`) are proposed. The existing modules are `std.security.kms_provider` and `std.security.kms_vendor_adapters` (`src/lib/nogc_sync_mut/security/mod.spl:8-9`).
-- K0 now starts with a native Ed25519 timing and constant-time gate. The only recorded figure is interpreter mode (`doc/03_plan/infra/security/security_sso_qualification_report_v1.md:55`).
+- K0 starts with a native Ed25519 timing and constant-time gate. The timing is done ([below](#s0-measurement-2026-12-28)); the constant-time review is not.
 - Forced-command `sci-sign-v1` is new server work in K1. No forced-command handling was found under `src/os/apps/sshd`; exec accepts a caller-chosen command (`ssh_session_channel.spl:426`).
 - K1 also needs a Linux-hosted SSH server. By source reading, the current `sshd` cannot serve a hosted session (`src/os/kernel/net/rt_net_socket_facade.spl:184-206`).
 - The K2 ledger uses Simple's embedded database engine, with its durability qualified first (`src/lib/nogc_sync_mut/database/pure_sql/_PureDatabase/pure_database.spl:327-333`).
@@ -130,4 +130,32 @@ Reuse authenticated SSH transports with fresh channels. Prefetch immutable evide
 
 Measure cold connection setup, channel setup, authorization, evidence reads, provider queue, actual key use, durable acknowledgement and client verification separately. Test idle and saturated service, rotation, reconnect and forced replication delay. Use the [minimum benchmark](../simple_ci/03_minimum.md) budget for the end-to-end signing path. Report the observed bottleneck and provider class. For a provider that cannot meet the target, publish the measured service class and add eligible capacity or optimize transport. Retain policy checks and key custody.
 
-The one recorded Ed25519 figure is `ed25519_2cycles_ms = 17641 ms`: two sign and verify cycles in interpreter mode on a Windows host (section 3 of the [qualification report](../security/security_sso_qualification_report_v1.md)). Native AOT is unmeasured. The K0 gate provides the first native number.
+### S0 measurement (2026-12-28)
+
+`test/05_perf/security/ed25519_native_timing.spl`, built with `native-build --release` by rc-1.0.0-rc.87 (linux-x86_64) from source `44df2b00f9d`, on a Xeon E5-2683 v4 at 2.10 GHz, load 3 to 5. 200 samples of a 32-byte message per run; three runs agreed within 6%.
+
+| Operation | p50 | p95 | max |
+|---|---|---|---|
+| Sign | 4.8 ms | 5.4 to 5.7 ms | 6.9 ms |
+| Verify | 19.8 ms | 20.8 to 21.1 ms | 28.6 ms |
+
+- Central: one signature and one verification take about 27 ms at p95, inside the 100 ms budget before network, evidence and audit.
+- Local: one signature alone exceeded 2 ms. It no longer does; see the next section.
+- Verification costs four times a signature, so a gate that checks several shards pays about 20 ms for each.
+- Only `std.common.crypto.ed25519` was measured, not `os.crypto.ed25519`. The first call was not timed separately, and the constant-time review has not run.
+
+Earlier records: about 20 ms for a signed token, native on aarch64 with rc.78 under heavy load ([record](../../../08_tracking/bug/ed25519_sign_leaves_39000_objects_2026-12-24.md)), and 17,641 ms for two interpreted sign and verify cycles (section 3 of the [qualification report](../security/security_sso_qualification_report_v1.md)).
+
+### After the 2026-12-29 speedup
+
+Same program, compiler and host as above, old and new runs taken the same night at load 4 to 6. The old code gave sign p50 5.3 to 5.5 ms and verify p50 21.8 to 22.6 ms in those runs.
+
+| Operation | p50 | p95 | max |
+|---|---|---|---|
+| Sign | 1.2 ms | 1.3 to 1.7 ms | 2.3 ms |
+| Verify | 13.5 ms | 14.9 ms | 18.5 ms |
+
+- Field carries divided by a module value, which compiled to 21 `div` instructions in each multiply. They are shifts now. Division time can depend on the operand, so this also removes a possible timing leak.
+- Signing uses a precomputed table of base-point multiples (`ed25519_base_table.spl`) and a dedicated square. Each lookup reads all 16 entries.
+- 300 keys and signatures match an independent library. The constant-time review is still open.
+- The 2 ms local target is met by the signature alone. The rest of the broker operation has not been measured.

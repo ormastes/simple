@@ -218,6 +218,29 @@ fn numeric_type_name(t: TypeId) -> &'static str {
     }
 }
 
+fn is_primitive_array_elem(ty: TypeId) -> bool {
+    is_numeric_type(ty) || matches!(ty, TypeId::BOOL | TypeId::CHAR | TypeId::STRING)
+}
+
+fn primitive_array_elem_name(t: TypeId) -> Option<&'static str> {
+    match t {
+        TypeId::I8 => Some("i8"),
+        TypeId::I16 => Some("i16"),
+        TypeId::I32 => Some("i32"),
+        TypeId::I64 => Some("i64"),
+        TypeId::U8 => Some("u8"),
+        TypeId::U16 => Some("u16"),
+        TypeId::U32 => Some("u32"),
+        TypeId::U64 => Some("u64"),
+        TypeId::F32 => Some("f32"),
+        TypeId::F64 => Some("f64"),
+        TypeId::BOOL => Some("bool"),
+        TypeId::CHAR => Some("char"),
+        TypeId::STRING => Some("text"),
+        _ => None,
+    }
+}
+
 fn is_numeric_type(ty: TypeId) -> bool {
     matches!(
         ty,
@@ -718,7 +741,7 @@ impl Lowerer {
         let expected = self.option_payload(expected).unwrap_or(expected);
         let (depth, leaf) = self.array_shape(expected);
         self.count_array_pair(depth, leaf, value, slot);
-        if !self.is_u8_array_value(value) {
+        if !self.is_primitive_array_value(value) {
             return Ok(());
         }
         self.reject_u8_array_into(&WordArraySlot { name: String::new(), depth, leaf }, value, slot)
@@ -781,31 +804,36 @@ impl Lowerer {
         (depth, ty)
     }
 
-    /// `value` is a `[u8]` array (at any nesting depth), or a nested array
-    /// literal holding one. An optional value (`[u8]?` in either spelling)
-    /// is looked at through its payload. A flat literal is not: its
-    /// elements take the slot's type.
+    /// `value` is an array of a primitive element type (at any nesting depth),
+    /// or a nested array literal holding one. An optional value (`[T]?` in
+    /// either spelling) is looked at through its payload. A flat literal is
+    /// not: its elements take the slot's type.
     pub(crate) fn array_argument_needs_slot_check(&self, value: &HirExpr) -> bool {
-        matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. }) || self.is_u8_array_value(value)
+        matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. })
+            || self.is_primitive_array_value(value)
     }
 
-    pub(crate) fn is_u8_array_value(&self, value: &HirExpr) -> bool {
-        if is_numeric_type(value.ty) || value.ty == TypeId::ANY {
+    pub(crate) fn is_primitive_array_value(&self, value: &HirExpr) -> bool {
+        if is_primitive_array_elem(value.ty) || value.ty == TypeId::ANY {
             return false;
         }
         let probe = self.option_payload(value.ty).unwrap_or(value.ty);
         let (depth, leaf) = self.array_shape(probe);
         match &value.kind {
-            HirExprKind::Array(items) => depth > 1 && items.iter().any(|item| self.is_u8_array_value(item)),
-            _ => depth > 0 && leaf == TypeId::U8,
+            HirExprKind::Array(items) => {
+                depth > 1 && items.iter().any(|item| self.is_primitive_array_value(item))
+            }
+            _ => depth > 0 && is_primitive_array_elem(leaf),
         }
     }
 
-    /// The array check against a declared word-array shape. Used directly for
-    /// a slot known only from its AST spelling (a callee declared later in the
-    /// file, a method or trait row).
+    /// The array check against a declared primitive-array shape (Decision 20:
+    /// array types are invariant in their element type). Used directly for a
+    /// slot known only from its AST spelling (a callee declared later in the
+    /// file, a method or trait row). Untyped literals, `[T]`, `list`, and
+    /// widening single elements stay allowed.
     pub(crate) fn reject_u8_array_into(&self, want: &WordArraySlot, value: &HirExpr, slot: &str) -> LowerResult<()> {
-        if want.depth == 0 || !is_numeric_type(want.leaf) {
+        if want.depth == 0 || !is_primitive_array_elem(want.leaf) {
             return Ok(());
         }
         let narrow = matches!(want.leaf, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32);
@@ -815,8 +843,10 @@ impl Lowerer {
             if want.depth > 1 {
                 let row = WordArraySlot { name: String::new(), depth: want.depth - 1, leaf: want.leaf };
                 self.reject_u8_array_into(&row, item, slot)
-            } else {
+            } else if is_numeric_type(want.leaf) {
                 self.reject_out_of_range_literal(want.leaf, item, slot)
+            } else {
+                Ok(())
             }
         };
         match &value.kind {
@@ -829,25 +859,24 @@ impl Lowerer {
                 return Ok(());
             }
             HirExprKind::ArrayRepeat { value, .. } => return check_element(value),
-            _ if want.leaf == TypeId::U8 => return Ok(()),
             _ => {}
         }
         let value_ty = self.option_payload(value.ty).unwrap_or(value.ty);
-        if self.array_shape(value_ty) != (want.depth, TypeId::U8) {
+        let (found_depth, found_leaf) = self.array_shape(value_ty);
+        if found_depth != want.depth || found_leaf == want.leaf || !is_primitive_array_elem(found_leaf) {
             return Ok(());
         }
-        let name = numeric_type_name;
+        let want_name = primitive_array_elem_name(want.leaf).unwrap_or("unknown");
+        let found_name = primitive_array_elem_name(found_leaf).unwrap_or("unknown");
         let (open, close) = ("[".repeat(want.depth), "]".repeat(want.depth));
         Err(LowerError::Unsupported(format!(
-            "{LOWERING_TYPE_ERROR_TAG} type mismatch: {slot} is declared as `{open}{}{close}` but receives `{open}u8{close}`; arrays do not convert element types, build a new array with `.map(\\x: x as {})`",
-            name(want.leaf),
-            name(want.leaf)
+            "{LOWERING_TYPE_ERROR_TAG} type mismatch: {slot} is declared as `{open}{want_name}{close}` but receives `{open}{found_name}{close}`; arrays do not convert element types, build a new array with `.map(\\x: x as {want_name})`"
         )))
     }
 
-    /// The word-array shape of a parameter spelled `[T]` or `List<T>` with a
-    /// primitive `T` (`int`/`float` included), nested (`[[T]]`) or optional
-    /// (`[T]?`); `None` for every other shape (aliases, generics).
+    /// The primitive-array shape of a parameter spelled `[T]` or `List<T>` with
+    /// a primitive `T` (`int`/`float` included), nested (`[[T]]`) or optional
+    /// (`[T]?`); `None` for every other shape (aliases, generics, `list`).
     pub(crate) fn numeric_array_param_element(&self, param: &simple_parser::ast::Parameter) -> Option<WordArraySlot> {
         use simple_parser::ast::Type;
         let mut ty = match param.ty.as_ref()? {
@@ -862,7 +891,7 @@ impl Lowerer {
                 Type::Array { element, .. } => element.as_ref(),
                 Type::Generic { name, args } if (name == "List" || name == "list") && args.len() == 1 => &args[0],
                 Type::Simple(name) if depth > 0 => {
-                    let leaf = self.module.types.lookup(name).filter(|t| is_numeric_type(*t))?;
+                    let leaf = self.module.types.lookup(name).filter(|t| is_primitive_array_elem(*t))?;
                     return Some(WordArraySlot { name: param.name.clone(), depth, leaf });
                 }
                 _ => return None,
@@ -921,7 +950,7 @@ impl Lowerer {
         method: &str,
     ) -> LowerResult<()> {
         let (depth, leaf) = self.array_shape(receiver_element);
-        if depth == 0 || leaf == TypeId::U8 || !is_numeric_type(leaf) {
+        if depth == 0 || !is_primitive_array_elem(leaf) {
             return Ok(());
         }
         let slot = format!("element type of the receiver of `{method}`");

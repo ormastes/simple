@@ -2084,9 +2084,24 @@ static inline void core_aux_array_data_free(RtCoreArray* a) {
     a->data = NULL;
 }
 
-/* Release a dict's entry table and its accounting. */
+static void core_dict_release_num_boxes(RtCoreDict* d, int lifecycle_locked);
+
+/* Release a dict's entry table and its accounting (caller does NOT hold
+ * rt_core_heap_lifecycle_lock). */
 static inline void core_aux_dict_entries_free(RtCoreDict* d) {
     if (!d) return;
+    core_dict_release_num_boxes(d, 0);
+    core_aux_note_dict(-core_aux_dict_entries_bytes(d));
+    free(d->entries);
+    d->entries = NULL;
+}
+
+/* Release a dict's entry table and its accounting (caller ALREADY holds
+ * rt_core_heap_lifecycle_lock — prevents lock recursion / deadlock during
+ * scope-end reclaim and RC dict teardown). */
+static inline void core_aux_dict_entries_free_locked(RtCoreDict* d) {
+    if (!d) return;
+    core_dict_release_num_boxes(d, 1);
     core_aux_note_dict(-core_aux_dict_entries_bytes(d));
     free(d->entries);
     d->entries = NULL;
@@ -3913,6 +3928,11 @@ static int rt_core_unregister_immortal_ptr(void* ptr) {
 
 static int core_rc_explicit_free_admits(void* ptr);
 static int core_rc_is_rooted(void* ptr);
+static int core_num_rc_is_rooted(void* ptr);
+static int64_t core_num_rc_release_locked(int64_t value);
+int64_t rt_num_box_rc_share_fresh(int64_t value);
+int64_t rt_num_box_rc_retain(int64_t value);
+int64_t rt_num_box_rc_release(int64_t value);
 static int core_enum_has_shared_holder(const void* ptr);
 
 static int spl_closure_has_pin_holder(const void* ptr) {
@@ -3954,6 +3974,7 @@ int spl_object_entry_forget_v1(void* ptr, int moves) {
             (((RtCoreString*)ptr)->reserved & RT_CORE_STRING_FLAG_SHARED)) return 0;
     if (kind == RT_VALUE_HEAP_ENUM && core_enum_has_shared_holder(ptr)) return 0;
     if (kind == RT_VALUE_HEAP_CLOSURE && spl_closure_has_pin_holder(ptr)) return 0;
+    if (core_num_rc_is_rooted(ptr)) return 0;
     if (moves ? core_rc_is_rooted(ptr) : !core_rc_explicit_free_admits(ptr)) return 0;
     if (kind == RT_VALUE_HEAP_CLOSURE) return rt_core_unregister_unpinned_closure_ptr(ptr);
     return rt_core_unregister_immortal_ptr(ptr);
@@ -4017,7 +4038,7 @@ static int core_reclaim_tracked_object_locked(void* ptr, uint32_t scope_id, int 
             core_aux_array_data_free((RtCoreArray*)ptr);
             break;
         case RT_VALUE_HEAP_DICT:
-            core_aux_dict_entries_free((RtCoreDict*)ptr);
+            core_aux_dict_entries_free_locked((RtCoreDict*)ptr);
             break;
         default:
             break;
@@ -6063,10 +6084,10 @@ static void spl_core_scratch_float_release(int64_t boxed) {
 int64_t rt_float_release_fresh(int64_t value) {
     if (!rt_core_is_heap(value)) return 0;
     void* p = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    if (!p || core_num_rc_is_rooted(p) || core_rc_is_rooted(p)) return 0;
     if (core_float_slab_live(p)) {
         RtCoreFloat* f = (RtCoreFloat*)p;
         if (f->transient_scope_id != 0) return 0;
-        if (core_rc_is_rooted(p)) return 0;
         if (core_float_slab_release(p)) {
             atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
             return 1;
@@ -6075,7 +6096,6 @@ int64_t rt_float_release_fresh(int64_t value) {
     }
     RtCoreFloat* f = rt_core_as_heap_float(value);
     if (!f || f->transient_scope_id != 0) return 0;
-    if (core_rc_is_rooted(f)) return 0;
     if (!rt_core_unregister_immortal_ptr(f)) return 0;
     free(f);
     return 1;
@@ -6110,7 +6130,7 @@ int64_t rt_boxed_number_release_fresh(int64_t value) {
             return 0;
     }
     if (scope_id != 0) return 0;
-    if (core_rc_is_rooted(p)) return 0;
+    if (core_num_rc_is_rooted(p) || core_rc_is_rooted(p)) return 0;
     if (!rt_core_unregister_immortal_ptr(p)) return 0;
     free(p);
     return 1;
@@ -13482,6 +13502,13 @@ typedef struct RtCoreRcSet {
 
 SPL_BSS_SECTION("spl_core_rc") static RtCoreRcSet rt_core_rc_table = {0};
 
+/* Dedicated pointer-keyed side-table RC for boxed numeric leaves
+ * (RtCoreFloat, RtCoreWideInt, RtCoreUInt). Isolated from rt_core_rc_table
+ * and SIMPLE_NATIVE_TEXT_RC so default AOT builds reclaim overwritten boxed
+ * numbers without changing sizeof(RtCoreFloat) == 16 or colliding with
+ * text/container graph RC. Guarded by rt_core_heap_lifecycle_lock. */
+SPL_BSS_SECTION("spl_core_rc") static RtCoreRcSet rt_core_num_rc_table = {0};
+
 static uint32_t* core_rc_set_find(RtCoreRcSet* set, uintptr_t p) {
     if (set->cap == 0) return NULL;
     size_t mask = set->cap - 1;
@@ -13838,6 +13865,9 @@ static int core_rc_collect(RtCoreRcNode root, uint32_t allowed_scope,
                 if (rc_children && !core_rc_walk_push(rc_children, child)) return 0;
                 continue;
             }
+            if (core_rc_set_find(&rt_core_num_rc_table, (uintptr_t)child.ptr)) {
+                continue;
+            }
             if (!core_rc_owned(&child, allowed_scope)) continue;
             if (!core_rc_walk_push(owned, child)) return 0;
         }
@@ -13907,7 +13937,7 @@ static void core_rc_free_node(RtCoreRcNode n) {
     atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
     core_transient_share_forget((uintptr_t)n.ptr);
     if (n.kind == RT_VALUE_HEAP_ARRAY) core_aux_array_data_free((RtCoreArray*)n.ptr);
-    else if (n.kind == RT_VALUE_HEAP_DICT) core_aux_dict_entries_free((RtCoreDict*)n.ptr);
+    else if (n.kind == RT_VALUE_HEAP_DICT) core_aux_dict_entries_free_locked((RtCoreDict*)n.ptr);
     core_registered_object_free(n.ptr);
 }
 
@@ -13916,7 +13946,10 @@ static uint32_t core_rc_active_scope(void) {
 }
 
 static int core_rc_is_leaf_node(const RtCoreRcNode* n) {
-    if (n->kind == RT_VALUE_HEAP_STRING) return 1;
+    if (n->kind == RT_VALUE_HEAP_STRING ||
+        n->kind == RT_VALUE_HEAP_FLOAT ||
+        n->kind == RT_VALUE_HEAP_INT ||
+        n->kind == RT_VALUE_HEAP_UINT) return 1;
     if (n->kind == RT_VALUE_HEAP_ARRAY) {
         uint32_t flags = ((RtCoreArray*)n->ptr)->flags;
         if (flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)) return 1;
@@ -13972,6 +14005,10 @@ int8_t rt_rc_share(int64_t value) {
     if (core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr)) {
         rt_core_heap_lifecycle_release();
         return 1;
+    }
+    if (core_rc_set_find(&rt_core_num_rc_table, (uintptr_t)root.ptr)) {
+        rt_core_heap_lifecycle_release();
+        return 0;
     }
     int8_t ok = core_rc_share_locked(root);
     rt_core_heap_lifecycle_release();
@@ -14167,14 +14204,162 @@ int64_t rt_rc_share_fresh_value(int64_t value) {
     rt_core_heap_lifecycle_acquire();
     if (!core_rc_root_node(value, &root) ||
             !(root.kind == RT_VALUE_HEAP_STRING || root.kind == RT_VALUE_HEAP_ARRAY ||
+              root.kind == RT_VALUE_HEAP_FLOAT || root.kind == RT_VALUE_HEAP_INT ||
+              root.kind == RT_VALUE_HEAP_UINT ||
               (root.kind == RT_VALUE_HEAP_ENUM && core_rc_enum_box_private(root.ptr, value))) ||
-            core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr)) {
+            core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr) ||
+            core_rc_set_find(&rt_core_num_rc_table, (uintptr_t)root.ptr)) {
         rt_core_heap_lifecycle_release();
         return 0;
     }
     int8_t ok = core_rc_share_locked(root);
     rt_core_heap_lifecycle_release();
     return ok ? 1 : 0;
+}
+
+/* ==========================================================================
+ * Dedicated pointer-keyed side-table RC for boxed numeric leaves
+ * (RtCoreFloat, RtCoreWideInt, RtCoreUInt).
+ *
+ * Bug: doc/08_tracking/bug/db/native_replaced_boxed_number_never_freed_2026-12-26.sdn
+ * Isolated from rt_core_rc_table and SIMPLE_NATIVE_TEXT_RC.
+ * Keeps sizeof(RtCoreFloat) == 16 untouched and guards every dereference
+ * with slab/immortal registry membership before reading ->kind.
+ * ========================================================================== */
+
+static int core_num_rc_resolve(int64_t value, void** ptr_out, uint32_t* kind_out) {
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
+    void* ptr = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    if (!ptr) return 0;
+    if (core_float_slab_live(ptr)) {
+        *ptr_out = ptr;
+        *kind_out = RT_VALUE_HEAP_FLOAT;
+        return 1;
+    }
+    if (!core_immortal_table_has_ptr(ptr)) return 0;
+    uint32_t kind = rt_core_registered_object_kind(ptr);
+    if (kind == RT_VALUE_HEAP_FLOAT || kind == RT_VALUE_HEAP_INT || kind == RT_VALUE_HEAP_UINT) {
+        *ptr_out = ptr;
+        *kind_out = kind;
+        return 1;
+    }
+    return 0;
+}
+
+static int core_num_rc_is_rooted(void* ptr) {
+    if (!ptr || __atomic_load_n(&rt_core_num_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
+    rt_core_heap_lifecycle_acquire();
+    int rooted = core_rc_set_find(&rt_core_num_rc_table, (uintptr_t)ptr) != NULL;
+    rt_core_heap_lifecycle_release();
+    return rooted;
+}
+
+int64_t rt_num_box_rc_share_fresh(int64_t value) {
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
+    void* ptr = NULL;
+    uint32_t kind = 0;
+    rt_core_heap_lifecycle_acquire();
+    if (!core_num_rc_resolve(value, &ptr, &kind) ||
+            core_rc_set_find(&rt_core_num_rc_table, (uintptr_t)ptr) != NULL ||
+            core_rc_set_find(&rt_core_rc_table, (uintptr_t)ptr) != NULL) {
+        rt_core_heap_lifecycle_release();
+        return 0;
+    }
+    if (!core_rc_set_insert(&rt_core_num_rc_table, (uintptr_t)ptr, 1)) {
+        rt_core_heap_lifecycle_release();
+        return 0;
+    }
+    /* Clear transient_scope_id so scope-end reclaim never double-frees.
+     * RtCoreFloat, RtCoreWideInt, RtCoreUInt share identical header layout. */
+    ((RtCoreFloat*)ptr)->transient_scope_id = 0;
+    rt_core_heap_lifecycle_release();
+    return 1;
+}
+
+int64_t rt_num_box_rc_retain(int64_t value) {
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
+    if (__atomic_load_n(&rt_core_num_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
+    void* ptr = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    if (!ptr) return 0;
+    int64_t ok = 0;
+    rt_core_heap_lifecycle_acquire();
+    uint32_t* rc = core_rc_set_find(&rt_core_num_rc_table, (uintptr_t)ptr);
+    if (rc && *rc < UINT32_MAX) {
+        void* vptr = NULL;
+        uint32_t kind = 0;
+        if (core_num_rc_resolve(value, &vptr, &kind)) {
+            (*rc)++;
+            ok = 1;
+        }
+    }
+    rt_core_heap_lifecycle_release();
+    return ok;
+}
+
+/* Lifecycle lock held. */
+static int64_t core_num_rc_release_locked(int64_t value) {
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
+    if (rt_core_num_rc_table.len == 0) return 0;
+    void* ptr = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    if (!ptr) return 0;
+    uint32_t* rc = core_rc_set_find(&rt_core_num_rc_table, (uintptr_t)ptr);
+    if (!rc) return 0;
+    void* vptr = NULL;
+    uint32_t kind = 0;
+    if (!core_num_rc_resolve(value, &vptr, &kind)) {
+        core_rc_set_erase(&rt_core_num_rc_table, (uintptr_t)ptr);
+        return 0;
+    }
+    if (--(*rc) > 0) return 1;
+    /* Erase side-table row FIRST so a recycled slab/malloc address never
+     * inherits a stale count. */
+    core_rc_set_erase(&rt_core_num_rc_table, (uintptr_t)ptr);
+    if (kind == RT_VALUE_HEAP_FLOAT && core_float_slab_live(ptr)) {
+        if (core_float_slab_release(ptr)) {
+            atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
+        }
+        return 1;
+    }
+    if (rt_core_immortal_registry_erase((uintptr_t)ptr)) {
+        atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
+        core_transient_share_forget((uintptr_t)ptr);
+        core_registered_object_free(ptr);
+    }
+    return 1;
+}
+
+int64_t rt_num_box_rc_release(int64_t value) {
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
+    if (__atomic_load_n(&rt_core_num_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
+    rt_core_heap_lifecycle_acquire();
+    int64_t ok = core_num_rc_release_locked(value);
+    rt_core_heap_lifecycle_release();
+    return ok;
+}
+
+static void core_dict_release_num_boxes(RtCoreDict* d, int lifecycle_locked) {
+    if (!d || !d->entries || d->cap <= 0) return;
+    if (lifecycle_locked) {
+        if (rt_core_num_rc_table.len == 0) return;
+        for (int64_t i = 0; i < d->cap; i++) {
+            if (d->entries[i].occupied == 1) {
+                core_num_rc_release_locked(d->entries[i].key);
+                core_num_rc_release_locked(d->entries[i].value);
+            }
+        }
+    } else {
+        if (__atomic_load_n(&rt_core_num_rc_table.len, __ATOMIC_ACQUIRE) == 0) return;
+        rt_core_heap_lifecycle_acquire();
+        if (rt_core_num_rc_table.len > 0) {
+            for (int64_t i = 0; i < d->cap; i++) {
+                if (d->entries[i].occupied == 1) {
+                    core_num_rc_release_locked(d->entries[i].key);
+                    core_num_rc_release_locked(d->entries[i].value);
+                }
+            }
+        }
+        rt_core_heap_lifecycle_release();
+    }
 }
 
 int64_t rt_rc_count(int64_t value) {
@@ -17031,7 +17216,8 @@ int64_t rt_option_release_local(int64_t value) {
     if (rt_enum_box_free(value) != 1) return 0;
     void* wide = rt_core_as_heap_int(payload);
     if (!wide) wide = rt_core_as_heap_uint(payload);
-    if (wide && !core_rc_is_rooted(wide) && rt_core_unregister_immortal_ptr(wide)) {
+    if (wide && !core_rc_is_rooted(wide) && !core_num_rc_is_rooted(wide) &&
+            rt_core_unregister_immortal_ptr(wide)) {
         free(wide);
     }
     return 1;
@@ -19137,10 +19323,22 @@ static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t 
                 RtCoreDictEntry* pe = &d->entries[pre_idx];
                 if (pe->occupied == 0) break;
                 if (pe->occupied == 1 && pe->hash == h && rt_core_dict_key_eq(pe->key, ck)) {
+                    int64_t old = pe->value;
                     if (did_replace) *did_replace = 1;
-                    if (replaced_out) *replaced_out = pe->value;
+                    if (replaced_out) *replaced_out = old;
                     if (replaced_key_out) *replaced_key_out = pe->key;
-                    pe->value = value;
+                    if (seq < 0) {
+                        rt_num_box_rc_retain(value);
+                        pe->value = value;
+                        if (rt_num_box_rc_release(old)) {
+                            /* Already RC-managed and released: clear replaced_out/did_replace
+                             * so rt_dict_set_release_fresh_num never inspects a freed/reused slot. */
+                            if (did_replace) *did_replace = 0;
+                            if (replaced_out) *replaced_out = 0;
+                        }
+                    } else {
+                        pe->value = value;
+                    }
                     return 1;
                 }
                 pre_idx = (pre_idx + 1) & pre_mask;
@@ -19179,6 +19377,10 @@ static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t 
                 e = &d->entries[first_tomb];
                 d->tombstones--;
             }
+            if (seq < 0) {
+                rt_num_box_rc_retain(ck);
+                rt_num_box_rc_retain(value);
+            }
             e->key = ck;
             e->value = value;
             e->hash = h;
@@ -19190,10 +19392,22 @@ static int core_dict_put_seq(RtCoreDict* d, int64_t key, int64_t value, int64_t 
         if (e->occupied == -1) {
             if (first_tomb < 0) first_tomb = idx;
         } else if (e->hash == h && rt_core_dict_key_eq(e->key, ck)) {
+            int64_t old = e->value;
             if (did_replace) *did_replace = 1;
-            if (replaced_out) *replaced_out = e->value;
+            if (replaced_out) *replaced_out = old;
             if (replaced_key_out) *replaced_key_out = e->key;
-            e->value = value;
+            if (seq < 0) {
+                rt_num_box_rc_retain(value);
+                e->value = value;
+                if (rt_num_box_rc_release(old)) {
+                    /* Already RC-managed and released: clear replaced_out/did_replace
+                     * so rt_dict_set_release_fresh_num never inspects a freed/reused slot. */
+                    if (did_replace) *did_replace = 0;
+                    if (replaced_out) *replaced_out = 0;
+                }
+            } else {
+                e->value = value;
+            }
             return 1;
         }
         idx = (idx + 1) & mask;
@@ -19230,12 +19444,18 @@ static int rt_core_dict_has(RtCoreDict* d, int64_t key) {
 static int rt_core_dict_del_kv(RtCoreDict* d, int64_t key, int64_t* removed, int64_t* removed_key) {
     RtCoreDictEntry* e = rt_core_dict_find(d, key);
     if (!e) return 0;
-    if (removed) *removed = e->value;
-    if (removed_key) *removed_key = e->key;
+    int64_t old_key = e->key;
+    int64_t old_val = e->value;
+    if (removed) *removed = old_val;
+    if (removed_key) *removed_key = old_key;
     core_dict_read_advance(d);
     e->occupied = -1;
     d->len--;
     d->tombstones++;
+    rt_num_box_rc_release(old_key);
+    if (!removed) {
+        rt_num_box_rc_release(old_val);
+    }
     return 1;
 }
 
@@ -19332,8 +19552,13 @@ int8_t rt_dict_remove_release_fresh_num(int64_t dict, int64_t key) {
     int64_t removed = 0;
     int64_t removed_key = 0;
     int ok = rt_core_dict_del_kv(d, key, &removed, &removed_key);
-    if (ok && removed != key && removed != removed_key) {
-        rt_boxed_number_release_fresh(removed);
+    if (ok) {
+        /* If RC-managed, always drop the dict slot's +1 (key and value each
+         * took +1 on insert, even when removed == key or removed == removed_key).
+         * Otherwise fall back to the unaliased fresh-box release guard. */
+        if (!rt_num_box_rc_release(removed) && removed != key && removed != removed_key) {
+            rt_boxed_number_release_fresh(removed);
+        }
     }
     return (int8_t)ok;
 }
@@ -19342,7 +19567,17 @@ int8_t rt_dict_clear(int64_t dict) {
     RtCoreDict* d = rt_core_as_dict(dict);
     if (!d || !d->entries) return 0;
     core_dict_read_advance(d);
-    for (int64_t i = 0; i < d->cap; i++) d->entries[i].occupied = 0;
+    for (int64_t i = 0; i < d->cap; i++) {
+        if (d->entries[i].occupied == 1) {
+            int64_t k = d->entries[i].key;
+            int64_t v = d->entries[i].value;
+            d->entries[i].occupied = 0;
+            rt_num_box_rc_release(k);
+            rt_num_box_rc_release(v);
+        } else {
+            d->entries[i].occupied = 0;
+        }
+    }
     d->len = 0;
     d->tombstones = 0;
     d->next_seq = 0;

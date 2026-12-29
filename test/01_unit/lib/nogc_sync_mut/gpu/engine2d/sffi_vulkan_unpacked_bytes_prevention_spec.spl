@@ -1,0 +1,56 @@
+"""
+Prevention spec for vulkan_provider_unpacked_bytes_refused_2026-12-23.
+
+Pins the fail-closed guards in `_vk_call_with_bytes` (`sffi_vulkan.spl`) and the
+`rt_vulkan_selected_device_identity_v1` C-string ABI in `runtime_dynload.c`:
+- `byte_count <= 0` returns 0 immediately (never matches the -1 basis-length sentinel).
+- Fast path passes already-packed arrays (`rt_array_bytes_basis_len(data) >= byte_count`)
+  without copying.
+- Unpacked arrays are packed via `_vulkan_pack_u8_prefix`, verified packed, and
+  emit an explicit `[vulkan-sffi]` diagnostic if packing fails or remains unpacked.
+- All 5 provider bytes-in call sites (`copy_to_buffer` x2, `compile_spirv`,
+  `push_constants`, `create_compute_pipeline`) call `_vk_call_with_bytes`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+fn _slice_fn(src: text, header: text, next_header: text) -> text:
+    val start = src.index_of(header) ?? -1
+    if start < 0:
+        return ""
+    val rest = src.substring(start, src.len())
+    val end = rest.index_of(next_header) ?? -1
+    if end < 0:
+        return rest
+    rest.substring(0, end)
+
+describe "vulkan_provider_unpacked_bytes_refused_2026-12-23 prevention":
+    it "guards byte_count <= 0, verifies packed basis length, and logs pack failures":
+        val src = file_read("src/lib/nogc_sync_mut/gpu/engine2d/sffi_vulkan.spl") ?? ""
+        val body = _slice_fn(
+            src,
+            "fn _vk_call_with_bytes(",
+            "fn _vulkan_pack_i64_raw("
+        )
+        expect(body.len()).to_be_greater_than(0)
+        expect(body).to_contain("if byte_count <= 0:\n        return 0")
+        expect(body).to_contain("rt_array_bytes_basis_len(data) >= byte_count")
+        expect(body).to_contain("val packed_opt = _vulkan_pack_u8_prefix(data, byte_count)")
+        expect(body).to_contain(r"cannot pack {byte_count} of {data.len()} bytes; provider not called")
+        expect(body).to_contain("if rt_array_bytes_basis_len(packed) < byte_count:")
+        expect(body).to_contain("byte array is not packed after packing; provider not called")
+
+    it "covers all five provider bytes-in call sites":
+        val src = file_read("src/lib/nogc_sync_mut/gpu/engine2d/sffi_vulkan.spl") ?? ""
+        expect(src).to_contain("_vk_call_with_bytes(\"copy_to_buffer\", _fp_vk_copy_to_buffer_raw")
+        expect(src).to_contain("_vk_call_with_bytes(\"compile_spirv\", _fp_vk_compile_spirv_raw")
+        expect(src).to_contain("_vk_call_with_bytes(\"push_constants\", _fp_vk_push_constants_raw")
+        expect(src).to_contain("\"create_compute_pipeline\", _fp_vk_create_compute_pipeline_raw")
+        val copy_parts = src.split("_vk_call_with_bytes(\"copy_to_buffer\"")
+        expect(copy_parts.len() - 1).to_equal(2)
+
+    it "preserves the C-string ABI guard for rt_vulkan_selected_device_identity_v1":
+        val rt = file_read("src/runtime/runtime_dynload.c") ?? ""
+        expect(rt).to_contain("const char *rt_vulkan_selected_device_identity_v1(")
+        expect(rt).to_contain("return \"\";")

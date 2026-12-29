@@ -70,10 +70,30 @@ fn _time_parse(b: [u8], at: i64, end: i64) -> i64:
              ftp_decimal(b, at + 12, at + 14, 99))
 
 fn _pad(value: i64, width: i64) -> text:
-    var out = "{value}"
-    while out.byte_len() < width:
-        out = "0{out}"
-    out
+    val raw = "{value}"
+    val missing = width - raw.byte_len()
+    if missing <= 0:
+        return raw
+    "0".repeat(missing) + raw
+
+fn _has_control_byte(bytes: [u8], end: i64) -> bool:
+    var i = 0
+    while i < end:
+        val c = bytes[i] as i64
+        if c < 32 or c == 127:
+            return true
+        i = i + 1
+    false
+
+fn _sanitize_wire_name(name: text) -> text:
+    val bytes = text_to_bytes(name)
+    if not _has_control_byte(bytes, bytes.len()):
+        return name
+    var out: [u8] = []
+    for b in bytes:
+        val c = b as i64
+        out.push(if c < 32 or c == 127: 32.to_u8() else: b)
+    ftp_text_slice(out, 0, out.len())
 
 pub fn ftp_time_render(us: i64) -> text:
     """YYYYMMDDHHMMSS in UTC; "" for an unknown time."""
@@ -250,6 +270,10 @@ pub fn ftp_list_line_parse(line: text, now_us: i64) -> Result<FtpListEntry?, tex
 
 pub fn ftp_list_bytes_parse(bytes: [u8], end: i64, now_us: i64) -> Result<FtpListEntry?, text>:
     """ftp_list_line_parse for the line in bytes[0, end)."""
+    if end < 0 or end > bytes.len():
+        return Err("listing line bounds are invalid")
+    if _has_control_byte(bytes, end):
+        return Err("listing line holds a control byte")
     if end == 0 or _starts_with(bytes, 0, end, "total ", false):
         return Ok(None)
     val first = bytes[0] as i64
@@ -257,13 +281,13 @@ pub fn ftp_list_bytes_parse(bytes: [u8], end: i64, now_us: i64) -> Result<FtpLis
 
 fn _permission_text(mode: i64) -> text:
     val letters = "rwxrwxrwx"
-    var out = ""
+    var parts: [text] = []
     var i = 0
     while i < 9:
         val set = (mode >> (8 - i)) & 1
-        out = out + (if set == 1: letters.substring(i, i + 1) else: "-")
+        parts.push(if set == 1: letters.substring(i, i + 1) else: "-")
         i = i + 1
-    out
+    parts.join("")
 
 pub fn ftp_list_line_render(entry: FtpListEntry, now_us: i64) -> text:
     """One Unix-style LIST line without its terminator. Owner and group are
@@ -282,7 +306,8 @@ pub fn ftp_list_line_render(entry: FtpListEntry, now_us: i64) -> text:
     val clock = _pad(timestamp_get_hour(at), 2) + ":" + _pad(timestamp_get_minute(at), 2)
     val tail = if recent: clock else: " " + _pad(timestamp_get_year(at), 4)
     val letter = if is_dir: "d" else: "-"
-    "{letter}{_permission_text(mode)} 1 ftp ftp {size} {month_name} {day} {tail} {entry.name}"
+    val safe_name = _sanitize_wire_name(entry.name)
+    "{letter}{_permission_text(mode)} 1 ftp ftp {size} {month_name} {day} {tail} {safe_name}"
 
 # ---------------------------------------------------------------- MLSD
 
@@ -319,6 +344,10 @@ pub fn ftp_mlsd_line_parse(line: text) -> Result<FtpListEntry, text>:
 
 pub fn ftp_mlsd_bytes_parse(bytes: [u8], end: i64) -> Result<FtpListEntry, text>:
     """ftp_mlsd_line_parse for the line in bytes[0, end)."""
+    if end < 0 or end > bytes.len():
+        return Err("MLSD line bounds are invalid")
+    if _has_control_byte(bytes, end):
+        return Err("MLSD line holds a control byte")
     val space = ftp_find_byte_before(bytes, 32, 0, end)
     if space < 0 or space + 1 >= end:
         return Err("MLSD line has no name")
@@ -365,12 +394,16 @@ pub fn ftp_mlsd_line_render(entry: FtpListEntry) -> text:
         case FtpEntryKind.Parent: "pdir"
         case FtpEntryKind.Link: "OS.unix=slink"
         case FtpEntryKind.Other: "OS.unix=other"
-    var facts = "type={type_name};"
+    var parts: [text] = ["type={type_name};"]
     if entry.size >= 0:
-        facts = facts + "size={entry.size};"
+        parts.push("size={entry.size};")
     if entry.mtime_us >= 0:
-        facts = facts + "modify=" + ftp_time_render(entry.mtime_us) + ";"
+        parts.push("modify=")
+        parts.push(ftp_time_render(entry.mtime_us))
+        parts.push(";")
     if entry.mode >= 0:
         val m = entry.mode
-        facts = facts + "UNIX.mode=0{(m >> 6) & 7}{(m >> 3) & 7}{m & 7};"
-    facts + " " + entry.name
+        parts.push("UNIX.mode=0{(m >> 6) & 7}{(m >> 3) & 7}{m & 7};")
+    parts.push(" ")
+    parts.push(_sanitize_wire_name(entry.name))
+    parts.join("")

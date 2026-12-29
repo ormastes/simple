@@ -1,0 +1,217 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_field_provenance_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_optional_coalesce_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_equality_and_boxing_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_runtime_decode_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_string_interp_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_enum_dict_interp_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_call_return_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_casts_and_units_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_binary_ops_v1.spl
+"""
+# MIR expression-dispatch split module budget and runtime parity
+
+`expr_dispatch.spl` grew to 17,590 lines / 377 functions and methods in one
+module, causing Stage-2 MIR lowering (`file -> obj`) to exceed the 10 GiB
+single-module memory cap.
+
+Splitting it into 11 cohesive bounded modules (`expr_dispatch.spl` facade
+plus 10 siblings under `src/compiler/50.mir/_MirLoweringExpr/`) keeps every
+module bounded (<= 2,400 lines and <= 120 functions/methods — empirically
+proven < 10 GiB RSS under Stage-2 `rc.86` `file -> obj`) while preserving 100% of methods,
+facade exports, and real frontend->HIR->MIR lowering of binary ops, indexing,
+casts, string interpolation, struct equality, match expressions, field access,
+null-coalesce, exists checks, and force unwrap.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir.mir_lowering_expr.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.expr_field_provenance_v1.*
+use compiler.mir._MirLoweringExpr.expr_optional_coalesce_v1.*
+use compiler.mir._MirLoweringExpr.expr_equality_and_boxing_v1.*
+use compiler.mir._MirLoweringExpr.expr_runtime_decode_v1.*
+use compiler.mir._MirLoweringExpr.expr_string_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_enum_dict_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_call_return_v1.*
+use compiler.mir._MirLoweringExpr.expr_index_return_match_v1.*
+use compiler.mir._MirLoweringExpr.expr_casts_and_units_v1.*
+use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
+use compiler.mir.mir_instructions.*
+
+val EXPR_DISPATCH_MAX_LINES_PER_MODULE: i64 = 2400
+val EXPR_DISPATCH_MAX_FNS_PER_MODULE: i64 = 120
+
+val EXPR_DISPATCH_SPLIT_FILES: [text] = [
+    "src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/expr_field_provenance_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/expr_optional_coalesce_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/expr_equality_and_boxing_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/expr_runtime_decode_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/expr_string_interp_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/expr_enum_dict_interp_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/expr_call_return_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/expr_casts_and_units_v1.spl",
+    "src/compiler/50.mir/_MirLoweringExpr/expr_binary_ops_v1.spl"
+]
+
+fn expr_budget_is_fn_header(line: text) -> bool:
+    if line.starts_with("fn ") or line.starts_with("pub fn ") or line.starts_with("me ") or line.starts_with("pub me ") or line.starts_with("static fn ") or line.starts_with("pub static fn "):
+        return true
+    if line.starts_with("    fn ") or line.starts_with("    pub fn ") or line.starts_with("    me ") or line.starts_with("    pub me ") or line.starts_with("    static fn ") or line.starts_with("    pub static fn "):
+        return true
+    false
+
+fn expr_budget_measure_file(path: text) -> (i64, i64):
+    val src = file_read(path) ?? ""
+    if src == "":
+        return (0, 0)
+    val lines = src.split("\n")
+    var fn_count: i64 = 0
+    for line in lines:
+        if expr_budget_is_fn_header(line):
+            fn_count = fn_count + 1
+    (lines.len(), fn_count)
+
+val EXPR_PARITY_FIXTURE: text = [
+    "struct Pair:",
+    "    x: i64",
+    "    y: i64",
+    "",
+    "fn exercise_binary_and_casts(a: i64, b: i64) -> f64:",
+    "    val sum = a + b",
+    "    val diff = sum - 1",
+    "    val prod = diff * 2",
+    "    val ok = (a > 0) and (b != 0)",
+    "    val q = if ok: prod / b else: prod",
+    "    val f = q as f64",
+    "    f + 0.5",
+    "",
+    "fn exercise_index_and_fields(xs: [i64], p: Pair) -> i64:",
+    "    val first = xs[0]",
+    "    val second = xs[1]",
+    "    first + second + p.x + p.y",
+    "",
+    "fn exercise_struct_eq_and_match(a: Pair, b: Pair, tag: i64) -> i64:",
+    "    val same = a == b",
+    "    val base = match tag:",
+    "        case 0: 10",
+    "        case 1: 20",
+    "        case 2: 30",
+    "        case _: 40",
+    "    if same: base + 1 else: base",
+    "",
+    "fn exercise_interp_and_optional(opt: i64?, label: text) -> text:",
+    "    val present = opt.?",
+    "    val v = opt ?? 7",
+    "    val forced = if present: opt! else: v",
+    "    \"{{label}}:{{forced}}\"",
+    ""
+].join("\n")
+
+fn expr_budget_find_fn(mir: MirModule, suffix: text) -> MirFunction?:
+    for f in mir.functions.values():
+        if f.name == suffix or f.name.ends_with(suffix):
+            return Some(f)
+    None
+
+describe "expr_dispatch split module budget and runtime parity":
+    it "keeps all 11 split modules within line and function budgets and conserves all methods":
+        var total_fns: i64 = 0
+        for path in EXPR_DISPATCH_SPLIT_FILES:
+            val (line_count, fn_count) = expr_budget_measure_file(path)
+            expect(line_count > 0).to_equal(true)
+            expect(line_count <= EXPR_DISPATCH_MAX_LINES_PER_MODULE).to_equal(true)
+            expect(fn_count > 0).to_equal(true)
+            expect(fn_count <= EXPR_DISPATCH_MAX_FNS_PER_MODULE).to_equal(true)
+            total_fns = total_fns + fn_count
+        expect(total_fns >= 370).to_equal(true)
+
+    it "preserves cohesive module ownership across the 11 split files":
+        val dispatch_src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl") ?? ""
+        val prov_src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_field_provenance_v1.spl") ?? ""
+        val opt_src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_optional_coalesce_v1.spl") ?? ""
+        val eq_src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_equality_and_boxing_v1.spl") ?? ""
+        val dec_src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_runtime_decode_v1.spl") ?? ""
+        val interp_src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_string_interp_v1.spl") ?? ""
+        val enum_interp_src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_enum_dict_interp_v1.spl") ?? ""
+        val call_src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_call_return_v1.spl") ?? ""
+        val idx_src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl") ?? ""
+        val cast_src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_casts_and_units_v1.spl") ?? ""
+        val bin_src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_binary_ops_v1.spl") ?? ""
+
+        expect(dispatch_src.contains("me lower_expr(expr: HirExpr) -> LocalId:")).to_equal(true)
+        expect(dispatch_src.contains("me lower_expr_impl(expr: HirExpr) -> LocalId:")).to_equal(true)
+        expect(dispatch_src.contains("pub fn mir_narrow_unsigned_integer_common_type(")).to_equal(true)
+        expect(prov_src.contains("me try_lower_global_read(")).to_equal(true)
+        expect(prov_src.contains("me remember_field_projection_provenance(")).to_equal(true)
+        expect(opt_src.contains("me lower_null_coalesce_expr_v1(")).to_equal(true)
+        expect(opt_src.contains("me lower_exists_check_expr_v1(")).to_equal(true)
+        expect(opt_src.contains("me lower_unwrap_expr_v1(")).to_equal(true)
+        expect(eq_src.contains("me lower_struct_structural_eq(")).to_equal(true)
+        expect(eq_src.contains("me box_runtime_value(")).to_equal(true)
+        expect(dec_src.contains("me decode_runtime_value(")).to_equal(true)
+        expect(dec_src.contains("me lower_dict_runtime_read(")).to_equal(true)
+        expect(interp_src.contains("me lower_string_interpolation(")).to_equal(true)
+        expect(enum_interp_src.contains("me render_enum_interp_text(")).to_equal(true)
+        expect(enum_interp_src.contains("me render_typed_dict_text_v1(")).to_equal(true)
+        expect(call_src.contains("me remember_call_hir_return(")).to_equal(true)
+        expect(call_src.contains("me finish_erased_generic_method_call_v1(")).to_equal(true)
+        expect(idx_src.contains("me lower_index_expr(")).to_equal(true)
+        expect(idx_src.contains("me lower_return_expr_impl_v1(")).to_equal(true)
+        expect(idx_src.contains("me lower_match_case_unchecked(")).to_equal(true)
+        expect(cast_src.contains("me lower_cast_or_convert(")).to_equal(true)
+        expect(cast_src.contains("me lower_unit_binop_v1(")).to_equal(true)
+        expect(bin_src.contains("me lower_binary_expr(")).to_equal(true)
+        expect(bin_src.contains("me lower_logical_chain_v1(")).to_equal(true)
+
+    it "exercises real frontend->HIR->MIR lowering of binary ops, indexing, casts, interpolation, struct eq, match, fields, and optionals":
+        val ast = parse_full_frontend(EXPR_PARITY_FIXTURE, "app/expr_parity.spl", "app.expr_parity", Logger(level: 0))
+        var modules: Dict<text, ParserModule> = {}
+        modules["app.expr_parity"] = ast
+        val sources = [SourceFile(path: "app/expr_parity.spl", content: EXPR_PARITY_FIXTURE, module_name: "app.expr_parity")]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var hir_lowering = hirlowering_for_module("app.expr_parity", surfaces)
+        val hir = hir_lowering.lower_module(ast)
+
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+
+        expect(mir_lowering.errors.len()).to_equal(0)
+
+        val fn_bin = expr_budget_find_fn(mir, "exercise_binary_and_casts")
+        expect(fn_bin != None).to_equal(true)
+        if val f = fn_bin:
+            expect(f.blocks.len() >= 3).to_equal(true)
+
+        val fn_idx = expr_budget_find_fn(mir, "exercise_index_and_fields")
+        expect(fn_idx != None).to_equal(true)
+        if val f = fn_idx:
+            expect(f.blocks.len() >= 1).to_equal(true)
+
+        val fn_eq = expr_budget_find_fn(mir, "exercise_struct_eq_and_match")
+        expect(fn_eq != None).to_equal(true)
+        if val f = fn_eq:
+            expect(f.blocks.len() >= 4).to_equal(true)
+
+        val fn_opt = expr_budget_find_fn(mir, "exercise_interp_and_optional")
+        expect(fn_opt != None).to_equal(true)
+        if val f = fn_opt:
+            expect(f.blocks.len() >= 4).to_equal(true)

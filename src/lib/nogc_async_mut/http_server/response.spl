@@ -61,11 +61,32 @@ fn _header_name_eq_lower(name: text, lower_target: text) -> bool:
         i = i + 1
     true
 
+fn _has_control_byte(s: text, allow_htab: bool) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if (b < 32 and (not allow_htab or b != 9)) or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _response_header_bad(name: text, value: text) -> bool:
+    if name.byte_len() == 0:
+        return true
+    if header_field_injects(name, value):
+        return true
+    if _has_control_byte(name, false) or _has_control_byte(value, true):
+        return true
+    if name.contains(":") or name.contains(" ") or name.contains("\t"):
+        return true
+    false
+
 fn refuse_header_injection(resp: HttpResponseData) -> HttpResponseData:
     """A 500 in place of a response whose header would split the message."""
-    var injects = header_field_injects(resp.reason, "")
+    var injects = header_field_injects(resp.reason, "") or _has_control_byte(resp.reason, false)
     for header in resp.headers:
-        if header_field_injects(header.0, header.1):
+        if _response_header_bad(header.0, header.1):
             injects = true
     if injects:
         return build_error(500, "response header contains CR, LF or NUL")
@@ -239,6 +260,8 @@ fn build_text(body: text) -> HttpResponseData:
 
 fn build_redirect(url: text, status: i64) -> HttpResponseData:
     """Redirect response (301 or 302)."""
+    if header_field_injects("", url) or _has_control_byte(url, false):
+        return build_error(400, "Invalid redirect URL")
     val reason = match status:
         301: "Moved Permanently"
         302: "Found"
@@ -322,9 +345,7 @@ fn build_phase_response(status: i64, reason: text, extra_headers: [(text, text)]
     for h in extra_headers:
         val hname = h.0
         val hval = h.1
-        val name_bad = hname.contains("\r") or hname.contains("\n")
-        val val_bad = hval.contains("\r") or hval.contains("\n")
-        if not name_bad and not val_bad:
+        if not _response_header_bad(hname, hval):
             safe_headers.push((hname, hval))
 
     var all_headers: [(text, text)] = [("Server", "SimpleServer")]

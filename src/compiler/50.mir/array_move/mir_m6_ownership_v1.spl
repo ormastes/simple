@@ -399,6 +399,7 @@ val M6_DROP_RECORD: i64 = 10
 val M6_DROP_OPTION_STRUCT: i64 = 11
 val M6_DROP_OPTION_BOX_IF_NE: i64 = 12
 val M6_DROP_TRAIT_OBJ: i64 = 13
+val M6_DROP_RESULT_STRUCT: i64 = 14
 
 val M6_EXISTING_FREE_FNS: [text] = [
     "rt_free", "rt_free_deep", "rt_array_free", "rt_array_free_deep",
@@ -1064,7 +1065,8 @@ fn mir_m6_drop_insertion_v1(
     fresh_option_links: Dict<text, bool>,
     fresh_option_struct_links: Dict<text, bool>,
     trait_vtable_syms: Dict<i64, bool> = {},
-    trait_cast_dests: Dict<i64, bool> = {}
+    trait_cast_dests: Dict<i64, bool> = {},
+    fresh_result_struct_links: Dict<text, bool> = {}
 ) -> MirFunction:
     """Insert deterministic drops for sole-holder dicts, fresh arrays, closures,
     class object literals/factories, records/units (single-def, if/match joins,
@@ -1110,6 +1112,7 @@ fn mir_m6_drop_insertion_v1(
     var class_agg_ops: Dict<i64, [i64]> = {}
     var option_payload_of: Dict<i64, i64> = {}
     var option_variant_of: Dict<i64, i64> = {}
+    var option_enum_id_of: Dict<i64, i64> = {}
     var closure_fn_ptrs: Dict<i64, i64> = {}
     var trait_vtable_locals: Dict<i64, bool> = {}
     var get_field_src: Dict<i64, i64> = {}
@@ -1527,6 +1530,9 @@ fn mir_m6_drop_insertion_v1(
                         elif not is_rt and m6_op_local(callee_op) < 0 and fresh_option_struct_links.contains(norm_cname):
                             cand_kind[did] = M6_DROP_OPTION_STRUCT
                             cand_order.push(did)
+                        elif not is_rt and m6_op_local(callee_op) < 0 and fresh_result_struct_links.contains(norm_cname):
+                            cand_kind[did] = M6_DROP_RESULT_STRUCT
+                            cand_order.push(did)
                         elif not is_rt and m6_op_local(callee_op) < 0 and fresh_option_links.contains(norm_cname):
                             cand_kind[did] = M6_DROP_OPTION_BOX
                             cand_order.push(did)
@@ -1535,9 +1541,10 @@ fn mir_m6_drop_insertion_v1(
                         elif is_rt and (cname == "rt_closure_new" or cname == "rt_core_closure_new_native_i64_0_v1"):
                             cand_kind[did] = M6_DROP_CLOSURE
                             cand_order.push(did)
-                        elif is_rt and cname == "rt_enum_new" and args.len() == 3 and call_arg0 == 1:
+                        elif is_rt and cname == "rt_enum_new" and args.len() == 3 and call_arg0 >= 0:
                             cand_kind[did] = M6_DROP_OPTION_BOX
                             cand_order.push(did)
+                            option_enum_id_of[did] = call_arg0
                             option_payload_of[did] = call_arg2
                             var var_val = m6_op_const_int(args[1], -1)
                             val vid_loc = m6_op_local(args[1])
@@ -1559,7 +1566,7 @@ fn mir_m6_drop_insertion_v1(
                             is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: ai, arg_count: args.len(),
                             agg_dest: -1, is_term: false))
                         ai = ai + 1
-                case DebugValue(_, _) | Nop:
+                case DebugValue(_, _) | Nop | ResultMatchSemantic(_, _, _, _, _, _, _):
                     ()
                 case Drop(l):
                     freed_seeds.push(l.id)
@@ -1568,13 +1575,6 @@ fn mir_m6_drop_insertion_v1(
                         is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
                         is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 0, arg_count: 1,
                         agg_dest: -1, is_term: false))
-                case ResultMatchSemantic(scrut, dest_r, _, _, _, ok_p, err_p):
-                    for xid in [scrut.id, dest_r.id, ok_p.id, err_p.id]:
-                        uses = m6_record_use(uses, xid, M6MirUse(
-                            block_id: bid, index: idx, def_id: -1, callee: "", is_runtime: false,
-                            is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
-                            is_call_indirect_callee: false, is_bounds_check: false, is_pure_scalar_op: false, arg_pos: 0, arg_count: 4,
-                            agg_dest: -1, is_term: false))
                 case _:
                     return func
             idx = idx + 1
@@ -1697,7 +1697,7 @@ fn mir_m6_drop_insertion_v1(
     for pass_opt_first in [true, false]:
         for root in cand_order:
             val raw_kind = cand_kind.get(root) ?? M6_DROP_NONE
-            val is_opt_pass = raw_kind == M6_DROP_CLASS_OBJ or raw_kind == M6_DROP_OPTION_BOX or raw_kind == M6_DROP_OPTION_STRUCT or raw_kind == M6_DROP_TRAIT_OBJ
+            val is_opt_pass = raw_kind == M6_DROP_CLASS_OBJ or raw_kind == M6_DROP_OPTION_BOX or raw_kind == M6_DROP_OPTION_STRUCT or raw_kind == M6_DROP_RESULT_STRUCT or raw_kind == M6_DROP_TRAIT_OBJ
             val is_rec_pass = raw_kind == M6_DROP_RECORD
             if pass_opt_first and not is_opt_pass:
                 continue
@@ -1709,15 +1709,18 @@ fn mir_m6_drop_insertion_v1(
             if home < 0 or not reachable.contains(home):
                 continue
             val home_def_idx = def_index[root]
-            # Upgrade `rt_enum_new(1, 0, fresh_record)` -> `M6_DROP_OPTION_STRUCT` candidate!
+            # Upgrade `rt_enum_new(1, 0, fresh_record)` -> `M6_DROP_OPTION_STRUCT`
+            # and `rt_enum_new(0, 0, fresh_record)` -> `M6_DROP_RESULT_STRUCT`!
             var kind = raw_kind
             var claimed_opt_payload: i64 = -1
             if kind == M6_DROP_OPTION_BOX and option_payload_of.contains(root) and (option_variant_of.get(root) ?? -1) == 0:
-                val pay_id = option_payload_of[root]
-                val root_pay = m6_peel_single_use_chain(pay_id, alias_src_of, def_count, uses)
-                if root_pay >= 0 and (cand_kind.get(root_pay) ?? M6_DROP_NONE) == M6_DROP_RECORD and not already_freed.contains(root_pay) and not claimed_by_deep_parent.contains(root_pay) and (def_count.get(root_pay) ?? 0) == 1 and m6_child_fresh_for_site(root_pay, home, home_def_idx, def_block, def_index, dom, succ_of):
-                    kind = M6_DROP_OPTION_STRUCT
-                    claimed_opt_payload = root_pay
+                val opt_eid = option_enum_id_of.get(root) ?? -1
+                if opt_eid == 1 or opt_eid == 0:
+                    val pay_id = option_payload_of[root]
+                    val root_pay = m6_peel_single_use_chain(pay_id, alias_src_of, def_count, uses)
+                    if root_pay >= 0 and (cand_kind.get(root_pay) ?? M6_DROP_NONE) == M6_DROP_RECORD and not already_freed.contains(root_pay) and not claimed_by_deep_parent.contains(root_pay) and (def_count.get(root_pay) ?? 0) == 1 and m6_child_fresh_for_site(root_pay, home, home_def_idx, def_block, def_index, dom, succ_of):
+                        kind = if opt_eid == 1: M6_DROP_OPTION_STRUCT else: M6_DROP_RESULT_STRUCT
+                        claimed_opt_payload = root_pay
 
             var aliases: [i64] = [root]
             var alias_set: Dict<i64, bool> = {}
@@ -1816,7 +1819,7 @@ fn mir_m6_drop_insertion_v1(
                         else:
                             ok = false
                             break
-                    elif kind == M6_DROP_OPTION_STRUCT:
+                    elif kind == M6_DROP_OPTION_STRUCT or kind == M6_DROP_RESULT_STRUCT:
                         if u.is_runtime and M6_OPTION_BORROW_FNS.contains(u.callee):
                             ()
                         elif u.is_runtime and (u.callee == "rt_enum_payload" or u.callee == "rt_unwrap_or_self"):
@@ -1932,18 +1935,19 @@ fn mir_m6_drop_insertion_v1(
                             break
             if ok:
                 var final_kind = kind
-                if final_kind == M6_DROP_OPTION_STRUCT and not opt_struct_payload_ok:
+                if (final_kind == M6_DROP_OPTION_STRUCT or final_kind == M6_DROP_RESULT_STRUCT) and not opt_struct_payload_ok:
                     # Payload escaped: downgrade to box-only release (never free escaped payload!).
                     final_kind = M6_DROP_OPTION_BOX
                     claimed_opt_payload = -1
                     opt_payload_borrowed_all = false
+                val opt_box_is_option = (option_enum_id_of.get(root) ?? 1) == 1
                 if all_same_block and not home_use_before_def:
                     approved_kind[root] = final_kind
                     approved_home[root] = home
                     approved_drop_block[root] = home
                     approved_drop_after[root] = last_idx
                     if final_kind == M6_DROP_CLASS_OBJ and class_fields_all_borrowed: non_escaping_class_objs[root] = true
-                    if final_kind == M6_DROP_OPTION_BOX and opt_payload_borrowed_all: non_escaping_option_boxes[root] = true
+                    if final_kind == M6_DROP_OPTION_BOX and opt_payload_borrowed_all and opt_box_is_option: non_escaping_option_boxes[root] = true
                     if claimed_opt_payload >= 0: claimed_by_deep_parent[claimed_opt_payload] = true
                     if final_kind == M6_DROP_TRAIT_OBJ:
                         approved_trait_mode[root] = trait_cand_mode.get(root) ?? 0
@@ -1959,7 +1963,7 @@ fn mir_m6_drop_insertion_v1(
                         approved_drop_block[root] = dbid
                         approved_drop_after[root] = dafter
                         if final_kind == M6_DROP_CLASS_OBJ and class_fields_all_borrowed: non_escaping_class_objs[root] = true
-                        if final_kind == M6_DROP_OPTION_BOX and opt_payload_borrowed_all: non_escaping_option_boxes[root] = true
+                        if final_kind == M6_DROP_OPTION_BOX and opt_payload_borrowed_all and opt_box_is_option: non_escaping_option_boxes[root] = true
                         if claimed_opt_payload >= 0: claimed_by_deep_parent[claimed_opt_payload] = true
                         if final_kind == M6_DROP_TRAIT_OBJ:
                             approved_trait_mode[root] = trait_cand_mode.get(root) ?? 0
@@ -1969,7 +1973,7 @@ fn mir_m6_drop_insertion_v1(
                         approved_kind[root] = final_kind
                         approved_home[root] = home
                         if final_kind == M6_DROP_CLASS_OBJ and class_fields_all_borrowed: non_escaping_class_objs[root] = true
-                        if final_kind == M6_DROP_OPTION_BOX and opt_payload_borrowed_all: non_escaping_option_boxes[root] = true
+                        if final_kind == M6_DROP_OPTION_BOX and opt_payload_borrowed_all and opt_box_is_option: non_escaping_option_boxes[root] = true
                         if claimed_opt_payload >= 0: claimed_by_deep_parent[claimed_opt_payload] = true
                         if final_kind == M6_DROP_TRAIT_OBJ:
                             approved_trait_mode[root] = trait_cand_mode.get(root) ?? 0
@@ -2487,7 +2491,7 @@ fn mir_m6_drop_insertion_v1(
                 elif d.kind == 5:
                     val norm_c = d.callee.replace("::", ".")
                     var ak = M6_DROP_NONE
-                    if d.is_rt and d.callee == "rt_enum_new" and d.arg0 == 1:
+                    if d.is_rt and d.callee == "rt_enum_new" and d.arg0 >= 0:
                         ak = M6_DROP_OPTION_BOX
                     elif not d.is_rt and fresh_struct_links.contains(norm_c):
                         ak = M6_DROP_RECORD
@@ -2495,6 +2499,8 @@ fn mir_m6_drop_insertion_v1(
                         ak = M6_DROP_CLASS_OBJ
                     elif not d.is_rt and fresh_option_struct_links.contains(norm_c):
                         ak = M6_DROP_OPTION_STRUCT
+                    elif not d.is_rt and fresh_result_struct_links.contains(norm_c):
+                        ak = M6_DROP_RESULT_STRUCT
                     elif not d.is_rt and fresh_option_links.contains(norm_c):
                         ak = M6_DROP_OPTION_BOX
                     if ak == M6_DROP_NONE:
@@ -2521,19 +2527,20 @@ fn mir_m6_drop_insertion_v1(
                         if join_phase == 2 and sk == M6_DROP_OPTION_BOX and root_src >= 0 and option_payload_of.contains(root_src):
                             val pay_l = option_payload_of[root_src]
                             val opt_var = option_variant_of.get(root_src) ?? -1
-                            if opt_var != 1 and fresh_record_or_nil_joins.contains(pay_l) and not claimed_record_or_nil_joins.contains(pay_l) and (fresh_record_or_nil_owner.get(pay_l) ?? -1) == jid:
+                            val opt_eid = option_enum_id_of.get(root_src) ?? -1
+                            if opt_eid == 1 and opt_var != 1 and fresh_record_or_nil_joins.contains(pay_l) and not claimed_record_or_nil_joins.contains(pay_l) and (fresh_record_or_nil_owner.get(pay_l) ?? -1) == jid:
                                 sk = M6_DROP_OPTION_STRUCT
                                 for ir in fresh_record_or_nil_joins[pay_l]:
                                     arm_roots.push(ir)
                                 arm_rnil_ids.push(pay_l)
-                            elif opt_var == 0:
+                            elif (opt_eid == 1 or opt_eid == 0) and opt_var == 0:
                                 val rpay = m6_peel_single_use_chain(pay_l, alias_src_of, def_count, uses)
                                 val enum_bid = def_block.get(root_src) ?? d.block_id
                                 val enum_idx = def_index.get(root_src) ?? d.index
                                 if rpay >= 0 and (cand_kind.get(rpay) ?? M6_DROP_NONE) == M6_DROP_RECORD and (def_count.get(rpay) ?? 0) == 1 and not already_freed.contains(rpay) and not approved_kind.contains(rpay) and not claimed_by_deep_parent.contains(rpay) and m6_child_fresh_for_site(rpay, enum_bid, enum_idx, def_block, def_index, dom, succ_of):
-                                    sk = M6_DROP_OPTION_STRUCT
+                                    sk = if opt_eid == 1: M6_DROP_OPTION_STRUCT else: M6_DROP_RESULT_STRUCT
                                     arm_roots.push(rpay)
-                        val valid_sk = sk == M6_DROP_RECORD or sk == M6_DROP_CLASS_OBJ or sk == M6_DROP_OPTION_BOX or sk == M6_DROP_OPTION_STRUCT
+                        val valid_sk = sk == M6_DROP_RECORD or sk == M6_DROP_CLASS_OBJ or sk == M6_DROP_OPTION_BOX or sk == M6_DROP_OPTION_STRUCT or sk == M6_DROP_RESULT_STRUCT
                         if root_src < 0 or not valid_sk or already_freed.contains(root_src) or approved_kind.contains(root_src) or claimed_by_deep_parent.contains(root_src) or (def_count.get(root_src) ?? 0) != 1 or (def_block.get(root_src) ?? -1) != d.block_id:
                             if join_phase == 2 and (join_kind == M6_DROP_NONE or join_kind == M6_DROP_OPTION_BOX) and borrowed_opt_arms == 0 and sid >= 0 and (def_count.get(sid) ?? 0) == 1:
                                 borrowed_opt_orig = sid
@@ -2570,7 +2577,7 @@ fn mir_m6_drop_insertion_v1(
                 adi = adi + 1
             if arm_dom_conflict:
                 continue
-            if join_phase == 1 and join_kind == M6_DROP_OPTION_STRUCT and not saw_real_arm:
+            if join_phase == 1 and (join_kind == M6_DROP_OPTION_STRUCT or join_kind == M6_DROP_RESULT_STRUCT) and not saw_real_arm:
                 continue
 
             # Find deepest common dominator `b_entry` of all arm blocks.
@@ -2658,7 +2665,7 @@ fn mir_m6_drop_insertion_v1(
                         copy_count = copy_count + 1
                         copy_target = ju.def_id
                     elif ju.is_runtime and ju.callee == "rt_enum_new" and ju.arg_pos == 2:
-                        if enum_new_count >= 1 or ju.def_id < 0 or (def_count.get(ju.def_id) ?? 0) != 1 or (cand_kind.get(ju.def_id) ?? M6_DROP_NONE) != M6_DROP_OPTION_BOX or (option_variant_of.get(ju.def_id) ?? -1) == 1:
+                        if enum_new_count >= 1 or ju.def_id < 0 or (def_count.get(ju.def_id) ?? 0) != 1 or (cand_kind.get(ju.def_id) ?? M6_DROP_NONE) != M6_DROP_OPTION_BOX or (option_enum_id_of.get(ju.def_id) ?? -1) != 1 or (option_variant_of.get(ju.def_id) ?? -1) == 1:
                             only_option_wrap = false
                             break
                         enum_new_count = enum_new_count + 1
@@ -2743,7 +2750,7 @@ fn mir_m6_drop_insertion_v1(
                         else:
                             ok = false
                             break
-                    elif join_kind == M6_DROP_OPTION_STRUCT:
+                    elif join_kind == M6_DROP_OPTION_STRUCT or join_kind == M6_DROP_RESULT_STRUCT:
                         if u.is_runtime and M6_OPTION_BORROW_FNS.contains(u.callee):
                             ()
                         elif u.is_runtime and (u.callee == "rt_enum_payload" or u.callee == "rt_unwrap_or_self"):
@@ -2769,7 +2776,7 @@ fn mir_m6_drop_insertion_v1(
                             break
             if ok:
                 var final_jkind = if borrowed_opt_arms == 1: M6_DROP_OPTION_BOX_IF_NE else: join_kind
-                if final_jkind == M6_DROP_OPTION_STRUCT and not opt_struct_payload_ok:
+                if (final_jkind == M6_DROP_OPTION_STRUCT or final_jkind == M6_DROP_RESULT_STRUCT) and not opt_struct_payload_ok:
                     final_jkind = M6_DROP_OPTION_BOX
                 var placed = false
                 if all_in_merge and last_idx >= 0:
@@ -2952,7 +2959,7 @@ fn mir_m6_drop_insertion_v1(
             elif d.kind == 5:
                 val norm_c = d.callee.replace("::", ".")
                 var dk = M6_DROP_NONE
-                if d.is_rt and d.callee == "rt_enum_new" and d.arg0 == 1:
+                if d.is_rt and d.callee == "rt_enum_new" and d.arg0 >= 0:
                     dk = M6_DROP_OPTION_BOX
                 elif not d.is_rt and fresh_struct_links.contains(norm_c):
                     dk = M6_DROP_RECORD
@@ -3622,7 +3629,7 @@ fn m6_append_drop_for_root(
             terminator: MirTerminator.Goto(cont_bid)))
         return (cont_bid, Some("m6_trait_drop_done"), [], next_lid, next_bid, added, locals)
 
-    if kind == M6_DROP_OPTION_STRUCT:
+    if kind == M6_DROP_OPTION_STRUCT or kind == M6_DROP_RESULT_STRUCT:
         val pay_loc = LocalId(id: next_lid)
         val eid_loc = LocalId(id: next_lid + 1)
         val disc_loc = LocalId(id: next_lid + 2)
@@ -3632,8 +3639,12 @@ fn m6_append_drop_for_root(
         locals.push(MirLocal(id: eid_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
         locals.push(MirLocal(id: disc_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
         locals.push(MirLocal(id: has_pay, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+        val expected_eid: i64 = if kind == M6_DROP_OPTION_STRUCT: 1 else: 0
+        val pay_lbl = if kind == M6_DROP_OPTION_STRUCT: "m6_opt_struct_pay" else: "m6_res_struct_pay"
+        val rec_lbl = if kind == M6_DROP_OPTION_STRUCT: "m6_opt_rec" else: "m6_res_rec"
+        val done_lbl = if kind == M6_DROP_OPTION_STRUCT: "m6_opt_struct_done" else: "m6_res_struct_done"
         insts.push(m6_rt_call_i64("rt_enum_payload", Some(pay_loc), [mir_operand_copy(root_local)], span))
-        insts.push(MirInst(kind: MirInstKind.Const(eid_loc, MirConstValue.Int(1), MirType.i64()), span: span))
+        insts.push(MirInst(kind: MirInstKind.Const(eid_loc, MirConstValue.Int(expected_eid), MirType.i64()), span: span))
         insts.push(MirInst(kind: MirInstKind.Const(disc_loc, MirConstValue.Int(0), MirType.i64()), span: span))
         insts.push(m6_rt_call_bool("rt_enum_check_variant", Some(has_pay), [mir_operand_copy(root_local), mir_operand_copy(eid_loc), mir_operand_copy(disc_loc)], span))
         insts.push(m6_rt_call_i64("rt_enum_release_fresh", no_dest, [mir_operand_copy(root_local)], span))
@@ -3643,15 +3654,15 @@ fn m6_append_drop_for_root(
         added.push(MirBlock(id: cur_bid, label: cur_label, instructions: insts,
             terminator: MirTerminator.If(mir_operand_copy(has_pay), pay_free_bid, cont_bid)))
         val (pb, pl, pis, plid, pbid, padded, plocs) = m6_append_guarded_rt_free(
-            pay_loc, pay_free_bid, Some("m6_opt_struct_pay"), [],
-            next_lid, next_bid, locals, span, "m6_opt_rec")
+            pay_loc, pay_free_bid, Some(pay_lbl), [],
+            next_lid, next_bid, locals, span, rec_lbl)
         next_lid = plid
         next_bid = pbid
         locals = plocs
         for ab in padded:
             added.push(ab)
         added.push(MirBlock(id: pb, label: pl, instructions: pis, terminator: MirTerminator.Goto(cont_bid)))
-        return (cont_bid, Some("m6_opt_struct_done"), [], next_lid, next_bid, added, locals)
+        return (cont_bid, Some(done_lbl), [], next_lid, next_bid, added, locals)
 
     if kind == M6_DROP_RECORD:
         return m6_append_guarded_rt_free(

@@ -43,3 +43,46 @@ describe "BinaryWriter integer byte masks":
         expect(reader.read_u16(ByteOrder.LittleEndian) ?? 0u16).to_equal(33023u16)
         expect(reader.read_u32(ByteOrder.LittleEndian) ?? 0u32).to_equal(4261609985u32)
         expect(reader.read_u16(ByteOrder.LittleEndian).is_none()).to_be(true)
+
+describe "BinaryReader UTF-8 strings":
+    it "decodes multi-byte UTF-8 from hand-written bytes":
+        step("read U+00F6, U+D55C and U+1F600 between two ASCII letters")
+        # a, U+00F6 (C3 B6), U+D55C (ED 95 9C), U+1F600 (F0 9F 98 80), z
+        var reader = BinaryReader.new([0x61u8, 0xC3u8, 0xB6u8, 0xEDu8, 0x95u8, 0x9Cu8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8, 0x7Au8])
+        val value = reader.read_string(11).unwrap()
+        expect(value).to_equal("aö한😀z")
+        expect(value.len()).to_equal(5)
+        expect(reader.remaining()).to_equal(0)
+
+    it "round-trips written text and counts its length in bytes":
+        step("write non-ASCII text and read it back")
+        var writer = BinaryWriter.new()
+        writer.write_string("ö한")
+        writer.write_u8(7u8)
+        val bytes = writer.to_bytes()
+        expect(bytes.len()).to_equal(6)
+        expect(bytes[0]).to_equal(0xC3)
+        expect(bytes[1]).to_equal(0xB6)
+        var reader = BinaryReader.new(bytes)
+        expect(reader.read_string(5).unwrap()).to_equal("ö한")
+        expect(reader.read_u8().unwrap()).to_equal(7)
+
+    it "refuses invalid UTF-8 without consuming it":
+        step("read a stray continuation byte, a cut sequence and an overlong form")
+        var stray = BinaryReader.new([0x61u8, 0x80u8])
+        expect(stray.read_string(2).is_none()).to_equal(true)
+        expect(stray.position).to_equal(0)
+        expect(stray.read_bytes(2).unwrap().len()).to_equal(2)
+        var cut = BinaryReader.new([0xEDu8, 0x95u8, 0x9Cu8])
+        expect(cut.read_string(2).is_none()).to_equal(true)
+        expect(cut.read_string(3).unwrap()).to_equal("한")
+        var overlong = BinaryReader.new([0xC0u8, 0x80u8])
+        expect(overlong.read_string(2).is_none()).to_equal(true)
+
+    it "keeps ASCII, empty and short reads unchanged":
+        step("read ASCII, nothing, and more than is left")
+        var reader = BinaryReader.new([0x68u8, 0x69u8])
+        expect(reader.read_string(0).unwrap()).to_equal("")
+        expect(reader.read_string(3).is_none()).to_equal(true)
+        expect(reader.position).to_equal(0)
+        expect(reader.read_string(2).unwrap()).to_equal("hi")

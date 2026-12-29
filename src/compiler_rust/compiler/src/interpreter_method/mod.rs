@@ -876,29 +876,73 @@ fn receiver_declared_optional(receiver: &Expr, env: &Env, classes: &HashMap<Stri
     match receiver {
         Expr::Identifier(name) => env.is_declared_optional(name),
         Expr::FieldAccess { receiver: owner, field } => {
-            let class_def = match static_field_path_value(owner, env) {
-                Some(Value::ClassInstance(inst)) => {
-                    let class_name = inst.class().to_string();
-                    inst.with_fields(|fields| {
-                        crate::interpreter::resolve_class_for_instance(classes, &class_name, fields)
-                    })
-                }
-                Some(Value::Object { class, fields }) => {
-                    crate::interpreter::resolve_class_for_instance(classes, &class, &fields)
-                }
-                _ => return false,
-            };
-            let Some(class_def) = class_def else {
-                return false;
-            };
-            class_def
-                .fields
-                .iter()
-                .find(|f| &f.name == field)
-                .is_some_and(|decl| Env::is_optional_type(Some(&decl.ty)))
+            receiver_declared_field_type(owner, field, env, classes)
+                .is_some_and(|ty| Env::is_optional_type(Some(&ty)))
         }
+        Expr::MethodCall {
+            receiver: arr_expr,
+            method,
+            args,
+            ..
+        } if (args.is_empty() && matches!(method.as_str(), "last" | "first" | "pop"))
+            || (args.len() == 1 && matches!(method.as_str(), "get" | "at")) =>
+        {
+            receiver_declared_array_of_optional(arr_expr, env, classes)
+        }
+        Expr::Index { receiver: arr_expr, .. } => receiver_declared_array_of_optional(arr_expr, env, classes),
         _ => false,
     }
+}
+
+fn receiver_declared_field_type(
+    owner: &Expr,
+    field: &str,
+    env: &Env,
+    classes: &HashMap<String, Arc<ClassDef>>,
+) -> Option<Type> {
+    let class_def = match static_field_path_value(owner, env) {
+        Some(Value::ClassInstance(inst)) => {
+            let class_name = inst.class().to_string();
+            inst.with_fields(|fields| {
+                crate::interpreter::resolve_class_for_instance(classes, &class_name, fields)
+            })
+        }
+        Some(Value::Object { class, fields }) => {
+            crate::interpreter::resolve_class_for_instance(classes, &class, &fields)
+        }
+        _ => return None,
+    }?;
+    class_def
+        .fields
+        .iter()
+        .find(|f| f.name == field)
+        .map(|decl| decl.ty.clone())
+}
+
+fn receiver_declared_array_of_optional(
+    receiver: &Expr,
+    env: &Env,
+    classes: &HashMap<String, Arc<ClassDef>>,
+) -> bool {
+    let receiver_base = match receiver {
+        Expr::GenericInst { expr, .. } => expr.as_ref(),
+        other => other,
+    };
+    let declared = match receiver_base {
+        Expr::Identifier(name) => env.declared_slot_type(name).cloned(),
+        Expr::FieldAccess { receiver: owner, field } => {
+            receiver_declared_field_type(owner, field, env, classes)
+        }
+        _ => None,
+    };
+    let Some(ty) = declared else {
+        return false;
+    };
+    let mut resolved = crate::interpreter::resolve_declared_type_alias(&ty);
+    while let Type::Capability { inner, .. } = resolved {
+        resolved = crate::interpreter::resolve_declared_type_alias(&inner);
+    }
+    matches!(resolved, Type::Array { element, .. } if Env::is_optional_type(Some(&element)))
 }
 
 /// Value of an `ident(.field)*` path read from `env` without evaluation.

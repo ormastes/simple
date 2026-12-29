@@ -62,13 +62,18 @@ impl SosixWaitSet:
         self.consumed = self.consumed.push(operation)
 
     me notify(completion: SosixCompletion) -> bool:
-        if not self.watches(completion.operation) or self.consumed_before(completion.operation):
+        if (completion.operation.generation == 0 or
+            not self.watches(completion.operation) or
+            self.consumed_before(completion.operation)):
             self.rejected_notifications = self.rejected_notifications + 1
             return false
         for existing in self.ready:
             if (existing.operation.slot == completion.operation.slot and
                 existing.operation.generation == completion.operation.generation):
                 return false
+        if self.ready.len() >= SOSIX_WAIT_SET_MAX_OPERATIONS:
+            self.rejected_notifications = self.rejected_notifications + 1
+            return false
         # Watches are one-shot. Removing the exact generation here prevents a
         # duplicated transport completion from waking the consumer again even
         # after the first ready record has been consumed.
@@ -101,6 +106,8 @@ impl SosixWaitSet:
 
     me take_ready_for(operation: SosixOperationId) -> SosixCompletion?:
         """Take only the requested generation, preserving unrelated readiness."""
+        if operation.generation == 0:
+            return None
         var retained: [SosixCompletion] = []
         var matched: SosixCompletion? = None
         for completion in self.ready:
@@ -188,6 +195,18 @@ fn _decision(
 fn _completion_decision(
     state: SosixSyncWaitState, completion: SosixCompletion
 ) -> SosixSyncWaitDecision:
+    if (completion.operation.generation == 0 or
+        completion.operation.slot != state.operation.slot or
+        completion.operation.generation != state.operation.generation):
+        return SosixSyncWaitDecision(
+            outcome: SOSIX_SYNC_WAIT_ERROR,
+            should_wait: false,
+            retry: false,
+            cleanup_watch: true,
+            reason: "stale-generation",
+            wait_error_status: 0,
+            completion: completion
+        )
     if completion.api_id != state.expected_api_id:
         return SosixSyncWaitDecision(
             outcome: SOSIX_SYNC_WAIT_ERROR,
@@ -230,6 +249,9 @@ impl SosixSyncWaitState:
 
     me before_wait(wait_set: SosixWaitSet) -> SosixSyncWaitDecision:
         """Recheck readiness after arming and immediately before native sleep."""
+        if self.operation.generation == 0:
+            self.finished = true
+            return _decision(self, SOSIX_SYNC_WAIT_ERROR, false, false, true, "invalid-generation", 0)
         if self.finished:
             return _decision(self, SOSIX_SYNC_WAIT_ERROR, false, false, true, "wait-already-finished", 0)
         if val completion = wait_set.take_ready_for(self.operation):
@@ -244,6 +266,9 @@ impl SosixSyncWaitState:
         wait_set: SosixWaitSet, native_result: u8, wait_error_status: i32
     ) -> SosixSyncWaitDecision:
         """Classify one native wake; a raced completion wins over timeout/error."""
+        if self.operation.generation == 0:
+            self.finished = true
+            return _decision(self, SOSIX_SYNC_WAIT_ERROR, false, false, true, "invalid-generation", 0)
         if self.finished:
             return _decision(self, SOSIX_SYNC_WAIT_ERROR, false, false, true, "wait-already-finished", 0)
         if val completion = wait_set.take_ready_for(self.operation):

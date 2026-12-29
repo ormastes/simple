@@ -1,0 +1,302 @@
+# Purpose and audience: executable specification evidence for Windows COFF
+# (`coff-mingw` and `coff-msvc`) Stage4 selected-archive projection.
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{
+    host_os, dir_create_all, dir_exists, dir_remove_all,
+    env_get_opt, env_set, file_copy, file_exists, file_read, file_write,
+    process_run
+}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use compiler.backend.llvm_native_link_stage4_projection.{llvm_stage4_project_selected_archives}
+use compiler.backend.stage4_symbol_closure.{
+    stage4_projection_localization_symbols,
+    stage4_validate_projection_symbol_contract
+}
+use compiler.backend.runtime_compiler.{_get_temp_dir}
+use compiler.backend.llvm_capability.{
+    find_archive_portable,
+    find_nm_portable,
+    find_objdump_portable,
+    find_tool_portable
+}
+
+fn _restore_env(key: text, prev: text?):
+    match prev:
+        Some(v):
+            val _ = env_set(key, v)
+        None:
+            val _ = env_set(key, "")
+
+fn _build_c_archive(cc: text, ar: text, target: text, c_path: text, o_path: text, a_path: text, code: text) -> bool:
+    if not file_write(c_path, code):
+        return false
+    val (_, _, cc_rc) = process_run(cc, ["-c", "--target=" + target, "-O2", "-o", o_path, c_path])
+    if cc_rc != 0:
+        return false
+    val (_, _, ar_rc) = process_run(ar, ["rcsD", a_path, o_path])
+    ar_rc == 0
+
+fn _win_path(p: text) -> text:
+    p.replace("/", "\\")
+
+fn _collect_cranelift_roots(nm_out: text) -> [text]:
+    var seen: Dict<text, bool> = {}
+    var roots: [text] = []
+    for raw_line in nm_out.replace("\r", "").split("\n"):
+        var parts: [text] = []
+        for tok in raw_line.split(" "):
+            if tok != "":
+                parts = parts.push(tok)
+        if parts.len() != 2 and parts.len() != 3:
+            continue
+        val type_code = parts[parts.len() - 2]
+        if type_code == "U" or type_code == "w" or type_code == "v":
+            continue
+        val sym = parts[parts.len() - 1]
+        if sym.starts_with("rt_cranelift_") and not seen.has(sym):
+            seen[sym] = true
+            roots = roots.push(sym)
+    roots
+
+describe "Windows Stage4 COFF selected-archive projection":
+    it "supports coff-mingw and coff-msvc in stage4_projection_localization_symbols and skips @feat.00":
+        step("verify COFF symbol localization and validation contracts")
+        for fmt in ["coff-mingw", "coff-msvc"]:
+            val nm = (
+                "00000000 A @feat.00\n" +
+                "00000010 T rt_root\n" +
+                "00000020 T rt_dependency\n" +
+                "00000030 T helper_private\n" +
+                "         U malloc\n"
+            )
+            expect(stage4_projection_localization_symbols(nm, fmt, ["rt_root"]).unwrap()).to_equal(["helper_private", "rt_dependency"])
+            val projected = "00000000 A @feat.00\n00000010 T rt_root\n         U malloc\n"
+            expect(stage4_validate_projection_symbol_contract(projected, fmt, ["rt_root"]).is_ok()).to_be(true)
+            val leaked = "00000000 A @feat.00\n00000010 T rt_root\n00000020 T rt_extra\n"
+            expect(stage4_validate_projection_symbol_contract(leaked, fmt, ["rt_root"]).is_err()).to_be(true)
+            val unresolved = "00000010 T rt_root\n         U spl_missing\n"
+            expect(stage4_projection_localization_symbols(unresolved, fmt, ["rt_root"]).is_err()).to_be(true)
+            val missing = "00000010 T rt_other\n"
+            expect(stage4_projection_localization_symbols(missing, fmt, ["rt_root"]).is_err()).to_be(true)
+            val dup_def = "00000010 T rt_root\n00000020 T rt_root\n"
+            expect(stage4_projection_localization_symbols(dup_def, fmt, ["rt_root"]).is_err()).to_be(true)
+            val imp_pair = (
+                "00000010 T rt_root\n" +
+                "00000020 R anon.abc.llvm.123\n" +
+                "00000030 D __imp_anon.abc.llvm.123\n"
+            )
+            expect(stage4_projection_localization_symbols(imp_pair, fmt, ["rt_root"]).unwrap()).to_equal(["__imp_anon.abc.llvm.123", "anon.abc.llvm.123"])
+            val dup_non_root = "00000010 T rt_root\n00000020 R anon.abc.llvm.123\n00000030 R anon.abc.llvm.123\n"
+            expect(stage4_projection_localization_symbols(dup_non_root, fmt, ["rt_root"]).is_err()).to_be(true)
+            val imp_root_dup = "00000010 T rt_root\n00000020 D __imp_rt_root\n"
+            expect(stage4_projection_localization_symbols(imp_root_dup, fmt, ["rt_root"]).is_err()).to_be(true)
+            val argv_nm = (
+                "00000000 T spl_init_args\n00000010 T spl_arg_count\n00000020 T spl_get_arg\n" +
+                "00000030 T rt_set_args\n00000040 T rt_get_argc\n00000050 T rt_get_args\n" +
+                "00000060 T sys_get_args\n00000070 T rt_cli_get_args\n" +
+                "00000080 T rt_cli_arg_count\n00000090 T rt_cli_arg_at\n000000a0 T rt_unrelated\n"
+            )
+            expect(stage4_projection_localization_symbols(argv_nm, fmt, ["rt_cli_get_args"]).unwrap()).to_equal(["rt_unrelated"])
+
+    it "keeps COFF projection fail-closed and free of --gc-sections and --remove-section":
+        step("inspect projection and orchestrator source contracts")
+        val proj_src = file_read("src/compiler/70.backend/backend/llvm_native_link_stage4_projection.spl")
+        val orch_src = file_read("src/compiler/70.backend/backend/llvm_native_link_orchestrator.spl")
+        val coff_pos = proj_src.find("fn llvm_stage4_project_selected_archives_coff")
+        val entry_pos = proj_src.find("fn llvm_stage4_project_selected_archives(")
+        expect(coff_pos).to_be_greater_than(-1)
+        expect(entry_pos).to_be_greater_than(coff_pos)
+        val coff_src = proj_src.substring(coff_pos, entry_pos)
+        expect(coff_src).to_contain("llvm_stage4_strip_coff_import_members")
+        expect(coff_src).to_contain("--unique=.rdata*")
+        expect(coff_src).to_contain("--unique=.text*")
+        expect(coff_src).to_contain("--unique=.data*")
+        expect(coff_src).to_contain("--keep-global-symbols=")
+        expect(coff_src).to_contain("[\"@\" + ld_rsp_path]")
+        expect(coff_src).to_contain("llvm_stage4_forbidden_coff_projection_sections")
+        expect(coff_src.contains("push(\"--gc-sections\")")).to_be(false)
+        expect(coff_src.contains("push(\"-Wl,--gc-sections\")")).to_be(false)
+        expect(coff_src).to_not_contain("--remove-section=")
+        expect(proj_src).to_contain("section_headers.contains(\".idata$\")")
+        expect(orch_src).to_contain("llvm_stage4_project_selected_archives(candidate_labels, candidate_paths, selected_archive_indices, stage4_requested_symbols, hosted_os, hosted_cc, pid, output, stage4_msvc_objects)")
+
+    it "projects cyclic coff-mingw and coff-msvc archives into executable capsules on Windows":
+        step("run real Windows COFF projection and link/execute tests")
+        if host_os() == "windows":
+            val cc = find_tool_portable(["clang"])
+            val ar = find_archive_portable()
+            val nm = find_nm_portable()
+            val lld_link = find_tool_portable(["lld-link"])
+            val ld_lld = find_tool_portable(["ld.lld"])
+            val objcopy_llvm = find_tool_portable(["llvm-objcopy"])
+            expect(cc != "").to_be(true)
+            expect(ar != "").to_be(true)
+            expect(nm != "").to_be(true)
+            expect(lld_link != "").to_be(true)
+            expect(ld_lld != "").to_be(true)
+
+            val stage_root = "{_get_temp_dir()}/win_stage4_coff_proj_spec_{getpid()}"
+            dir_remove_all(stage_root)
+            expect(dir_create_all(stage_root)).to_be(true)
+
+            val a_code = "int rt_helper_priv(int x) {{ return x + 3; }}\nint rt_a(int x) {{ return rt_helper_priv(x) * 2; }}\n"
+            val b_code = "extern int rt_a(int x);\nint rt_b(int x) {{ return rt_a(x) + 1; }}\nint rt_unused(void) {{ return 99; }}\n"
+            val main_code = "extern int rt_b(int x);\nint mainCRTStartup(void) {{ return rt_b(10) == 27 ? 0 : 1; }}\n"
+
+            # 1) coff-mingw cyclic projection + ld.lld execute
+            val g_a = stage_root + "/liba_g.a"
+            val g_b = stage_root + "/libb_g.a"
+            val g_main_c = stage_root + "/main_g.c"
+            val g_main_o = stage_root + "/main_g.o"
+            val g_exe = stage_root + "/smoke_g.exe"
+            expect(_build_c_archive(cc, ar, "x86_64-pc-windows-gnu", stage_root + "/a_g.c", stage_root + "/a_g.o", g_a, a_code)).to_be(true)
+            expect(_build_c_archive(cc, ar, "x86_64-pc-windows-gnu", stage_root + "/b_g.c", stage_root + "/b_g.o", g_b, b_code)).to_be(true)
+            val g_proj = llvm_stage4_project_selected_archives(
+                ["prov_b", "prov_a"], [g_b, g_a], [0, 1], ["rt_b"],
+                "windows", cc, getpid(), stage_root + "/out_g.exe", false
+            )
+            expect(g_proj.is_ok()).to_be(true)
+            if g_proj.is_ok():
+                val (g_cap, g_dir) = g_proj.unwrap()
+                expect(g_cap.ends_with("libsimple_stage4_selected.a")).to_be(true)
+                val (g_nm, _, g_nm_rc) = process_run(nm, ["-g", "-p", g_cap])
+                expect(g_nm_rc).to_equal(0)
+                expect(stage4_validate_projection_symbol_contract(g_nm, "coff-mingw", ["rt_b"]).is_ok()).to_be(true)
+                expect(file_write(g_main_c, main_code)).to_be(true)
+                val (_, _, g_cc_rc) = process_run(cc, ["-c", "--target=x86_64-pc-windows-gnu", "-O2", "-o", g_main_o, g_main_c])
+                expect(g_cc_rc).to_equal(0)
+                val (_, g_lk_err, g_lk_rc) = process_run(ld_lld, ["-m", "i386pep", "--entry", "mainCRTStartup", "--subsystem", "console", _win_path(g_main_o), _win_path(g_cap), "-o", _win_path(g_exe)])
+                expect(g_lk_err).to_equal("")
+                expect(g_lk_rc).to_equal(0)
+                val (_, _, g_run_rc) = process_run(g_exe, [])
+                expect(g_run_rc).to_equal(0)
+                dir_remove_all(g_dir)
+
+            # 2) coff-msvc cyclic projection + lld-link /opt:ref /opt:icf execute
+            val m_a = stage_root + "/a.lib"
+            val m_b = stage_root + "/b.lib"
+            val m_main_c = stage_root + "/main_m.c"
+            val m_main_o = stage_root + "/main_m.o"
+            val m_exe = stage_root + "/smoke_m.exe"
+            expect(_build_c_archive(cc, ar, "x86_64-pc-windows-msvc", stage_root + "/a_m.c", stage_root + "/a_m.o", m_a, a_code)).to_be(true)
+            expect(_build_c_archive(cc, ar, "x86_64-pc-windows-msvc", stage_root + "/b_m.c", stage_root + "/b_m.o", m_b, b_code)).to_be(true)
+            val m_proj = llvm_stage4_project_selected_archives(
+                ["prov_b", "prov_a"], [m_b, m_a], [0, 1], ["rt_b"],
+                "windows", cc, getpid(), stage_root + "/out_m.exe", true
+            )
+            expect(m_proj.is_ok()).to_be(true)
+            if m_proj.is_ok():
+                val (m_cap, m_dir) = m_proj.unwrap()
+                expect(m_cap.ends_with("simple_stage4_selected.lib")).to_be(true)
+                val (m_nm, _, m_nm_rc) = process_run(nm, ["-g", "-p", m_cap])
+                expect(m_nm_rc).to_equal(0)
+                expect(stage4_validate_projection_symbol_contract(m_nm, "coff-msvc", ["rt_b"]).is_ok()).to_be(true)
+                expect(file_write(m_main_c, main_code)).to_be(true)
+                val (_, _, m_cc_rc) = process_run(cc, ["-c", "--target=x86_64-pc-windows-msvc", "-O2", "-o", m_main_o, m_main_c])
+                expect(m_cc_rc).to_equal(0)
+                val (_, m_lk_err, m_lk_rc) = process_run(lld_link, ["/nodefaultlib", "/opt:ref", "/opt:icf", "/subsystem:console", "/entry:mainCRTStartup", _win_path(m_main_o), _win_path(m_cap), "/out:" + _win_path(m_exe)])
+                expect(m_lk_err).to_equal("")
+                expect(m_lk_rc).to_equal(0)
+                val (_, _, m_run_rc) = process_run(m_exe, [])
+                expect(m_run_rc).to_equal(0)
+                dir_remove_all(m_dir)
+
+            # 3) fail-closed: missing GNU ld / non-GNU ld / non-GNU objcopy / forbidden .CRT$XCU / unresolved rt_*
+            val prev_ld = env_get_opt("SIMPLE_GNU_LD")
+            val prev_oc = env_get_opt("SIMPLE_GNU_OBJCOPY")
+
+            val _ = env_set("SIMPLE_GNU_LD", stage_root + "/does_not_exist_ld.exe")
+            val miss_ld = llvm_stage4_project_selected_archives(["prov_a"], [m_a], [0], ["rt_a"], "windows", cc, getpid(), stage_root + "/fail_miss_ld.exe", true)
+            expect(miss_ld.is_err()).to_be(true)
+            expect(miss_ld.unwrap_err()).to_contain("GNU ld")
+
+            val _ = env_set("SIMPLE_GNU_LD", lld_link)
+            val bad_ld = llvm_stage4_project_selected_archives(["prov_a"], [m_a], [0], ["rt_a"], "windows", cc, getpid(), stage_root + "/fail_bad_ld.exe", true)
+            expect(bad_ld.is_err()).to_be(true)
+            expect(bad_ld.unwrap_err()).to_contain("GNU ld")
+            _restore_env("SIMPLE_GNU_LD", prev_ld)
+
+            if objcopy_llvm != "":
+                val _ = env_set("SIMPLE_GNU_OBJCOPY", objcopy_llvm)
+                val bad_oc = llvm_stage4_project_selected_archives(["prov_a"], [m_a], [0], ["rt_a"], "windows", cc, getpid(), stage_root + "/fail_bad_oc.exe", true)
+                expect(bad_oc.is_err()).to_be(true)
+                expect(bad_oc.unwrap_err()).to_contain("GNU objcopy")
+                _restore_env("SIMPLE_GNU_OBJCOPY", prev_oc)
+
+            # Unresolved runtime symbol must fail closed and clean up
+            val unres_proj = llvm_stage4_project_selected_archives(["prov_b"], [m_b], [0], ["rt_b"], "windows", cc, getpid(), stage_root + "/fail_unres.exe", true)
+            expect(unres_proj.is_err()).to_be(true)
+
+            # Forbidden .CRT$XCU section must fail closed
+            val crt_lib = stage_root + "/crt.lib"
+            val crt_code = "int rt_crt_root(void) {{ return 7; }}\nstatic void init_fn(void) {{}}\n__attribute__((section(\".CRT$XCU\"), used)) static void (*p_init)(void) = init_fn;\n"
+            expect(_build_c_archive(cc, ar, "x86_64-pc-windows-msvc", stage_root + "/crt.c", stage_root + "/crt.o", crt_lib, crt_code)).to_be(true)
+            val crt_proj = llvm_stage4_project_selected_archives(["prov_crt"], [crt_lib], [0], ["rt_crt_root"], "windows", cc, getpid(), stage_root + "/fail_crt.exe", true)
+            expect(crt_proj.is_err()).to_be(true)
+            expect(crt_proj.unwrap_err()).to_contain(".CRT$XC")
+
+            dir_remove_all(stage_root)
+
+    it "smoke-tests real MSVC simple_compiler_backfill.lib with dll-member stripping and lld-link when present":
+        step("project a copy of real simple_compiler_backfill.lib if present on host")
+        val real_bf = "C:/dev/wt-win-bootstrap-restart/build/bootstrap/pinned-src/pinned-1f10ff3c59b4/build/c/116ef3c9a627/x86_64-pc-windows-msvc/bootstrap/simple_compiler_backfill.lib"
+        if host_os() == "windows" and file_exists(real_bf):
+            val cc = find_tool_portable(["clang"])
+            val ar = find_archive_portable()
+            val nm = find_nm_portable()
+            val objdump = find_objdump_portable()
+            val lld_link = find_tool_portable(["lld-link"])
+            expect(cc != "").to_be(true)
+            expect(ar != "").to_be(true)
+            expect(nm != "").to_be(true)
+            expect(objdump != "").to_be(true)
+            expect(lld_link != "").to_be(true)
+
+            val stage_root = "{_get_temp_dir()}/win_stage4_real_bf_smoke_{getpid()}"
+            dir_remove_all(stage_root)
+            expect(dir_create_all(stage_root)).to_be(true)
+
+            val bf_copy = stage_root + "/simple_compiler_backfill.lib"
+            expect(file_copy(real_bf, bf_copy)).to_be(true)
+            val (orig_nm, _, orig_nm_rc) = process_run(nm, ["-g", "-p", bf_copy])
+            expect(orig_nm_rc).to_equal(0)
+            var roots = _collect_cranelift_roots(orig_nm)
+            expect(roots.len()).to_be_greater_than(0)
+            roots = roots.push("rt_extra_root")
+
+            val prov_lib = stage_root + "/prov.lib"
+            val prov_code = "int rt_helper_priv(int x) {{ return x * 2; }}\nint rt_extra_root(int x) {{ return rt_helper_priv(x) + 1; }}\n"
+            expect(_build_c_archive(cc, ar, "x86_64-pc-windows-msvc", stage_root + "/prov.c", stage_root + "/prov.o", prov_lib, prov_code)).to_be(true)
+
+            val proj = llvm_stage4_project_selected_archives(
+                ["compiler_backfill", "runtime_extra"], [bf_copy, prov_lib], [0, 1], roots,
+                "windows", cc, getpid(), stage_root + "/out_real_bf.exe", true
+            )
+            expect(if proj.is_ok(): "" else: proj.unwrap_err()).to_equal("")
+            if proj.is_ok():
+                val (cap, cap_dir) = proj.unwrap()
+                val (cap_nm, _, cap_nm_rc) = process_run(nm, ["-g", "-p", cap])
+                expect(cap_nm_rc).to_equal(0)
+                val cap_contract = stage4_validate_projection_symbol_contract(cap_nm, "coff-msvc", roots)
+                expect(if cap_contract.is_ok(): "" else: cap_contract.unwrap_err()).to_equal("")
+                val (cap_sec, _, cap_sec_rc) = process_run(objdump, ["-h", cap])
+                expect(cap_sec_rc).to_equal(0)
+                expect(cap_sec.contains(".idata$")).to_be(false)
+                # Confirm lld-link ingests the merged real Rust+C capsule without COFF/COMDAT/addrsig errors
+                val main_c = stage_root + "/main_bf.c"
+                val main_o = stage_root + "/main_bf.o"
+                val exe = stage_root + "/bf_smoke.exe"
+                val main_code = "extern int rt_extra_root(int x);\nextern void rt_cranelift_aot_define_function(void);\nint mainCRTStartup(void) {{ return (rt_extra_root(20) == 41 && rt_cranelift_aot_define_function != 0) ? 0 : 1; }}\n"
+                expect(file_write(main_c, main_code)).to_be(true)
+                val (_, _, cc_rc) = process_run(cc, ["-c", "--target=x86_64-pc-windows-msvc", "-O2", "-o", main_o, main_c])
+                expect(cc_rc).to_equal(0)
+                val (_, lk_err, _) = process_run(lld_link, ["/nodefaultlib", "/subsystem:console", "/entry:mainCRTStartup", _win_path(main_o), _win_path(cap), "/out:" + _win_path(exe)])
+                expect(lk_err.contains("special section 0")).to_be(false)
+                expect(lk_err.contains("addrsig")).to_be(false)
+                expect(lk_err.contains("COMDAT")).to_be(false)
+                expect(lk_err.contains("duplicate symbol")).to_be(false)
+                dir_remove_all(cap_dir)
+
+            dir_remove_all(stage_root)

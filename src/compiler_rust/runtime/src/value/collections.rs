@@ -5124,7 +5124,7 @@ unsafe fn dealloc_erased_transient(ptr: *mut HeapHeader, kind: HeapObjectType) {
         }
         HeapObjectType::Dict => {
             let dict = ptr as *mut RuntimeDict;
-            super::dict::dict_free_slots((*dict).data, (*dict).capacity);
+            super::dict::dict_free_slots_and_release((*dict).data, (*dict).capacity);
             let layout = std::alloc::Layout::from_size_align(std::mem::size_of::<RuntimeDict>(), 8).unwrap();
             std::alloc::dealloc(ptr as *mut u8, layout);
         }

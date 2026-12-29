@@ -1,0 +1,234 @@
+# Security hardening and perf/memory regression specs for nogc_sync_mut
+# http_server and net_server libraries.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.http_server.parser.{
+    parse_request_line, request_line_without_terminator
+}
+use std.nogc_sync_mut.http_server.response.{
+    response_header_name_is_token, response_header_value_is_safe,
+    serialize_response, response_wire_fits, generate_error_page
+}
+use std.nogc_sync_mut.http_server.proxy.{
+    reverse_proxy_route, reverse_proxy_serialize_request,
+    reverse_proxy_serialize_request_headers, reverse_proxy_status_line_valid,
+    reverse_proxy_response_header_valid, reverse_proxy_drop_header,
+    reverse_proxy_drop_response_header
+}
+use std.nogc_sync_mut.http_server.h2_server.{
+    h2_data_frame_count, h2_frame_protocol_error, h2_request_headers_error
+}
+use std.nogc_sync_mut.http_server.h2_header_payload.{h2_header_payload_fragment}
+use std.nogc_sync_mut.http_server.h3_server.{
+    h3_response_header_is_safe, h3_frame_encode_headers, h3_encode_response
+}
+use std.nogc_sync_mut.http_server.handler.{
+    create_cookie, header_params, parse_multipart_bytes, MULTIPART_MAX_PARTS
+}
+use std.nogc_sync_mut.http_server.types.{
+    HttpMethod, HttpRequest, HttpResponse, HttpStatus, pure_text_to_i64
+}
+use std.nogc_sync_mut.http_server.utilities.{
+    is_safe_path, parse_range_header, format_request_log
+}
+use std.nogc_sync_mut.http_server.tls_server.{
+    alpn_from_extension_hex, tls_server_config_new, tls_server_config_error
+}
+use std.nogc_sync_mut.http_server.mime.{mime_from_path}
+use std.nogc_sync_mut.net_server.listener.{NetServer}
+use std.common.hpack.encoder.{HpackHeader}
+use std.common.text_bytes.{text_to_utf8_bytes}
+
+describe "HTTP parser request-line hardening":
+    it "rejects bare CR, NUL, and control bytes in request line":
+        expect(parse_request_line("GET /a\rX HTTP/1.1").0).to_equal("")
+        expect(parse_request_line("GET /a\x00X HTTP/1.1").0).to_equal("")
+        expect(parse_request_line("GET /a\x01X HTTP/1.1").0).to_equal("")
+        expect(parse_request_line("GET /a\x7fX HTTP/1.1").0).to_equal("")
+        expect(parse_request_line("GET /ok HTTP/1.1").0).to_equal("GET")
+
+    it "strips CRLF/LF on byte boundaries including multibyte UTF-8":
+        expect(request_line_without_terminator("GET /café HTTP/1.1\r\n")).to_equal("GET /café HTTP/1.1")
+        expect(request_line_without_terminator("GET /한글 HTTP/1.1\n")).to_equal("GET /한글 HTTP/1.1")
+        expect(request_line_without_terminator("NO_NEWLINE")).to_equal("NO_NEWLINE")
+
+describe "HTTP response header validation and serialization":
+    it "validates token names and safe values via byte scan":
+        expect(response_header_name_is_token("X-Custom_1")).to_equal(true)
+        expect(response_header_name_is_token("Bad Name")).to_equal(false)
+        expect(response_header_name_is_token("Höst")).to_equal(false)
+        expect(response_header_value_is_safe("café 한글")).to_equal(true)
+        expect(response_header_value_is_safe("bad\r\nval")).to_equal(false)
+        expect(response_header_value_is_safe("bad\x00val")).to_equal(false)
+        expect(response_header_value_is_safe("bad\x7fval")).to_equal(false)
+
+    it "serializes many headers cleanly and escapes error pages":
+        var resp = HttpResponse.ok("hi")
+        var i = 0
+        while i < 40:
+            resp = resp.with_header("X-H-{i}", "v{i}")
+            i = i + 1
+        val wire = serialize_response(resp)
+        expect(wire).to_contain("X-H-0: v0\r\n")
+        expect(wire).to_contain("X-H-39: v39\r\n")
+        expect(wire).to_end_with("\r\n\r\nhi")
+        expect(response_wire_fits(resp, wire.byte_len())).to_equal(true)
+        expect(response_wire_fits(resp, wire.byte_len() - 1)).to_equal(false)
+        expect(response_wire_fits(resp, 0)).to_equal(false)
+        expect(generate_error_page(400, "Bad Request", "<script>")).to_contain("&lt;script&gt;")
+
+describe "HTTP reverse proxy hardening":
+    it "fails closed on CRLF/control injection in target, upstream, or remote_addr":
+        val route = reverse_proxy_route("/api", "127.0.0.1:9000")
+        var bad_query = HttpRequest.new(HttpMethod.Get, "/api/x")
+        bad_query.query = "a=1\r\nInjected: yes"
+        expect(reverse_proxy_serialize_request(bad_query, route)).to_equal("")
+        expect(reverse_proxy_serialize_request_headers(bad_query, route)).to_equal("")
+
+        val bad_route = reverse_proxy_route("/api", "127.0.0.1:9000\r\nEvil: 1")
+        val ok_req = HttpRequest.new(HttpMethod.Get, "/api/x")
+        expect(reverse_proxy_serialize_request(ok_req, bad_route)).to_equal("")
+
+        var bad_remote = HttpRequest.new(HttpMethod.Get, "/api/x")
+        bad_remote.remote_addr = "1.2.3.4\r\nX-Admin: 1"
+        expect(reverse_proxy_serialize_request(bad_remote, route)).to_equal("")
+
+    it "strips hop-by-hop Connection tokens, proxy-connection, and injected headers":
+        val route = reverse_proxy_route("/api", "127.0.0.1:9000")
+        var req = HttpRequest.new(HttpMethod.Get, "/api/x")
+        req.headers = [
+            ("Connection", "X-Internal-Secret, keep-alive"),
+            ("X-Internal-Secret", "topsecret"),
+            ("Proxy-Connection", "keep-alive"),
+            ("X-Bad\r\nName", "v"),
+            ("X-Evil", "ok\r\nSmuggled: 1"),
+            ("X-Good", "yes")
+        ]
+        val wire = reverse_proxy_serialize_request(req, route)
+        expect(wire).to_contain("X-Good: yes\r\n")
+        expect(wire.contains("topsecret")).to_equal(false)
+        expect(wire.contains("Proxy-Connection")).to_equal(false)
+        expect(wire.contains("Smuggled")).to_equal(false)
+        expect(reverse_proxy_drop_header("Proxy-Connection")).to_equal(true)
+        expect(reverse_proxy_drop_response_header("Proxy-Connection")).to_equal(true)
+
+    it "validates upstream status lines and header lines strictly":
+        expect(reverse_proxy_status_line_valid("HTTP/1.1 200 OK")).to_equal(true)
+        expect(reverse_proxy_status_line_valid("HTTP/1.0 204")).to_equal(true)
+        expect(reverse_proxy_status_line_valid("HTTP/1.X 200 OK")).to_equal(false)
+        expect(reverse_proxy_status_line_valid("HTTP/1.1X200 OK")).to_equal(false)
+        expect(reverse_proxy_status_line_valid("HTTP/1.1 200Bad")).to_equal(false)
+        expect(reverse_proxy_status_line_valid("HTTP/1.1 200 OK\r\nBad: 1")).to_equal(false)
+        expect(reverse_proxy_response_header_valid("Content-Type: text/plain")).to_equal(true)
+        expect(reverse_proxy_response_header_valid("Content-Length : 4")).to_equal(false)
+        expect(reverse_proxy_response_header_valid("X-Test: a\x01b")).to_equal(false)
+
+describe "HTTP/2 and HTTP/3 hardening":
+    it "returns empty fragment on malformed HEADERS envelope instead of panicking":
+        expect(h2_header_payload_fragment([], 8)).to_equal([])
+        expect(h2_header_payload_fragment([1, 2, 3], 32)).to_equal([])
+        expect(h2_header_payload_fragment([5, 1, 2], 8)).to_equal([])
+
+    it "rejects PRIORITY on stream zero and computes frame count without overflow":
+        expect(h2_frame_protocol_error(2, 0, 0, 5)).to_contain("stream")
+        expect(h2_data_frame_count(16385, 16384)).to_equal(2)
+        expect(h2_data_frame_count(9223372036854775807, 16384)).to_equal(562949953421312)
+
+    it "validates HTTP/2 request pseudo-headers and header hygiene":
+        val ok_hdrs = [
+            HpackHeader(name: ":method", value: "GET", sensitive: false),
+            HpackHeader(name: ":path", value: "/", sensitive: false),
+            HpackHeader(name: ":scheme", value: "https", sensitive: false),
+            HpackHeader(name: "x-ok", value: "1", sensitive: false)
+        ]
+        expect(h2_request_headers_error(ok_hdrs)).to_equal("")
+        expect(h2_request_headers_error([HpackHeader(name: ":path", value: "/", sensitive: false)])).to_contain("missing")
+        expect(h2_request_headers_error([
+            HpackHeader(name: ":method", value: "GET", sensitive: false),
+            HpackHeader(name: "x-a", value: "1", sensitive: false),
+            HpackHeader(name: ":path", value: "/", sensitive: false)
+        ])).to_contain("after regular")
+        expect(h2_request_headers_error([
+            HpackHeader(name: ":method", value: "GET", sensitive: false),
+            HpackHeader(name: ":path", value: "/", sensitive: false),
+            HpackHeader(name: "X-Upper", value: "1", sensitive: false)
+        ])).to_contain("uppercase")
+        expect(h2_request_headers_error([
+            HpackHeader(name: ":method", value: "GET", sensitive: false),
+            HpackHeader(name: ":path", value: "/", sensitive: false),
+            HpackHeader(name: "connection", value: "close", sensitive: false)
+        ])).to_contain("forbidden")
+        expect(h2_request_headers_error([
+            HpackHeader(name: ":method", value: "GET", sensitive: false),
+            HpackHeader(name: ":path", value: "/", sensitive: false),
+            HpackHeader(name: "te", value: "gzip", sensitive: false)
+        ])).to_contain("trailers")
+        expect(h2_request_headers_error([
+            HpackHeader(name: ":method", value: "GET", sensitive: false),
+            HpackHeader(name: ":path", value: "/", sensitive: false),
+            HpackHeader(name: "te", value: "trailers", sensitive: false)
+        ])).to_equal("")
+
+    it "filters hostile HTTP/3 response headers":
+        expect(h3_response_header_is_safe("x-ok", "1")).to_equal(true)
+        expect(h3_response_header_is_safe(":status", "200")).to_equal(false)
+        expect(h3_response_header_is_safe("connection", "close")).to_equal(false)
+        expect(h3_response_header_is_safe("x-bad", "a\r\nb")).to_equal(false)
+        val clean = h3_frame_encode_headers([(":status", "200")])
+        val injected = h3_frame_encode_headers([(":status", "200"), ("x-bad", "a\r\nb: c")])
+        expect(injected).to_equal(clean)
+        val r_clean = h3_encode_response(200, [], [])
+        val r_hostile = h3_encode_response(200, [], [("connection", "close"), ("x-bad", "a\r\nb")])
+        expect(r_hostile).to_equal(r_clean)
+
+describe "HTTP handler, types, utilities, mime, tls, and net_server hardening":
+    it "rejects cookie injection and parses quoted header params":
+        expect(create_cookie("sid", "abc", 60, "/", true)).to_equal("sid=abc; Max-Age=60; Path=/; HttpOnly")
+        expect(create_cookie("sid\r\nX: 1", "abc", 0, "/", false)).to_equal("")
+        expect(create_cookie("sid", "abc; Secure", 0, "/", false)).to_equal("")
+        expect(create_cookie("sid", "abc", 0, "/a\r\nb", false)).to_equal("")
+        val params = header_params("form-data; name=\"a;b\"; filename=\"test.txt\"")
+        expect(params.len()).to_equal(2)
+        expect(params[0]).to_equal(("name", "a;b"))
+        expect(params[1]).to_equal(("filename", "test.txt"))
+
+    it "bounds multipart part count":
+        var body_parts: [text] = []
+        var i: i64 = 0
+        while i <= MULTIPART_MAX_PARTS:
+            body_parts.push("--B\r\n")
+            i = i + 1
+        body_parts.push("--B--\r\n")
+        val res = parse_multipart_bytes(text_to_utf8_bytes(body_parts.join("")), "multipart/form-data; boundary=B")
+        expect(res.is_err()).to_equal(true)
+
+    it "guards pure_text_to_i64 and HttpRequest.content_length against overflow":
+        expect(pure_text_to_i64("99999999999999999999")).to_equal(0)
+        expect(pure_text_to_i64("-99999999999999999999")).to_equal(0)
+        expect(pure_text_to_i64("42")).to_equal(42)
+        var req = HttpRequest.new(HttpMethod.Post, "/")
+        req.headers = [("Content-Length", "9999999999")]
+        expect(req.content_length()).to_equal(0)
+
+    it "fixes is_safe_path prefix confusion, inverted ranges, and log injection":
+        expect(is_safe_path("/srv/www/index.html", "/srv/www")).to_equal(true)
+        expect(is_safe_path("/srv/www-secret/pw", "/srv/www")).to_equal(false)
+        expect(is_safe_path("/srv/www/a", "")).to_equal(false)
+        expect(is_safe_path("/srv/www/a%00.txt", "/srv/www")).to_equal(false)
+        expect(parse_range_header("bytes=10-5")).to_equal((0, -1))
+        expect(format_request_log("GET", "/a\r\nb", 200, 1)).to_equal("GET /a  b - 200 (1ms)")
+
+    it "validates ALPN extension hex lengths and mime directory dots":
+        expect(alpn_from_extension_hex("000c02683208687474702f312e31")).to_equal(["h2", "http/1.1"])
+        expect(alpn_from_extension_hex("00ff026832")).to_equal([])
+        expect(alpn_from_extension_hex("0003zz6832")).to_equal([])
+        expect(alpn_from_extension_hex("0002683")).to_equal([])
+        expect(tls_server_config_error(tls_server_config_new("3082010203040506", "3082010203040506", ["h2"]))).to_equal("")
+        expect(mime_from_path("/dir.html/noext")).to_equal("application/octet-stream")
+        expect(mime_from_path("/dir.html/page.css")).to_equal("text/css")
+
+    it "rejects invalid host and port in NetServer.bind":
+        expect(NetServer.bind("127.0.0.1", -1).is_err()).to_equal(true)
+        expect(NetServer.bind("127.0.0.1", 65536).is_err()).to_equal(true)
+        expect(NetServer.bind("", 0).is_err()).to_equal(true)
+        expect(NetServer.bind("127.0.0.1\r\n", 0).is_err()).to_equal(true)

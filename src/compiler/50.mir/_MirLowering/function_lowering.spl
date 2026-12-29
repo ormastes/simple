@@ -38,6 +38,7 @@ use compiler.mir.array_move.mir_array_move.{array_move_sites_for, array_move_sit
 use compiler.mir.array_move.text_accum_release_v1.{text_accum_release_v1, text_accum_exit_release_v1, text_loop_char_release_v1, text_local_release_v1}
 use compiler.mir.array_move.mir_m6_ownership_v1.{m6_fn_is_pointer_identity_helper_v1, m6_compute_dead_store_sites_v1, mir_m6_drop_insertion_v1}
 use compiler.mir.array_move.rc_retain_v1.{native_text_rc_v1}
+use compiler.mir.array_move.boxed_number_rc_v1.{boxed_number_rc_v1}
 use compiler.mir.mir_aop_injection.{mir_field_access_marker_v1}
 use compiler.hir.generated.hir_visit.{hir_expr_kind_name}
 use compiler.hir.hir_types.*
@@ -311,6 +312,16 @@ use compiler.mir.mir_lowering_types.{MirLowering, MirError}
 
 # Import split modules so their impl blocks are linked
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.expr_field_provenance_v1.*
+use compiler.mir._MirLoweringExpr.expr_optional_coalesce_v1.*
+use compiler.mir._MirLoweringExpr.expr_equality_and_boxing_v1.*
+use compiler.mir._MirLoweringExpr.expr_runtime_decode_v1.*
+use compiler.mir._MirLoweringExpr.expr_string_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_enum_dict_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_call_return_v1.*
+use compiler.mir._MirLoweringExpr.expr_index_return_match_v1.*
+use compiler.mir._MirLoweringExpr.expr_casts_and_units_v1.*
+use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.*
 use compiler.mir._MirLoweringExpr.switch_option_handles_v1.*
 use compiler.mir._MirLoweringExpr.switch_enum_match_types_v1.*
@@ -323,6 +334,11 @@ use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
 use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
 use compiler.hir.hir_exists_places_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
 use compiler.mir.mir_lowering_stmts.*
 use compiler.mir._MirLoweringStmts.value_copy_resources_v1.*
 use compiler.mir._MirLoweringStmts.assignments_v1.*
@@ -1909,7 +1925,8 @@ impl MirLowering:
             self.run_m6_drop_insertion_for_fn_v1(local_fn)
         else:
             local_fn
-        var fn_result = if frees_structs: native_text_rc_v1(m6_dropped_fn, self.fresh_rc_tuple_returns, rc_tuples_ok) else: m6_dropped_fn
+        val text_rc_fn = if frees_structs: native_text_rc_v1(m6_dropped_fn, self.fresh_rc_tuple_returns, rc_tuples_ok) else: m6_dropped_fn
+        var fn_result = if frees_structs: boxed_number_rc_v1(text_rc_fn, self.noalloc_callee_names) else: text_rc_fn
         # Cold record (driver manifest, VHDL metadata, contract) carried as one
         # value; MIR keeps @export as is_export_c/export_name below.
         fn_result.cold = cold_for_mir_v1(fn_.cold)
@@ -3808,9 +3825,13 @@ impl MirLowering:
         for ulink in self.m6_fresh_unit_returns.keys():
             fresh_structs[ulink.replace("::", ".")] = true
         var fresh_opt_structs: Dict<text, bool> = {}
+        var fresh_res_structs: Dict<text, bool> = {}
         for wlink in self.fresh_wrapped_returns.keys():
-            if (self.fresh_wrapped_enum.get(wlink) ?? "") == "Option":
+            val wenum = self.fresh_wrapped_enum.get(wlink) ?? ""
+            if wenum == "Option":
                 fresh_opt_structs[wlink.replace("::", ".")] = true
+            elif wenum == "Result":
+                fresh_res_structs[wlink.replace("::", ".")] = true
         var trait_vtable_syms: Dict<i64, bool> = {}
         for ts in self.native_trait_tables:
             trait_vtable_syms[ts.symbol.id] = true
@@ -3824,7 +3845,8 @@ impl MirLowering:
             self.m6_fresh_option_returns,
             fresh_opt_structs,
             trait_vtable_syms,
-            self.m6_trait_cast_dests
+            self.m6_trait_cast_dests,
+            fresh_res_structs
         )
 
 fn _mir_clo_term_succs(term: MirTerminator) -> [i64]:

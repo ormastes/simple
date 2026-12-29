@@ -45,12 +45,36 @@ fn main() -> i64:
         return 1
     delegate_web(args)
 
+val MAX_WEB_DELEGATE_ARGS: i64 = 256
+val MAX_WEB_DELEGATE_ARG_BYTES: i64 = 4096
+
+# reason: CLI argv validation helper exported for unit testing
+@allow(primitive_api)
+pub fn web_validate_delegate_args(args: [text]) -> Result<bool, text>:
+    if args.len() == 0:
+        return Err("missing web subcommand")
+    if args.len() > MAX_WEB_DELEGATE_ARGS:
+        return Err("too many web arguments")
+    for arg in args:
+        if arg.byte_len() > MAX_WEB_DELEGATE_ARG_BYTES:
+            return Err("web argument exceeds size limit")
+        if arg.contains("\0"):
+            return Err("NUL byte not allowed in web argument")
+    Ok(true)
+
 # Forwards the SAME argv this shim received. If the binary routes `web` back
 # here the delegation is an unbounded self-spawn; the depth guard terminates it.
 fn delegate_web(args: [text]) -> i64:
+    val valid = web_validate_delegate_args(args)
+    if valid.is_err():
+        val msg = valid.unwrap_err()
+        error("web", msg)
+        eprint "error: {msg}"
+        return 1
     if self_delegation_exceeded("web"):
-        error("web", self_delegation_error_text("web"))
-        eprint "error: {self_delegation_error_text("web")}"
+        val err_msg = self_delegation_error_text("web")
+        error("web", err_msg)
+        eprint "error: {err_msg}"
         return 1
     var forwarded: [text] = ["web"]
     for arg in args:
@@ -62,7 +86,9 @@ fn delegate_web(args: [text]) -> i64:
         print stderr
     code
 
-fn web_is_log_option(arg: text) -> bool:
+# reason: CLI log-flag predicate exported for unit testing
+@allow(primitive_api)
+pub fn web_is_log_option(arg: text) -> bool:
     arg == "--human" or arg == "--llm" or arg == "--json" or
         arg == "--tui" or arg == "--stdout" or arg == "--quiet" or
         arg == "--verbose" or arg == "--dots" or arg == "--count" or
@@ -70,12 +96,16 @@ fn web_is_log_option(arg: text) -> bool:
         arg == "--progress" or arg.starts_with("--log-mode=") or
         arg.starts_with("--surface=") or arg.starts_with("--progress=")
 
-fn web_clean_log_args(args: [text]) -> [text]:
+pub fn web_clean_log_args(args: [text]) -> [text]:
     var cleaned: [text] = []
+    var after_double_dash = false
     var i = 0
     while i < args.len():
         val arg = args[i]
-        if web_is_log_option(arg):
+        if not after_double_dash and arg == "--":
+            after_double_dash = true
+            cleaned.push(arg)
+        elif not after_double_dash and web_is_log_option(arg):
             if arg == "--log-mode" or arg == "--surface" or arg == "--progress":
                 i = i + 1
         else:

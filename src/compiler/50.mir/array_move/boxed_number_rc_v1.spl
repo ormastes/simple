@@ -1,0 +1,1023 @@
+# Dedicated side-table reference counting for boxed numeric leaves
+# (RtCoreFloat, RtCoreWideInt, RtCoreUInt).
+#
+# Bug: doc/08_tracking/bug/db/native_replaced_boxed_number_never_freed_2026-12-26.sdn
+#
+# Runs in default AOT LLVM builds (gated on `frees_structs`, independent of
+# SIMPLE_NATIVE_TEXT_RC). The runtime tracks boxed numbers in a dedicated
+# pointer-keyed side table (`rt_core_num_rc_table`) with lock-free fast paths
+# for immediate TAG_INT values and empty-table calls:
+#
+#   1. Birth (`rt_value_float`, `rt_value_int`, `rt_value_int_wide`,
+#      `rt_value_u64`, `rt_value_u64_compact`): emit
+#      `rt_num_box_rc_share_fresh(dest)` right after the call (count = 1,
+#      clears transient_scope_id = 0; immediate TAG_INT returns 0 lock-free).
+#   2. Field overwrites (`SetField(base, field, v)` on erased-word fields):
+#      emit `%old = GetField(base, field)`, unconditionally retain any
+#      word-typed local `v` (symmetric with unconditional release of `%old`,
+#      and retain-before-release makes `b.v = b.v` safe!), `SetField`, then
+#      `rt_num_box_rc_release(%old)`.
+#   3. Aggregate construction (`Aggregate` Struct / Tuple / Enum / Array):
+#      unconditionally retain every word-typed local operand before
+#      construction so the new aggregate owns its own count (`val b2 = b` via
+#      `copy_struct_value_recursive` emits `GetField` + `Aggregate`, so `b2.v`
+#      stays live when `b.v` is overwritten).
+#   4. Reads & copies (`GetField`, `rt_dict_get`, `rt_array_get`,
+#      `rt_unwrap_or_trap`, `rt_array_pop`, `rt_array_remove`, unknown
+#      word-returning runtime/intrinsic calls, `Copy`, `Move`, `Cast`,
+#      `Bitcast`, `Load`, `LoadGlobal`): retain the new value into the
+#      destination local and release on overwrite/exit — EXCEPT single-use
+#      borrowing reads whose sole use is an immediate unbox in the same basic
+#      block with no intervening releasing instruction (peephole).
+#   5. Calls & returns (sound caller/callee ABI, zero silent bailouts):
+#      - `rt_dict_set` / `rt_dict_set_i64_raw` / `rt_dict_insert` /
+#        `rt_collection_set`, user `Source` calls, and `CallIndirect` (Simple
+#        closures/lifted lambdas) use BORROW semantics on args.
+#      - Non-borrowing storing/escaping runtime calls (`rt_array_push`,
+#        `rt_array_set`, `rt_enum_new`, `rt_option_some`, `Store`,
+#        `StoreGlobal`, `Intrinsic`, ...) emit an escaping retain so stored
+#        boxes never UAF.
+#      - `Ret(Some(v))` transfers an owned local's count to the caller (skipping
+#        its exit release), or retains a borrowed `Arg` before returning.
+#      - Normal `Source` calls and `CallIndirect` adopt the callee's `+1`,
+#        EXCEPT calls to `@noalloc` / uninstrumented callees (tracked in
+#        `noalloc_callees`), which return `+0` and are retained by the caller.
+#      - `rt_collection_remove` and `rt_dict_remove` adopt `+1` (in C
+#        `rt_dict_remove` returns 0/1 which is a lock-free no-op; in Rust
+#        `rt_dict_remove` transfers the removed value's `+1` to the caller).
+
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.{MirFunction, MirBlock}
+use compiler.mir.mir_types.{MirLocal}
+use compiler.common.diagnostics.span.{Span}
+
+val BNR_SHARE_FN: text = "rt_num_box_rc_share_fresh"
+val BNR_RETAIN_FN: text = "rt_num_box_rc_retain"
+val BNR_RELEASE_FN: text = "rt_num_box_rc_release"
+
+val BNR_BIRTH_FNS: [text] = [
+    "rt_value_float",
+    "rt_value_int",
+    "rt_value_int_wide",
+    "rt_value_u64",
+    "rt_value_u64_compact"
+]
+
+val BNR_BORROW_READ_FNS: [text] = [
+    "rt_dict_get",
+    "rt_dict_get_i64_raw",
+    "rt_array_get",
+    "rt_array_pop",
+    "rt_array_remove",
+    "rt_index_get",
+    "rt_collection_get",
+    "rt_tuple_get",
+    "rt_object_field_get",
+    "rt_enum_payload",
+    "rt_unwrap_or_self",
+    "rt_unwrap_or_trap",
+    "rt_closure_get_capture"
+]
+
+val BNR_ADOPT_FNS: [text] = [
+    "rt_collection_remove",
+    "rt_dict_remove"
+]
+
+# Runtime calls provably returning a non-boxed-number value (raw int/bool/ptr/
+# container/string/enum/unit). Any OTHER word-returning runtime call is
+# conservatively treated as a borrowing read so it can never bypass retain.
+val BNR_NON_BOX_RETURN_FNS: [text] = [
+    "rt_value_as_float",
+    "rt_value_as_int_wide",
+    "rt_value_as_u64",
+    "rt_value_unbox_int",
+    "rt_value_as_int",
+    "rt_value_as_bool",
+    "rt_value_truthy",
+    "rt_value_bool",
+    "rt_value_is_float",
+    "rt_value_is_int",
+    "rt_value_is_uint",
+    "rt_value_is_nil",
+    "rt_value_is_bool",
+    "rt_value_is_array",
+    "rt_is_none",
+    "rt_is_some",
+    "rt_is_present",
+    "rt_is_none_variant",
+    "rt_try_is_absent",
+    "rt_len",
+    "rt_strlen",
+    "rt_strcmp",
+    "rt_array_len",
+    "rt_array_new",
+    "rt_array_new_with_cap",
+    "rt_byte_array_new",
+    "rt_array_push",
+    "rt_array_set",
+    "rt_array_insert",
+    "rt_array_clear",
+    "rt_array_free",
+    "rt_array_free_deep",
+    "rt_dict_new",
+    "rt_dict_len",
+    "rt_dict_set",
+    "rt_dict_set_i64_raw",
+    "rt_dict_set_release_fresh_num",
+    "rt_dict_remove_release_fresh_num",
+    "rt_dict_insert",
+    "rt_dict_contains",
+    "rt_dict_has",
+    "rt_dict_clear",
+    "rt_dict_copy",
+    "rt_dict_keys",
+    "rt_dict_values",
+    "rt_dict_entries",
+    "rt_dict_free_deep",
+    "rt_collection_set",
+    "rt_tuple_new",
+    "rt_tuple_set",
+    "rt_string_new",
+    "rt_string_len",
+    "rt_string_char_count",
+    "rt_string_unscoped",
+    "rt_string_free",
+    "rt_string_release_fresh",
+    "rt_strcat",
+    "rt_strcat_tagged",
+    "rt_interp_cstr",
+    "rt_text_eq_any",
+    "rt_raw_i64_to_string",
+    "rt_raw_u64_to_string",
+    "rt_raw_f64_to_string",
+    "rt_raw_f32_to_string",
+    "rt_raw_bool_to_string",
+    "rt_value_to_string",
+    "rt_value_format",
+    "rt_to_string",
+    "rt_enum_new",
+    "rt_enum_new_none",
+    "rt_enum_id",
+    "rt_enum_discriminant",
+    "rt_enum_check_variant",
+    "rt_enum_check_discriminant",
+    "rt_enum_release_fresh",
+    "rt_enum_box_free",
+    "rt_option_some",
+    "rt_option_none",
+    "rt_option_release_local",
+    "rt_closure_new",
+    "rt_closure_set_capture",
+    "rt_object_unscoped",
+    "rt_object_release_ok",
+    "rt_alloc",
+    "rt_free",
+    "rt_free_deep",
+    "rt_rc_share",
+    "rt_rc_retain",
+    "rt_rc_release",
+    "rt_rc_count",
+    "rt_rc_retain_value",
+    "rt_rc_release_value",
+    "rt_rc_share_fresh_value",
+    "rt_num_box_rc_share_fresh",
+    "rt_num_box_rc_retain",
+    "rt_num_box_rc_release",
+    "rt_float_release_fresh",
+    "rt_float_release_fresh_unless_returned",
+    "rt_float_unscoped_token",
+    "rt_float_option_release_word",
+    "rt_boxed_number_release_fresh",
+    "rt_value_eq",
+    "rt_value_ne",
+    "rt_value_lt",
+    "rt_value_le",
+    "rt_value_gt",
+    "rt_value_ge",
+    "rt_value_cmp",
+    "rt_value_hash",
+    "rt_println",
+    "rt_print",
+    "rt_eprintln",
+    "rt_eprint",
+    "rt_print_raw",
+    "rt_eprint_raw",
+    "rt_term_write",
+    "rt_heap_registry_count"
+]
+
+val BNR_UNBOX_FNS: [text] = [
+    "rt_value_as_float",
+    "rt_value_as_int_wide",
+    "rt_value_as_u64",
+    "rt_value_unbox_int",
+    "rt_value_as_int",
+    "rt_value_as_bool",
+    "rt_value_truthy",
+    "rt_value_is_float",
+    "rt_value_is_int",
+    "rt_value_is_uint",
+    "rt_value_is_nil",
+    "rt_value_is_bool",
+    "rt_is_none",
+    "rt_is_some",
+    "rt_is_present",
+    "rt_is_none_variant",
+    "rt_try_is_absent"
+]
+
+# Runtime calls that borrow boxed-number arguments (dict mutations retain
+# internally; readers, unboxers, arithmetic, formatting and RC helpers do not
+# transfer ownership out of the caller).
+val BNR_BORROW_CALL_FNS: [text] = [
+    "rt_dict_set",
+    "rt_dict_set_i64_raw",
+    "rt_dict_set_release_fresh_num",
+    "rt_dict_remove_release_fresh_num",
+    "rt_dict_insert",
+    "rt_collection_set",
+    "rt_dict_get",
+    "rt_dict_get_i64_raw",
+    "rt_dict_contains",
+    "rt_dict_remove",
+    "rt_collection_remove",
+    "rt_dict_has",
+    "rt_dict_len",
+    "rt_dict_keys",
+    "rt_dict_values",
+    "rt_dict_entries",
+    "rt_dict_clear",
+    "rt_dict_copy",
+    "rt_value_as_float",
+    "rt_value_as_int_wide",
+    "rt_value_as_u64",
+    "rt_value_unbox_int",
+    "rt_value_as_int",
+    "rt_value_as_bool",
+    "rt_value_truthy",
+    "rt_value_is_float",
+    "rt_value_is_int",
+    "rt_value_is_uint",
+    "rt_value_is_nil",
+    "rt_value_is_bool",
+    "rt_value_is_array",
+    "rt_is_none",
+    "rt_is_some",
+    "rt_is_present",
+    "rt_is_none_variant",
+    "rt_try_is_absent",
+    "rt_value_float",
+    "rt_value_int_wide",
+    "rt_value_u64",
+    "rt_value_u64_compact",
+    "rt_value_int",
+    "rt_value_bool",
+    "rt_value_eq",
+    "rt_value_ne",
+    "rt_value_lt",
+    "rt_value_le",
+    "rt_value_gt",
+    "rt_value_ge",
+    "rt_value_cmp",
+    "rt_value_add",
+    "rt_value_sub",
+    "rt_value_mul",
+    "rt_value_div",
+    "rt_value_mod",
+    "rt_value_neg",
+    "rt_value_hash",
+    "rt_value_to_string",
+    "rt_value_format",
+    "rt_to_string",
+    "rt_println",
+    "rt_print",
+    "rt_eprintln",
+    "rt_eprint",
+    "rt_print_raw",
+    "rt_eprint_raw",
+    "rt_term_write",
+    "rt_num_box_rc_share_fresh",
+    "rt_num_box_rc_retain",
+    "rt_num_box_rc_release",
+    "rt_rc_share",
+    "rt_rc_retain",
+    "rt_rc_release",
+    "rt_rc_count",
+    "rt_rc_retain_value",
+    "rt_rc_release_value",
+    "rt_rc_share_fresh_value",
+    "rt_float_release_fresh",
+    "rt_float_release_fresh_unless_returned",
+    "rt_float_unscoped_token",
+    "rt_float_option_release_word",
+    "rt_boxed_number_release_fresh",
+    "rt_option_release_local",
+    "rt_array_len",
+    "rt_array_get",
+    "rt_array_pop",
+    "rt_array_remove",
+    "rt_array_clear",
+    "rt_index_get",
+    "rt_collection_get",
+    "rt_tuple_get",
+    "rt_len",
+    "rt_object_field_get",
+    "rt_enum_payload",
+    "rt_enum_id",
+    "rt_enum_discriminant",
+    "rt_enum_check_variant",
+    "rt_enum_check_discriminant",
+    "rt_unwrap_or_self",
+    "rt_unwrap_or_trap",
+    "rt_closure_get_capture",
+    "rt_free",
+    "rt_array_free",
+    "rt_string_free"
+]
+
+fn bnr_is_word_type(t: MirType) -> bool:
+    match t.kind:
+        case I64: true
+        case U64: true
+        case Opaque(name): name == "any" or name == "Any"
+        case _: false
+
+fn bnr_is_arg(l: MirLocal) -> bool:
+    match l.kind:
+        case LocalKind.Arg(_): true
+        case _: false
+
+fn bnr_operand_local(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn bnr_operand_is_word(op: MirOperand, local_types: Dict<i64, MirType>) -> bool:
+    match op.kind:
+        case Copy(local):
+            if val ty = local_types.get(local.id):
+                return bnr_is_word_type(ty)
+            false
+        case Move(local):
+            if val ty = local_types.get(local.id):
+                return bnr_is_word_type(ty)
+            false
+        case Const(_, ty): bnr_is_word_type(ty)
+
+fn bnr_any_callee_name(op: MirOperand) -> text:
+    match op.kind:
+        case Const(value, _):
+            match value:
+                case Str(name): name
+                case _: ""
+        case _: ""
+
+fn bnr_callee_name(op: MirOperand) -> text:
+    if op.call_origin != MirCallOrigin.Runtime and op.call_origin != MirCallOrigin.Foreign:
+        return ""
+    bnr_any_callee_name(op)
+
+fn bnr_short_name(name: text) -> text:
+    var s = name
+    for part in name.split("."):
+        s = part
+    var last = s
+    for part in s.split("::"):
+        last = part
+    last
+
+fn bnr_is_noalloc_source_callee(op: MirOperand, noalloc_callees: Dict<text, bool>) -> bool:
+    if op.call_origin != MirCallOrigin.Source:
+        return false
+    val name = bnr_any_callee_name(op)
+    if name == "":
+        return false
+    if noalloc_callees.contains(name):
+        return true
+    val sn = bnr_short_name(name)
+    if sn != "" and noalloc_callees.contains(sn):
+        return true
+    if name.contains("_noalloc") or name.starts_with("os.") or name.starts_with("os__") or name.contains("baremetal") or name.contains("remote_payload") or name.contains(".jtag"):
+        return true
+    false
+
+fn bnr_call_inst(name: text, target: i64, span: Span?) -> MirInst:
+    val callee = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str(name),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: [MirType.i64()],
+            return_type: MirType.i64(),
+            is_variadic: false
+        )))
+    ), call_origin: MirCallOrigin.Runtime)
+    # WORKAROUND(stage2-optmerge-void): bind empty dest to typed local.
+    val no_dest: LocalId? = None
+    MirInst(kind: MirInstKind.Call(no_dest, callee, [mir_operand_copy(LocalId(id: target))]), span: span)
+
+fn bnr_opt_dest(dest: LocalId?) -> i64:
+    if val d = dest:
+        return d.id
+    -1
+
+fn bnr_ops_locals(ops: [MirOperand]) -> [i64]:
+    var out: [i64] = []
+    for op in ops:
+        val id = bnr_operand_local(op)
+        if id >= 0:
+            out.push(id)
+    out
+
+struct BnrInstInfo:
+    def_id: i64
+    reads: [i64]
+
+fn bnr_inst_info(inst: MirInst) -> BnrInstInfo:
+    match inst.kind:
+        case Const(dest, _, _): BnrInstInfo(def_id: dest.id, reads: [])
+        case Copy(dest, src): BnrInstInfo(def_id: dest.id, reads: [src.id])
+        case Move(dest, src): BnrInstInfo(def_id: dest.id, reads: [src.id])
+        case TransferOut(dest, src, _, _, _, _): BnrInstInfo(def_id: dest.id, reads: [src.id])
+        case TransferIn(dest, _, _, _): BnrInstInfo(def_id: dest.id, reads: [])
+        case FreezeRegion(local): BnrInstInfo(def_id: -1, reads: [local.id])
+        case AcquireSnapshot(dest, src): BnrInstInfo(def_id: dest.id, reads: [src.id])
+        case CommitUpdates(dest, base, updates): BnrInstInfo(def_id: bnr_opt_dest(dest), reads: [base.id, updates.id])
+        case BinOp(dest, _, l, r): BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals([l, r]))
+        case CheckedBinOp(dest, _, l, r): BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals([l, r]))
+        case UnaryOp(dest, _, o): BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals([o]))
+        case Cast(dest, o, _): BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals([o]))
+        case Bitcast(dest, o, _): BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals([o]))
+        case Alloc(dest, _): BnrInstInfo(def_id: dest.id, reads: [])
+        case Load(dest, p): BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals([p]))
+        case Store(p, v): BnrInstInfo(def_id: -1, reads: bnr_ops_locals([p, v]))
+        case GetField(dest, b, _): BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals([b]))
+        case SetField(b, _, v): BnrInstInfo(def_id: -1, reads: bnr_ops_locals([b, v]))
+        case Aggregate(dest, _, ops): BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals(ops))
+        case GetElementPtr(dest, b, idx):
+            var all: [MirOperand] = [b]
+            for x in idx:
+                all.push(x)
+            BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals(all))
+        case Intrinsic(dest, _, args): BnrInstInfo(def_id: bnr_opt_dest(dest), reads: bnr_ops_locals(args))
+        case CallIndirect(dest, p, args, _):
+            var all: [MirOperand] = [p]
+            for x in args:
+                all.push(x)
+            BnrInstInfo(def_id: bnr_opt_dest(dest), reads: bnr_ops_locals(all))
+        case Call(dest, func, args):
+            var all: [MirOperand] = [func]
+            for x in args:
+                all.push(x)
+            BnrInstInfo(def_id: bnr_opt_dest(dest), reads: bnr_ops_locals(all))
+        case DebugValue(_, _): BnrInstInfo(def_id: -1, reads: [])
+        case LoadGlobal(dest, _): BnrInstInfo(def_id: dest.id, reads: [])
+        case GlobalAddr(dest, _, _): BnrInstInfo(def_id: dest.id, reads: [])
+        case StoreGlobal(_, v): BnrInstInfo(def_id: -1, reads: bnr_ops_locals([v]))
+        case Drop(_): BnrInstInfo(def_id: -1, reads: [])
+        case Nop: BnrInstInfo(def_id: -1, reads: [])
+        case ResultMatchSemantic(scrutinee, destination, _, _, _, ok_payload, err_payload):
+            BnrInstInfo(def_id: -1, reads: [scrutinee.id, destination.id, ok_payload.id, err_payload.id])
+        case DecisionProbe(_, _, res, _, _, _): BnrInstInfo(def_id: -1, reads: bnr_ops_locals([res]))
+        case ConditionProbe(_, _, _, _, res, _, _, _): BnrInstInfo(def_id: -1, reads: bnr_ops_locals([res]))
+        case PipeForward(dest, v, f): BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals([v, f]))
+        case Compose(dest, f, g, _): BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals([f, g]))
+        case Parallel(dest, fs): BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals(fs))
+        case LayerConnect(dest, a, b): BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals([a, b]))
+        case CreatePromise(dest, body, _): BnrInstInfo(def_id: dest.id, reads: [body.id])
+        case Await(dest, p): BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals([p]))
+        case Yield(v):
+            if val x = v:
+                return BnrInstInfo(def_id: -1, reads: bnr_ops_locals([x]))
+            BnrInstInfo(def_id: -1, reads: [])
+        case Spawn(dest, h, args):
+            var all: [MirOperand] = [h]
+            for a in args:
+                all.push(a)
+            BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals(all))
+        case Send(dest, t, m): BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals([t, m]))
+        case Receive(dest, t):
+            if val x = t:
+                return BnrInstInfo(def_id: dest.id, reads: bnr_ops_locals([x]))
+            BnrInstInfo(def_id: dest.id, reads: [])
+        case Ref(dest, _, _): BnrInstInfo(def_id: dest.id, reads: [])
+        case HostGpuLaneBegin(_, max_b):
+            if val x = max_b:
+                return BnrInstInfo(def_id: -1, reads: bnr_ops_locals([x]))
+            BnrInstInfo(def_id: -1, reads: [])
+        case HostGpuLaneEnd(_): BnrInstInfo(def_id: -1, reads: [])
+        # SIMD / GPU / VHDL / InlineAsm instructions produce non-box vector/hardware
+        # values; never bail out of the function's boxed-number RC ABI.
+        case _: BnrInstInfo(def_id: -1, reads: [])
+
+fn bnr_term_reads(term: MirTerminator) -> [i64]:
+    match term:
+        case Goto(_): []
+        case Unreachable: []
+        case Abort(_): []
+        case If(cond, _, _): bnr_ops_locals([cond])
+        case Switch(value, _, _): bnr_ops_locals([value])
+        case Ret(value):
+            if val v = value:
+                return bnr_ops_locals([v])
+            []
+        case Throw(p, t): bnr_ops_locals([p, t])
+        case Resume(p, t): bnr_ops_locals([p, t])
+        case CallTerminator(_, func, args, _, _, _, _):
+            var all: [MirOperand] = [func]
+            for a in args:
+                all.push(a)
+            bnr_ops_locals(all)
+
+fn bnr_inst_may_release(inst: MirInst) -> bool:
+    """True when `inst` could mutate a dict/field or drop a boxed number
+    reference between a borrowing read and its unbox."""
+    match inst.kind:
+        case Call(_, _, _): true
+        case CallIndirect(_, _, _, _): true
+        case Intrinsic(_, _, _): true
+        case SetField(_, _, _): true
+        case Store(_, _): true
+        case StoreGlobal(_, _): true
+        case InlineAsm(_, _, _, _, _, _, _): true
+        case _: false
+
+fn bnr_is_birth_call(inst: MirInst) -> bool:
+    match inst.kind:
+        case Call(_, func, _):
+            val name = bnr_callee_name(func)
+            name != "" and BNR_BIRTH_FNS.contains(name)
+        case _: false
+
+fn bnr_is_adopting_call(inst: MirInst, noalloc_callees: Dict<text, bool>) -> bool:
+    match inst.kind:
+        case Call(_, func, _):
+            if func.call_origin == MirCallOrigin.Source:
+                return not bnr_is_noalloc_source_callee(func, noalloc_callees)
+            val name = bnr_callee_name(func)
+            name != "" and BNR_ADOPT_FNS.contains(name)
+        case CallIndirect(_, _, _, _):
+            # Lifted lambdas and Simple closures run boxed_number_rc_v1 and return +1.
+            true
+        case _: false
+
+fn bnr_is_borrow_read_inst(inst: MirInst, noalloc_callees: Dict<text, bool>) -> bool:
+    match inst.kind:
+        case GetField(_, _, _): true
+        case Load(_, _): true
+        case LoadGlobal(_, _): true
+        case Call(_, func, _):
+            if func.call_origin == MirCallOrigin.Source:
+                return bnr_is_noalloc_source_callee(func, noalloc_callees)
+            val name = bnr_callee_name(func)
+            if name != "" and BNR_BORROW_READ_FNS.contains(name):
+                return true
+            if name != "" and (BNR_BIRTH_FNS.contains(name) or BNR_ADOPT_FNS.contains(name) or BNR_NON_BOX_RETURN_FNS.contains(name)):
+                return false
+            # Conservatively treat any unknown word-returning runtime/foreign call as a borrowing read.
+            true
+        case Intrinsic(_, _, _): true
+        case Await(_, _) | Receive(_, _): true
+        case _: false
+
+fn bnr_is_pass_through_src(inst: MirInst) -> i64:
+    """Source local for Copy / Move / Cast / Bitcast, else -1."""
+    match inst.kind:
+        case Copy(_, src): src.id
+        case Move(_, src): src.id
+        case Cast(_, o, _): bnr_operand_local(o)
+        case Bitcast(_, o, _): bnr_operand_local(o)
+        case _: -1
+
+fn bnr_escaping_locals(inst: MirInst) -> [i64]:
+    """Locals whose boxed-number value escapes into a non-borrowing sink that
+    does NOT manage rt_core_num_rc_table itself.
+    SetField and Aggregate are handled directly with unconditional word retains."""
+    match inst.kind:
+        case Store(_, v): bnr_ops_locals([v])
+        case StoreGlobal(_, v): bnr_ops_locals([v])
+        case Intrinsic(_, _, args): bnr_ops_locals(args)
+        case Yield(v):
+            if val x = v:
+                return bnr_ops_locals([x])
+            []
+        case Spawn(_, _, args): bnr_ops_locals(args)
+        case Send(_, _, m): bnr_ops_locals([m])
+        case Call(_, func, args):
+            if func.call_origin == MirCallOrigin.Source:
+                return []
+            val name = bnr_callee_name(func)
+            if name != "" and BNR_BORROW_CALL_FNS.contains(name):
+                return []
+            bnr_ops_locals(args)
+        # CallIndirect borrows args (matching Source calls / lifted lambdas).
+        case _: []
+
+fn bnr_base_copy(op: MirOperand) -> MirOperand:
+    match op.kind:
+        case Move(local): mir_operand_copy(local)
+        case _: op
+
+fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {}) -> MirFunction:
+    """Emit dedicated boxed-number RC (share_fresh / retain / release) for
+    RtCoreFloat, RtCoreWideInt, and RtCoreUInt values across dict operations,
+    erased-word generic fields, aggregates, copies, calls, and returns."""
+    if func.blocks.len() == 0 or func.is_kernel:
+        return func
+
+    var local_types: Dict<i64, MirType> = {}
+    var word_locals: Dict<i64, bool> = {}
+    var arg_locals: Dict<i64, bool> = {}
+    var max_id: i64 = -1
+    for l in func.locals:
+        local_types[l.id.id] = l.type_
+        if l.id.id > max_id:
+            max_id = l.id.id
+        if bnr_is_word_type(l.type_):
+            word_locals[l.id.id] = true
+        if bnr_is_arg(l):
+            arg_locals[l.id.id] = true
+
+    if word_locals.len() == 0:
+        return func
+
+    # Pass 1: gather def/use counts, written args, word SetField/Aggregate sites,
+    # and may_box seeds across every block without silent bailouts.
+    var def_count: Dict<i64, i64> = {}
+    var def_block: Dict<i64, i64> = {}
+    var def_index: Dict<i64, i64> = {}
+    var use_count: Dict<i64, i64> = {}
+    var use_block: Dict<i64, i64> = {}
+    var use_index: Dict<i64, i64> = {}
+    var term_used: Dict<i64, bool> = {}
+    var written_args: Dict<i64, bool> = {}
+    var has_word_store_site = false
+    var may_box: Dict<i64, bool> = {}
+
+    # Seed arguments of word type (generic T parameters may carry boxed numbers).
+    for l in func.locals:
+        if arg_locals.contains(l.id.id) and word_locals.contains(l.id.id):
+            may_box[l.id.id] = true
+
+    var bi: i64 = 0
+    while bi < func.blocks.len():
+        val block = func.blocks[bi]
+        val treads = bnr_term_reads(block.terminator)
+        for r in treads:
+            use_count[r] = (use_count.get(r) ?? 0) + 1
+            term_used[r] = true
+        match block.terminator:
+            case CallTerminator(dest, _, _, _, _, _, _):
+                val td = bnr_opt_dest(dest)
+                if td >= 0:
+                    def_count[td] = (def_count.get(td) ?? 0) + 1
+                    if arg_locals.contains(td):
+                        written_args[td] = true
+                    if word_locals.contains(td):
+                        may_box[td] = true
+            case _: ()
+
+        var ii: i64 = 0
+        while ii < block.instructions.len():
+            val inst = block.instructions[ii]
+            val info = bnr_inst_info(inst)
+            for r in info.reads:
+                use_count[r] = (use_count.get(r) ?? 0) + 1
+                use_block[r] = bi
+                use_index[r] = ii
+            if info.def_id >= 0:
+                val d = info.def_id
+                def_count[d] = (def_count.get(d) ?? 0) + 1
+                def_block[d] = bi
+                def_index[d] = ii
+                if arg_locals.contains(d):
+                    written_args[d] = true
+                if word_locals.contains(d):
+                    if bnr_is_birth_call(inst) or bnr_is_borrow_read_inst(inst, noalloc_callees) or bnr_is_adopting_call(inst, noalloc_callees):
+                        may_box[d] = true
+            match inst.kind:
+                case SetField(_, _, v):
+                    if bnr_operand_is_word(v, local_types):
+                        has_word_store_site = true
+                case Aggregate(_, kind, ops):
+                    match kind:
+                        case Struct(_) | Tuple | Enum(_, _) | Array(_):
+                            for op in ops:
+                                val vid = bnr_operand_local(op)
+                                if vid >= 0 and word_locals.contains(vid):
+                                    has_word_store_site = true
+                case _: ()
+            ii = ii + 1
+        bi = bi + 1
+
+    # Immediate-unbox peephole: single-def, single-use borrowing read whose
+    # sole use is an unbox call in the same block with no intervening releasing
+    # instruction needs neither retain nor release.
+    var peephole_unboxed: Dict<i64, bool> = {}
+    for id in word_locals.keys():
+        if arg_locals.contains(id):
+            continue
+        if (def_count.get(id) ?? 0) != 1 or (use_count.get(id) ?? 0) != 1:
+            continue
+        if term_used.contains(id):
+            continue
+        val dbi = def_block.get(id) ?? -1
+        val dii = def_index.get(id) ?? -1
+        val ubi = use_block.get(id) ?? -1
+        val uii = use_index.get(id) ?? -1
+        if dbi < 0 or dbi != ubi or uii <= dii:
+            continue
+        val blk = func.blocks[dbi]
+        val def_inst = blk.instructions[dii]
+        if not bnr_is_borrow_read_inst(def_inst, noalloc_callees):
+            continue
+        val use_inst = blk.instructions[uii]
+        var is_unbox_use = false
+        match use_inst.kind:
+            case Call(_, func_op, _):
+                val cname = bnr_callee_name(func_op)
+                if cname != "" and BNR_UNBOX_FNS.contains(cname):
+                    is_unbox_use = true
+            case _: ()
+        if not is_unbox_use:
+            continue
+        var safe_window = true
+        var k: i64 = dii + 1
+        while k < uii:
+            if bnr_inst_may_release(blk.instructions[k]):
+                safe_window = false
+                break
+            k = k + 1
+        if safe_window:
+            peephole_unboxed[id] = true
+
+    # Exclude peephole-unboxed temps from may_box so they never trigger retain/release.
+    var clean_may_box: Dict<i64, bool> = {}
+    for id in may_box.keys():
+        if not peephole_unboxed.contains(id):
+            clean_may_box[id] = true
+    may_box = clean_may_box
+
+    # Fixed-point propagation of may_box through Copy / Move / Cast / Bitcast.
+    var propagated = true
+    while propagated:
+        propagated = false
+        for block in func.blocks:
+            for inst in block.instructions:
+                val src = bnr_is_pass_through_src(inst)
+                if src >= 0 and may_box.contains(src):
+                    val d = bnr_inst_info(inst).def_id
+                    if d >= 0 and word_locals.contains(d) and not peephole_unboxed.contains(d) and not may_box.contains(d):
+                        may_box[d] = true
+                        propagated = true
+
+    # Compute owned_locals: every non-Arg local in may_box, plus any written Arg in may_box.
+    var owned_locals: Dict<i64, bool> = {}
+    var owned_non_args: [i64] = []
+    var owned_args: [i64] = []
+    var owned_all: [i64] = []
+    for l in func.locals:
+        val id = l.id.id
+        if may_box.contains(id):
+            if arg_locals.contains(id):
+                if written_args.contains(id):
+                    owned_locals[id] = true
+                    owned_args.push(id)
+                    owned_all.push(id)
+            else:
+                owned_locals[id] = true
+                owned_non_args.push(id)
+                owned_all.push(id)
+
+    # Fast bail-out if there are no owned locals, no word SetField/Aggregate,
+    # no escaping may_box store, and no Ret of a borrowed may_box Arg.
+    var needs_work = owned_all.len() > 0 or has_word_store_site
+    if not needs_work:
+        for block in func.blocks:
+            for inst in block.instructions:
+                for ev in bnr_escaping_locals(inst):
+                    if may_box.contains(ev):
+                        needs_work = true
+            match block.terminator:
+                case Ret(value):
+                    if val v = value:
+                        val r = bnr_operand_local(v)
+                        if r >= 0 and may_box.contains(r):
+                            needs_work = true
+                case _: ()
+    if not needs_work:
+        return func
+
+    # Compute CFG loop membership so single-def non-loop locals skip redundant
+    # `%old = Copy(dest)` + `release(%old)` and entry-block single-def locals
+    # skip redundant entry zero-initialization.
+    var blk_idx_of: Dict<i64, i64> = {}
+    var b_i: i64 = 0
+    while b_i < func.blocks.len():
+        blk_idx_of[func.blocks[b_i].id.id] = b_i
+        b_i = b_i + 1
+    var succs: [[i64]] = []
+    b_i = 0
+    while b_i < func.blocks.len():
+        var s_list: [i64] = []
+        match func.blocks[b_i].terminator:
+            case Goto(t):
+                if val ti = blk_idx_of.get(t.id):
+                    s_list.push(ti)
+            case If(_, t, e):
+                if val ti = blk_idx_of.get(t.id):
+                    s_list.push(ti)
+                if val ei = blk_idx_of.get(e.id):
+                    s_list.push(ei)
+            case Switch(_, cases, dflt):
+                if val di = blk_idx_of.get(dflt.id):
+                    s_list.push(di)
+                for c in cases:
+                    if val ci = blk_idx_of.get(c.target.id):
+                        s_list.push(ci)
+            case CallTerminator(_, _, _, normal, unwind, _, _):
+                if val ni = blk_idx_of.get(normal.id):
+                    s_list.push(ni)
+                if val uw = unwind:
+                    if val ui = blk_idx_of.get(uw.id):
+                        s_list.push(ui)
+            case _: ()
+        succs.push(s_list)
+        b_i = b_i + 1
+    var block_in_loop: [bool] = []
+    b_i = 0
+    while b_i < func.blocks.len():
+        var visited: Dict<i64, bool> = {}
+        var queue: [i64] = []
+        for nx in succs[b_i]:
+            if not visited.contains(nx):
+                visited[nx] = true
+                queue.push(nx)
+        var qi: i64 = 0
+        var loops = false
+        while qi < queue.len():
+            val cur_b = queue[qi]
+            qi = qi + 1
+            if cur_b == b_i:
+                loops = true
+                break
+            for nx in succs[cur_b]:
+                if not visited.contains(nx):
+                    visited[nx] = true
+                    queue.push(nx)
+        block_in_loop.push(loops)
+        b_i = b_i + 1
+    val entry_bi = blk_idx_of.get(func.entry_block.id) ?? 0
+
+    # Pass 2: rewrite blocks with entry init, birth share_fresh, SetField
+    # retain-before-release, aggregate/escape retains, overwrite releases, and
+    # Ret transfer/release.
+    var locals: [MirLocal] = []
+    for l in func.locals:
+        locals.push(l)
+    var next_id: i64 = max_id + 1
+    var changed = false
+    var new_blocks: [MirBlock] = []
+
+    bi = 0
+    while bi < func.blocks.len():
+        val block = func.blocks[bi]
+        var insts: [MirInst] = []
+        val first_span: Span? = if block.instructions.len() > 0: block.instructions[0].span else: None
+
+        if block.id.id == func.entry_block.id:
+            for aid in owned_args:
+                insts.push(bnr_call_inst(BNR_RETAIN_FN, aid, first_span))
+                changed = true
+            for nid in owned_non_args:
+                val single_in_entry = (def_count.get(nid) ?? 0) == 1 and (def_block.get(nid) ?? -1) == entry_bi and not block_in_loop[entry_bi]
+                if not single_in_entry:
+                    val nty = local_types.get(nid) ?? MirType.i64()
+                    insts.push(MirInst(kind: MirInstKind.Const(LocalId(id: nid), MirConstValue.Zero, nty), span: first_span))
+                    changed = true
+
+        var ii: i64 = 0
+        while ii < block.instructions.len():
+            val inst = block.instructions[ii]
+
+            # Case A: SetField on erased-word field -> GetField(%old),
+            # unconditionally retain any word-typed local `v` (symmetric with
+            # unconditional release of `%old`), SetField, release(%old).
+            var handled_set_field = false
+            match inst.kind:
+                case SetField(base, field, v):
+                    if bnr_operand_is_word(v, local_types):
+                        val old_id = next_id
+                        next_id = next_id + 1
+                        locals.push(MirLocal(
+                            id: LocalId(id: old_id),
+                            name: Some("bnr_old_field_{old_id}"),
+                            type_: MirType.i64(),
+                            kind: LocalKind.Temp,
+                            is_ghost: false
+                        ))
+                        insts.push(MirInst(kind: MirInstKind.GetField(LocalId(id: old_id), bnr_base_copy(base), field), span: inst.span))
+                        val vid = bnr_operand_local(v)
+                        if vid >= 0 and word_locals.contains(vid):
+                            insts.push(bnr_call_inst(BNR_RETAIN_FN, vid, inst.span))
+                        insts.push(inst)
+                        insts.push(bnr_call_inst(BNR_RELEASE_FN, old_id, inst.span))
+                        changed = true
+                        handled_set_field = true
+                case _: ()
+
+            if not handled_set_field:
+                # Emit escaping retains before instruction (stores, non-borrowing
+                # runtime calls, Intrinsic, Yield/Spawn/Send).
+                for ev in bnr_escaping_locals(inst):
+                    if may_box.contains(ev):
+                        insts.push(bnr_call_inst(BNR_RETAIN_FN, ev, inst.span))
+                        changed = true
+
+                val info = bnr_inst_info(inst)
+                val dest = info.def_id
+                if dest >= 0 and owned_locals.contains(dest):
+                    val needs_old_release = (def_count.get(dest) ?? 0) > 1 or block_in_loop[bi] or arg_locals.contains(dest)
+                    var old_id: i64 = -1
+                    if needs_old_release:
+                        old_id = next_id
+                        next_id = next_id + 1
+                        val dty = local_types.get(dest) ?? MirType.i64()
+                        locals.push(MirLocal(
+                            id: LocalId(id: old_id),
+                            name: Some("bnr_old_local_{old_id}"),
+                            type_: dty,
+                            kind: LocalKind.Temp,
+                            is_ghost: false
+                        ))
+                        insts.push(MirInst(kind: MirInstKind.Copy(LocalId(id: old_id), LocalId(id: dest)), span: inst.span))
+                    insts.push(inst)
+                    if bnr_is_birth_call(inst):
+                        insts.push(bnr_call_inst(BNR_SHARE_FN, dest, inst.span))
+                        changed = true
+                    elif bnr_is_adopting_call(inst, noalloc_callees):
+                        # Instrumented Source callee / CallIndirect / rt_collection_remove /
+                        # rt_dict_remove (Rust) already transferred +1.
+                        ()
+                    elif bnr_is_borrow_read_inst(inst, noalloc_callees):
+                        insts.push(bnr_call_inst(BNR_RETAIN_FN, dest, inst.span))
+                        changed = true
+                    else:
+                        val pt_src = bnr_is_pass_through_src(inst)
+                        if pt_src >= 0 and may_box.contains(pt_src):
+                            insts.push(bnr_call_inst(BNR_RETAIN_FN, dest, inst.span))
+                            changed = true
+                    if old_id >= 0:
+                        insts.push(bnr_call_inst(BNR_RELEASE_FN, old_id, inst.span))
+                        changed = true
+                else:
+                    insts.push(inst)
+                # Unconditionally retain word-typed local operands stored into
+                # Struct / Tuple / Enum / Array aggregates (symmetric with SetField;
+                # placed right after Aggregate since Aggregate never frees operands
+                # and keeping rt_rc_retain_value adjacent to Aggregate preserves
+                # stage-3 text-RC patterns).
+                match inst.kind:
+                    case Aggregate(_, kind, ops):
+                        match kind:
+                            case Struct(_) | Tuple | Enum(_, _) | Array(_):
+                                for op in ops:
+                                    val vid = bnr_operand_local(op)
+                                    if vid >= 0 and word_locals.contains(vid):
+                                        insts.push(bnr_call_inst(BNR_RETAIN_FN, vid, inst.span))
+                                        changed = true
+                    case _: ()
+            ii = ii + 1
+
+        # Emit Ret transfer / retain and release of remaining owned locals.
+        match block.terminator:
+            case Ret(value):
+                val end_span: Span? = if block.instructions.len() > 0: block.instructions[block.instructions.len() - 1].span else: first_span
+                var transfer_id: i64 = -1
+                if val v = value:
+                    val r = bnr_operand_local(v)
+                    if r >= 0 and may_box.contains(r):
+                        if owned_locals.contains(r):
+                            transfer_id = r
+                        else:
+                            insts.push(bnr_call_inst(BNR_RETAIN_FN, r, end_span))
+                            changed = true
+                for oid in owned_all:
+                    if oid != transfer_id:
+                        insts.push(bnr_call_inst(BNR_RELEASE_FN, oid, end_span))
+                        changed = true
+            case _: ()
+
+        new_blocks.push(MirBlock(
+            id: block.id,
+            label: block.label,
+            instructions: insts,
+            terminator: block.terminator
+        ))
+        bi = bi + 1
+
+    if not changed:
+        return func
+    MirFunction(..func, locals: locals, blocks: new_blocks)
+
+export boxed_number_rc_v1

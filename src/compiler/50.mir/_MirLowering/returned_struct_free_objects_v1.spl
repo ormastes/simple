@@ -1737,6 +1737,92 @@ impl MirLowering:
             case HirTypeKind.Optional(inner): rsf_type_is_primitive_scalar_v1(inner)
             case _: false
 
+    fn m6_fn_scalar_enum_sym_v1(fn_def: HirFunction, scalar_enum_syms: Dict<i64, [text]>) -> i64:
+        var ret_ty = fn_def.return_type
+        if val decl_ret = self.resolved_call_hir_return_type(fn_def.symbol):
+            match decl_ret.kind:
+                case HirTypeKind.Named(sym, type_args):
+                    if type_args.len() == 0 and scalar_enum_syms.has(sym.id):
+                        ret_ty = decl_ret
+                case _: ()
+        match ret_ty.kind:
+            case HirTypeKind.Named(sym, type_args):
+                if type_args.len() == 0 and scalar_enum_syms.has(sym.id):
+                    return sym.id
+                -1
+            case _: -1
+
+    fn m6_fn_scalar_result_return_v1(fn_def: HirFunction) -> bool:
+        var ret_ty = fn_def.return_type
+        if val decl_ret = self.resolved_call_hir_return_type(fn_def.symbol):
+            if self.rsf_wrapped_parts_v1(decl_ret).len() == 2:
+                ret_ty = decl_ret
+        val parts = self.rsf_wrapped_parts_v1(ret_ty)
+        if parts.len() != 2:
+            return false
+        rsf_type_is_primitive_scalar_v1(parts[0]) and rsf_type_is_primitive_scalar_v1(parts[1])
+
+    fn m6_expr_is_fresh_scalar_enum_leaf_v1(
+        fn_def: HirFunction,
+        leaf: HirExpr,
+        target_enum_sym: i64,
+        target_variants: [text],
+        is_scalar_result: bool,
+        fresh_opt_map: Dict<text, bool>
+    ) -> bool:
+        """True when `leaf` constructs a fresh scalar/unit user-enum variant or
+        `Result<scalar, scalar>` (`Ok`/`Err`), or calls a proven fresh-enum factory.
+        Rejects parameters, locals, globals, and any multi-field or heap payload."""
+        if self.m6_expr_fresh_call_in_v1(leaf, fresh_opt_map):
+            return true
+        if is_scalar_result:
+            val ctor = self.rsf_wrapper_ctor_name_v1(leaf)
+            return ctor == "Ok" or ctor == "Err"
+        if target_enum_sym < 0:
+            return false
+        match leaf.kind:
+            case HirExprKind.EnumLit(ety, variant, payload_opt):
+                var sym_ok = false
+                match ety.kind:
+                    case HirTypeKind.Named(esym, eargs):
+                        sym_ok = eargs.len() == 0 and esym.id == target_enum_sym
+                    case _: ()
+                if not sym_ok or not target_variants.contains(variant):
+                    return false
+                if val pay = payload_opt:
+                    match pay:
+                        case HirEnumPayload.Tuple(vals): vals.len() <= 1
+                        case HirEnumPayload.Struct(fields): fields.len() <= 1
+                else:
+                    true
+            case HirExprKind.MethodCall(recv, method, args, _):
+                val recv_id = rsf_bare_symbol_v1(recv)
+                recv_id == target_enum_sym and target_variants.contains(method) and args.len() <= 1
+            case HirExprKind.Field(base, field, _):
+                val base_id = rsf_bare_symbol_v1(base)
+                base_id == target_enum_sym and target_variants.contains(field)
+            case HirExprKind.Call(callee, args, type_args):
+                if type_args.len() > 0 or args.len() > 1:
+                    return false
+                match callee.kind:
+                    case HirExprKind.Field(base, field, _):
+                        val base_id = rsf_bare_symbol_v1(base)
+                        base_id == target_enum_sym and target_variants.contains(field)
+                    case HirExprKind.Var(csym) | HirExprKind.NamedVar(csym, _):
+                        if self.global_symbol_ids.contains(csym.id):
+                            return false
+                        if val cinfo = self.symbols.get_symbol_raw(csym.id):
+                            return cinfo.kind == SymbolKind.EnumVariant and target_variants.contains(cinfo.name)
+                        false
+                    case _: false
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                if self.global_symbol_ids.contains(sym.id):
+                    return false
+                if val sinfo = self.symbols.get_symbol_raw(sym.id):
+                    return sinfo.kind == SymbolKind.EnumVariant and target_variants.contains(sinfo.name)
+                false
+            case _: false
+
     me compute_m6_extra_summaries_v1(module: HirModule):
         """Module-wide summaries consumed solely by post-MIR M6 drop insertion:
         - `m6_borrowing_params`: per-callable non-escaping struct/unit/class params
@@ -1865,7 +1951,35 @@ impl MirLowering:
                     self.m6_fresh_class_returns[link_name] = true
                     grew_cl = true
 
-        # 4. Fresh scalar Option returns (e.g. `fn make_opt(i: i64) -> i64?: ...`).
+        # 4. Fresh scalar Option, scalar/unit user-enum, and Result<scalar, scalar> returns
+        #    (e.g. `fn make_opt(i: i64) -> i64?`, `fn step(i: i64) -> Step`).
+        var scalar_enum_syms: Dict<i64, [text]> = {}
+        for raw_enum in module.enums.values():
+            val edef: HirEnum = raw_enum
+            if edef.is_generic_template or edef.type_params.len() > 0 or edef.variants.len() == 0:
+                continue
+            var all_scalar_v = true
+            var vnames: [text] = []
+            for v in edef.variants:
+                vnames.push(v.name)
+                match v.kind:
+                    case HirVariantKind.Unit:
+                        ()
+                    case HirVariantKind.Tuple(vtys):
+                        if vtys.len() > 1:
+                            all_scalar_v = false
+                        elif vtys.len() == 1 and not rsf_type_is_primitive_scalar_v1(vtys[0]):
+                            all_scalar_v = false
+                    case HirVariantKind.Struct(vfields):
+                        if vfields.len() > 1:
+                            all_scalar_v = false
+                        elif vfields.len() == 1 and not rsf_type_is_primitive_scalar_v1(vfields[0].type_):
+                            all_scalar_v = false
+                if not all_scalar_v:
+                    break
+            if all_scalar_v:
+                scalar_enum_syms[edef.symbol.id] = vnames
+
         var fresh_opt: Dict<text, bool> = {}
         var grew_opt = true
         var pass_opt = 0
@@ -1879,16 +1993,26 @@ impl MirLowering:
                 ei = ei + 1
                 if bad_links.has(link_name) or fresh_opt.has(link_name):
                     continue
-                if not self.m6_fn_scalar_option_return_v1(fn_def):
+                val is_scalar_opt = self.m6_fn_scalar_option_return_v1(fn_def)
+                val scalar_esym = if not is_scalar_opt: self.m6_fn_scalar_enum_sym_v1(fn_def, scalar_enum_syms) else: -1
+                val is_scalar_res = not is_scalar_opt and scalar_esym < 0 and self.m6_fn_scalar_result_return_v1(fn_def)
+                if not is_scalar_opt and scalar_esym < 0 and not is_scalar_res:
                     continue
                 val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
                 if leaves.len() == 0:
                     continue
                 var all_fresh = true
-                for leaf in leaves:
-                    if not self.m6_expr_is_fresh_scalar_option_leaf_v1(fn_def, leaf, fresh_opt):
-                        all_fresh = false
-                        break
+                if is_scalar_opt:
+                    for leaf in leaves:
+                        if not self.m6_expr_is_fresh_scalar_option_leaf_v1(fn_def, leaf, fresh_opt):
+                            all_fresh = false
+                            break
+                else:
+                    val tvars: [text] = if scalar_esym >= 0: scalar_enum_syms[scalar_esym] else: []
+                    for leaf in leaves:
+                        if not self.m6_expr_is_fresh_scalar_enum_leaf_v1(fn_def, leaf, scalar_esym, tvars, is_scalar_res, fresh_opt):
+                            all_fresh = false
+                            break
                 if all_fresh:
                     fresh_opt[link_name] = true
                     self.m6_fresh_option_returns[link_name] = true

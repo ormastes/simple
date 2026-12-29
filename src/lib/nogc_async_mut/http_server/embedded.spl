@@ -64,12 +64,16 @@ extern fn rt_io_tcp_accept_timeout(fd: i64, ms: i64) -> i64
 extern fn rt_io_tcp_read(fd: i64, size: i64) -> [u8]?
 extern fn rt_io_tcp_write_text(fd: i64, data: text) -> i64
 
+val EMBEDDED_MAX_CONNECTIONS: i64 = 1024
+val EMBEDDED_MAX_STATIC_BYTES: i64 = 16 * 1024 * 1024
+
 fn _embedded_write_all(fd: i64, wire: text) -> bool:
     val total = wire.byte_len()
     var offset: i64 = 0
     var attempts: i64 = 0
     while offset < total and attempts < 64:
-        val chunk = if offset == 0: wire else: wire.slice(offset, total)
+        val end = if total - offset > 65536: offset + 65536 else: total
+        val chunk = if offset == 0 and end == total: wire else: wire.slice(offset, end)
         val written = rt_io_tcp_write_text(fd, chunk)
         if written > 0:
             offset = offset + written
@@ -263,6 +267,9 @@ class EmbeddedHttpServer:
                 while accepted < 64:
                     val client_fd = rt_io_tcp_accept(listen_fd)
                     if client_fd < 0:
+                        break
+                    if active_fds.len() >= EMBEDDED_MAX_CONNECTIONS:
+                        tcp_backend_close(client_fd)
                         break
                     did_work = true
                     tcp_backend_set_nonblocking(client_fd, true)
@@ -460,11 +467,19 @@ class EmbeddedHttpServer:
                 file_path = "/index.html"
             val full_path = static_file_real_path(self.static_root, self.static_root + file_path)
             if full_path != "" and not is_dir(full_path):
-                val raw = file_read_bytes_at(full_path, 0, file_size(full_path))
+                val fsize = file_size(full_path)
+                if fsize < 0:
+                    return build_error(500, "file could not be read")
+                if fsize > EMBEDDED_MAX_STATIC_BYTES:
+                    return build_error(413, "file too large")
+                val raw = file_read_bytes_at(full_path, 0, fsize)
                 if raw.is_none():
                     return build_error(500, "file could not be read")
+                val content = raw ?? []
+                if content.len() != fsize:
+                    return build_error(500, "file changed while it was read")
                 var resp = self._response_with_type(200, "", embedded_mime_type(file_path))
-                resp.body_bytes = raw ?? []
+                resp.body_bytes = content
                 return resp
 
         self._response_with_type(404, "Not Found", "text/plain")

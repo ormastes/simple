@@ -184,3 +184,86 @@ fn enum_box_root_releases_payload() {
     assert!(!live(boxed), "last release frees the box");
     assert!(!live(payload), "and cascades into the payload");
 }
+
+#[test]
+fn num_box_rc_dict_overwrite_aliasing_and_guards() {
+    use crate::value::dict::{rt_dict_clear, rt_dict_copy, rt_dict_free, rt_dict_get, rt_dict_new, rt_dict_remove, rt_dict_set};
+    use crate::value::objects::{rt_float_release_fresh, rt_option_release_local, rt_option_some};
+    use crate::value::sffi::value_ops::{rt_value_as_float, rt_value_as_int_wide, rt_value_float, rt_value_int, rt_value_u64};
+
+    // Immediates and non-number objects are rejected lock-free.
+    assert_eq!(rt_num_box_rc_share_fresh(RuntimeValue::from_int(7)), 0);
+    assert_eq!(rt_num_box_rc_retain(RuntimeValue::from_int(7)), 0);
+    assert_eq!(rt_num_box_rc_release(RuntimeValue::from_int(7)), 0);
+
+    // Dict overwrite loop frees replaced Float, WideInt, and UInt boxes.
+    let d = rt_dict_new(8);
+    let k1 = RuntimeValue::from_int(1);
+    let k2 = RuntimeValue::from_int(2);
+    let k3 = RuntimeValue::from_int(3);
+    let mut prev_f = rt_value_float(0.5);
+    assert_eq!(rt_num_box_rc_share_fresh(prev_f), 1);
+    assert_eq!(rt_num_box_rc_share_fresh(prev_f), 0, "duplicate share refused");
+    assert!(rt_dict_set(d, k1, prev_f));
+    assert_eq!(rt_num_box_rc_release(prev_f), 1);
+    assert!(live(prev_f));
+
+    for i in 1..2000 {
+        let next_f = rt_value_float(0.5 + i as f64);
+        assert_eq!(rt_num_box_rc_share_fresh(next_f), 1);
+        assert!(rt_dict_set(d, k1, next_f));
+        assert_eq!(rt_num_box_rc_release(next_f), 1);
+        assert!(!live(prev_f), "replaced float box must be freed");
+        assert!(live(next_f));
+        prev_f = next_f;
+    }
+    assert!((rt_value_as_float(rt_dict_get(d, k1)) - 1999.5).abs() < 1e-9);
+
+    // Self-overwrite h[1] = h[1] must not UAF.
+    let cur = rt_dict_get(d, k1);
+    assert!(rt_dict_set(d, k1, cur));
+    assert!(live(cur));
+    assert!((rt_value_as_float(rt_dict_get(d, k1)) - 1999.5).abs() < 1e-9);
+
+    // Aliased read survives overwrite.
+    let saved = rt_dict_get(d, k1);
+    assert_eq!(rt_num_box_rc_retain(saved), 1);
+    let rep = rt_value_float(42.25);
+    assert_eq!(rt_num_box_rc_share_fresh(rep), 1);
+    assert!(rt_dict_set(d, k1, rep));
+    assert_eq!(rt_num_box_rc_release(rep), 1);
+    assert!(live(saved), "aliased box stays live across overwrite");
+    assert!((rt_value_as_float(saved) - 1999.5).abs() < 1e-9);
+    assert_eq!(rt_num_box_rc_release(saved), 1);
+    assert!(!live(saved), "final alias release frees box");
+
+    // Wide i64 and u64 boxes + double-free guards.
+    let wide = rt_value_int(4_000_000_000_000_000_000i64);
+    let bigu = rt_value_u64(0x9000_0000_0000_0000u64 as i64);
+    assert_eq!(rt_num_box_rc_share_fresh(wide), 1);
+    assert_eq!(rt_num_box_rc_share_fresh(bigu), 1);
+    assert!(rt_dict_set(d, k2, wide));
+    assert!(rt_dict_set(d, k3, bigu));
+    assert_eq!(rt_num_box_rc_release(wide), 1);
+    assert_eq!(rt_num_box_rc_release(bigu), 1);
+    assert_eq!(rt_value_as_int_wide(rt_dict_get(d, k2)), 4_000_000_000_000_000_000i64);
+
+    // Double-free guards: rt_float_release_fresh and rt_option_release_local refuse num-RC roots.
+    assert_eq!(rt_float_release_fresh(rep), 0, "rt_float_release_fresh refuses num-rc root");
+    assert!(live(rep));
+    let opt = rt_option_some(wide);
+    assert_eq!(rt_option_release_local(opt), 1);
+    assert!(live(wide), "rt_option_release_local must not free num-rc-rooted wide int");
+
+    // rt_dict_copy retains; rt_dict_remove transfers live value to caller; rt_dict_clear/free release.
+    let copy = rt_dict_copy(d);
+    assert!(rt_dict_clear(d));
+    assert!(live(rep) && live(wide) && live(bigu), "copy retains entries after original clear");
+    let removed = rt_dict_remove(copy, k2);
+    assert!(live(removed), "rt_dict_remove transfers live value to caller");
+    assert_eq!(rt_num_box_rc_release(removed), 1);
+    assert!(!live(removed));
+    rt_dict_free(copy);
+    assert!(!live(rep) && !live(bigu), "rt_dict_free releases remaining entries");
+    rt_dict_free(d);
+}

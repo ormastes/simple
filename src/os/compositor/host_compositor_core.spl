@@ -75,7 +75,8 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{simple_
 use os.compositor.simple_web_window_renderer.{simple_web_content_frame_cached_at_time, simple_web_content_revision_with_theme, content_paint_full_height}
 use os.compositor.shared_mdi_framebuffer_scene.{SharedMdiRenderWindow, shared_mdi_render_window, shared_mdi_scene_from_render_windows}
 use std.gc_async_mut.ui.gui_content_renderer.{
-    GuiContentEngineCache, GuiContentFrameReceipt, gui_content_frame_receipt,
+    GuiContentBackendFrame, GuiContentEngineCache, GuiContentFrameReceipt,
+    gui_content_frame_receipt,
     GuiContentDeviceFrame, gui_content_device_frame_receipt,
     gui_content_device_frame_token, gui_content_device_frame_none,
     gui_content_cpu_frame_after_device_failure,
@@ -87,6 +88,7 @@ use common.ui.wm_gui_content_frame.{wm_gui_content_frame_from_pixels}
 use std.gc_async_mut.ui.web_render_pixel_backend.{WebRenderPixelArtifactCache, web_render_pixel_artifact_cache}
 use std.gc_async_mut.gpu.engine2d.wm_theme_images.{WmThemeImages}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{Engine2dDrawIrAdvResult, Engine2dResolvedDrawIrImage, engine2d_resolved_draw_ir_image, engine2d_resolved_draw_ir_device_image}
+use std.gc_async_mut.gpu.engine2d.framebuffer_hooks.{framebuffer_pixels_address}
 use std.common.gpu.simpleos_host_gpu_draw_ir.{
     SimpleOsHostGpuImageResource, simpleos_host_gpu_image_resource
 }
@@ -762,6 +764,9 @@ class HostCompositor:
     # GUI-session content frames rendered for the last render input. This
     # compositor is their only holder (see `_release_gui_content_frames`).
     gui_content_frames_live: [WmContentFrame]
+    # Indices into the current render input's `content_frames` whose pixel
+    # buffers are caller-owned GUI frames to release once the render call ends.
+    gui_content_live_indices: [i64]
     # GUI frames of the last render input that were left on the executor's
     # device (on-device present hop), and why the hop was stopped ("" = live).
     gui_content_device_frames: [GuiContentDeviceFrame]
@@ -848,6 +853,7 @@ class HostCompositor:
             gui_content_fallback_logged: "",
             gui_content_engines: GuiContentEngineCache.empty(),
             gui_content_frames_live: [],
+            gui_content_live_indices: [],
             gui_content_device_frames: [],
             gui_content_device_hop_off: "",
             background: shared_wm_background_color(wm_chrome_theme().compositor_bg),
@@ -1936,6 +1942,7 @@ class HostCompositor:
                     window.h = 1
                 self.windows[i] = window
             i = i + 1
+        self._clear_chrome_cache()
         self.width = width
         self.height = height
         self.dirty.add_full_screen(width, height)
@@ -2046,6 +2053,20 @@ class HostCompositor:
     # the executor selection when SIMPLE_GUI_BACKEND is pinned, "auto" when
     # unpinned (the renderer's GUI window band decides per window); a GPU
     # backend that fails re-renders on CPU with the reason recorded below.
+    me _clear_chrome_cache():
+        """Release the cached full-frame chrome buffer and reset its key.
+
+        `_chrome_cache_pixels` is strictly private to `HostCompositor`, filled
+        only from a fresh `shared_wm_pixel_buffer_pixels` readback or a local
+        `HeadlessHostCompositorBackend` that dies inside `_populate_chrome_cache`,
+        and never returned or aliased to callers.
+        """
+        if self._chrome_cache_pixels.len() > 0:
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(self._chrome_cache_pixels)
+        self._chrome_cache_pixels = []
+        self._chrome_cache_key = ""
+
     me _release_gui_content_frames():
         """Give back the GUI-session frames of the previous render input.
 
@@ -2069,6 +2090,28 @@ class HostCompositor:
                 heap_release_sole_u32_array(self.gui_content_frames_live[i].pixels)
             i = i + 1
         self.gui_content_frames_live = []
+
+    me _release_gui_content_frames_in(frames: [WmContentFrame]):
+        """Release the caller-owned GUI pixel buffers of the current render call."""
+        if self.gui_content_live_indices.len() == 0:
+            return
+        if self.gpu_surface_owner.has_retained_resources():
+            var ri = 0
+            while ri < self.gui_content_live_indices.len():
+                val idx = self.gui_content_live_indices[ri]
+                if idx >= 0 and idx < frames.len():
+                    self.gui_content_frames_live.push(frames[idx])
+                ri = ri + 1
+            self.gui_content_live_indices = []
+            return
+        var ri = 0
+        while ri < self.gui_content_live_indices.len():
+            val idx = self.gui_content_live_indices[ri]
+            if idx >= 0 and idx < frames.len():
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_u32_array(frames[idx].pixels)
+            ri = ri + 1
+        self.gui_content_live_indices = []
 
     me _gui_content_device_hop_stop(reason: text):
         """Stop handing GUI frames over on the device; logged once."""
@@ -2137,22 +2180,65 @@ class HostCompositor:
             self.gui_content_fallback_logged = receipt.gpu_fallback_reason
             print "[hosted-wm] gui-content-gpu-fallback window={receipt.window_id} selected={receipt.selected_backend} resolved={receipt.resolved_backend} reason={receipt.gpu_fallback_reason}"
 
-    me _taskbar_render_input(theme: WmChromeColors, frame_time: i64, web_backend_name: text, gui_backend_name: text, gui_device_identity: i64) -> SharedWmTaskbarRenderInput:
-        self.gui_content_device_frames = []
-        # The GUI window band (decision D1) is keyed on this output's size.
-        self.gui_content_engines.set_output_size(self.width, self.height)
-        self.gui_content_receipts = []
-        self._release_gui_content_frames()
+    me _push_gui_backend_frame_into(
+        mut content_frames: [WmContentFrame],
+        window_id: i64,
+        selected_gui_backend: text,
+        mut gui_frame: GuiContentBackendFrame
+    ):
+        """Record receipt, drop any distinct duplicate readback buffer, and push `gui_frame.frame`.
+
+        Keeping this outside `_taskbar_render_input`'s `while` loop and taking
+        `mut gui_frame` ensures `content_frames.push(gui_frame.frame)` is the
+        final use of `gui_frame` with zero value-semantics pixel copies.
+        """
+        self._note_gui_content_frame(GuiContentFrameReceipt(
+            window_id: window_id,
+            selected_backend: selected_gui_backend,
+            resolved_backend: gui_frame.resolved_backend,
+            readback_source: gui_frame.readback.source,
+            backend_handle: gui_frame.readback.backend_handle,
+            device_identity: gui_frame.readback.device_identity,
+            pixel_count: gui_frame.frame.pixels.len(),
+            frame_checksum: gui_frame.frame.checksum,
+            fallback_reason: gui_frame.fallback_reason,
+            gpu_fallback_reason: gui_frame.gpu_fallback_reason
+        ))
+        val gui_caller_owned = engine2d_readback_pixels_are_callers(gui_frame.resolved_backend)
+        if gui_caller_owned and gui_frame.readback.pixels.len() > 0:
+            val frame_addr = framebuffer_pixels_address(gui_frame.frame.pixels)
+            val rb_addr = framebuffer_pixels_address(gui_frame.readback.pixels)
+            if rb_addr > 0u64 and rb_addr != frame_addr:
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_u32_array(gui_frame.readback.pixels)
+        val gui_frame_idx = content_frames.len()
+        content_frames.push(gui_frame.frame)
+        if gui_caller_owned:
+            self.gui_content_live_indices.push(gui_frame_idx)
+
+    me _render_gui_window_frame_into(
+        mut content_frames: [WmContentFrame],
+        gui_session: UISession, window_id: i64, cw: i32, ch: i32,
+        web_backend_name: text, gui_backend_name: text,
+        device_resolved_backend: text, device_decline_reason: text
+    ):
+        if device_resolved_backend != "":
+            var gui_frame = gui_content_cpu_frame_after_device_failure(
+                gui_session, ui_native_i64_text(window_id), cw, ch,
+                self.render_revision, self.render_revision,
+                web_backend_name, device_decline_reason)
+            self._push_gui_backend_frame_into(content_frames, window_id, web_backend_name, gui_frame)
+            return
+        var gui_frame = self.gui_content_engines.render_selected(
+            gui_session, ui_native_i64_text(window_id), "", 0, 0,
+            cw, ch, self.render_revision, self.render_revision,
+            [], gui_backend_name
+        )
+        self._push_gui_backend_frame_into(content_frames, window_id, gui_backend_name, gui_frame)
+
+    me _build_taskbar_scene(theme: WmChromeColors) -> SharedWmScene:
         var shared_windows: [SharedMdiRenderWindow] = []
         val window_count = self.windows.len()
-        # Identity accessor, not the Option pattern binding: under the
-        # cranelift native lane the Some payload from
-        # active_wm_theme_render_snapshot() decodes as nil and `snapshot.id`
-        # faulted with "field access on nil receiver" on the FIRST frame
-        # (2026-07-26; only reached when a theme is installed, which is why
-        # the None path at bootstrap survived the same shape). The accessor
-        # keeps the field projection in the owning module by design.
-        val content_theme_id = _host_active_content_theme_id()
         var i = 0
         while i < window_count:
             val win = self.windows[i]
@@ -2168,8 +2254,25 @@ class HostCompositor:
             i = i + 1
         var scene = shared_mdi_scene_from_render_windows(self.width, self.height, "host-compositor", shared_windows)
         scene.background = if self.background.kind == WM_BACKGROUND_KIND_COLOR: shared_wm_background_color(theme.compositor_bg) else: self.background
-        var content_frames: [WmContentFrame] = []
-        i = 0
+        scene
+
+    me _collect_taskbar_content_frames(
+        mut content_frames: [WmContentFrame],
+        frame_time: i64,
+        web_backend_name: text,
+        gui_backend_name: text,
+        gui_device_identity: i64
+    ):
+        val window_count = self.windows.len()
+        # Identity accessor, not the Option pattern binding: under the
+        # cranelift native lane the Some payload from
+        # active_wm_theme_render_snapshot() decodes as nil and `snapshot.id`
+        # faulted with "field access on nil receiver" on the FIRST frame
+        # (2026-07-26; only reached when a theme is installed, which is why
+        # the None path at bootstrap survived the same shape). The accessor
+        # keeps the field projection in the owning module by design.
+        val content_theme_id = _host_active_content_theme_id()
+        var i = 0
         while i < window_count:
             val win = self.windows[i]
             if not win.minimized:
@@ -2213,22 +2316,10 @@ class HostCompositor:
                             # released; this frame is CPU with the reason on
                             # its receipt, as `render_selected` reports a GPU
                             # failure. Otherwise nothing was attempted.
-                            val gui_frame = if device.resolved_backend != "":
-                                gui_content_cpu_frame_after_device_failure(
-                                    gui_session, ui_native_i64_text(win.id), cw, ch,
-                                    self.render_revision, self.render_revision,
-                                    web_backend_name, device.decline_reason)
-                            else:
-                                self.gui_content_engines.render_selected(
-                                    gui_session, ui_native_i64_text(win.id), "", 0, 0,
-                                    cw, ch, self.render_revision, self.render_revision,
-                                    [], gui_backend_name
-                                )
-                            self._note_gui_content_frame(gui_content_frame_receipt(
-                                win.id, (if device.resolved_backend != "": web_backend_name else: gui_backend_name), gui_frame))
-                            content_frames.push(gui_frame.frame)
-                            if engine2d_readback_pixels_are_callers(gui_frame.resolved_backend):
-                                self.gui_content_frames_live.push(gui_frame.frame)
+                            self._render_gui_window_frame_into(
+                                content_frames, gui_session, win.id, cw, ch,
+                                web_backend_name, gui_backend_name,
+                                device.resolved_backend, device.decline_reason)
                     else:
                         # A GUI-owned window without a live tree fails closed;
                         # never fall back into Simple Web HTML rendering.
@@ -2269,13 +2360,40 @@ class HostCompositor:
             child.scene_revision = self.render_revision
             content_frames.push(child)
             i = i + 1
-        val revision = WmSceneRevision(scene_revision: self.render_revision, input_revision: self.render_revision, taskbar_revision: self.render_revision)
+
+    fn _build_render_metrics() -> WmRenderMetrics:
         var metrics = WmRenderMetrics(scale_milli: 1000, top_lane_height: 44, titlebar_height: 28, taskbar_height: 56, min_hit_target: 56)
         if wm_theme_chrome_present():
             metrics.top_lane_height = wm_theme_reserved_top(wm_theme_chrome_unchecked(), 1)
             metrics.taskbar_height = wm_theme_reserved_bottom(wm_theme_chrome_unchecked(), 1)
-        val render_input = SharedWmRenderInput(scene: scene, revision: revision, content_frames: content_frames, metrics: metrics, t_micros: frame_time)
-        SharedWmTaskbarRenderInput(render: render_input, taskbar: self.taskbar_model(), clock_label: host_taskbar_clock_label(frame_time))
+        metrics
+
+    me _taskbar_render_input(theme: WmChromeColors, frame_time: i64, web_backend_name: text, gui_backend_name: text, gui_device_identity: i64) -> SharedWmTaskbarRenderInput:
+        # Straight-line body ending in a fresh struct literal so MIR value
+        # analysis sees a fresh return rather than a getter of `self` fields,
+        # avoiding a full deep copy of `content_frames` pixels at every caller.
+        self.gui_content_device_frames = []
+        # The GUI window band (decision D1) is keyed on this output's size.
+        self.gui_content_engines.set_output_size(self.width, self.height)
+        self.gui_content_receipts = []
+        self.gui_content_live_indices = []
+        self._release_gui_content_frames()
+        val scene = self._build_taskbar_scene(theme)
+        var content_frames: [WmContentFrame] = []
+        self._collect_taskbar_content_frames(
+            content_frames, frame_time, web_backend_name,
+            gui_backend_name, gui_device_identity)
+        val revision = WmSceneRevision(scene_revision: self.render_revision, input_revision: self.render_revision, taskbar_revision: self.render_revision)
+        val metrics = self._build_render_metrics()
+        val taskbar_model = self.taskbar_model()
+        val clock_label = host_taskbar_clock_label(frame_time)
+        SharedWmTaskbarRenderInput(
+            render: SharedWmRenderInput(
+                scene: scene, revision: revision, content_frames: content_frames,
+                metrics: metrics, t_micros: frame_time),
+            taskbar: taskbar_model,
+            clock_label: clock_label
+        )
 
     me _reject_engine2d_frame() -> bool:
         print "[hosted-wm] draw-ir-rejected retry=compatibility"
@@ -2360,6 +2478,8 @@ class HostCompositor:
 
     me release_gui_content_engines():
         """Shut down every retained GUI content engine (host teardown)."""
+        self._release_gui_content_frames()
+        self._clear_chrome_cache()
         self.gui_content_engines.release_all()
 
     me prepare_gpu_surface_replacement() -> bool:
@@ -2746,16 +2866,25 @@ class HostCompositor:
         if selected_backend == "vulkan" and not executor.window_present_enabled():
             if val Some(consumer) = executor.latest_vulkan_frame_receipt():
                 gui_device_identity = consumer.device_identity
-        val taskbar_input = self._taskbar_render_input(
+        var taskbar_input = self._taskbar_render_input(
             wm_chrome_theme(), time_now_unix_micros(),
             selected_backend, host_gui_content_backend_request(selected_backend),
             gui_device_identity
         )
+        val ok = self._render_frame_engine2d_with_input(
+            executor, taskbar_input, selected_backend, gui_device_identity)
+        self._release_gui_content_frames_in(taskbar_input.render.content_frames)
+        ok
 
+    me _render_frame_engine2d_with_input(
+        executor: Engine2dCompositorBackend,
+        mut taskbar_input: SharedWmTaskbarRenderInput,
+        selected_backend: text,
+        gui_device_identity: i64
+    ) -> bool:
         val scene = taskbar_input.render.scene
-        val frames = taskbar_input.render.content_frames
         var images: [Engine2dResolvedDrawIrImage] = []
-        var top_frames: [WmContentFrame] = []
+        var top_frame_indices: [i64] = []
         var expected_images = 0
         var wi = 0
         while wi < scene.windows.len():
@@ -2763,13 +2892,13 @@ class HostCompositor:
             val content = shared_wm_scene_window_content_rect_with_titlebar(window, 28)
             if not window.minimized and content.width > 0 and content.height > 0:
                 expected_images = expected_images + 1
-                val frame_index = shared_wm_top_content_frame_index(frames, self.render_revision, window.window_id, content.width, content.height)
+                val frame_index = shared_wm_top_content_frame_index(taskbar_input.render.content_frames, self.render_revision, window.window_id, content.width, content.height)
                 if frame_index >= 0:
-                    val frame = frames[frame_index]
-                    if not wm_content_frame_web_provenance_valid(frame):
-                        print "[hosted-wm] content-provenance-rejected window_id={window.window_id} status={frame.engine2d_status} backend={frame.engine2d_backend} fallback={frame.material_fallback_kind} material={frame.material_fallback_sha256} theme={frame.theme_id} source={frame.theme_source_manifest_sha256}"
-                        return self._reject_engine2d_frame()
-                    val image_uri = shared_wm_content_frame_image_uri(frame)
+                    if taskbar_input.render.content_frames[frame_index].origin_kind == WM_CONTENT_ORIGIN_SIMPLE_WEB:
+                        if not wm_content_frame_web_provenance_valid(taskbar_input.render.content_frames[frame_index]):
+                            print "[hosted-wm] content-provenance-rejected window_id={window.window_id} status={taskbar_input.render.content_frames[frame_index].engine2d_status} backend={taskbar_input.render.content_frames[frame_index].engine2d_backend} fallback={taskbar_input.render.content_frames[frame_index].material_fallback_kind} material={taskbar_input.render.content_frames[frame_index].material_fallback_sha256} theme={taskbar_input.render.content_frames[frame_index].theme_id} source={taskbar_input.render.content_frames[frame_index].theme_source_manifest_sha256}"
+                            return self._reject_engine2d_frame()
+                    val image_uri = "wm-content://{taskbar_input.render.content_frames[frame_index].window_id}/{taskbar_input.render.content_frames[frame_index].scene_revision}/{taskbar_input.render.content_frames[frame_index].content_revision}/{taskbar_input.render.content_frames[frame_index].checksum}"
                     var duplicate_uri = image_uri == ""
                     var ii = 0
                     while ii < images.len():
@@ -2779,27 +2908,33 @@ class HostCompositor:
                     if duplicate_uri:
                         print "[hosted-wm] draw-ir-reject-detail reason=duplicate-or-empty-content-uri window_id={window.window_id} uri={image_uri}"
                         return self._reject_engine2d_frame()
-                    images.push(engine2d_resolved_draw_ir_image(image_uri, frame.width, frame.height, frame.pixels))
-                    top_frames.push(frame)
+                    images.push(engine2d_resolved_draw_ir_image(
+                        image_uri,
+                        taskbar_input.render.content_frames[frame_index].width,
+                        taskbar_input.render.content_frames[frame_index].height,
+                        taskbar_input.render.content_frames[frame_index].pixels))
+                    top_frame_indices.push(frame_index)
                 else:
                     # A GUI window left on the device has no pixels for the
                     # index above; resolve it to its producer's device layer.
                     val device_index = shared_wm_top_device_content_frame_index(
-                        frames, self.render_revision, window.window_id, content.width, content.height)
+                        taskbar_input.render.content_frames, self.render_revision, window.window_id, content.width, content.height)
                     var device_image: Engine2dResolvedDrawIrImage? = None
                     if device_index >= 0:
                         device_image = self._gui_content_device_image(
-                            frames[device_index], gui_device_identity)
+                            taskbar_input.render.content_frames[device_index], gui_device_identity)
                     if val Some(resolved) = device_image:
                         var taken = false
-                        for image in images:
-                            if image.image_uri == resolved.image_uri:
+                        var img_i = 0
+                        while img_i < images.len():
+                            if images[img_i].image_uri == resolved.image_uri:
                                 taken = true
+                            img_i = img_i + 1
                         if taken:
                             print "[hosted-wm] draw-ir-reject-detail reason=duplicate-or-empty-content-uri window_id={window.window_id} uri={resolved.image_uri}"
                             return self._reject_engine2d_frame()
                         images.push(resolved)
-                        top_frames.push(frames[device_index])
+                        top_frame_indices.push(device_index)
                     else:
                         var diag_matches = 0
                         var diag_pixels: i64 = -1
@@ -2810,37 +2945,65 @@ class HostCompositor:
                         var diag_ck: u64 = 0u64
                         var diag_origin = ""
                         var di = 0
-                        while di < frames.len():
-                            val df = frames[di]
-                            if df.window_id == window.window_id and df.parent_window_id == "":
+                        while di < taskbar_input.render.content_frames.len():
+                            if taskbar_input.render.content_frames[di].window_id == window.window_id and taskbar_input.render.content_frames[di].parent_window_id == "":
                                 diag_matches = diag_matches + 1
-                                diag_pixels = df.pixels.len().to_i64()
-                                diag_w = df.width
-                                diag_h = df.height
-                                diag_rev = df.scene_revision
-                                diag_crev = df.content_revision
-                                diag_ck = df.checksum
-                                diag_origin = df.origin_kind
+                                diag_pixels = taskbar_input.render.content_frames[di].pixels.len().to_i64()
+                                diag_w = taskbar_input.render.content_frames[di].width
+                                diag_h = taskbar_input.render.content_frames[di].height
+                                diag_rev = taskbar_input.render.content_frames[di].scene_revision
+                                diag_crev = taskbar_input.render.content_frames[di].content_revision
+                                diag_ck = taskbar_input.render.content_frames[di].checksum
+                                diag_origin = taskbar_input.render.content_frames[di].origin_kind
                             di = di + 1
                         print "[hosted-wm] draw-ir-reject-detail reason=content-frame-missing window_id={window.window_id} scene_revision={self.render_revision} expected={content.width}x{content.height} matches={diag_matches} frame_size={diag_w}x{diag_h} pixels={diag_pixels} frame_scene_rev={diag_rev} frame_content_rev={diag_crev} checksum={diag_ck} origin={diag_origin}"
                         return self._reject_engine2d_frame()
             wi = wi + 1
-        if images.len() != expected_images or top_frames.len() != expected_images:
-            print "[hosted-wm] draw-ir-reject-detail reason=content-image-count images={images.len()} frames={frames.len()} expected={expected_images}"
+        if images.len() != expected_images or top_frame_indices.len() != expected_images:
+            print "[hosted-wm] draw-ir-reject-detail reason=content-image-count images={images.len()} frames={taskbar_input.render.content_frames.len()} expected={expected_images}"
             return self._reject_engine2d_frame()
 
-        val nested_frames = shared_wm_nested_content_frames(scene, frames, top_frames, self.render_revision, 28)
-        for frame in nested_frames:
-            images.push(engine2d_resolved_draw_ir_image(shared_wm_content_frame_image_uri(frame), frame.width, frame.height, frame.pixels))
-            top_frames.push(frame)
+        var has_child_frames = false
+        var cfi = 0
+        while cfi < taskbar_input.render.content_frames.len():
+            if taskbar_input.render.content_frames[cfi].parent_window_id != "":
+                has_child_frames = true
+                break
+            cfi = cfi + 1
+        var top_frames: [WmContentFrame] = []
+        if has_child_frames or executor.window_present_enabled():
+            var tfi = 0
+            while tfi < top_frame_indices.len():
+                top_frames.push(taskbar_input.render.content_frames[top_frame_indices[tfi]])
+                tfi = tfi + 1
+        if has_child_frames:
+            val nested_frames = shared_wm_nested_content_frames(scene, taskbar_input.render.content_frames, top_frames, self.render_revision, 28)
+            var nfi = 0
+            while nfi < nested_frames.len():
+                val n_uri = "wm-content://{nested_frames[nfi].window_id}/{nested_frames[nfi].scene_revision}/{nested_frames[nfi].content_revision}/{nested_frames[nfi].checksum}"
+                images.push(engine2d_resolved_draw_ir_image(n_uri, nested_frames[nfi].width, nested_frames[nfi].height, nested_frames[nfi].pixels))
+                top_frames.push(nested_frames[nfi])
+                nfi = nfi + 1
         if self.theme_images.prepare(scene.width, scene.height):
-            for theme_image in self.theme_images.images:
-                images.push(theme_image)
-        val composition = shared_wm_scene_draw_ir_composition_with_content_font(scene, taskbar_input.taskbar, frames, selected_backend, 1000, taskbar_input.clock_label, 0)
+            var ti_idx = 0
+            while ti_idx < self.theme_images.images.len():
+                images.push(engine2d_resolved_draw_ir_image(
+                    self.theme_images.images[ti_idx].image_uri,
+                    self.theme_images.images[ti_idx].width,
+                    self.theme_images.images[ti_idx].height,
+                    self.theme_images.images[ti_idx].pixels))
+                ti_idx = ti_idx + 1
+        val composition = shared_wm_scene_draw_ir_composition_with_content_font(scene, taskbar_input.taskbar, taskbar_input.render.content_frames, selected_backend, 1000, taskbar_input.clock_label, 0)
         val named_images = self.theme_images.prepare_named(composition)
-        for named_image in named_images:
-            images.push(named_image)
-        if not self._capture_external_web_frame_ack(frames):
+        var ni_idx = 0
+        while ni_idx < named_images.len():
+            images.push(engine2d_resolved_draw_ir_image(
+                named_images[ni_idx].image_uri,
+                named_images[ni_idx].width,
+                named_images[ni_idx].height,
+                named_images[ni_idx].pixels))
+            ni_idx = ni_idx + 1
+        if not self._capture_external_web_frame_ack(taskbar_input.render.content_frames):
             return self._reject_engine2d_frame()
         if not host_wm_draw_ir_composition_nonempty(composition):
             return self._reject_engine2d_frame()
@@ -2856,19 +3019,30 @@ class HostCompositor:
             dirty_rects.push(rect.h.to_i64())
         if executor.window_present_enabled():
             var resources: [SimpleOsHostGpuImageResource] = []
-            for frame in top_frames:
+            var rfi = 0
+            while rfi < top_frames.len():
+                val r_uri = "wm-content://{top_frames[rfi].window_id}/{top_frames[rfi].scene_revision}/{top_frames[rfi].content_revision}/{top_frames[rfi].checksum}"
                 resources.push(simpleos_host_gpu_image_resource(
-                    shared_wm_content_frame_image_uri(frame), frame.width,
-                    frame.height, frame.pixels))
+                    r_uri, top_frames[rfi].width,
+                    top_frames[rfi].height, top_frames[rfi].pixels))
+                rfi = rfi + 1
             if wm_theme_chrome_present():
-                for theme_image in self.theme_images.images:
+                var rti = 0
+                while rti < self.theme_images.images.len():
                     resources.push(simpleos_host_gpu_image_resource(
-                        theme_image.image_uri, theme_image.width,
-                        theme_image.height, theme_image.pixels))
-                for named_image in named_images:
+                        self.theme_images.images[rti].image_uri,
+                        self.theme_images.images[rti].width,
+                        self.theme_images.images[rti].height,
+                        self.theme_images.images[rti].pixels))
+                    rti = rti + 1
+                var rni = 0
+                while rni < named_images.len():
                     resources.push(simpleos_host_gpu_image_resource(
-                        named_image.image_uri, named_image.width,
-                        named_image.height, named_image.pixels))
+                        named_images[rni].image_uri,
+                        named_images[rni].width,
+                        named_images[rni].height,
+                        named_images[rni].pixels))
+                    rni = rni + 1
             # Bind this immutable producer snapshot to the long-lived
             # compositor-owned output surface before DrawIR submission.  The
             # owner has a local surface epoch and keeps the resource snapshot
@@ -2886,8 +3060,10 @@ class HostCompositor:
                 return self._reject_engine2d_frame()
             if not self._accept_gpu_surface_frame(executor):
                 return self._reject_engine2d_frame()
-            for frame in frames:
-                print "[hosted-wm] content-presented scene_revision={self.render_revision} path=vulkan-window-swapchain window_id={frame.window_id} status={frame.engine2d_status} backend={frame.engine2d_backend} fallback={frame.material_fallback_kind} material={frame.material_fallback_sha256} theme={frame.theme_id} source={frame.theme_source_manifest_sha256}"
+            var pfi = 0
+            while pfi < taskbar_input.render.content_frames.len():
+                print "[hosted-wm] content-presented scene_revision={self.render_revision} path=vulkan-window-swapchain window_id={taskbar_input.render.content_frames[pfi].window_id} status={taskbar_input.render.content_frames[pfi].engine2d_status} backend={taskbar_input.render.content_frames[pfi].engine2d_backend} fallback={taskbar_input.render.content_frames[pfi].material_fallback_kind} material={taskbar_input.render.content_frames[pfi].material_fallback_sha256} theme={taskbar_input.render.content_frames[pfi].theme_id} source={taskbar_input.render.content_frames[pfi].theme_source_manifest_sha256}"
+                pfi = pfi + 1
             return true
         # CPU/SIMD retained frame switch. The first frame stays on the normal
         # snapshot route and seeds the mirror below. Later frames raster only
@@ -2895,7 +3071,7 @@ class HostCompositor:
         # pixel backend, then present once to retire the Engine2D dirty tiles.
         if executor.cpu_damage_seeded and executor.render_draw_ir_composition_cpu_damaged(
             composition, images, dirty_rects):
-            val mirror = executor.cpu_damage_pixels()
+            var mirror = executor.cpu_damage_pixels()
             if mirror.len() != self.width * self.height:
                 executor.abort_cpu_damage()
                 return self._reject_engine2d_frame()
@@ -2913,8 +3089,10 @@ class HostCompositor:
                 ri += 4
             executor.present_cpu_damage()
             self.pixel_backend.present()
-            for frame in frames:
-                print "[hosted-wm] content-presented scene_revision={self.render_revision} path=cpu-retained-damage window_id={frame.window_id} status={frame.engine2d_status} backend={frame.engine2d_backend} fallback={frame.material_fallback_kind} material={frame.material_fallback_sha256} theme={frame.theme_id} source={frame.theme_source_manifest_sha256}"
+            var pfi = 0
+            while pfi < taskbar_input.render.content_frames.len():
+                print "[hosted-wm] content-presented scene_revision={self.render_revision} path=cpu-retained-damage window_id={taskbar_input.render.content_frames[pfi].window_id} status={taskbar_input.render.content_frames[pfi].engine2d_status} backend={taskbar_input.render.content_frames[pfi].engine2d_backend} fallback={taskbar_input.render.content_frames[pfi].material_fallback_kind} material={taskbar_input.render.content_frames[pfi].material_fallback_sha256} theme={taskbar_input.render.content_frames[pfi].theme_id} source={taskbar_input.render.content_frames[pfi].theme_source_manifest_sha256}"
+                pfi = pfi + 1
             return true
         # Forward the actual host dirty region to the persistent Engine2D
         # owner. Its retained replay remains fail-closed until same-session
@@ -2934,7 +3112,7 @@ class HostCompositor:
             # Preserve the exact validated scene, taskbar, content frames, and
             # image resources. Only the producer's material target changes.
             val cpu_composition = shared_wm_scene_draw_ir_composition_with_content_font(
-                scene, taskbar_input.taskbar, frames, DRAW_IR_BACKEND_CPU,
+                scene, taskbar_input.taskbar, taskbar_input.render.content_frames, DRAW_IR_BACKEND_CPU,
                 1000, taskbar_input.clock_label, 0
             )
             if not host_wm_draw_ir_composition_nonempty(cpu_composition):
@@ -2975,8 +3153,10 @@ class HostCompositor:
         if engine2d_readback_pixels_are_callers(executor.selected_backend()):
             unsafe(capabilities: [ffi]):
                 heap_release_sole_u32_array(accepted_result.pixels)
-        for frame in frames:
-            print "[hosted-wm] content-presented scene_revision={self.render_revision} window_id={frame.window_id} status={frame.engine2d_status} backend={frame.engine2d_backend} fallback={frame.material_fallback_kind} material={frame.material_fallback_sha256} theme={frame.theme_id} source={frame.theme_source_manifest_sha256}"
+        var pfi = 0
+        while pfi < taskbar_input.render.content_frames.len():
+            print "[hosted-wm] content-presented scene_revision={self.render_revision} window_id={taskbar_input.render.content_frames[pfi].window_id} status={taskbar_input.render.content_frames[pfi].engine2d_status} backend={taskbar_input.render.content_frames[pfi].engine2d_backend} fallback={taskbar_input.render.content_frames[pfi].material_fallback_kind} material={taskbar_input.render.content_frames[pfi].material_fallback_sha256} theme={taskbar_input.render.content_frames[pfi].theme_id} source={taskbar_input.render.content_frames[pfi].theme_source_manifest_sha256}"
+            pfi = pfi + 1
         true
 
     me render_frame():
@@ -2995,11 +3175,15 @@ class HostCompositor:
         # historical independent auto selection outside the hosted Draw IR lane.
         # Content-frame building still runs unconditionally so per-window
         # WebRenderPixelArtifactCache hit accounting stays live.
-        val taskbar_input = self._taskbar_render_input(theme, frame_time, "auto", host_gui_content_backend_request("cpu"), 0)
+        var taskbar_input = self._taskbar_render_input(theme, frame_time, "auto", host_gui_content_backend_request("cpu"), 0)
         if not had_damage:
             self.skipped_frame_count = self.skipped_frame_count + 1
+            self._release_gui_content_frames_in(taskbar_input.render.content_frames)
             return
-        val cache_key = self._host_chrome_cache_key(theme, resolved_bg, taskbar_input)
+        val cache_key = self._host_chrome_cache_key_parts(
+            theme, resolved_bg, taskbar_input.render.scene,
+            taskbar_input.render.metrics, taskbar_input.taskbar,
+            taskbar_input.clock_label)
         val cache_pixel_count = if self.width > 0 and self.height > 0: self.width * self.height else: 0
         val cache_hit = (
             cache_key != "" and cache_key == self._chrome_cache_key and
@@ -3007,43 +3191,41 @@ class HostCompositor:
             self._chrome_cache_pixels.len() == cache_pixel_count
         )
         if not cache_hit:
+            self._clear_chrome_cache()
             if self.native_pixel_lane:
                 shared_wm_scene_render_taskbar_context_to_pixel_buffer(self.pixel_backend, taskbar_input)
                 self.pixel_backend.present()
                 if cache_key != "" and cache_pixel_count > 0:
-                    val cached = shared_wm_pixel_buffer_pixels(self.pixel_backend)
-                    if cached.len() == cache_pixel_count:
-                        self._chrome_cache_pixels = cached
+                    self._chrome_cache_pixels = shared_wm_pixel_buffer_pixels(self.pixel_backend)
+                    if self._chrome_cache_pixels.len() == cache_pixel_count:
                         self._chrome_cache_key = cache_key
                     else:
-                        self._chrome_cache_pixels = []
-                        self._chrome_cache_key = ""
-                else:
-                    self._chrome_cache_pixels = []
-                    self._chrome_cache_key = ""
+                        self._clear_chrome_cache()
             else:
                 shared_wm_scene_render_taskbar_context_to_backend(self.backend, taskbar_input)
                 self.backend.present()
                 if cache_key != "" and cache_pixel_count > 0:
                     self._populate_chrome_cache(cache_key, taskbar_input)
-                else:
-                    self._chrome_cache_pixels = []
-                    self._chrome_cache_key = ""
+            self._release_gui_content_frames_in(taskbar_input.render.content_frames)
             self.dirty.clear()
             return
         self._composite_cached_chrome_dirty_rects(taskbar_input)
+        self._release_gui_content_frames_in(taskbar_input.render.content_frames)
         self.dirty.clear()
 
     fn _host_chrome_cache_key(theme: WmChromeColors, resolved_bg: SharedWmBackgroundResolution, taskbar_input: SharedWmTaskbarRenderInput) -> text:
+        self._host_chrome_cache_key_parts(
+            theme, resolved_bg, taskbar_input.render.scene,
+            taskbar_input.render.metrics, taskbar_input.taskbar,
+            taskbar_input.clock_label)
+
+    fn _host_chrome_cache_key_parts(theme: WmChromeColors, resolved_bg: SharedWmBackgroundResolution, scene: SharedWmScene, metrics: WmRenderMetrics, taskbar: TaskbarModel, clock_label: text) -> text:
         if self.width <= 0 or self.height <= 0:
             return ""
         if self.background.kind != WM_BACKGROUND_KIND_COLOR or resolved_bg.surface.?:
             return ""
-        val scene = taskbar_input.render.scene
-        val metrics = taskbar_input.render.metrics
-        val taskbar = taskbar_input.taskbar
         val lane = if self.native_pixel_lane: "px" else: "be"
-        var key = "{lane}:{self.width}x{self.height}|{resolved_bg.color}|{theme.compositor_bg}|{theme.command_lane}|{theme.accent}|{theme.taskbar}|{theme.host_window_body}|{theme.title_focused}|{theme.title_unfocused}|{theme.close_button}|{theme.text_primary}|{theme.window_shadow}|{metrics.top_lane_height}:{metrics.titlebar_height}:{metrics.taskbar_height}:{metrics.min_hit_target}|{taskbar_input.clock_label}#"
+        var key = "{lane}:{self.width}x{self.height}|{resolved_bg.color}|{theme.compositor_bg}|{theme.command_lane}|{theme.accent}|{theme.taskbar}|{theme.host_window_body}|{theme.title_focused}|{theme.title_unfocused}|{theme.close_button}|{theme.text_primary}|{theme.window_shadow}|{metrics.top_lane_height}:{metrics.titlebar_height}:{metrics.taskbar_height}:{metrics.min_hit_target}|{clock_label}#"
         for win in scene.windows:
             val minf = if win.minimized: 1 else: 0
             val focf = if win.focused: 1 else: 0
@@ -3061,12 +3243,13 @@ class HostCompositor:
         key
 
     me _populate_chrome_cache(cache_key: text, taskbar_input: SharedWmTaskbarRenderInput):
+        self._clear_chrome_cache()
         var chrome_backend = HeadlessHostCompositorBackend.new(self.width, self.height)
         shared_wm_scene_render_taskbar_context_to_backend(chrome_backend, taskbar_input)
         self._chrome_cache_pixels = headless_host_compositor_pixels(chrome_backend)
         self._chrome_cache_key = cache_key
 
-    me _composite_cached_chrome_dirty_rects(taskbar_input: SharedWmTaskbarRenderInput):
+    me _composite_cached_chrome_dirty_rects(mut taskbar_input: SharedWmTaskbarRenderInput):
         val screen_rect = IRect(x: 0, y: 0, w: self.width, h: self.height)
         var dirty_rects: [IRect] = []
         for raw_rect in self.dirty.rects:
@@ -3083,9 +3266,9 @@ class HostCompositor:
                     dirty_rects.push(clipped)
         if dirty_rects.len() == 0:
             return
-        val render_input = taskbar_input.render
-        val scene = render_input.scene
-        val metrics = render_input.metrics
+        val scene = taskbar_input.render.scene
+        val metrics = taskbar_input.render.metrics
+        val scene_rev = taskbar_input.render.revision.scene_revision
         val tb_h = if metrics.taskbar_height > 0: metrics.taskbar_height else: 56
         val tb_rect = IRect(x: 0, y: self.height - tb_h, w: self.width, h: tb_h)
         for dr in dirty_rects:
@@ -3103,19 +3286,19 @@ class HostCompositor:
                     val c_clip = irect_intersection(dr, c_rect)
                     if not irect_is_empty(c_clip):
                         val frame_index = shared_wm_top_content_frame_index(
-                            render_input.content_frames, render_input.revision.scene_revision,
+                            taskbar_input.render.content_frames, scene_rev,
                             win.window_id, content.width, content.height
                         )
                         if frame_index >= 0:
-                            val frame = render_input.content_frames[frame_index]
                             _host_blit_strided_region(
                                 self.backend, self.native_pixel_lane, self.pixel_backend,
                                 c_clip.x, c_clip.y, c_clip.w, c_clip.h,
-                                frame.pixels, frame.width,
+                                taskbar_input.render.content_frames[frame_index].pixels,
+                                taskbar_input.render.content_frames[frame_index].width,
                                 c_clip.x - content.x, c_clip.y - content.y
                             )
                             self._render_child_content_subrects(
-                                render_input.content_frames, render_input.revision.scene_revision,
+                                taskbar_input.render.content_frames, scene_rev,
                                 win.window_id, content, c_clip, 1
                             )
                         else:
@@ -3166,11 +3349,13 @@ class HostCompositor:
         else:
             self.backend.present_rect(bbox.x, bbox.y, bbox.w, bbox.h)
 
-    me _render_child_content_subrects(frames: [WmContentFrame], scene_revision: i64, parent_id: text, parent_rect: SharedWmRect, clip_rect: IRect, depth: i32):
+    me _render_child_content_subrects(mut frames: [WmContentFrame], scene_revision: i64, parent_id: text, parent_rect: SharedWmRect, clip_rect: IRect, depth: i32):
         if depth > 3:
             return
-        for frame in frames:
-            if frame.parent_window_id == parent_id:
+        var fi = 0
+        while fi < frames.len():
+            if frames[fi].parent_window_id == parent_id:
+                val frame = frames[fi]
                 val child_x = parent_rect.x + frame.offset_x
                 val child_y = parent_rect.y + frame.offset_y
                 val valid = (
@@ -3187,7 +3372,7 @@ class HostCompositor:
                         _host_blit_strided_region(
                             self.backend, self.native_pixel_lane, self.pixel_backend,
                             draw_rect.x, draw_rect.y, draw_rect.w, draw_rect.h,
-                            frame.pixels, frame.width,
+                            frames[fi].pixels, frame.width,
                             draw_rect.x - child_x, draw_rect.y - child_y
                         )
                         val next_parent = SharedWmRect(
@@ -3203,6 +3388,7 @@ class HostCompositor:
                             self.backend, self.native_pixel_lane, self.pixel_backend,
                             draw_rect.x, draw_rect.y, draw_rect.w, draw_rect.h, 0xFFFF00FFu32
                         )
+            fi = fi + 1
 
     me apply_bridge_request(seq: i64, owner_port: i64, method: i64, window_id: i64, title: text, x: i32, y: i32, w: i32, h: i32, content: text, process_id: i64, app_id: text):
         val action = wm_action_from_bridge_request(owner_port, method, window_id, title, x, y, w, h, content, process_id, app_id)
@@ -4324,7 +4510,7 @@ fn _host_crop_pixels_strided(source: [u32], source_stride: i32, source_x: i32, s
         row = row + 1
     cropped
 
-fn _host_blit_strided_region(backend: CompositorBackend, native_pixel_lane: bool, pixel_backend: SharedWmPixelBufferBackend, dx: i32, dy: i32, w: i32, h: i32, source: [u32], source_stride: i32, sx: i32, sy: i32):
+fn _host_blit_strided_region(backend: CompositorBackend, native_pixel_lane: bool, pixel_backend: SharedWmPixelBufferBackend, dx: i32, dy: i32, w: i32, h: i32, mut source: [u32], source_stride: i32, sx: i32, sy: i32):
     if w <= 0 or h <= 0:
         return
     if native_pixel_lane:
