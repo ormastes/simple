@@ -294,11 +294,23 @@ fn tts_available() -> bool:
 fn _join(root: text, name: text) -> text:
     if root.ends_with("/") or root.ends_with("\\"): root + name else: root + "/" + name
 
+fn _is_safe_vocoder_path(path: text) -> bool:
+    if path == "" or path.starts_with("/") or path.starts_with("\\") or path.contains("\0") or path.contains("\\"):
+        return false
+    if path.len() >= 2 and path[1:2] == ":":
+        return false
+    for seg in path.split("/"):
+        if seg == "" or seg == "." or seg == "..":
+            return false
+    true
+
 # The vocoder GGUF of a Tts model directory: the slang_kind.sdn `vocoder:`
 # file, else the one GGUF whose architecture is wavtokenizer-dec.
 fn tts_vocoder_path(dir: text) -> Result<text, text>:
     val named = kind_override_field(dir, "vocoder")
     if named != "":
+        if not _is_safe_vocoder_path(named):
+            return Err("slang_kind.sdn names invalid vocoder path " + named)
         val path = _join(dir, named)
         if host_file_exists(path):
             return Ok(path)
@@ -371,6 +383,8 @@ fn _count_of(digits: text) -> i64:
         val d = b.to_i64() - 48
         if d < 0 or d > 9:
             return 0
+        if n > (9223372036854775807 - d) / 10:
+            return 0
         n = n * 10 + d
     n
 
@@ -395,7 +409,7 @@ fn _generate_codes(b: GgmlBackend, llm: GgmlModelHandle, prompt: text, max_token
                     close_backend_request(b, request)
                     return Err("TTS prompt tokenize failed: " + backend_error_text(e))
                 Ok(count):
-                    if count + max_tokens > TTS_N_CTX:
+                    if count > TTS_N_CTX or max_tokens > TTS_N_CTX - count:
                         close_backend_request(b, request)
                         return Err(TTS_INPUT_FAULT + "TTS prompt (" + count.to_text() + " tokens) plus a " + max_tokens.to_text() + " token budget exceeds the " + TTS_N_CTX.to_text() + " token context")
             val generated = generate_on_request(BackendActiveGenerationRequest(max_tokens: max_tokens.to_text(), prompt: prompt, backend: b, request: request, chat: false, stops: []))

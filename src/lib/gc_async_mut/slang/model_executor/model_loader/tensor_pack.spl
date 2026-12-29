@@ -89,12 +89,15 @@ struct TensorPack:
 
 # Align `v` up to the next multiple of `align` (align > 0).
 fn _align_up(v: i64, align: i64) -> i64:
-    if align <= 1:
+    if v < 0 or align <= 1:
         return v
     val rem = v % align
     if rem == 0:
         return v
-    v + (align - rem)
+    val add = align - rem
+    if add > 9223372036854775807 - v:
+        return v
+    v + add
 
 # Greedy chunk planner. Walks tensors in declaration order; starts a new
 # chunk when the next aligned tensor would push the current chunk past
@@ -113,7 +116,7 @@ fn plan_chunks(tensors: [TensorInfo], align: i64, preferred_chunk_bytes: i64) ->
     while i < tensors.len():
         val t = tensors[i]
         var placed_off = _align_up(cur_off, align)
-        if placed_off > 0 and (placed_off + t.byte_len) > preferred_chunk_bytes:
+        if placed_off > 0 and (t.byte_len < 0 or t.byte_len > preferred_chunk_bytes - placed_off):
             # Close the current chunk and start a new one.
             pack.chunks.push(ChunkInfo(
                 id: cur_chunk,
@@ -132,7 +135,10 @@ fn plan_chunks(tensors: [TensorInfo], align: i64, preferred_chunk_bytes: i64) ->
             offset_in_chunk: placed_off,
             byte_len: t.byte_len
         ))
-        cur_off = placed_off + t.byte_len
+        if t.byte_len > 0 and t.byte_len <= 9223372036854775807 - placed_off:
+            cur_off = placed_off + t.byte_len
+        else:
+            cur_off = placed_off
         i = i + 1
     # Flush the final chunk (even if empty, if we had any tensors).
     if tensors.len() > 0:
@@ -178,15 +184,16 @@ fn _nibble_to_hex(n: i64) -> text:
 # `str.get(i)` method (the shared `std.common.crypto.types.bytes_to_hex`
 # uses "abcdef".get(i) which breaks interpreter mode).
 fn _bytes_to_hex(bytes: [u8]) -> text:
-    var out = ""
+    var parts: [text] = []
     var i = 0
     while i < bytes.len():
         val b: i64 = bytes[i] as i64
         val hi = (b / 16) & 0xF
         val lo = b & 0xF
-        out = out + _nibble_to_hex(hi) + _nibble_to_hex(lo)
+        parts.push(_nibble_to_hex(hi))
+        parts.push(_nibble_to_hex(lo))
         i = i + 1
-    out
+    parts.join("")
 
 # SHA-256 of a byte buffer, returned as 64-char lowercase hex. Thin wrapper
 # over `std.common.crypto.sha256.sha256_bytes` with a local hex formatter.
