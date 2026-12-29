@@ -1,0 +1,47 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_casts_and_units_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for native_optional_unit_operand_refused_2026-12-25:
+Verifies that:
+1. Optional units support ordering (`<`, `>`) and subtraction/multiplication
+   once opened under Decision 34.
+2. An absent (`nil`) optional unit operand traps at runtime instead of
+   operating on a garbage address.
+3. Equality/presence checks (`a == nil`, `a != nil`) on an unopened optional
+   unit still work without triggering `W-UNIT-EQ-MIXED`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "native optional unit operand prevention":
+    if host_os() == "linux":
+        it "supports ordering, subtraction, scalar multiplication, and presence checks on optional units":
+            val src = (
+                "unit Dist: i64 as dd\n" +
+                "fn main():\n" +
+                "    val a: Dist? = Dist(6)\n" +
+                "    val n: Dist? = nil\n" +
+                "    val diff = (a - Dist(2)).value\n" +
+                "    val scaled = (a * 3).value\n" +
+                "    val lt_ok = if a < Dist(10): 1 else: 0\n" +
+                "    val nil_ok = if n == nil and a != nil: 1 else: 0\n" +
+                "    print diff.to_text() + \" \" + scaled.to_text() + \" \" + lt_ok.to_text() + \" \" + nil_ok.to_text()\n"
+            )
+            expect(native_program_output(src, "optional_unit_operand_prev_ok")).to_equal("4 18 1 1\n")
+
+        it "traps at runtime when adding an absent optional unit":
+            val src = (
+                "unit Dist: i64 as dd\n" +
+                "fn main():\n" +
+                "    val a: Dist? = nil\n" +
+                "    print (a + Dist(1)).value.to_text()\n"
+            )
+            val out = native_program_output(src, "optional_unit_operand_prev_absent")
+            expect(out).to_start_with("exit ")
+
+    it "pins opened-local unit lookup before optional declared-type bailout":
+        val src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_casts_and_units_v1.spl")
+        expect(src).to_contain("case HirTypeKind.Named(known_sym, _):")
+        expect(src).to_contain("val opened_rhs = self.open_operand_v1(rhs_expr, eff_rhs)")
