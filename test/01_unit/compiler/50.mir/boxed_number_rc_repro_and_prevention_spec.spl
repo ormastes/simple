@@ -1,0 +1,786 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/boxed_number_rc_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @tag: unit, compiler, mir, memory
+"""
+# Boxed-number side-table RC: reproducer, prevention, and aliasing safety
+
+Bug: doc/08_tracking/bug/db/native_replaced_boxed_number_never_freed_2026-12-26.sdn
+
+Covers all 4 bug shapes under default AOT LLVM lowering (`free_returned_structs = true`,
+WITHOUT `SIMPLE_NATIVE_TEXT_RC`):
+  1. `Dict<i64, f64>` overwrite + immediate-unbox read loop
+  2. `struct Box<T>` generic field overwrite loop with `f64`
+  3. `struct Box<T>` generic field overwrite loop with wide `i64` (~4e18)
+  4. `class Opt<T>` over `Dict<i64, T>` method storing & reading a `T`
+Plus aliasing & self-overwrite safety:
+  5. `val saved = h[1]; h[1] = next; use(saved)` (no UAF, bounded live boxes)
+  6. `b.v = b.v` self-overwrite (retain-before-release, no UAF)
+  7. `val b2 = b; b.v = next; use(b2.v)` (struct copy retains field, no UAF)
+  8. Pure scalar function emits zero `rt_num_box_rc_*` calls
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.array_move.boxed_number_rc_v1.{boxed_number_rc_v1}
+
+val SRC: text = """
+struct Box<T>:
+    v: T
+
+class Opt<T>:
+    d: Dict<i64, T>
+
+    me put(x: T):
+        self.d[1] = x
+
+    fn fetch() -> T:
+        self.d[1]
+
+    me swap_return_old(next: T) -> T:
+        val saved = self.d[1]
+        self.d[1] = next
+        saved
+
+fn dict_f64_loop(n: i64) -> f64:
+    var h: Dict<i64, f64> = {1: 0.0}
+    var s = 0.0
+    for i in 0..n:
+        h[1] = 0.5 + i as f64
+        s = s + h[1]
+    s
+
+fn box_f64_loop(n: i64) -> f64:
+    var b: Box<f64> = Box(v: 0.0)
+    var s = 0.0
+    for i in 0..n:
+        b.v = 0.5 + i as f64
+        s = s + b.v
+    s
+
+fn box_wide_i64_loop(n: i64) -> i64:
+    var b: Box<i64> = Box(v: 4000000000000000000)
+    var s: i64 = 0
+    for i in 0..n:
+        b.v = 4000000000000000000 + i
+        s = b.v
+    s
+
+fn opt_dict_loop(n: i64) -> f64:
+    var o: Opt<f64> = Opt(d: {1: 0.0})
+    var s = 0.0
+    for i in 0..n:
+        o.put(0.5 + i as f64)
+        s = s + o.fetch()
+    s
+
+fn dict_alias_read() -> f64:
+    var h: Dict<i64, f64> = {1: 12.5}
+    val saved = h[1]
+    h[1] = 99.25
+    saved + h[1]
+
+fn opt_boxed_alias_swap() -> f64:
+    var o: Opt<f64> = Opt(d: {1: 12.5})
+    val old = o.swap_return_old(99.25)
+    old + o.fetch()
+
+fn box_self_overwrite() -> f64:
+    var b: Box<f64> = Box(v: 7.5)
+    b.v = b.v
+    b.v
+
+fn box_copy_alias() -> f64:
+    var b: Box<f64> = Box(v: 3.25)
+    val b2 = b
+    b.v = 8.75
+    b2.v + b.v
+
+fn pure_scalar_add(a: i64, b: i64) -> i64:
+    a + b
+
+@noalloc
+fn noalloc_id(x: i64) -> i64:
+    x
+
+fn call_noalloc_on_boxed() -> f64:
+    var b: Box<f64> = Box(v: 4.5)
+    val raw_word = noalloc_id(b.v as i64)
+    b.v = 9.5
+    b.v
+
+fn nested_lambda_boxed() -> f64:
+    val f = \x: x + 1.5
+    f(2.5)
+"""
+
+fn fn_short_name(name: text) -> text:
+    val dot = name.rfind(".")
+    val s = if dot >= 0: name.substring(dot + 1, name.len()) else: name
+    var last = s
+    for part in s.split("::"):
+        last = part
+    last
+
+fn callee_name_of(op: MirOperand) -> text:
+    match op.kind:
+        case Const(v, _):
+            match v:
+                case Str(s): s
+                case _: ""
+        case _: ""
+
+fn count_calls(f: MirFunction, target: text) -> i64:
+    var n: i64 = 0
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case Call(_, fo, _):
+                    if callee_name_of(fo) == target:
+                        n = n + 1
+                case _: ()
+    n
+
+fn lower_default_aot() -> Dict<text, MirFunction>:
+    var hl = HirLowering.with_filename("app/boxed_num_rc.spl")
+    val hir = hl.lower_module(parse_full_frontend(SRC, "app/boxed_num_rc.spl", "app.boxed_num_rc", Logger(level: 0)))
+    var mods: Dict<text, HirModule> = {}
+    mods["app.boxed_num_rc"] = hir
+    var ml = MirLowering.new(hir.symbols)
+    ml.free_returned_structs = true
+    ml.free_param_struct_copies = true
+    ml.prescan_module_struct_names(mods, "app.boxed_num_rc")
+    ml.prescan_literal_lend_closure_v1(mods)
+    val mir_mod = ml.lower_module(hir)
+    var out: Dict<text, MirFunction> = {}
+    for f in mir_mod.functions.values():
+        out[fn_short_name(f.name)] = f
+        out[f.name] = f
+    out
+
+# Faithful boxed-number RC + Dict + Struct MIR simulator.
+# Boxed numbers are represented as negative handles `-10000 - id` (id >= 1),
+# dicts as `-2000000 - id`, structs as `-3000000 - id`.
+# Every share/retain/release checks liveness and catches UAF & double-free.
+class NumRcSim:
+    num_alive: [bool]
+    num_rc: [i64]
+    num_val: [i64]
+    live_nums: i64
+    peak_nums: i64
+    total_born: i64
+    dicts: [Dict<i64, i64>]
+    structs: [[i64]]
+    err: text
+
+fn sim_new() -> NumRcSim:
+    NumRcSim(
+        num_alive: [false],
+        num_rc: [0],
+        num_val: [0],
+        live_nums: 0,
+        peak_nums: 0,
+        total_born: 0,
+        dicts: [{}],
+        structs: [[]],
+        err: ""
+    )
+
+fn sim_fail(s: NumRcSim, msg: text):
+    if s.err == "":
+        s.err = msg
+
+fn sim_num_id(handle: i64) -> i64:
+    if handle <= -10001 and handle > -1000000:
+        return -10000 - handle
+    -1
+
+fn sim_dict_id(handle: i64) -> i64:
+    if handle <= -2000001 and handle > -3000000:
+        return -2000000 - handle
+    -1
+
+fn sim_struct_id(handle: i64) -> i64:
+    if handle <= -3000001 and handle > -4000000:
+        return -3000000 - handle
+    -1
+
+fn sim_alloc_num(s: NumRcSim, payload: i64) -> i64:
+    val id = s.num_alive.len()
+    s.num_alive.push(true)
+    s.num_rc.push(0)
+    s.num_val.push(payload)
+    s.live_nums = s.live_nums + 1
+    s.total_born = s.total_born + 1
+    if s.live_nums > s.peak_nums:
+        s.peak_nums = s.live_nums
+    -10000 - id
+
+fn sim_num_share_fresh(s: NumRcSim, h: i64) -> i64:
+    val id = sim_num_id(h)
+    if id < 1 or id >= s.num_alive.len():
+        return 0
+    if not s.num_alive[id]:
+        sim_fail(s, "share_fresh on dead num box {id}")
+        return 0
+    if s.num_rc[id] != 0:
+        return 0
+    s.num_rc[id] = 1
+    1
+
+fn sim_num_retain(s: NumRcSim, h: i64) -> i64:
+    val id = sim_num_id(h)
+    if id < 1 or id >= s.num_alive.len():
+        return 0
+    if not s.num_alive[id]:
+        sim_fail(s, "UAF: retain on freed num box {id}")
+        return 0
+    if s.num_rc[id] <= 0:
+        return 0
+    s.num_rc[id] = s.num_rc[id] + 1
+    1
+
+fn sim_num_release(s: NumRcSim, h: i64) -> i64:
+    val id = sim_num_id(h)
+    if id < 1 or id >= s.num_alive.len():
+        return 0
+    if not s.num_alive[id]:
+        sim_fail(s, "DOUBLE-FREE: release on already-freed num box {id}")
+        return 0
+    if s.num_rc[id] <= 0:
+        return 0
+    val next = s.num_rc[id] - 1
+    s.num_rc[id] = next
+    if next == 0:
+        s.num_alive[id] = false
+        s.live_nums = s.live_nums - 1
+    1
+
+fn sim_num_read(s: NumRcSim, h: i64, ctx: text) -> i64:
+    val id = sim_num_id(h)
+    if id >= 1 and id < s.num_alive.len():
+        if not s.num_alive[id]:
+            sim_fail(s, "UAF: read dead num box {id} in {ctx}")
+            return 0
+        return s.num_val[id]
+    h
+
+fn sim_op_val(op: MirOperand, reg: Dict<i64, i64>) -> i64:
+    match op.kind:
+        case Copy(l): reg.get(l.id) ?? 0
+        case Move(l): reg.get(l.id) ?? 0
+        case Const(v, _):
+            match v:
+                case Int(n): n
+                case Float(f): (f * 100.0) as i64
+                case Bool(b): if b: 1 else: 0
+                case Zero: 0
+                case _: 0
+
+fn sim_rt_call(s: NumRcSim, name: text, args: [i64]) -> i64:
+    if name == "rt_value_float":
+        return sim_alloc_num(s, if args.len() > 0: args[0] else: 0)
+    if name == "rt_value_int_wide":
+        val v = if args.len() > 0: args[0] else: 0
+        if v >= 1152921504606846976 or v < -1152921504606846976:
+            return sim_alloc_num(s, v)
+        return v
+    if name == "rt_value_u64" or name == "rt_value_u64_compact":
+        return sim_alloc_num(s, if args.len() > 0: args[0] else: 0)
+    if name == "rt_value_int":
+        return if args.len() > 0: args[0] else: 0
+    if name == "rt_value_as_float" or name == "rt_value_as_int_wide" or name == "rt_value_as_u64" or name == "rt_value_unbox_int" or name == "rt_value_as_int":
+        return sim_num_read(s, if args.len() > 0: args[0] else: 0, name)
+    if name == "rt_num_box_rc_share_fresh":
+        return sim_num_share_fresh(s, if args.len() > 0: args[0] else: 0)
+    if name == "rt_num_box_rc_retain":
+        return sim_num_retain(s, if args.len() > 0: args[0] else: 0)
+    if name == "rt_num_box_rc_release":
+        return sim_num_release(s, if args.len() > 0: args[0] else: 0)
+    if name == "rt_dict_new":
+        val did = s.dicts.len()
+        s.dicts.push({})
+        return -2000000 - did
+    if name == "rt_dict_set" or name == "rt_dict_set_i64_raw" or name == "rt_dict_insert":
+        if args.len() >= 3:
+            val did = sim_dict_id(args[0])
+            if did >= 1 and did < s.dicts.len():
+                var d = s.dicts[did]
+                val k = args[1]
+                val v = args[2]
+                if d.contains(k):
+                    val old = d[k]
+                    _ = sim_num_retain(s, v)
+                    d[k] = v
+                    s.dicts[did] = d
+                    _ = sim_num_release(s, old)
+                else:
+                    _ = sim_num_retain(s, k)
+                    _ = sim_num_retain(s, v)
+                    d[k] = v
+                    s.dicts[did] = d
+        return 1
+    if name == "rt_dict_get" or name == "rt_dict_get_i64_raw":
+        if args.len() >= 2:
+            val did = sim_dict_id(args[0])
+            if did >= 1 and did < s.dicts.len():
+                return s.dicts[did].get(args[1]) ?? 0
+        return 0
+    if name == "rt_free":
+        return 0
+    if name == "rt_option_some" or name == "rt_enum_new":
+        val payload = if args.len() > 0: args[args.len() - 1] else: 0
+        val sid = s.structs.len()
+        s.structs.push([payload])
+        return -3000000 - sid
+    if name == "rt_unwrap_or_trap" or name == "rt_unwrap_or_self" or name == "rt_enum_payload":
+        if args.len() > 0:
+            val sid = sim_struct_id(args[0])
+            if sid >= 1 and sid < s.structs.len() and s.structs[sid].len() > 0:
+                return s.structs[sid][0]
+            return args[0]
+        return 0
+    if name == "rt_array_new" or name == "rt_array_new_with_cap":
+        val sid = s.structs.len()
+        s.structs.push([])
+        return -3000000 - sid
+    if name == "rt_array_push":
+        if args.len() >= 2:
+            val sid = sim_struct_id(args[0])
+            if sid >= 1 and sid < s.structs.len():
+                var elems = s.structs[sid]
+                elems.push(args[1])
+                s.structs[sid] = elems
+        return 1
+    if name == "rt_array_pop":
+        if args.len() >= 1:
+            val sid = sim_struct_id(args[0])
+            if sid >= 1 and sid < s.structs.len() and s.structs[sid].len() > 0:
+                var elems = s.structs[sid]
+                val last = elems[elems.len() - 1]
+                var trimmed: [i64] = []
+                var k: i64 = 0
+                while k < elems.len() - 1:
+                    trimmed.push(elems[k])
+                    k = k + 1
+                s.structs[sid] = trimmed
+                return last
+        return 0
+    0
+
+fn sim_run_fn(s: NumRcSim, fns: Dict<text, MirFunction>, fname: text, args: [i64], depth: i64) -> i64:
+    if depth > 16 or s.err != "":
+        return 0
+    val f_opt = fns.get(fname)
+    if f_opt.is_none():
+        sim_fail(s, "missing function {fname}")
+        return 0
+    val f = f_opt ?? fns[fname]
+    var reg: Dict<i64, i64> = {}
+    var slots: Dict<i64, i64> = {}
+    var ltypes: Dict<i64, MirType> = {}
+    var arg_i: i64 = 0
+    for l in f.locals:
+        ltypes[l.id.id] = l.type_
+        match l.kind:
+            case LocalKind.Arg(_):
+                reg[l.id.id] = if arg_i < args.len(): args[arg_i] else: 0
+                arg_i = arg_i + 1
+            case _: ()
+    var idx_of: Dict<i64, i64> = {}
+    var bi: i64 = 0
+    while bi < f.blocks.len():
+        idx_of[f.blocks[bi].id.id] = bi
+        bi = bi + 1
+    var cur = idx_of.get(f.entry_block.id) ?? 0
+    var steps: i64 = 0
+    while steps < 200000 and s.err == "":
+        steps = steps + 1
+        val blk = f.blocks[cur]
+        for inst in blk.instructions:
+            if s.err != "":
+                return 0
+            match inst.kind:
+                case Const(d, v, _):
+                    reg[d.id] = match v:
+                        case Int(n): n
+                        case Float(fv): (fv * 100.0) as i64
+                        case Bool(b): if b: 1 else: 0
+                        case Zero: 0
+                        case _: 0
+                case Copy(d, src): reg[d.id] = reg.get(src.id) ?? 0
+                case Move(d, src): reg[d.id] = reg.get(src.id) ?? 0
+                case Cast(d, o, ty):
+                    val raw = sim_op_val(o, reg)
+                    var src_is_int = false
+                    match o.kind:
+                        case Copy(sl) | Move(sl):
+                            if val st = ltypes.get(sl.id):
+                                match st.kind:
+                                    case I64 | I32 | U64 | U32: src_is_int = true
+                                    case _: ()
+                        case Const(_, st):
+                            match st.kind:
+                                case I64 | I32 | U64 | U32: src_is_int = true
+                                case _: ()
+                    reg[d.id] = match ty.kind:
+                        case F64: if src_is_int: raw * 100 else: raw
+                        case _: raw
+                case Bitcast(d, o, _): reg[d.id] = sim_op_val(o, reg)
+                case BinOp(d, op, l, r):
+                    val x = sim_op_val(l, reg)
+                    val y = sim_op_val(r, reg)
+                    reg[d.id] = match op:
+                        case Add: x + y
+                        case Sub: x - y
+                        case Mul: x * y
+                        case Lt: if x < y: 1 else: 0
+                        case Gt: if x > y: 1 else: 0
+                        case Le: if x <= y: 1 else: 0
+                        case Ge: if x >= y: 1 else: 0
+                        case Eq: if x == y: 1 else: 0
+                        case Ne: if x != y: 1 else: 0
+                        case BitAnd: x & y
+                        case BitOr: x | y
+                        case _: 0
+                case CheckedBinOp(d, op, l, r):
+                    val x = sim_op_val(l, reg)
+                    val y = sim_op_val(r, reg)
+                    reg[d.id] = match op:
+                        case Add: x + y
+                        case Sub: x - y
+                        case _: 0
+                case UnaryOp(d, _, o):
+                    reg[d.id] = if sim_op_val(o, reg) == 0: 1 else: 0
+                case Alloc(d, _): reg[d.id] = -1 - d.id
+                case Store(p, o): slots[sim_op_val(p, reg)] = sim_op_val(o, reg)
+                case Load(d, p): reg[d.id] = slots.get(sim_op_val(p, reg)) ?? 0
+                case Aggregate(d, _, ops):
+                    var fs: [i64] = []
+                    for o in ops:
+                        val v = sim_op_val(o, reg)
+                        _ = sim_num_read(s, v, "aggregate")
+                        fs.push(v)
+                    val sid = s.structs.len()
+                    s.structs.push(fs)
+                    reg[d.id] = -3000000 - sid
+                case GetField(d, base, field):
+                    val sid = sim_struct_id(sim_op_val(base, reg))
+                    if sid >= 1 and sid < s.structs.len() and field < s.structs[sid].len():
+                        reg[d.id] = s.structs[sid][field]
+                    else:
+                        reg[d.id] = 0
+                case SetField(base, field, v):
+                    val sid = sim_struct_id(sim_op_val(base, reg))
+                    val sv = sim_op_val(v, reg)
+                    _ = sim_num_read(s, sv, "set_field")
+                    if sid >= 1 and sid < s.structs.len() and field < s.structs[sid].len():
+                        var fs = s.structs[sid]
+                        fs[field] = sv
+                        s.structs[sid] = fs
+                case Call(dest, fo, call_args):
+                    val cname = callee_name_of(fo)
+                    var cvals: [i64] = []
+                    for ca in call_args:
+                        cvals.push(sim_op_val(ca, reg))
+                    val res = if fo.call_origin == MirCallOrigin.Source:
+                        sim_run_fn(s, fns, fn_short_name(cname), cvals, depth + 1)
+                    else:
+                        sim_rt_call(s, cname, cvals)
+                    if val d = dest:
+                        reg[d.id] = res
+                case CallIndirect(dest, ptr_op, call_args, _):
+                    val target_name = callee_name_of(ptr_op)
+                    var cvals: [i64] = []
+                    for ca in call_args:
+                        cvals.push(sim_op_val(ca, reg))
+                    val res = sim_run_fn(s, fns, fn_short_name(target_name), cvals, depth + 1)
+                    if val d = dest:
+                        reg[d.id] = res
+                case DecisionProbe(_, _, _, _, _, _) | ConditionProbe(_, _, _, _, _, _, _, _): ()
+                case DebugValue(_, _) | Nop | Drop(_): ()
+                case _: ()
+        match blk.terminator:
+            case Goto(t): cur = idx_of[t.id]
+            case If(c, t, e): cur = if sim_op_val(c, reg) != 0: idx_of[t.id] else: idx_of[e.id]
+            case Ret(v):
+                if val x = v:
+                    return sim_op_val(x, reg)
+                return 0
+            case Switch(v, cases, dflt):
+                val sv = sim_op_val(v, reg)
+                var nx = dflt.id
+                for c in cases:
+                    if c.value == sv:
+                        nx = c.target.id
+                cur = idx_of[nx]
+            case _:
+                sim_fail(s, "unmodelled terminator in {fname}")
+                return 0
+    sim_fail(s, "step limit exceeded in {fname}")
+    0
+
+describe "boxed_number_rc_v1 MIR pass (reproducer, prevention, and aliasing)":
+    val fns = lower_default_aot()
+
+    it "reclaims replaced f64 boxes in Dict<i64, f64> overwrite loop with bounded peak":
+        val f = fns["dict_f64_loop"]
+        expect(count_calls(f, "rt_num_box_rc_share_fresh") > 0).to_equal(true)
+        expect(count_calls(f, "rt_num_box_rc_retain")).to_equal(0)
+        expect(count_calls(f, "rt_num_box_rc_release") > 0).to_equal(true)
+        val sim = sim_new()
+        val _res = sim_run_fn(sim, fns, "dict_f64_loop", [200], 0)
+        expect(sim.err).to_equal("")
+        expect(sim.total_born >= 200).to_equal(true)
+        expect(sim.peak_nums <= 4).to_equal(true)
+        expect(sim.live_nums <= 2).to_equal(true)
+
+    it "reclaims replaced f64 boxes in struct Box<T> generic field overwrite loop":
+        val f = fns["box_f64_loop"]
+        expect(count_calls(f, "rt_num_box_rc_share_fresh") > 0).to_equal(true)
+        expect(count_calls(f, "rt_num_box_rc_retain") > 0).to_equal(true)
+        expect(count_calls(f, "rt_num_box_rc_release") > 0).to_equal(true)
+        val sim = sim_new()
+        val _res = sim_run_fn(sim, fns, "box_f64_loop", [200], 0)
+        expect(sim.err).to_equal("")
+        expect(sim.total_born >= 200).to_equal(true)
+        expect(sim.peak_nums <= 4).to_equal(true)
+        expect(sim.live_nums <= 2).to_equal(true)
+
+    it "reclaims replaced wide i64 (~4e18) boxes in struct Box<T> overwrite loop":
+        val f = fns["box_wide_i64_loop"]
+        expect(count_calls(f, "rt_num_box_rc_share_fresh") > 0).to_equal(true)
+        expect(count_calls(f, "rt_num_box_rc_release") > 0).to_equal(true)
+        val sim = sim_new()
+        val res = sim_run_fn(sim, fns, "box_wide_i64_loop", [200], 0)
+        expect(sim.err).to_equal("")
+        expect(sim.total_born >= 200).to_equal(true)
+        expect(sim.peak_nums <= 4).to_equal(true)
+        expect(res).to_equal(4000000000000000199)
+
+    it "reclaims replaced T boxes across class Opt<T> methods over Dict<i64, T>":
+        val sim = sim_new()
+        val _res = sim_run_fn(sim, fns, "opt_dict_loop", [200], 0)
+        expect(sim.err).to_equal("")
+        expect(sim.total_born >= 200).to_equal(true)
+        expect(sim.peak_nums <= 5).to_equal(true)
+        expect(sim.live_nums <= 2).to_equal(true)
+
+    it "keeps aliased dict value alive across overwrite (val saved = h[1]; h[1] = next)":
+        val sim = sim_new()
+        val res = sim_run_fn(sim, fns, "dict_alias_read", [], 0)
+        expect(sim.err).to_equal("")
+        # 12.5 + 99.25 = 111.75 (scaled by 100 in sim -> 11175)
+        expect(res).to_equal(11175)
+        expect(sim.live_nums <= 1).to_equal(true)
+
+    it "keeps boxed generic T alias alive across dict overwrite in Opt<T>.swap_return_old":
+        val sim = sim_new()
+        val res = sim_run_fn(sim, fns, "opt_boxed_alias_swap", [], 0)
+        expect(sim.err).to_equal("")
+        expect(res).to_equal(11175)
+        expect(sim.live_nums <= 1).to_equal(true)
+
+    it "handles self-overwrite b.v = b.v safely without UAF":
+        val sim = sim_new()
+        val res = sim_run_fn(sim, fns, "box_self_overwrite", [], 0)
+        expect(sim.err).to_equal("")
+        expect(res).to_equal(750)
+
+    it "keeps copied struct field alive across original overwrite (val b2 = b; b.v = next; b2.v)":
+        val sim = sim_new()
+        val res = sim_run_fn(sim, fns, "box_copy_alias", [], 0)
+        expect(sim.err).to_equal("")
+        # 3.25 + 8.75 = 12.00 (scaled by 100 -> 1200)
+        expect(res).to_equal(1200)
+
+    it "emits zero rt_num_box_rc calls for pure scalar integer functions":
+        val f = fns["pure_scalar_add"]
+        expect(count_calls(f, "rt_num_box_rc_share_fresh")).to_equal(0)
+        expect(count_calls(f, "rt_num_box_rc_retain")).to_equal(0)
+        expect(count_calls(f, "rt_num_box_rc_release")).to_equal(0)
+
+    it "P0-1: retains values from rt_unwrap_or_trap and rt_array_pop stored into Box.v across overwrite":
+        # Synthetic MIR matching `val x = opt.unwrap(); b.v = x; b.v = 2.5; use(x)`
+        # and `val y = arr.pop(); b.v = y; b.v = 3.5; use(y)` directly run through boxed_number_rc_v1.
+        val i64_ty = MirType.i64()
+        val f64_ty = MirType.f64()
+        val fn_sig_1 = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [i64_ty], return_type: i64_ty, is_variadic: false)))
+        val fn_sig_2 = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [i64_ty, i64_ty], return_type: i64_ty, is_variadic: false)))
+        val rt_f = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_value_float"), fn_sig_1), call_origin: MirCallOrigin.Runtime)
+        val rt_some = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_option_some"), fn_sig_1), call_origin: MirCallOrigin.Runtime)
+        val rt_unwrap = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_unwrap_or_trap"), fn_sig_1), call_origin: MirCallOrigin.Runtime)
+        val rt_arr_new = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_new"), fn_sig_1), call_origin: MirCallOrigin.Runtime)
+        val rt_arr_push = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_push"), fn_sig_2), call_origin: MirCallOrigin.Runtime)
+        val rt_arr_pop = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_pop"), fn_sig_1), call_origin: MirCallOrigin.Runtime)
+        val rt_unbox = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_value_as_float"), fn_sig_1), call_origin: MirCallOrigin.Runtime)
+        val locals: [MirLocal] = [
+            MirLocal(id: LocalId(id: 0), name: Some("f1"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: LocalId(id: 1), name: Some("opt"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: LocalId(id: 2), name: Some("x"), type_: i64_ty, kind: LocalKind.Var, is_ghost: false),
+            MirLocal(id: LocalId(id: 3), name: Some("box"), type_: MirType(kind: MirTypeKind.Struct(SymbolId(id: 1))), kind: LocalKind.Var, is_ghost: false),
+            MirLocal(id: LocalId(id: 4), name: Some("f2"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: LocalId(id: 5), name: Some("arr"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: LocalId(id: 6), name: Some("y"), type_: i64_ty, kind: LocalKind.Var, is_ghost: false),
+            MirLocal(id: LocalId(id: 7), name: Some("f3"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: LocalId(id: 8), name: Some("ux"), type_: f64_ty, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: LocalId(id: 9), name: Some("uy"), type_: f64_ty, kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: LocalId(id: 10), name: Some("sum"), type_: f64_ty, kind: LocalKind.Temp, is_ghost: false)
+        ]
+        val insts: [MirInst] = [
+            MirInst(kind: MirInstKind.Call(Some(LocalId(id: 0)), rt_f, [mir_operand_const_float(1.5)]), span: None),
+            MirInst(kind: MirInstKind.Call(Some(LocalId(id: 1)), rt_some, [mir_operand_copy(LocalId(id: 0))]), span: None),
+            MirInst(kind: MirInstKind.Call(Some(LocalId(id: 2)), rt_unwrap, [mir_operand_copy(LocalId(id: 1))]), span: None),
+            MirInst(kind: MirInstKind.Aggregate(LocalId(id: 3), AggregateKind.Struct(SymbolId(id: 1)), [mir_operand_copy(LocalId(id: 2))]), span: None),
+            MirInst(kind: MirInstKind.Call(Some(LocalId(id: 4)), rt_f, [mir_operand_const_float(2.5)]), span: None),
+            MirInst(kind: MirInstKind.SetField(mir_operand_copy(LocalId(id: 3)), 0, mir_operand_copy(LocalId(id: 4))), span: None),
+            MirInst(kind: MirInstKind.Call(Some(LocalId(id: 5)), rt_arr_new, [mir_operand_const_int(4)]), span: None),
+            MirInst(kind: MirInstKind.Call(None, rt_arr_push, [mir_operand_copy(LocalId(id: 5)), mir_operand_copy(LocalId(id: 4))]), span: None),
+            MirInst(kind: MirInstKind.Call(Some(LocalId(id: 6)), rt_arr_pop, [mir_operand_copy(LocalId(id: 5))]), span: None),
+            MirInst(kind: MirInstKind.SetField(mir_operand_copy(LocalId(id: 3)), 0, mir_operand_copy(LocalId(id: 6))), span: None),
+            MirInst(kind: MirInstKind.Call(Some(LocalId(id: 7)), rt_f, [mir_operand_const_float(3.5)]), span: None),
+            MirInst(kind: MirInstKind.SetField(mir_operand_copy(LocalId(id: 3)), 0, mir_operand_copy(LocalId(id: 7))), span: None),
+            MirInst(kind: MirInstKind.Call(Some(LocalId(id: 8)), rt_unbox, [mir_operand_copy(LocalId(id: 2))]), span: None),
+            MirInst(kind: MirInstKind.Call(Some(LocalId(id: 9)), rt_unbox, [mir_operand_copy(LocalId(id: 6))]), span: None),
+            MirInst(kind: MirInstKind.BinOp(LocalId(id: 10), MirBinOp.Add, mir_operand_copy(LocalId(id: 8)), mir_operand_copy(LocalId(id: 9))), span: None)
+        ]
+        val raw_fn = MirFunction(
+            symbol: SymbolId(id: 901),
+            name: "p01_unwrap_pop",
+            signature: MirSignature(params: [], return_type: f64_ty, is_variadic: false),
+            locals: locals,
+            blocks: [MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: insts, terminator: MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: 10)))))],
+            entry_block: BlockId(id: 0),
+            span: Span.empty(),
+            generic_params: [],
+            is_generic_template: false,
+            specialization_of: None,
+            type_bindings: {}
+        )
+        val pass_fn = boxed_number_rc_v1(raw_fn)
+        var syn_fns: Dict<text, MirFunction> = {}
+        syn_fns["p01_unwrap_pop"] = pass_fn
+        val sim = sim_new()
+        val res = sim_run_fn(sim, syn_fns, "p01_unwrap_pop", [], 0)
+        expect(sim.err).to_equal("")
+        # 1.5 + 2.5 = 4.0 (scaled by 100 -> 400)
+        expect(res).to_equal(400)
+
+    it "P0-2: noalloc callee emits zero runtime calls and caller retains instead of blindly adopting":
+        val f_noalloc = fns["noalloc_id"]
+        expect(count_calls(f_noalloc, "rt_num_box_rc_share_fresh")).to_equal(0)
+        expect(count_calls(f_noalloc, "rt_num_box_rc_retain")).to_equal(0)
+        expect(count_calls(f_noalloc, "rt_num_box_rc_release")).to_equal(0)
+        # Direct synthetic caller calling @noalloc noalloc_id with a boxed float and returning it:
+        val i64_ty = MirType.i64()
+        val fn_sig_1 = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [i64_ty], return_type: i64_ty, is_variadic: false)))
+        val rt_f = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_value_float"), fn_sig_1), call_origin: MirCallOrigin.Runtime)
+        val src_noalloc = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("noalloc_id"), fn_sig_1), call_origin: MirCallOrigin.Source)
+        val rt_unbox = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_value_as_float"), fn_sig_1), call_origin: MirCallOrigin.Runtime)
+        val raw_caller = MirFunction(
+            symbol: SymbolId(id: 902),
+            name: "p02_caller",
+            signature: MirSignature(params: [], return_type: MirType.f64(), is_variadic: false),
+            locals: [
+                MirLocal(id: LocalId(id: 0), name: Some("f0"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("got"), type_: i64_ty, kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("out"), type_: MirType.f64(), kind: LocalKind.Temp, is_ghost: false)
+            ],
+            blocks: [MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: [
+                MirInst(kind: MirInstKind.Call(Some(LocalId(id: 0)), rt_f, [mir_operand_const_float(6.25)]), span: None),
+                MirInst(kind: MirInstKind.Call(Some(LocalId(id: 1)), src_noalloc, [mir_operand_copy(LocalId(id: 0))]), span: None),
+                # Overwrite f0 BEFORE unboxing got: without retaining got from @noalloc callee,
+                # overwriting f0 frees 6.25 and rt_value_as_float(got) would UAF!
+                MirInst(kind: MirInstKind.Call(Some(LocalId(id: 0)), rt_f, [mir_operand_const_float(1.0)]), span: None),
+                MirInst(kind: MirInstKind.Call(Some(LocalId(id: 2)), rt_unbox, [mir_operand_copy(LocalId(id: 1))]), span: None)
+            ], terminator: MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: 2)))))],
+            entry_block: BlockId(id: 0),
+            span: Span.empty(),
+            generic_params: [],
+            is_generic_template: false,
+            specialization_of: None,
+            type_bindings: {}
+        )
+        var noalloc_set: Dict<text, bool> = {}
+        noalloc_set["noalloc_id"] = true
+        val pass_caller = boxed_number_rc_v1(raw_caller, noalloc_set)
+        expect(count_calls(pass_caller, "rt_num_box_rc_retain") >= 1).to_equal(true)
+        var syn_fns: Dict<text, MirFunction> = {}
+        syn_fns["noalloc_id"] = f_noalloc
+        syn_fns["p02_caller"] = pass_caller
+        val sim = sim_new()
+        val res = sim_run_fn(sim, syn_fns, "p02_caller", [], 0)
+        expect(sim.err).to_equal("")
+        expect(res).to_equal(625)
+        expect(sim.live_nums).to_equal(0)
+
+    it "P0-2b & P1-3: DecisionProbe does not bail out and CallIndirect balances args/returns with zero leaks":
+        val i64_ty = MirType.i64()
+        val f64_ty = MirType.f64()
+        val fn_sig_1 = MirSignature(params: [i64_ty], return_type: i64_ty, is_variadic: false)
+        val fn_ptr_ty = MirType(kind: MirTypeKind.FuncPtr(fn_sig_1))
+        val rt_f = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_value_float"), fn_ptr_ty), call_origin: MirCallOrigin.Runtime)
+        val rt_unbox = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_value_as_float"), fn_ptr_ty), call_origin: MirCallOrigin.Runtime)
+        val callee_raw = MirFunction(
+            symbol: SymbolId(id: 903),
+            name: "p13_callee",
+            signature: fn_sig_1,
+            locals: [
+                MirLocal(id: LocalId(id: 0), name: Some("x"), type_: i64_ty, kind: LocalKind.Arg(0), is_ghost: false)
+            ],
+            blocks: [MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: [
+                MirInst(kind: MirInstKind.DecisionProbe(1, "d1", mir_operand_const_bool(true), "a.spl", 1, 1), span: None)
+            ], terminator: MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: 0)))))],
+            entry_block: BlockId(id: 0),
+            span: Span.empty(),
+            generic_params: [],
+            is_generic_template: false,
+            specialization_of: None,
+            type_bindings: {}
+        )
+        val callee_pass = boxed_number_rc_v1(callee_raw)
+        # DecisionProbe MUST NOT cause bailout: callee retains borrowed arg on Ret!
+        expect(count_calls(callee_pass, "rt_num_box_rc_retain")).to_equal(1)
+
+        val ptr_op = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("p13_callee"), fn_ptr_ty), call_origin: MirCallOrigin.Source)
+        val caller_raw = MirFunction(
+            symbol: SymbolId(id: 904),
+            name: "p13_caller",
+            signature: MirSignature(params: [], return_type: f64_ty, is_variadic: false),
+            locals: [
+                MirLocal(id: LocalId(id: 0), name: Some("f0"), type_: i64_ty, kind: LocalKind.Temp, is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("r"), type_: i64_ty, kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("u"), type_: f64_ty, kind: LocalKind.Temp, is_ghost: false)
+            ],
+            blocks: [MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: [
+                MirInst(kind: MirInstKind.Call(Some(LocalId(id: 0)), rt_f, [mir_operand_const_float(5.5)]), span: None),
+                MirInst(kind: MirInstKind.CallIndirect(Some(LocalId(id: 1)), ptr_op, [mir_operand_copy(LocalId(id: 0))], fn_sig_1), span: None),
+                MirInst(kind: MirInstKind.Call(Some(LocalId(id: 2)), rt_unbox, [mir_operand_copy(LocalId(id: 1))]), span: None)
+            ], terminator: MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: 2)))))],
+            entry_block: BlockId(id: 0),
+            span: Span.empty(),
+            generic_params: [],
+            is_generic_template: false,
+            specialization_of: None,
+            type_bindings: {}
+        )
+        val caller_pass = boxed_number_rc_v1(caller_raw)
+        # CallIndirect borrows args and adopts return +1: zero extra retain in caller!
+        expect(count_calls(caller_pass, "rt_num_box_rc_retain")).to_equal(0)
+        var syn_fns: Dict<text, MirFunction> = {}
+        syn_fns["p13_callee"] = callee_pass
+        syn_fns["p13_caller"] = caller_pass
+        val sim = sim_new()
+        val res = sim_run_fn(sim, syn_fns, "p13_caller", [], 0)
+        expect(sim.err).to_equal("")
+        expect(res).to_equal(550)
+        expect(sim.live_nums).to_equal(0)

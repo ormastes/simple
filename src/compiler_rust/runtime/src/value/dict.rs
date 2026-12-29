@@ -111,6 +111,21 @@ unsafe fn dict_alloc_slots(capacity: u64) -> *mut RuntimeValue {
     data
 }
 
+pub(super) unsafe fn dict_free_slots_and_release(data: *mut RuntimeValue, capacity: u64) {
+    if data.is_null() {
+        return;
+    }
+    for i in 0..capacity as usize {
+        let k = *data.add(i * 2);
+        if !k.is_nil() {
+            let v = *data.add(i * 2 + 1);
+            super::rc_graph::rt_num_box_rc_release(k);
+            super::rc_graph::rt_num_box_rc_release(v);
+        }
+    }
+    dict_free_slots(data, capacity);
+}
+
 pub(super) unsafe fn dict_free_slots(data: *mut RuntimeValue, capacity: u64) {
     if data.is_null() {
         return;
@@ -189,7 +204,7 @@ pub extern "C" fn rt_dict_free(dict: RuntimeValue) {
     // that removed membership may release storage, including aliased handles.
     if !unregister_heap_ptr_checked(ptr as *mut HeapHeader) { return; }
     unsafe {
-        dict_free_slots((*ptr).data, (*ptr).capacity);
+        dict_free_slots_and_release((*ptr).data, (*ptr).capacity);
         let layout = std::alloc::Layout::from_size_align(std::mem::size_of::<RuntimeDict>(), 8).unwrap();
         std::alloc::dealloc(ptr as *mut u8, layout);
     }
@@ -357,14 +372,21 @@ pub extern "C" fn rt_dict_set(dict: RuntimeValue, key: RuntimeValue, value: Runt
             let k = *data_ptr.add(idx * 2);
             if k.is_nil() || (non_float_key && k.to_raw() == key.to_raw()) || keys_equal(k, key) {
                 if k.is_nil() {
-                    // New key: append to the insertion order. A replaced
-                    // key keeps its stamp, so it keeps its position.
+                    // New key: retain key + value and append to the insertion order.
+                    super::rc_graph::rt_num_box_rc_retain(key);
+                    super::rc_graph::rt_num_box_rc_retain(value);
                     (*d).len += 1;
                     *dict_seq(data_ptr, capacity).add(idx) = (*d).next_seq;
                     (*d).next_seq += 1;
+                    *data_ptr.add(idx * 2) = key;
+                    *data_ptr.add(idx * 2 + 1) = value;
+                } else {
+                    // Overwrite: retain NEW before releasing OLD (self-overwrite safe).
+                    let old_val = *data_ptr.add(idx * 2 + 1);
+                    super::rc_graph::rt_num_box_rc_retain(value);
+                    *data_ptr.add(idx * 2 + 1) = value;
+                    super::rc_graph::rt_num_box_rc_release(old_val);
                 }
-                *data_ptr.add(idx * 2) = key;
-                *data_ptr.add(idx * 2 + 1) = value;
                 return true;
             }
         }
@@ -389,8 +411,15 @@ pub extern "C" fn rt_dict_clear(dict: RuntimeValue) -> bool {
     unsafe {
         let capacity = (*d).capacity;
         let data_ptr = (*d).data;
-        for i in 0..(capacity * 2) {
-            *data_ptr.add(i as usize) = RuntimeValue::NIL;
+        for i in 0..capacity as usize {
+            let k = *data_ptr.add(i * 2);
+            let v = *data_ptr.add(i * 2 + 1);
+            *data_ptr.add(i * 2) = RuntimeValue::NIL;
+            *data_ptr.add(i * 2 + 1) = RuntimeValue::NIL;
+            if !k.is_nil() {
+                super::rc_graph::rt_num_box_rc_release(k);
+                super::rc_graph::rt_num_box_rc_release(v);
+            }
         }
         (*d).len = 0;
         (*d).next_seq = 0;
@@ -532,6 +561,8 @@ pub extern "C" fn rt_dict_remove(dict: RuntimeValue, key: RuntimeValue) -> Runti
                     }
                 }
 
+                // Release removed key; value is transferred live to the caller.
+                super::rc_graph::rt_num_box_rc_release(k);
                 return value;
             }
         }
