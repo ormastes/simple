@@ -331,12 +331,16 @@ pub fn module_loader_init():
     _module_surface_keys_by_file = {}
     _in_flight_modules = {}
     _in_flight_val_names = {}
+    _in_flight_deps_modules = {}
+    _in_flight_star_waiters = {}
     module_resolve_cache_reset()
     lazy_env_cache_reset()
     irt_init()
 
 var _in_flight_modules: Dict<text, bool> = {}
 var _in_flight_val_names: Dict<text, bool> = {}
+var _in_flight_deps_modules: Dict<text, bool> = {}
+var _in_flight_star_waiters: Dict<text, [text]> = {}
 
 pub fn module_mark_in_flight(resolved_path: text, decls: [i64]):
     if resolved_path == "":
@@ -353,6 +357,10 @@ pub fn module_clear_in_flight(resolved_path: text):
     if resolved_path == "":
         return
     _in_flight_modules[resolved_path] = false
+    _in_flight_deps_modules[resolved_path] = false
+    if _in_flight_star_waiters.has(resolved_path):
+        val empty_waiters: [text] = []
+        _in_flight_star_waiters[resolved_path] = empty_waiters
 
 # reason: internal module-loader in-flight status predicate across interpreter split modules
 @allow(primitive_api)
@@ -448,10 +456,41 @@ pub fn module_bind_exports_for_caller(module_name: text, caller_file: text):
             caller_file, module_parts[module_parts.len() - 1], owner_file)
     _bind_module_exports(owner_index, owner_file, caller_file, [])
 
+fn _record_in_flight_star_waiter(owner_file: text, caller_file: text):
+    if owner_file == "" or caller_file == "" or caller_file == owner_file:
+        return
+    if not (_in_flight_deps_modules.has(owner_file) and _in_flight_deps_modules[owner_file] == true):
+        return
+    var waiters: [text] = if _in_flight_star_waiters.has(owner_file): _in_flight_star_waiters[owner_file] else: []
+    if not waiters.contains(caller_file):
+        waiters.push(caller_file)
+        _in_flight_star_waiters[owner_file] = waiters
+
+fn _replay_in_flight_star_waiters(resolved_path: text):
+    if resolved_path == "":
+        return
+    _in_flight_deps_modules[resolved_path] = false
+    if not _in_flight_star_waiters.has(resolved_path):
+        return
+    val waiters = _in_flight_star_waiters[resolved_path]
+    val empty_waiters: [text] = []
+    _in_flight_star_waiters[resolved_path] = empty_waiters
+    if waiters.len() == 0:
+        return
+    val self_idx = module_find_by_file_path(resolved_path)
+    if self_idx < 0:
+        return
+    for waiter_file in waiters:
+        _bind_module_exports(self_idx, resolved_path, waiter_file, [])
+
 fn _bind_module_exports(owner_index: i64, owner_file: text, caller_file: text, path: [i64]):
     # Facades may re-export each other in a cycle.
     if path.contains(owner_index):
         return
+    # If this owner's dependency loop is still running, later `export use m.*`
+    # entries may not be loaded yet; record caller_file for replay once all
+    # direct dependencies of owner_file are loaded.
+    _record_in_flight_star_waiter(owner_file, caller_file)
     for name in loaded_module_exports[owner_index]:
         if name.ends_with(".*"):
             # `export use m.*`: bind what `m` exports to `m` itself.
@@ -855,6 +894,7 @@ fn load_module(module_name: text, current_file: text) -> i64:
     # freshly appended decl range is still in hand.
     record_module_surface(resolved_path, appended_decls)
     module_mark_in_flight(resolved_path, appended_decls)
+    _in_flight_deps_modules[resolved_path] = true
 
     # Resolve the snapshotted dependencies after marking this owner so cyclic
     # facades terminate, but before returning success to the importing module.
@@ -888,6 +928,12 @@ fn load_module(module_name: text, current_file: text) -> i64:
             _module_load_depth = _module_load_depth - 1
             return 0
         dependency_index = dependency_index + 1
+
+    # All direct dependencies of this module are now loaded (or are ancestors
+    # already in flight). Replay star-import bindings for any callers that
+    # star-imported this module while its dependency loop was still running.
+    if not eval_had_error:
+        _replay_in_flight_star_waiters(resolved_path)
 
     if eval_had_error or not register_module_aliases(appended_decls, resolved_path):
         module_clear_in_flight(resolved_path)
