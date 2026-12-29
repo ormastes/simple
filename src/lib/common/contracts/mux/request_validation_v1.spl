@@ -54,21 +54,21 @@ pub fn mux_validate_target_v1(handle: MuxHandleV1, target: MuxObjectRefV1, kind:
 pub fn mux_validate_launch_v1(launch: MuxLaunchV1) -> Result<MuxLaunchV1, MuxErrorV1>:
     mux_validate_size_v1(launch.size)?
     match launch.cwd:
-        case Some(path): check_text(path, 4096, false, false)?
+        case Some(path): check_text(path, 4096, false, true)?
         case None: ()
     var total_bytes = 0
     match launch.mode:
         case MuxLaunchModeV1.Exec(executable, argv):
-            check_text(executable, 4096, false, false)?
-            total_bytes = text_to_bytes(executable).len()
+            check_text(executable, 4096, false, true)?
+            total_bytes = executable.byte_len()
             if argv.len() > MUX_ARGUMENTS_MAX_V1: return Err(reject("too many launch arguments"))
             for argument in argv:
                 check_text(argument, 65536, true, false)?
-                total_bytes = total_bytes + text_to_bytes(argument).len()
+                total_bytes = total_bytes + argument.byte_len()
                 if total_bytes > MUX_PAYLOAD_MAX_BYTES_V1: return Err(reject("launch argument budget exceeded"))
         case MuxLaunchModeV1.Shell(command):
             check_text(command, 65536, false, false)?
-            total_bytes = text_to_bytes(command).len()
+            total_bytes = command.byte_len()
     if launch.environment.len() > MUX_ENVIRONMENT_MAX_V1: return Err(reject("too many environment changes"))
     var names: [text] = []
     for change in launch.environment:
@@ -224,11 +224,34 @@ pub fn mux_validate_captured_v1(handle: MuxHandleV1, request: MuxCaptureV1, capt
             if captured.truncated: return Err(reject("truncated capture lacks continuation"))
     Ok(captured)
 
+fn receipt_kind_tag_v1(kind: MuxObjectKindV1) -> text:
+    match kind:
+        case MuxObjectKindV1.Session: "s"
+        case MuxObjectKindV1.Window: "w"
+        case MuxObjectKindV1.Pane: "p"
+        case MuxObjectKindV1.Client: "c"
+
 pub fn mux_validate_receipt_v1(receipt: MuxRequestReceiptV1) -> Result<MuxRequestReceiptV1, MuxErrorV1>:
     mux_validate_handle_v1(receipt.handle)?
     if receipt.request_id == 0 or receipt.affected.len() > 16384: return Err(reject("invalid receipt bounds"))
     check_text(receipt.detail, MUX_DETAIL_MAX_BYTES_V1, true, true)?
-    for target in receipt.affected: mux_validate_target_v1(receipt.handle, target, target.kind)?
+    var seen_affected: Dict<text, bool> = {}
+    for target in receipt.affected:
+        mux_validate_target_v1(receipt.handle, target, target.kind)?
+        val key = receipt_kind_tag_v1(target.kind) + ":" + target.object_id
+        if seen_affected.contains_key(key): return Err(reject("duplicate affected target in receipt"))
+        seen_affected[key] = true
+    if receipt.commit_state == MuxCommitStateV1.NotApplied and (receipt.affected.len() != 0 or receipt.cleanup_pending):
+        return Err(reject("unapplied receipt cannot report affected targets or cleanup"))
+    if receipt.error_kind == Some(MuxErrorKindV1.Unsupported) and receipt.commit_state != MuxCommitStateV1.NotApplied:
+        return Err(reject("unsupported error cannot claim commit effects"))
+    match receipt.prior_revision:
+        case Some(prior):
+            match receipt.observed_revision:
+                case Some(observed):
+                    if observed < prior: return Err(reject("observed revision regressed below prior revision"))
+                case None: ()
+        case None: ()
     if receipt.knowledge == MuxRequestKnowledgeV1.Expired or receipt.knowledge == MuxRequestKnowledgeV1.NotKnown:
         if receipt.commit_state != MuxCommitStateV1.Unknown: return Err(reject("lost receipt cannot prove a commit outcome"))
     else:

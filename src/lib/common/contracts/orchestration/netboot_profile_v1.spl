@@ -6,7 +6,8 @@
 
 use std.common.crypto.sha256.sha256_text
 use std.common.sdn.value.SdnValue
-use std.common.sdn.parser.parse
+use std.common.sdn.strict_v1.sdn_parse_strict_v1
+use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
 use std.common.sdn.encode.sdn_encode_canonical
 
 pub val NETBOOT_API_VERSION_V1 = "orchestration.simple/v1"
@@ -316,7 +317,7 @@ pub fn netboot_identifier_valid_v1(id: text) -> bool:
     true
 
 pub fn netboot_safe_rel_path_v1(p: text) -> bool:
-    if p.len() == 0 or p.len() > 255:
+    if p.byte_len() == 0 or p.byte_len() > 255:
         return false
     if netboot_has_control_chars_v1(p):
         return false
@@ -328,6 +329,13 @@ pub fn netboot_safe_rel_path_v1(p: text) -> bool:
     for seg in parts:
         if seg == "" or seg == "." or seg == "..":
             return false
+        var j = 0
+        while j < seg.byte_len():
+            val b = seg.byte_at(j) as i64
+            val ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95 or b == 46
+            if not ok:
+                return false
+            j = j + 1
     true
 
 pub fn netboot_sha256_valid_v1(digest: text) -> bool:
@@ -429,18 +437,24 @@ pub fn netboot_stable_disk_id_valid_v1(id: text) -> bool:
         return false
     if id == "disk0" or id == "disk1" or id.starts_with("disk"):
         return false
-    val has_prefix = (
-        id.starts_with("inventory:") or
-        id.starts_with("by-id:") or
-        id.starts_with("wwn-") or
-        id.starts_with("nvme-eui.") or
-        id.starts_with("partuuid:") or
-        id.starts_with("serial:") or
-        id.starts_with("gpt:")
-    )
-    if not has_prefix:
+    val suffix = if id.starts_with("inventory:"): id.substring(10, id.byte_len())
+        elif id.starts_with("by-id:"): id.substring(6, id.byte_len())
+        elif id.starts_with("wwn-"): id.substring(4, id.byte_len())
+        elif id.starts_with("nvme-eui."): id.substring(9, id.byte_len())
+        elif id.starts_with("partuuid:"): id.substring(9, id.byte_len())
+        elif id.starts_with("serial:"): id.substring(7, id.byte_len())
+        elif id.starts_with("gpt:"): id.substring(4, id.byte_len())
+        else: ""
+    if suffix.byte_len() == 0:
         return false
-    not id.contains(" ") and not id.contains("\t")
+    var i = 0
+    while i < suffix.byte_len():
+        val b = suffix.byte_at(i) as i64
+        val ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95 or b == 46 or b == 58
+        if not ok:
+            return false
+        i = i + 1
+    true
 
 # ============================================================================
 # Record Validators
@@ -464,7 +478,7 @@ pub fn netboot_validate_image_v1(img: OsImageV1) -> Result<(), text>:
     if not netboot_sha256_valid_v1(img.digest_sha256): return Err("invalid image sha256 digest: {img.digest_sha256}")
     if img.byte_length <= 0 or img.chunk_size <= 0 or img.chunk_count <= 0:
         return Err("image byte_length, chunk_size and chunk_count must be positive")
-    val expected_chunks = (img.byte_length + img.chunk_size - 1) / img.chunk_size
+    val expected_chunks = ((img.byte_length - 1) / img.chunk_size) + 1
     if img.chunk_count != expected_chunks:
         return Err("image chunk_count mismatch: got {img.chunk_count}, expected {expected_chunks}")
     if img.installer_type == "" or netboot_has_control_chars_v1(img.installer_type): return Err("invalid installer_type")
@@ -760,14 +774,22 @@ fn _sdn_check_allowed(d: Dict<text, SdnValue>, allowed: [text]) -> Result<(), te
     Ok(())
 
 pub fn netboot_profile_decode_sdn_v1(source: text) -> Result<BootProfileV1, text>:
-    val root = _sdn_dict(parse(source)?)?
+    if source.byte_len() == 0 or source.byte_len() > 65536:
+        return Err("netboot profile source size out of bounds")
+    val limits = SdnStrictLimitsV1(max_source_bytes: 65536, max_depth: 4, max_nodes: 256, max_rows: 0, max_cells: 0, max_columns: 32)
+    val parsed = match sdn_parse_strict_v1(source, limits):
+        case Ok(doc): doc
+        case Err(issue): return Err("netboot profile SDN parse error: " + issue.code)
+    val root = _sdn_dict(parsed.value)?
     _sdn_check_allowed(root, ["apiVersion", "kind", "metadata", "spec"])?
     val api_ver = _sdn_req_text(root, "apiVersion")?
     if api_ver != NETBOOT_API_VERSION_V1:
-        return Err("unsupported apiVersion: {api_ver}")
+        return Err("unsupported apiVersion")
     val kind = _sdn_req_text(root, "kind")?
     if kind != "BootProfile":
-        return Err("expected kind BootProfile, got {kind}")
+        return Err("expected kind BootProfile")
+    if not root.contains_key("metadata") or not root.contains_key("spec"):
+        return Err("missing required SDN metadata or spec")
     val meta = _sdn_dict(root["metadata"])?
     _sdn_check_allowed(meta, ["name"])?
     val name = _sdn_req_text(meta, "name")?

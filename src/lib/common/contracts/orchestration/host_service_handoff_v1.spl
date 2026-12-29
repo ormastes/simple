@@ -61,10 +61,22 @@ fn service_handoff_integer_v1(fields: Dict<text, SdnValue>, key: text) -> Result
         case SdnValue.Int(value): Ok(value)
         case _: Err("service-handoff-integer-required:" + key)
 
+fn handoff_current_relative_valid_v1(path: text) -> bool:
+    if not path.starts_with("linux-service-current/") or path.byte_len() > 512: return false
+    if path.ends_with("/") or path.contains("\\") or path.contains("//"): return false
+    for idx in 0..path.byte_len():
+        val byte = path.byte_at(idx) as i64
+        if byte < 32 or byte == 127: return false
+    val parts = path.split("/")
+    if parts.len() < 2: return false
+    for part in parts:
+        if part == "" or part == "." or part == "..": return false
+    true
+
 pub fn host_service_handoff_bytes_v1(handoff: HostServiceHandoffV1) -> Result<text, text>:
     if handoff.wire_version != HOST_SERVICE_HANDOFF_WIRE_V1: return Err("service-handoff-version-unsupported")
     if (handoff.sequence <= 0 or not builder_digest_valid_v1(handoff.from_current_digest) or
-            not handoff.from_current_relative.starts_with("linux-service-current/") or
+            not handoff_current_relative_valid_v1(handoff.from_current_relative) or
             (handoff.retained_operation_digest != "" and not builder_digest_valid_v1(handoff.retained_operation_digest))):
         return Err("service-handoff-value-invalid")
     val scope = container_host_scope_bytes_v2(handoff.scope)?
@@ -167,6 +179,7 @@ pub fn host_service_handoff_abandon_decode_v1(source: text) -> Result<HostServic
     Ok(abandon)
 
 pub fn host_service_handoff_abandon_match_v1(abandon: HostServiceHandoffAbandonV1, operation: OperationEnvelopeV2) -> Result<bool, text>:
+    val _canonical = distributed_encode_operation_v2(operation)?
     if (operation.operation != HOST_SERVICE_HANDOFF_ABANDON_OPERATION_V1 or
             operation.payload_digest != host_service_handoff_abandon_digest_v1(abandon)? or
             not builder_identifier_valid_v1(operation.id) or operation.host_id != abandon.physical_host_id):

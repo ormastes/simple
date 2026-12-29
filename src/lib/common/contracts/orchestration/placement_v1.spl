@@ -77,6 +77,18 @@ pub fn placement_reservation_intent_v1(plan: PlacementPlanV1,
     host_reservation_bind_intent_v1(HostReservationIntentV1(physical_host_id: offer.physical_host_id,
         fence: offer.fence, plan_digest: attempt.plan_digest, reservation: row))
 
+fn _placement_text_lt_v1(a: text, b: text) -> bool:
+    val na = a.byte_len()
+    val nb = b.byte_len()
+    val min_n = if na < nb: na else: nb
+    var i = 0
+    while i < min_n:
+        val ba = a.byte_at(i) as i64
+        val bb = b.byte_at(i) as i64
+        if ba != bb: return ba < bb
+        i = i + 1
+    na < nb
+
 fn placement_offer_v1(request: PlacementRequestV1, host: PlacementHostV1) -> Result<PlacementOfferV1, text>:
     if not builder_identifier_valid_v1(host.service_scope_id): return Err("invalid-service-scope")
     if not host.authorized: return Err("host-not-authorized")
@@ -90,14 +102,20 @@ fn placement_offer_v1(request: PlacementRequestV1, host: PlacementHostV1) -> Res
     if not host.ledger.continuity_proven: return Err("host-reconciliation-required")
     val available = host_available_capacity_v1(host.ledger)?
     if host.gpu_devices.len() > 256: return Err("gpu-inventory-bound")
+    var cap_devs: {text: bool} = {}
+    for d in host.ledger.capacity.exclusive_devices:
+        cap_devs[d] = true
+    var avail_devs: {text: bool} = {}
+    for d in available.exclusive_devices:
+        avail_devs[d] = true
     var seen: {text: bool} = {}
     var selected_gpu = ""
     for device in host.gpu_devices:
         if not builder_identifier_valid_v1(device) or seen.contains_key(device) or
-                not host.ledger.capacity.exclusive_devices.contains(device):
+                not cap_devs.contains_key(device):
             return Err("invalid-gpu-inventory")
         seen[device] = true
-        if available.exclusive_devices.contains(device) and (selected_gpu == "" or device < selected_gpu):
+        if avail_devs.contains_key(device) and (selected_gpu == "" or _placement_text_lt_v1(device, selected_gpu)):
             selected_gpu = device
     var devices: [text] = []
     if request.gpu_mode == "whole-exclusive":
@@ -105,7 +123,7 @@ fn placement_offer_v1(request: PlacementRequestV1, host: PlacementHostV1) -> Res
         devices.push(selected_gpu)
     var allocation = propose_profile_allocation(request.profile, available.cpu_millis,
         available.memory_bytes, request.allow_preferred)?
-    allocation.requires_gpu_resolution = false
+    allocation.requires_gpu_resolution = request.profile.gpu_required and devices.len() == 0
     val capacity = host.ledger.capacity
     val fence = HostLedgerFenceV1(authority_id: capacity.authority_id, boot_id: capacity.boot_id,
         provider_generation: capacity.provider_generation, revision: host.ledger.revision)
@@ -124,7 +142,7 @@ fn placement_offer_before_v1(left: PlacementOfferV1, right: PlacementOfferV1) ->
         return not left.allocation.below_recommendation
     if left.unused_cpu_millis != right.unused_cpu_millis: return left.unused_cpu_millis < right.unused_cpu_millis
     if left.unused_memory_bytes != right.unused_memory_bytes: return left.unused_memory_bytes < right.unused_memory_bytes
-    left.physical_host_id < right.physical_host_id
+    _placement_text_lt_v1(left.physical_host_id, right.physical_host_id)
 
 # Bounded one-workload proposal. An empty feasible set queues the workload:
 # selected_index is -1 and every refused host has an explicit reason.
