@@ -1,0 +1,1931 @@
+# MIR expression lowering: cast/convert lowering, runtime scalar float/int decoding, and custom unit-type layout/operators/range checks.
+# Split from expr_dispatch.spl to keep Stage-2 per-module RSS bounded.
+use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_has_v1}
+use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
+use compiler.hir.presence_tested_symbols_v1.{hir_is_list_accessor_v1, hir_operator_reads_value_v1, hir_option_method_name_v1}
+use compiler.mir.mir_instruction_support.{MirCallOrigin}
+use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_bound_symbol_v1, custom_primitive_key_of_symbol_v1, custom_primitive_layout_v1, custom_primitive_bound_or_key_v1}
+use compiler.frontend.core.unit_constraint.{unit_mark_method_v1, unit_constraint_find, unit_constraint_min_text, unit_constraint_max_text, unit_constraint_predicate, unit_constraint_violation_message, unit_radix_bound_bits}
+use std.common.text.{parse_i64}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirBinOp, MirOperand, MirOperandKind, MirUnaryOp}
+use compiler.mir.mir_instruction_graph.{MirInst}
+use compiler.mir.mir_types.{MirConstValue, MirType, MirTypeKind, LocalId}
+use compiler.mir._MirLoweringExpr.result_err_record_owner.*
+use std.nogc_async_mut.io.env_ops.{env_get_nullable}
+use compiler.semantics.match_exhaustiveness.{match_coverage_profile_is_critical}
+use compiler.mir.mir_lowering_stmts.*
+use compiler.mir._MirLoweringStmts.value_copy_resources_v1.*
+use compiler.mir._MirLoweringStmts.assignments_v1.*
+use compiler.mir._MirLoweringStmts.call_args_v1.*
+use compiler.mir._MirLoweringStmts.typed_slots_v1.*
+use compiler.mir._MirLoweringStmts.arm_joins_v1.*
+use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
+use compiler.mir._MirLoweringExpr.result_tuple_payload.*
+use compiler.mir._MirLoweringExpr.optional_collection_receiver_v1.*
+use compiler.mir._MirLoweringExpr.generic_method_result_args_v1.*
+use compiler.mir._MirLoweringExpr.tuple_projection_types.*
+use compiler.mir._MirLoweringExpr.struct_literal_order.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLowering.native_trait_conversion.*
+use compiler.mir._MirLowering.native_trait_registration.*
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
+use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
+use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
+use compiler.mir._MirLoweringExpr.static_enum_receiver_owner.*
+use compiler.mir._MirLowering.global_initializer_guard.*
+use compiler.mir._MirLowering.provider_globals.mir_global_storage_name
+use compiler.mir._MirLowering.provider_metadata.*
+use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw, mir_nominal_owner_matches}
+use compiler.mir.nominal_owner_diagnostics.{mir_nominal_profile_take_receipt}
+use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
+use compiler.mir._MirLoweringExpr.text_index_ranges.*
+use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{mir_hir_type_is_symbol_free, enum_payload_nominal_kind}
+use compiler.mir._MirLoweringExpr.enum_payload_structural_eq_v1.*
+use compiler.mir._MirLoweringExpr.element_equality_v1.*
+use compiler.mir._MirLoweringExpr.tuple_dict_key_v1.*
+use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
+use compiler.mir.mir_data.*
+use compiler.mir._MirLoweringExpr.function_signature_owner.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.hir.hir_definitions.{hir_plain_int_literal, hir_is_plain_int_literal}
+use compiler.hir.hir_operators.{narrow_int_result_code}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.blocks.value.BlockValue
+use compiler.mir.mir_instructions.{MirPlace}
+use compiler.mir.mir_lowering_types.{MirLowering, MirError, mir_type_map_without, i64_map_without}
+use compiler.mir.array_move.text_accum_release_v1.{text_read_handle_v1}
+use compiler.frontend.resource_registry.{resource_is_declared, resource_method_symbol}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_record}
+use compiler.common.value_access.{compiler_value_discriminant}
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.expr_field_provenance_v1.*
+use compiler.mir._MirLoweringExpr.expr_optional_coalesce_v1.*
+use compiler.mir._MirLoweringExpr.expr_equality_and_boxing_v1.*
+use compiler.mir._MirLoweringExpr.expr_runtime_decode_v1.*
+use compiler.mir._MirLoweringExpr.expr_string_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_enum_dict_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_call_return_v1.*
+use compiler.mir._MirLoweringExpr.expr_index_return_match_v1.*
+use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
+
+@always_inline
+fn _sffi_enum_discriminant<T>(value: T) -> i64:
+    compiler_value_discriminant<T>(value)
+
+fn unit_operator_method_v1(op: HirBinOp) -> text:
+    """Method name of an operator that a unit may take part in, else ""."""
+    match op:
+        case HirBinOp.Add: "__add__"
+        case HirBinOp.Sub: "__sub__"
+        case HirBinOp.Mul: "__mul__"
+        case HirBinOp.Div: "__div__"
+        case HirBinOp.Mod: "__mod__"
+        case HirBinOp.Lt: "__lt__"
+        case HirBinOp.Gt: "__gt__"
+        case HirBinOp.LtEq: "__le__"
+        case HirBinOp.GtEq: "__ge__"
+        case _: ""
+
+
+fn unit_range_bound_i64(bound_text: text) -> i64:
+    var radix_ok: [bool] = [false]
+    val bits = unit_radix_bound_bits(bound_text, radix_ok)
+    if radix_ok[0]:
+        return bits
+    parse_i64(bound_text)
+
+impl MirLowering:
+    me lower_text_parse_to_numeric(tagged_text: LocalId, mir_target: MirType, target_is_float: bool) -> LocalId:
+        """`T(text)`: the same runtime parse `text.to_int()` / `text.to_float()`
+        lower to (method_calls_literals.spl), then an ordinary numeric narrow."""
+        val is_i64 = _sffi_enum_discriminant<MirTypeKind>(mir_target.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64)
+        val is_f64 = _sffi_enum_discriminant<MirTypeKind>(mir_target.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F64)
+        var parse_builder = self.builder
+        if target_is_float:
+            val float_parse = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_string_to_float"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val boxed_float = parse_builder.emit_call_value(float_parse, [mir_operand_copy(tagged_text)], MirType.i64())
+            # Malformed text must not silently unbox to 0.0: the seed's
+            # f64()/float() conversion is strict and errors on a failed
+            # parse. rt_string_to_float returns the nil tag (3) on failure,
+            # so branch to a non-returning panic before unboxing.
+            val nil_tag = parse_builder.emit_const_int(3)
+            val parse_ok = parse_builder.emit_binop(MirBinOp.Ne, mir_operand_copy(boxed_float), mir_operand_copy(nil_tag), MirType.bool())
+            val parsed_ok_block = parse_builder.new_block(Some("text_float_parsed"))
+            val parse_bad_block = parse_builder.new_block(Some("text_float_invalid"))
+            parse_builder.terminate_if(mir_operand_copy(parse_ok), parsed_ok_block, parse_bad_block)
+            parse_builder.switch_to_block(parse_bad_block)
+            val message_text = "cannot parse text as floating-point value"
+            val message = parse_builder.emit_const_str(message_text)
+            val length = parse_builder.emit_const_int(message_text.len())
+            val pointer_type = MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.I8), false))
+            val panic_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_panic"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [pointer_type, MirType.i64()], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+            ), call_origin: MirCallOrigin.Runtime)
+            parse_builder.emit_call(panic_fn, [mir_operand_copy(message), mir_operand_copy(length)], MirType.unit())
+            parse_builder.terminate_unreachable()
+            parse_builder.switch_to_block(parsed_ok_block)
+            val float_unbox = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_value_as_float"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.f64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val parsed_float = parse_builder.emit_call_value(float_unbox, [mir_operand_copy(boxed_float)], MirType.f64())
+            if is_f64:
+                self.builder = parse_builder
+                return parsed_float
+            val narrowed_float = parse_builder.emit_cast(mir_operand_copy(parsed_float), mir_target)
+            self.builder = parse_builder
+            return narrowed_float
+        val int_parse = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_string_to_int_lenient"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val parsed_int = parse_builder.emit_call_value(int_parse, [mir_operand_copy(tagged_text)], MirType.i64())
+        if is_i64:
+            self.builder = parse_builder
+            return parsed_int
+        val narrowed_int = parse_builder.emit_cast(mir_operand_copy(parsed_int), mir_target)
+        self.builder = parse_builder
+        return narrowed_int
+
+    me lower_text_code_point_cast(tagged_text: LocalId, mir_target: MirType, target_name: text) -> LocalId:
+        """`text as T`: code point of a one-character text. Any other character
+        count (empty, multi-character) is the seed's runtime error "type
+        mismatch: cannot cast str to T" -- trap, never a silent 0."""
+        var check = self.builder
+        val count_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_string_char_count"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val char_count = check.emit_call_value(count_fn, [mir_operand_copy(tagged_text)], MirType.i64())
+        val one = check.emit_const_int(1)
+        val is_single = check.emit_binop(MirBinOp.Eq, mir_operand_copy(char_count), mir_operand_copy(one), MirType.bool())
+        val single = check.new_block(Some("text_cast_single_char"))
+        val mismatch = check.new_block(Some("text_cast_mismatch"))
+        check.terminate_if(mir_operand_copy(is_single), single, mismatch)
+        check.switch_to_block(mismatch)
+        # rt_panic consumes a raw byte pointer and its explicit length.
+        # A tagged text operand alone leaves the runtime length undefined.
+        val message_text = "type mismatch: cannot cast str to {target_name}"
+        val message = check.emit_const_str(message_text)
+        val length = check.emit_const_int(message_text.byte_len())
+        val pointer_type = MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.I8), false))
+        val panic_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_panic"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [pointer_type, MirType.i64()], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+        ), call_origin: MirCallOrigin.Runtime)
+        check.emit_call(panic_fn, [mir_operand_copy(message), mir_operand_copy(length)], MirType.unit())
+        check.terminate_abort("text cast mismatch -- must not fall through")
+        check.switch_to_block(single)
+        val code_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("__simple_rt_string_char_code_at"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val zero = check.emit_const_int(0)
+        val code_point = check.emit_call_value(code_fn, [mir_operand_copy(tagged_text), mir_operand_copy(zero)], MirType.i64())
+        if _sffi_enum_discriminant<MirTypeKind>(mir_target.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64):
+            self.builder = check
+            return code_point
+        val converted = check.emit_cast(mir_operand_copy(code_point), mir_target)
+        self.builder = check
+        return converted
+
+    me lower_cast_expr(operand: HirExpr, target: HirType, span: Span) -> LocalId:
+        """`x as T`."""
+        self.lower_cast_or_convert(operand, target, span, false)
+
+    me lower_convert_call_expr(operand: HirExpr, target: HirType, span: Span) -> LocalId:
+        """`T(x)` (HirExprKind.ConvertCall): numeric cast, or a parse for text."""
+        self.lower_cast_or_convert(operand, target, span, true)
+
+
+    me local_is_tagged_runtime_scalar(local: LocalId) -> bool:
+        """True when `local` carries a tagged RuntimeValue word (Any / erased slot)
+        rather than a proven raw scalar, text handle, or aggregate/pointer."""
+        if not (self.is_runtime_value_local(local.id) or self.local_hir_type_is_any(local)):
+            return false
+        if self.local_is_str(local) or self.local_hir_type_is_str(local):
+            return false
+        if self.local_is_runtime_array(local) or self.local_is_runtime_dict(local):
+            return false
+        val owner = self.struct_value_syms.get(local.id)
+        if (owner ?? "") != "":
+            return false
+        if val mir_ty = self.local_mir_type_of(local):
+            match mir_ty.kind:
+                case MirTypeKind.I64: return true
+                case _: return false
+        true
+
+    me emit_runtime_any_int_decode(operand_local: LocalId, helper_name: text) -> LocalId:
+        """Decode a tagged RuntimeValue word to a raw i64 via `helper_name`."""
+        val fn_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str(helper_name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val decoded = b.emit_call_value(fn_op, [mir_operand_copy(operand_local)], MirType.i64())
+        self.builder = b
+        decoded
+
+    me emit_runtime_any_int_cast_checked(operand_local: LocalId, target_code: i64) -> LocalId:
+        """Cast a tagged RuntimeValue word to an exact-width integer via `rt_any_cast_int_checked`."""
+        val fn_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_any_cast_int_checked"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val target_local = b.emit_const_int(target_code)
+        val decoded = b.emit_call_value(fn_op, [mir_operand_copy(operand_local), mir_operand_copy(target_local)], MirType.i64())
+        self.builder = b
+        decoded
+
+    me emit_rt_value_tag_pred_cond(pred_name: text, value_local: LocalId) -> LocalId:
+        """Emit `<pred_name>(value_local) != 0` for an i8 RuntimeValue predicate."""
+        val pred_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str(pred_name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val flag_i8 = b.emit_call_value(pred_fn, [mir_operand_copy(value_local)], MirType(kind: MirTypeKind.I8))
+        val flag_i64 = b.emit_cast(mir_operand_copy(flag_i8), MirType.i64())
+        val zero_i64 = b.emit_const_int(0)
+        val cond = b.emit_binop(MirBinOp.Ne, mir_operand_copy(flag_i64), mir_operand_copy(zero_i64), MirType.bool())
+        self.builder = b
+        cond
+
+    me emit_rt_is_tagged_string_cond(value_local: LocalId) -> LocalId:
+        """Emit `rt_string_eq(value_local, value_local) != 0` (registry-validated string check)."""
+        val str_eq_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_string_eq"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val flag_i64 = b.emit_call_value(str_eq_fn, [mir_operand_copy(value_local), mir_operand_copy(value_local)], MirType.i64())
+        val zero_i64 = b.emit_const_int(0)
+        val cond = b.emit_binop(MirBinOp.Ne, mir_operand_copy(flag_i64), mir_operand_copy(zero_i64), MirType.bool())
+        self.builder = b
+        cond
+
+    me emit_runtime_panic_unreachable(message_text: text):
+        """Emit `rt_panic(msg, msg.byte_len())` followed by `Unreachable`."""
+        var b = self.builder
+        val message = b.emit_const_str(message_text)
+        val length = b.emit_const_int(message_text.byte_len())
+        val pointer_type = MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.I8), false))
+        val panic_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_panic"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [pointer_type, MirType.i64()], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+        ), call_origin: MirCallOrigin.Runtime)
+        b.emit_call(panic_fn, [mir_operand_copy(message), mir_operand_copy(length)], MirType.unit())
+        b.terminate_unreachable()
+        self.builder = b
+
+    me emit_rt_value_as_float(value_local: LocalId) -> LocalId:
+        """Unbox a proven-float tagged RuntimeValue word to a raw f64."""
+        val as_float_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_value_as_float"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.f64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val decoded = b.emit_call_value(as_float_fn, [mir_operand_copy(value_local)], MirType.f64())
+        self.builder = b
+        decoded
+
+    me emit_runtime_any_float_decode(operand_local_in: LocalId, int_fallback_helper: text, parse_text: bool, strict_text_parse: bool, strict_nil_error: bool, target_name: text) -> LocalId:
+        """Decode a tagged RuntimeValue word to a raw f64.
+
+        Dispatches cleanly across BOXED_UNIT, float, nil, tagged string, u64, and numeric/bool tags:
+        - `BOXED_UNIT` (`rt_enum_id == 0xD480554E`): unwrap payload before scalar tag checks;
+          `BOXED_UNIT_NONSCALAR` (`0xD480554F`) traps cleanly;
+        - `rt_value_is_float`: unbox directly via `rt_value_as_float` (zero allocation);
+        - `rt_value_is_nil`: panic on `strict_nil_error` (`as`/`f64(...)`), else `0.0`;
+        - `rt_string_eq(v, v)`: either strict `f64(text)` parse, total `.to_float()` parse
+          (`rt_string_to_float` -> `0.0` on failure, never falling through to int),
+          or single-codepoint `text as f64` (`lower_text_code_point_cast`);
+        - `rt_value_is_u64`: unsigned 64-bit -> f64 promotion (`>= 2^63` stays positive);
+        - non-string scalar: `int_fallback_helper` -> `f64`."""
+        val operand_local = self.unwrap_boxed_unit_any_for_float_v1(operand_local_in, parse_text, target_name)
+        val is_float = self.emit_rt_value_tag_pred_cond("rt_value_is_float", operand_local)
+        var b = self.builder
+        val float_block = b.new_block(Some("any_decode_float"))
+        val non_float_block = b.new_block(Some("any_decode_non_float"))
+        val merge_block = b.new_block(Some("any_decode_float_merge"))
+        val result = b.new_temp(MirType.f64())
+        b.terminate_if(mir_operand_copy(is_float), float_block, non_float_block)
+        self.builder = b
+
+        var b_float = self.builder
+        b_float.switch_to_block(float_block)
+        self.builder = b_float
+        val unboxed_float = self.emit_rt_value_as_float(operand_local)
+        var b_float_end = self.builder
+        b_float_end.emit_copy(result, unboxed_float)
+        b_float_end.terminate_goto(merge_block)
+        self.builder = b_float_end
+
+        var b_non_float = self.builder
+        b_non_float.switch_to_block(non_float_block)
+        self.builder = b_non_float
+        val is_nil = self.emit_rt_value_tag_pred_cond("rt_value_is_nil", operand_local)
+        var b_nil_branch = self.builder
+        val nil_block = b_nil_branch.new_block(Some("any_decode_nil"))
+        val non_nil_block = b_nil_branch.new_block(Some("any_decode_non_nil"))
+        b_nil_branch.terminate_if(mir_operand_copy(is_nil), nil_block, non_nil_block)
+        self.builder = b_nil_branch
+
+        var b_nil = self.builder
+        b_nil.switch_to_block(nil_block)
+        self.builder = b_nil
+        if strict_nil_error:
+            val nil_msg = if parse_text: "cannot convert value to {target_name}" else: "type mismatch: cannot cast nil to {target_name}"
+            self.emit_runtime_panic_unreachable(nil_msg)
+        else:
+            var b_nil_zero = self.builder
+            val zero_nil_f64 = b_nil_zero.emit_const_float(0.0)
+            b_nil_zero.emit_copy(result, zero_nil_f64)
+            b_nil_zero.terminate_goto(merge_block)
+            self.builder = b_nil_zero
+
+        var b_non_nil = self.builder
+        b_non_nil.switch_to_block(non_nil_block)
+        self.builder = b_non_nil
+        val is_string = self.emit_rt_is_tagged_string_cond(operand_local)
+        var b_str_branch = self.builder
+        val string_block = b_str_branch.new_block(Some("any_decode_string"))
+        val int_fallback_block = b_str_branch.new_block(Some("any_decode_int_fallback"))
+        b_str_branch.terminate_if(mir_operand_copy(is_string), string_block, int_fallback_block)
+        self.builder = b_str_branch
+
+        var b_string = self.builder
+        b_string.switch_to_block(string_block)
+        self.builder = b_string
+        if parse_text:
+            if strict_text_parse:
+                val parsed_strict = self.lower_text_parse_to_numeric(operand_local, MirType.f64(), true)
+                var b_strict_end = self.builder
+                b_strict_end.emit_copy(result, parsed_strict)
+                b_strict_end.terminate_goto(merge_block)
+                self.builder = b_strict_end
+            else:
+                val str_to_float_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_string_to_float"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b_str_parse = self.builder
+                val parsed_boxed = b_str_parse.emit_call_value(str_to_float_fn, [mir_operand_copy(operand_local)], MirType.i64())
+                self.builder = b_str_parse
+                val parsed_is_float = self.emit_rt_value_tag_pred_cond("rt_value_is_float", parsed_boxed)
+                var b_text_branch = self.builder
+                val text_float_block = b_text_branch.new_block(Some("any_decode_text_float"))
+                val text_invalid_block = b_text_branch.new_block(Some("any_decode_text_invalid"))
+                b_text_branch.terminate_if(mir_operand_copy(parsed_is_float), text_float_block, text_invalid_block)
+                self.builder = b_text_branch
+
+                var b_text_float = self.builder
+                b_text_float.switch_to_block(text_float_block)
+                self.builder = b_text_float
+                val unboxed_text_float = self.emit_rt_value_as_float(parsed_boxed)
+                var b_text_float_end = self.builder
+                b_text_float_end.emit_copy(result, unboxed_text_float)
+                b_text_float_end.terminate_goto(merge_block)
+                self.builder = b_text_float_end
+
+                var b_text_invalid = self.builder
+                b_text_invalid.switch_to_block(text_invalid_block)
+                val zero_text_f64 = b_text_invalid.emit_const_float(0.0)
+                b_text_invalid.emit_copy(result, zero_text_f64)
+                b_text_invalid.terminate_goto(merge_block)
+                self.builder = b_text_invalid
+        else:
+            val code_f64 = self.lower_text_code_point_cast(operand_local, MirType.f64(), target_name)
+            var b_code_end = self.builder
+            b_code_end.emit_copy(result, code_f64)
+            b_code_end.terminate_goto(merge_block)
+            self.builder = b_code_end
+
+        var b_int_fallback = self.builder
+        b_int_fallback.switch_to_block(int_fallback_block)
+        self.builder = b_int_fallback
+        val is_u64 = self.emit_rt_value_tag_pred_cond("rt_value_is_u64", operand_local)
+        var b_u64_branch = self.builder
+        val u64_block = b_u64_branch.new_block(Some("any_decode_u64_float"))
+        val signed_int_block = b_u64_branch.new_block(Some("any_decode_signed_int_float"))
+        b_u64_branch.terminate_if(mir_operand_copy(is_u64), u64_block, signed_int_block)
+        self.builder = b_u64_branch
+
+        var b_u64 = self.builder
+        b_u64.switch_to_block(u64_block)
+        val as_u64_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_value_as_u64"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val raw_u64_i64 = b_u64.emit_call_value(as_u64_fn, [mir_operand_copy(operand_local)], MirType.i64())
+        val raw_u64 = b_u64.emit_cast(mir_operand_copy(raw_u64_i64), MirType(kind: MirTypeKind.U64))
+        val u64_as_f64 = b_u64.emit_cast(mir_operand_copy(raw_u64), MirType.f64())
+        b_u64.emit_copy(result, u64_as_f64)
+        b_u64.terminate_goto(merge_block)
+        self.builder = b_u64
+
+        var b_signed_int = self.builder
+        b_signed_int.switch_to_block(signed_int_block)
+        self.builder = b_signed_int
+        val decoded_int = self.emit_runtime_any_int_decode(operand_local, int_fallback_helper)
+        var b_int_cast = self.builder
+        val int_as_f64 = b_int_cast.emit_cast(mir_operand_copy(decoded_int), MirType.f64())
+        b_int_cast.emit_copy(result, int_as_f64)
+        b_int_cast.terminate_goto(merge_block)
+        self.builder = b_int_cast
+
+        var b_merge = self.builder
+        b_merge.switch_to_block(merge_block)
+        self.builder = b_merge
+        result
+
+    me unwrap_boxed_unit_any_for_float_v1(operand_local: LocalId, parse_text: bool, target_name: text) -> LocalId:
+        """[S6] Unwrap `RT_VALUE_HEAP_UNIT` ("UNT1") before dynamic float decode;
+        reject non-scalar unit boxes (`RT_UNIT_TYPE_ID_NONSCALAR_BIT`) with exit 1."""
+        val is_unit_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_value_is_unit"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val type_id_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unit_type_id"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val inner_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unit_inner"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val mask7 = b.emit_const_int(7)
+        val tag = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(operand_local), mir_operand_copy(mask7), MirType.i64())
+        val one = b.emit_const_int(1)
+        val is_heap = b.emit_binop(MirBinOp.Eq, mir_operand_copy(tag), mir_operand_copy(one), MirType.bool())
+        val check_unit_blk = b.new_block(Some("any_float_unit_probe"))
+        val check_ns_blk = b.new_block(Some("any_float_unit_check_ns"))
+        val unwrap_blk = b.new_block(Some("any_float_unit_unwrap"))
+        val panic_ns_blk = b.new_block(Some("any_float_unit_ns_panic"))
+        val keep_blk = b.new_block(Some("any_float_unit_keep"))
+        val done_blk = b.new_block(Some("any_float_unit_done"))
+        val out = b.new_temp(MirType.i64())
+        b.terminate_if(mir_operand_copy(is_heap), check_unit_blk, keep_blk)
+
+        b.switch_to_block(check_unit_blk)
+        val is_u_i8 = b.emit_call_value(is_unit_fn, [mir_operand_copy(operand_local)], MirType(kind: MirTypeKind.I8))
+        val zero_i8 = b.new_temp(MirType(kind: MirTypeKind.I8))
+        b.emit_const(zero_i8, MirConstValue.Int(0), MirType(kind: MirTypeKind.I8))
+        val is_unit = b.emit_binop(MirBinOp.Ne, mir_operand_copy(is_u_i8), mir_operand_copy(zero_i8), MirType.bool())
+        b.terminate_if(mir_operand_copy(is_unit), check_ns_blk, keep_blk)
+
+        b.switch_to_block(check_ns_blk)
+        val uid = b.emit_call_value(type_id_fn, [mir_operand_copy(operand_local)], MirType.i64())
+        val ns_bit = b.emit_const_int(4611686018427387904)
+        val masked_ns = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(uid), mir_operand_copy(ns_bit), MirType.i64())
+        val zero_i64 = b.emit_const_int(0)
+        val is_ns = b.emit_binop(MirBinOp.Ne, mir_operand_copy(masked_ns), mir_operand_copy(zero_i64), MirType.bool())
+        b.terminate_if(mir_operand_copy(is_ns), panic_ns_blk, unwrap_blk)
+
+        b.switch_to_block(unwrap_blk)
+        val unwrapped = b.emit_call_value(inner_fn, [mir_operand_copy(operand_local)], MirType.i64())
+        b.emit_copy(out, unwrapped)
+        b.terminate_goto(done_blk)
+
+        b.switch_to_block(panic_ns_blk)
+        self.builder = b
+        val verb = if parse_text: "convert" else: "cast"
+        self.emit_runtime_panic_unreachable("error: semantic: type mismatch: cannot " + verb + " unit to " + target_name)
+
+        var b2 = self.builder
+        b2.switch_to_block(keep_blk)
+        b2.emit_copy(out, operand_local)
+        b2.terminate_goto(done_blk)
+        b2.switch_to_block(done_blk)
+        self.builder = b2
+        self.mark_runtime_value_local(out.id)
+        out
+
+    me unwrap_unit_runtime_word_v1(raw: LocalId) -> LocalId:
+        """Fast-path unwrap of `RT_VALUE_HEAP_UNIT` when `raw` has `TAG_HEAP == 1`."""
+        val is_unit_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_value_is_unit"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val inner_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unit_inner"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val mask7 = b.emit_const_int(7)
+        val tag = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(raw), mir_operand_copy(mask7), MirType.i64())
+        val one = b.emit_const_int(1)
+        val is_heap = b.emit_binop(MirBinOp.Eq, mir_operand_copy(tag), mir_operand_copy(one), MirType.bool())
+        val probe_blk = b.new_block(Some("unit_word_probe"))
+        val unwrap_blk = b.new_block(Some("unit_word_unwrap"))
+        val keep_blk = b.new_block(Some("unit_word_keep"))
+        val done_blk = b.new_block(Some("unit_word_done"))
+        val out = b.new_temp(MirType.i64())
+        b.terminate_if(mir_operand_copy(is_heap), probe_blk, keep_blk)
+        b.switch_to_block(probe_blk)
+        val is_u_i8 = b.emit_call_value(is_unit_fn, [mir_operand_copy(raw)], MirType(kind: MirTypeKind.I8))
+        val zero_i8 = b.new_temp(MirType(kind: MirTypeKind.I8))
+        b.emit_const(zero_i8, MirConstValue.Int(0), MirType(kind: MirTypeKind.I8))
+        val is_unit = b.emit_binop(MirBinOp.Ne, mir_operand_copy(is_u_i8), mir_operand_copy(zero_i8), MirType.bool())
+        b.terminate_if(mir_operand_copy(is_unit), unwrap_blk, keep_blk)
+        b.switch_to_block(unwrap_blk)
+        val inner = b.emit_call_value(inner_fn, [mir_operand_copy(raw)], MirType.i64())
+        b.emit_copy(out, inner)
+        b.terminate_goto(done_blk)
+        b.switch_to_block(keep_blk)
+        b.emit_copy(out, raw)
+        b.terminate_goto(done_blk)
+        b.switch_to_block(done_blk)
+        self.builder = b
+        self.mark_runtime_value_local(out.id)
+        out
+
+    me struct_symbol_layout_v1(type_symbol: SymbolId) -> text:
+        """Layout key of a struct that is a record in memory, else ""."""
+        if val present = self.symbols.get_symbol_raw(type_symbol.id):
+            val symbol: HirSymbol = present
+            if symbol.kind == SymbolKind.Struct and not self.bitfield_map.has(type_symbol.id):
+                self.provider_layout_demand_v1(symbol.name)
+                val qualified = self.declared_struct_layout_key(self.composite_layout_key(symbol))
+                if self.struct_field_order.contains(qualified):
+                    return qualified
+                # Only asked, so an ambiguous name is no unit here and no error.
+                if not self.struct_field_order_conflict_warned.contains(symbol.name):
+                    return symbol.name
+        ""
+
+    fn layout_is_unit_readonly_v1(layout_name: text) -> bool:
+        """Read-only unit/newtype layout test usable inside `fn` methods."""
+        if layout_name == "" or self.class_type_names.contains(layout_name) or not self.struct_field_order.contains(layout_name) or
+                not self.struct_field_hir_type.contains(layout_name):
+            return false
+        val fields = self.struct_field_order[layout_name]
+        if fields.len() != 1 or fields[0] != "value":
+            return false
+        val key = "{layout_name}::{unit_mark_method_v1()}"
+        self.struct_method_syms.has(key) or self.provider_method_row_keys.has(key)
+
+    me layout_is_unit_v1(layout_name: text) -> bool:
+        """The layout of a struct declared as a `unit` or `newtype`."""
+        if layout_name == "" or self.class_type_names.contains(layout_name) or not self.struct_field_order.contains(layout_name) or
+                not self.struct_field_hir_type.contains(layout_name):
+            return false
+        val fields = self.struct_field_order[layout_name]
+        fields.len() == 1 and fields[0] == "value" and
+            self.struct_method_key_present_v1(self.struct_owner_method_key(layout_name, unit_mark_method_v1()))
+
+    me unwrap_unit_hir_type_v1(ty: HirType) -> HirType:
+        """Unwrap #[repr(transparent)] unit/newtype wrappers to their underlying HirType."""
+        var cur = ty
+        var depth = 0
+        while depth < 16 and cur != None:
+            var advanced = false
+            match cur.kind:
+                case HirTypeKind.Named(sym, _):
+                    val unit_l = self.struct_symbol_layout_v1(sym)
+                    if self.layout_is_unit_v1(unit_l):
+                        cur = self.struct_field_hir_type[unit_l][0]
+                        advanced = true
+                case _: ()
+            if not advanced:
+                break
+            depth = depth + 1
+        cur
+
+    me hir_type_is_plain_scalar_or_unit_v1(ty: HirType) -> bool:
+        if ty == None:
+            return false
+        hir_type_is_plain_scalar(self.unwrap_unit_hir_type_v1(ty))
+
+    me unit_own_operator_v1(owner: text, dunder: text, other_symbol: SymbolId, other_layout: text) -> bool:
+        """Whether the type declares `dunder` for an operand of this kind: the
+        unit with layout `other_layout`, or a number when it is ""."""
+        val key = self.struct_owner_method_key(owner, dunder)
+        if not self.struct_method_key_present_v1(key):
+            return false
+        val params = self.resolved_call_hir_param_types(self.struct_method_syms[key])
+        if params.len() == 0:
+            return other_layout == owner
+        val wanted: HirType = params[params.len() - 1]
+        match wanted.kind:
+            case HirTypeKind.Named(wanted_symbol, _):
+                other_layout != "" and (wanted_symbol.id == other_symbol.id or self.struct_symbol_layout_v1(wanted_symbol) == other_layout)
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): other_layout == ""
+            case _: false
+
+    me local_unit_layout_v1(local: LocalId) -> text:
+        """Unit/newtype layout name when `local` is statically a 1-field unit
+        record, else "". Typed hot paths never call `box_unit_for_any_v1`."""
+        val direct = self.struct_value_syms.get(local.id) ?? ""
+        if self.layout_is_unit_v1(direct):
+            return direct
+        if val hty = self.find_local_hir_type(local.id):
+            match hty.kind:
+                case HirTypeKind.Named(sym, _):
+                    val sym_layout = self.struct_symbol_layout_v1(sym)
+                    if self.layout_is_unit_v1(sym_layout):
+                        return sym_layout
+                case _: ()
+        if val mty = self.local_mir_type_of(local):
+            match mty.kind:
+                case MirTypeKind.Struct(msym):
+                    val mname = self.mir_struct_symbol_name(msym)
+                    if self.layout_is_unit_v1(mname):
+                        return mname
+                case _: ()
+        ""
+
+    fn unit_text_hash_bits_v1(s: text, mask: i64, min_val: i64) -> i64:
+        var h: i64 = 2166136261
+        var i = 0
+        val n = s.byte_len()
+        while i < n:
+            h = ((h ^ (s.byte_at(i) as i64)) * 16777619) & 0x7FFFFFFF
+            i = i + 1
+        val folded = ((h >> 16) ^ h) & mask
+        if folded < min_val: min_val else: folded
+
+    me unit_underlying_type_sig_v1(field_type: HirType, depth: i64) -> text:
+        if depth > 16 or field_type == None:
+            return "?"
+        match field_type.kind:
+            case HirTypeKind.Int(bits, signed): if signed: "i{bits}" else: "u{bits}"
+            case HirTypeKind.Float(bits): "f{bits}"
+            case HirTypeKind.Bool: "bool"
+            case HirTypeKind.Char: "char"
+            case HirTypeKind.Str: "str"
+            case HirTypeKind.Unit: "unit"
+            case HirTypeKind.Named(sym, args):
+                val layout = self.struct_symbol_layout_v1(sym)
+                val base = if layout != "": (layout.split("::").last() ?? layout) else: self.symbols.symbol_name_scalar_raw(sym.id)
+                var parts: [text] = []
+                var idx = 0
+                while idx < args.len():
+                    parts.push(self.unit_underlying_type_sig_v1(args[idx], depth + 1))
+                    idx = idx + 1
+                if parts.len() == 0: "N:" + base else: "N:" + base + "<" + parts.join(",") + ">"
+            case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                "[" + self.unit_underlying_type_sig_v1(elem, depth + 1) + "]"
+            case HirTypeKind.Tuple(elems):
+                var parts: [text] = []
+                var idx = 0
+                while idx < elems.len():
+                    parts.push(self.unit_underlying_type_sig_v1(elems[idx], depth + 1))
+                    idx = idx + 1
+                "(" + parts.join(",") + ")"
+            case HirTypeKind.Dict(k, v):
+                "D<" + self.unit_underlying_type_sig_v1(k, depth + 1) + "," + self.unit_underlying_type_sig_v1(v, depth + 1) + ">"
+            case HirTypeKind.Optional(inner):
+                self.unit_underlying_type_sig_v1(inner, depth + 1) + "?"
+            case HirTypeKind.Result(ok, err):
+                "R<" + self.unit_underlying_type_sig_v1(ok, depth + 1) + "," + self.unit_underlying_type_sig_v1(err, depth + 1) + ">"
+            case _: "other"
+
+    me unit_underlying_tag_v1(field_type: HirType) -> i64:
+        """11-bit underlying type tag (1..2047) stored in bits 20..30 of BOXED_UNIT discriminant."""
+        match field_type.kind:
+            case HirTypeKind.Int(8, true): 1
+            case HirTypeKind.Int(16, true): 2
+            case HirTypeKind.Int(32, true): 3
+            case HirTypeKind.Int(64, true): 4
+            case HirTypeKind.Int(8, false): 5
+            case HirTypeKind.Int(16, false): 6
+            case HirTypeKind.Int(32, false): 7
+            case HirTypeKind.Int(64, false): 8
+            case HirTypeKind.Float(32): 9
+            case HirTypeKind.Float(64): 10
+            case HirTypeKind.Bool: 11
+            case HirTypeKind.Char: 12
+            case HirTypeKind.Str: 13
+            case _:
+                val sig = self.unit_underlying_type_sig_v1(field_type, 0)
+                16 + (self.unit_text_hash_bits_v1(sig, 0x3FF, 0) % 2000)
+
+    me unit_any_type_id_v1(unit_layout: text, field_type: HirType, is_scalar: bool) -> i64:
+        """[S6] 64-bit nominal unit identity for `RtCoreUnit.unit_type_id`:
+        - bit 62 (`RT_UNIT_TYPE_ID_NONSCALAR_BIT`): 1 if non-scalar/non-str payload
+        - bits 48..58: 11-bit underlying type tag (for dynamic `v as UnitT` admission)
+        - bits 0..47: 48-bit nominal hash of the unit's canonical name."""
+        val short_name = unit_layout.split("::").last() ?? unit_layout
+        val hi24 = self.unit_text_hash_bits_v1(unit_layout, 0xFFFFFF, 1)
+        val lo24 = self.unit_text_hash_bits_v1(short_name + "#" + unit_layout, 0xFFFFFF, 1)
+        val hash48 = (hi24 << 24) | lo24
+        val under_tag11 = self.unit_underlying_tag_v1(field_type)
+        val ns_bit: i64 = if is_scalar: 0 else: 4611686018427387904
+        ns_bit | (under_tag11 << 48) | hash48
+
+    me box_unit_for_any_v1(local: LocalId) -> LocalId:
+        """[S6] D2(B): only when a unit/newtype value crosses into dynamic `any` /
+        erased `RuntimeValue`, allocate a 24-byte `RT_VALUE_HEAP_UNIT` ("UNT1")
+        box carrying `(unit_type_id, inner_tagged_val)`.
+        Typed unit/newtype hot paths stay 100% unboxed (zero overhead)."""
+        if self.is_runtime_value_local(local.id) and not self.local_is_str(local):
+            return local
+        val unit_layout = self.local_unit_layout_v1(local)
+        if unit_layout == "":
+            return local
+        val field_type: HirType = self.struct_field_hir_type[unit_layout][0]
+        val field_local = self.unit_word_v1(local, unit_layout)
+        val is_scalar = match field_type.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str: true
+            case _: false
+        val payload_boxed = self.box_runtime_value(field_local)
+        val type_id_code: i64 = self.unit_any_type_id_v1(unit_layout, field_type, is_scalar)
+        val ctor_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_value_unit"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [MirType.i64(), MirType.i64()],
+                return_type: MirType.i64(),
+                is_variadic: false
+            )))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val uid_local = b.emit_const_int(type_id_code)
+        val boxed = b.emit_call_value(ctor_op, [mir_operand_copy(uid_local), mir_operand_copy(payload_boxed)], MirType.i64())
+        self.builder = b
+        self.mark_runtime_value_local(boxed.id)
+        self.remember_local_hir_type(boxed.id, HirType(kind: HirTypeKind.Any, span: field_type.span), 0, 0)
+        boxed
+
+    me lower_any_cast_to_unit_v1(operand_local: LocalId, payload_type: HirType, target: HirType, unit_symbol: SymbolId, unit_layout: text, span: Span) -> LocalId:
+        """`x as UnitT` when `x` is a dynamic `any` / untyped parameter (Decision 48 point 3, [S6]):
+        - If `x` is an `RT_VALUE_HEAP_UNIT` ("UNT1"), require matching `underlying_tag`
+          in bits 48..58 of `unit_type_id` and unwrap `rt_unit_inner(x)`;
+        - Otherwise require `x`'s runtime scalar tag to match `payload_type` exactly."""
+        val expected_under_tag = self.unit_underlying_tag_v1(payload_type)
+        val target_mir = self.lower_type(payload_type)
+        val is_unit_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_value_is_unit"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val type_id_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unit_type_id"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val inner_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unit_inner"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val enum_id_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_id"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val is_u_i8 = b.emit_call_value(is_unit_fn, [mir_operand_copy(operand_local)], MirType(kind: MirTypeKind.I8))
+        val zero_i8 = b.new_temp(MirType(kind: MirTypeKind.I8))
+        b.emit_const(zero_i8, MirConstValue.Int(0), MirType(kind: MirTypeKind.I8))
+        val is_any_unit = b.emit_binop(MirBinOp.Ne, mir_operand_copy(is_u_i8), mir_operand_copy(zero_i8), MirType.bool())
+        val unit_src_blk = b.new_block(Some("any_to_unit_from_unit"))
+        val unit_match_blk = b.new_block(Some("any_to_unit_same_under"))
+        val unit_diff_blk = b.new_block(Some("any_to_unit_diff_under"))
+        val plain_src_blk = b.new_block(Some("any_to_unit_from_plain"))
+        val plain_ok_blk = b.new_block(Some("any_to_unit_plain_ok"))
+        val plain_bad_blk = b.new_block(Some("any_to_unit_plain_bad"))
+        val build_blk = b.new_block(Some("any_to_unit_build"))
+        val decoded_slot = b.new_temp(target_mir)
+        b.terminate_if(mir_operand_copy(is_any_unit), unit_src_blk, plain_src_blk)
+
+        b.switch_to_block(unit_src_blk)
+        val uid_val = b.emit_call_value(type_id_fn, [mir_operand_copy(operand_local)], MirType.i64())
+        val shift48 = b.emit_const_int(48)
+        val shifted_uid = b.emit_binop(MirBinOp.Shr, mir_operand_copy(uid_val), mir_operand_copy(shift48), MirType.i64())
+        val mask11 = b.emit_const_int(2047)
+        val actual_under = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(shifted_uid), mir_operand_copy(mask11), MirType.i64())
+        val wanted_under = b.emit_const_int(expected_under_tag)
+        val same_under = b.emit_binop(MirBinOp.Eq, mir_operand_copy(actual_under), mir_operand_copy(wanted_under), MirType.bool())
+        b.terminate_if(mir_operand_copy(same_under), unit_match_blk, unit_diff_blk)
+
+        b.switch_to_block(unit_diff_blk)
+        self.builder = b
+        self.emit_runtime_panic_unreachable("error: semantic: type mismatch: cannot cast unit to unit `" + unit_layout + "`: underlying types differ")
+
+        var b_um = self.builder
+        b_um.switch_to_block(unit_match_blk)
+        val raw_payload = b_um.emit_call_value(inner_fn, [mir_operand_copy(operand_local)], MirType.i64())
+        self.builder = b_um
+        val unboxed_unit_field = self.decode_runtime_value(raw_payload, target_mir)
+        var b_um_end = self.builder
+        b_um_end.emit_copy(decoded_slot, unboxed_unit_field)
+        b_um_end.terminate_goto(build_blk)
+
+        b_um_end.switch_to_block(plain_src_blk)
+        val eid = b_um_end.emit_call_value(enum_id_fn, [mir_operand_copy(operand_local)], MirType.i64())
+        self.builder = b_um_end
+        val plain_matches = self.emit_any_matches_unit_underlying_cond_v1(operand_local, payload_type, eid)
+        var b_pm = self.builder
+        b_pm.terminate_if(mir_operand_copy(plain_matches), plain_ok_blk, plain_bad_blk)
+
+        b_pm.switch_to_block(plain_bad_blk)
+        self.builder = b_pm
+        self.emit_runtime_panic_unreachable("error: semantic: type mismatch: cannot cast value to unit `" + unit_layout + "`: operand type does not match underlying type")
+
+        var b_pok = self.builder
+        b_pok.switch_to_block(plain_ok_blk)
+        self.builder = b_pok
+        val unboxed_plain_field = self.decode_runtime_value(operand_local, target_mir)
+        var b_pok_end = self.builder
+        b_pok_end.emit_copy(decoded_slot, unboxed_plain_field)
+        b_pok_end.terminate_goto(build_blk)
+
+        b_pok_end.switch_to_block(build_blk)
+        self.builder = b_pok_end
+        self.remember_local_hir_type(decoded_slot.id, payload_type, 0, 0)
+        self.unit_record_v1(decoded_slot, target, unit_symbol, unit_layout)
+
+    me emit_any_matches_unit_underlying_cond_v1(word: LocalId, payload_type: HirType, precomputed_enum_id: LocalId) -> LocalId:
+        """Runtime predicate: does tagged `Any` value `word` directly match `payload_type`?"""
+        match payload_type.kind:
+            case HirTypeKind.Int(64, true):
+                val is_nil = self.emit_rt_value_tag_pred_cond("rt_value_is_nil", word)
+                val is_flt = self.emit_rt_value_tag_pred_cond("rt_value_is_float", word)
+                val is_u64 = self.emit_rt_value_tag_pred_cond("rt_value_is_u64", word)
+                val is_str = self.emit_rt_is_tagged_string_cond(word)
+                var b = self.builder
+                val mask7 = b.emit_const_int(7)
+                val tag = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_copy(mask7), MirType.i64())
+                val three = b.emit_const_int(3)
+                val is_special = b.emit_binop(MirBinOp.Eq, mir_operand_copy(tag), mir_operand_copy(three), MirType.bool())
+                val zero = b.emit_const_int(0)
+                val is_enum = b.emit_binop(MirBinOp.Ge, mir_operand_copy(precomputed_enum_id), mir_operand_copy(zero), MirType.bool())
+                val bad1 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_nil), mir_operand_copy(is_flt), MirType.bool())
+                val bad2 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_u64), mir_operand_copy(is_str), MirType.bool())
+                val bad3 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_special), mir_operand_copy(is_enum), MirType.bool())
+                val bad12 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(bad1), mir_operand_copy(bad2), MirType.bool())
+                val any_bad = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(bad12), mir_operand_copy(bad3), MirType.bool())
+                val f_bool = b.new_temp(MirType.bool())
+                b.emit_const(f_bool, MirConstValue.Bool(false), MirType.bool())
+                val ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(any_bad), mir_operand_copy(f_bool), MirType.bool())
+                self.builder = b
+                ok
+            case HirTypeKind.Int(64, false):
+                val is_heap_u64 = self.emit_rt_value_tag_pred_cond("rt_value_is_u64", word)
+                var b = self.builder
+                val mask7 = b.emit_const_int(7)
+                val tag = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_copy(mask7), MirType.i64())
+                val zero = b.emit_const_int(0)
+                val is_tag_int = b.emit_binop(MirBinOp.Eq, mir_operand_copy(tag), mir_operand_copy(zero), MirType.bool())
+                val is_nonneg = b.emit_binop(MirBinOp.Ge, mir_operand_copy(word), mir_operand_copy(zero), MirType.bool())
+                val is_compact_u64 = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(is_tag_int), mir_operand_copy(is_nonneg), MirType.bool())
+                val ok = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_heap_u64), mir_operand_copy(is_compact_u64), MirType.bool())
+                self.builder = b
+                ok
+            case HirTypeKind.Float(64):
+                self.emit_rt_value_tag_pred_cond("rt_value_is_float", word)
+            case HirTypeKind.Bool:
+                var b = self.builder
+                val t_val = b.emit_const_int(11)
+                val f_val = b.emit_const_int(19)
+                val is_t = b.emit_binop(MirBinOp.Eq, mir_operand_copy(word), mir_operand_copy(t_val), MirType.bool())
+                val is_f = b.emit_binop(MirBinOp.Eq, mir_operand_copy(word), mir_operand_copy(f_val), MirType.bool())
+                val ok = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_t), mir_operand_copy(is_f), MirType.bool())
+                self.builder = b
+                ok
+            case HirTypeKind.Char:
+                var b = self.builder
+                val mask7 = b.emit_const_int(7)
+                val tag = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_copy(mask7), MirType.i64())
+                val three = b.emit_const_int(3)
+                val is_sp = b.emit_binop(MirBinOp.Eq, mir_operand_copy(tag), mir_operand_copy(three), MirType.bool())
+                val shift3 = b.emit_const_int(3)
+                val shifted = b.emit_binop(MirBinOp.Shr, mir_operand_copy(word), mir_operand_copy(shift3), MirType.i64())
+                val hi_mask = b.emit_const_int(-2097152)
+                val hi = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(shifted), mir_operand_copy(hi_mask), MirType.i64())
+                val base = b.emit_const_int(1099511627776)
+                val is_ch = b.emit_binop(MirBinOp.Eq, mir_operand_copy(hi), mir_operand_copy(base), MirType.bool())
+                val ok = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(is_sp), mir_operand_copy(is_ch), MirType.bool())
+                self.builder = b
+                ok
+            case HirTypeKind.Str:
+                self.emit_rt_is_tagged_string_cond(word)
+            case _:
+                var b = self.builder
+                val nope = b.new_temp(MirType.bool())
+                b.emit_const(nope, MirConstValue.Bool(false), MirType.bool())
+                self.builder = b
+                nope
+
+    me unit_record_v1(payload: LocalId, unit_type: HirType, unit_symbol: SymbolId, layout_name: text) -> LocalId:
+        """[S7] D2(B) #[repr(transparent)]: zero-cost unboxed unit value holding
+        `payload` directly (zero heap alloc, zero AggregateKind.Struct), after its range check."""
+        self.emit_unit_range_check_v1(payload, unit_type)
+        val field_type: HirType = self.struct_field_hir_type[layout_name][0]
+        val field_mir = self.lower_type(field_type)
+        var src = payload
+        if val pay_mir = self.local_mir_type_of(payload):
+            if _sffi_enum_discriminant<MirTypeKind>(pay_mir.kind) != _sffi_enum_discriminant<MirTypeKind>(field_mir.kind):
+                if (self.mir_type_is_integer(pay_mir) and self.mir_type_is_integer(field_mir)) or (self.mir_type_is_scalar_numeric(Some(pay_mir)) and self.mir_type_is_scalar_numeric(Some(field_mir))):
+                    var bc = self.builder
+                    src = bc.emit_cast(mir_operand_copy(payload), field_mir)
+                    self.builder = bc
+        var b = self.builder
+        val record = b.new_temp(field_mir)
+        b.emit_copy(record, src)
+        self.builder = b
+        if self.is_tagged_text_local(src.id):
+            self.mark_tagged_text_local(record.id)
+        if self.runtime_array_locals.contains(src.id):
+            self.runtime_array_locals[record.id] = true
+        if self.runtime_dict_locals.contains(src.id):
+            self.runtime_dict_locals[record.id] = true
+        if self.option_value_locals.contains(src.id):
+            self.option_value_locals[record.id] = true
+        if self.static_scalar_locals.contains(src.id) or self.hir_type_is_plain_scalar_or_unit_v1(field_type):
+            self.static_scalar_locals[record.id] = true
+        self.struct_value_syms[record.id] = layout_name
+        self.remember_local_hir_type(record.id, unit_type, 0, 0)
+        record
+
+    me unit_operand_symbol_v1(operand: HirExpr, local: LocalId) -> SymbolId:
+        """Type symbol of an operand that is a unit value, else id -1. An
+        optional unit is none."""
+        # Asked for every number operator: a literal and a known number leave here.
+        match operand.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.StringLit(_, _) | HirExprKind.CharLit(_): return SymbolId(id: -1)
+            case _: ()
+        if val known = self.find_local_hir_type(local.id):
+            match known.kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char: return SymbolId(id: -1)
+                case _: ()
+        if val declared = self.receiver_declared_type(operand):
+            match declared.kind:
+                case HirTypeKind.Optional(_): return SymbolId(id: -1)
+                case _: ()
+        if val type_symbol = self.receiver_type_symbol_v1(operand, local):
+            if self.layout_is_unit_v1(self.struct_symbol_layout_v1(type_symbol)):
+                return type_symbol
+        # A rewritten local may keep only the name of its layout.
+        val layout_name = self.struct_value_syms.get(local.id) ?? ""
+        if self.layout_is_unit_v1(layout_name):
+            if val named = self.symbols.lookup_exact_type(layout_name.split("::").last() ?? ""):
+                if self.struct_symbol_layout_v1(named) == layout_name:
+                    return named
+        SymbolId(id: -1)
+
+    me local_is_plain_number_v1(local: LocalId) -> bool:
+        if self.is_runtime_value_local(local.id) or self.box_runtime_value_local_is_record(local):
+            return false
+        if val known = self.find_local_hir_type(local.id):
+            match known.kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): ()
+                case _: return false
+        self.local_is_integer_scalar_v1(local) or self.local_is_float(local)
+
+    me lower_unit_binop_v1(op: HirBinOp, left: HirExpr, left_local: LocalId, right: HirExpr, right_local: LocalId, span: Span) -> LocalId?:
+        """`left op right` with a `unit` or `newtype` value on a side: works on
+        the fields and gives what the unit operator matrix (30.types/units/
+        unit_ops.spl) says. None: no unit, or the unit has its own operator."""
+        val dunder = unit_operator_method_v1(op)
+        if dunder == "":
+            return None
+        val left_symbol = self.unit_operand_symbol_v1(left, left_local)
+        val right_symbol = self.unit_operand_symbol_v1(right, right_local)
+        if left_symbol.id < 0 and right_symbol.id < 0:
+            return None
+        val left_layout = if left_symbol.id >= 0: self.struct_symbol_layout_v1(left_symbol) else: ""
+        val right_layout = if right_symbol.id >= 0: self.struct_symbol_layout_v1(right_symbol) else: ""
+        val unit_symbol = if left_symbol.id >= 0: left_symbol else: right_symbol
+        val unit_layout = if left_symbol.id >= 0: left_layout else: right_layout
+        val unit_field: HirType = self.struct_field_hir_type[unit_layout][0]
+        val unit_is_float = match unit_field.kind:
+            case HirTypeKind.Float(_): true
+            case _: false
+        val is_product = op == HirBinOp.Mul or op == HirBinOp.Div
+        var admitted = false
+        var result_symbol = SymbolId(id: -1)
+        val owner = if left_layout != "": self.binary_struct_owner(left, left_local, left_layout) else: ""
+        if owner != "" and self.unit_own_operator_v1(owner, dunder, right_symbol, right_layout):
+            return None
+        if left_layout == right_layout:
+            # A unit that declares `<` alone has no `<=` to fall back on.
+            admitted = op != HirBinOp.Mod and (is_product or op == HirBinOp.Add or op == HirBinOp.Sub or not (
+                self.struct_method_key_present_v1(self.struct_owner_method_key(owner, "__lt__")) or
+                self.struct_method_key_present_v1(self.struct_owner_method_key(owner, "__gt__"))))
+            if op == HirBinOp.Add or op == HirBinOp.Sub:
+                result_symbol = unit_symbol
+        elif left_layout != "" and right_layout != "":
+            admitted = is_product
+        else:
+            val factor = if left_layout != "": right_local else: left_local
+            if self.local_is_plain_number_v1(factor):
+                admitted = (op == HirBinOp.Mul or (op == HirBinOp.Div and left_layout != "")) and
+                    (unit_is_float or not self.local_is_float(factor))
+            elif self.local_is_char_v1(factor):
+                admitted = false
+            elif not self.box_runtime_value_local_is_record(factor):
+                return None
+            result_symbol = unit_symbol
+        if not admitted:
+            self.error_fatal("unresolved method call: operator overload for struct {unit_layout} (a unit has no `{dunder}` with this operand; use `.value`)", Some(span))
+            return Some(self.builder.emit_const_int(0))
+        val left_word = self.unit_word_v1(left_local, left_layout)
+        val right_word = self.unit_word_v1(right_local, right_layout)
+        if op == HirBinOp.Div and not self.local_is_float(left_word) and not self.local_is_float(right_word):
+            self.emit_unit_div_remainder_check(left_word, right_word)
+        if is_product and left_layout != "" and right_layout != "":
+            # `unit Speed = Meter / Second` declares `Meter::__div__Second`.
+            val derived = dunder + self.symbols.symbol_name_scalar_raw(right_symbol.id)
+            if self.struct_method_key_present_v1(self.struct_owner_method_key(owner, derived)):
+                val receiver = self.bound_operand_v1(left_local, HirType(kind: HirTypeKind.Named(left_symbol, []), span: span))
+                val factor = self.bound_operand_v1(right_local, HirType(kind: HirTypeKind.Named(right_symbol, []), span: span))
+                val args = [HirCallArg(has_name: false, name: "", value: factor, span: span)]
+                return Some(self.lower_expr(HirExpr(kind: HirExprKind.MethodCall(receiver, derived, args, MethodResolution.Unresolved), has_type_: false, type_: unit_field, span: span)))
+        # The number operators take the fields from here.
+        val left_field = self.bound_operand_v1(left_word, self.number_type_of_local_v1(left_word, span))
+        val right_field = self.bound_operand_v1(right_word, self.number_type_of_local_v1(right_word, span))
+        val is_order = op != HirBinOp.Add and op != HirBinOp.Sub and not is_product
+        val value_type = if is_order: HirType(kind: HirTypeKind.Bool, span: span) else: unit_field
+        val value = self.lower_expr(HirExpr(kind: HirExprKind.Binary(op, left_field, right_field), has_type_: true, type_: value_type, span: span))
+        val result_layout = if result_symbol.id >= 0: self.struct_symbol_layout_v1(result_symbol) else: ""
+        if result_layout == "":
+            return Some(value)
+        val field_type: HirType = self.struct_field_hir_type[result_layout][0]
+        val payload = self.builder.emit_cast(mir_operand_copy(value), self.lower_type(field_type))
+        self.remember_local_hir_type(payload.id, field_type, 0, 0)
+        Some(self.unit_record_v1(payload, HirType(kind: HirTypeKind.Named(result_symbol, []), span: span), result_symbol, result_layout))
+
+    me unit_eq_peer_is_plain_v1(peer: HirExpr, local: LocalId) -> bool:
+        """A number, a bool, a char or a text: a value that is never a unit."""
+        match peer.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.StringLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_): return true
+            case HirExprKind.NilLit: return false
+            case _: ()
+        if self.option_value_locals.contains(local.id) or self.option_none_locals.contains(local.id) or self.nil_locals.contains(local.id):
+            return false
+        if val declared = self.receiver_declared_type(peer):
+            match declared.kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char: return true
+                case _: return false
+        if val known = self.find_local_hir_type(local.id):
+            match known.kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char: return true
+                case _: return false
+        self.local_is_plain_number_v1(local) or self.local_is_str(local) or self.local_is_char_v1(local)
+
+    me lower_unit_eq_v1(negate: bool, left: HirExpr, left_local: LocalId, right: HirExpr, right_local: LocalId, span: Span) -> LocalId?:
+        """`==` / `!=` with a `unit` or `newtype` value on a side and a value
+        of another type on the other: a number, a bool, a text or another
+        unit. They are never equal, whatever the fields hold (decision 48);
+        W-UNIT-EQ-MIXED counts the site, which is to become an error. Struct
+        equality compared the fields of two different units, and read a
+        number as the address of a record
+        (native_two_different_units_compare_equal_2026-12-24,
+        native_unit_compared_with_number_ends_program_2026-12-24).
+        None: no unit, two values of one unit (compared by the field below),
+        an operand whose type is not known here, or the unit's own `__eq__`
+        for this kind of operand."""
+        val left_symbol = self.unit_operand_symbol_v1(left, left_local)
+        val right_symbol = self.unit_operand_symbol_v1(right, right_local)
+        if left_symbol.id < 0 and right_symbol.id < 0:
+            return None
+        val left_layout = if left_symbol.id >= 0: self.struct_symbol_layout_v1(left_symbol) else: ""
+        val right_layout = if right_symbol.id >= 0: self.struct_symbol_layout_v1(right_symbol) else: ""
+        if left_layout == right_layout:
+            return None
+        if left_layout == "" and not self.unit_eq_peer_is_plain_v1(left, left_local):
+            return None
+        if right_layout == "" and not self.unit_eq_peer_is_plain_v1(right, right_local):
+            return None
+        if left_layout != "":
+            val left_owner = self.binary_struct_owner(left, left_local, left_layout)
+            if left_owner != "" and self.unit_own_operator_v1(left_owner, "__eq__", right_symbol, right_layout):
+                return None
+        val unit_name = if left_layout != "": left_layout else: right_layout
+        val peer_name = if left_layout != "" and right_layout != "": right_layout else: "a plain value"
+        val operator = if negate: "!=" else: "=="
+        self.advisory("W-UNIT-EQ-MIXED", "`{operator}` of unit {unit_name} and {peer_name} is always {negate}: different types; compare `.value`. This becomes an error", Some(span))
+        var b_mixed = self.builder
+        val never_equal = b_mixed.new_temp(MirType.bool())
+        b_mixed.emit_const(never_equal, MirConstValue.Bool(negate), MirType.bool())
+        self.builder = b_mixed
+        Some(never_equal)
+
+    me lower_compound_on_units_v1(op: HirBinOp, place: HirExpr, current: LocalId, rhs_kind: HirExprKind, rhs: LocalId) -> LocalId?:
+        """`place <op>= rhs` with a unit on a side is `place <op> rhs`; both
+        values are evaluated already."""
+        if unit_operator_method_v1(op) == "":
+            return None
+        val span = place.span
+        val rhs_expr = HirExpr(kind: rhs_kind, has_type_: false, type_: HirType(kind: HirTypeKind.Error, span: span), span: span)
+        val place_unit = self.unit_operand_symbol_v1(place, current)
+        val rhs_unit = self.unit_operand_symbol_v1(rhs_expr, rhs)
+        if place_unit.id < 0 and rhs_unit.id < 0:
+            return None
+        val left = self.bound_operand_v1(current, if place_unit.id >= 0: HirType(kind: HirTypeKind.Named(place_unit, []), span: span) else: self.number_type_of_local_v1(current, span))
+        val right = self.bound_operand_v1(rhs, if rhs_unit.id >= 0: HirType(kind: HirTypeKind.Named(rhs_unit, []), span: span) else: self.number_type_of_local_v1(rhs, span))
+        Some(self.lower_expr(HirExpr(kind: HirExprKind.Binary(op, left, right), has_type_: false, type_: left.type_, span: span)))
+
+    me lower_compound_on_struct_v1(op: HirAssignOp, place: HirExpr, current: LocalId, rhs_kind: HirExprKind, rhs: LocalId, slot_type: MirType) -> LocalId?:
+        """`place <op>= rhs` on a struct/class with a user operator method
+        (`__add__`, `__sub__`, `__mul__`, `__div__`, `__mod__`).
+
+        Bug `native_compound_assign_ignores_own_operator_2026-12-25`:
+        `lower_compound_combine` previously skipped struct operator dispatch,
+        so `+=` routed a non-numeric RHS to `rt_array_extend_i64` (returning
+        the unchanged place for locals and `d[k] += v`) and an i64-typed
+        container read (`xs[1] += xs[0]`) fell through to raw `emit_binop`
+        on `Struct` pointers (`add ptr %t6, %t7`, rejected by clang)."""
+        if self.local_is_str(current) or self.local_is_runtime_array(current) or self.local_is_runtime_dict(current):
+            return None
+        val span = place.span
+        val rhs_expr = HirExpr(kind: rhs_kind, has_type_: false, type_: HirType(kind: HirTypeKind.Error, span: span), span: span)
+        val left_owner = self.binary_struct_owner(place, current, "")
+        val right_owner = self.binary_struct_owner(rhs_expr, rhs, "")
+        var left_is_struct = left_owner != ""
+        var left_slot_name = ""
+        match slot_type.kind:
+            case MirTypeKind.Struct(slot_sym):
+                left_is_struct = true
+                left_slot_name = self.mir_struct_symbol_name(slot_sym)
+            case _: ()
+        if val cur_mir_ty = self.local_mir_type_of(current):
+            match cur_mir_ty.kind:
+                case MirTypeKind.Struct(cur_sym):
+                    left_is_struct = true
+                    if left_slot_name == "":
+                        left_slot_name = self.mir_struct_symbol_name(cur_sym)
+                case _: ()
+        val cur_sym_note = self.struct_value_syms.get(current.id) ?? ""
+        if not left_is_struct and cur_sym_note != "" and not self.local_is_plain_number_v1(current):
+            left_is_struct = true
+        var right_is_struct = right_owner != ""
+        var right_slot_name = ""
+        if val rhs_mir_ty = self.local_mir_type_of(rhs):
+            match rhs_mir_ty.kind:
+                case MirTypeKind.Struct(rhs_sym):
+                    right_is_struct = true
+                    right_slot_name = self.mir_struct_symbol_name(rhs_sym)
+                case _: ()
+        val rhs_sym_note = self.struct_value_syms.get(rhs.id) ?? ""
+        if not right_is_struct and rhs_sym_note != "" and not self.local_is_plain_number_v1(rhs):
+            right_is_struct = true
+        val left_struct = if left_is_struct:
+            if cur_sym_note != "": cur_sym_note else: left_slot_name
+        else:
+            ""
+        val right_struct = if right_is_struct:
+            if rhs_sym_note != "": rhs_sym_note else: right_slot_name
+        else:
+            ""
+        val layout_name = if left_struct != "": left_struct else: right_struct
+        val struct_name = if left_is_struct:
+            if left_owner != "": left_owner else: left_struct
+        elif right_is_struct:
+            if right_owner != "": right_owner else: right_struct
+        else:
+            ""
+        if struct_name == "":
+            return None
+        val dunder = match op:
+            case HirAssignOp.Add: "__add__"
+            case HirAssignOp.Sub: "__sub__"
+            case HirAssignOp.Mul: "__mul__"
+            case HirAssignOp.Div: "__div__"
+            case HirAssignOp.Mod: "__mod__"
+            case _: ""
+        if dunder != "":
+            val method_key = self.struct_owner_method_key(struct_name, dunder)
+            val method_present = self.struct_method_key_present_v1(method_key)
+            if method_present and not self.struct_method_ambiguous.has(method_key) and not (self.struct_trait_method_ambiguous.has(method_key) and self.struct_trait_method_ambiguous[method_key]):
+                val method_id = self.struct_method_syms[method_key]
+                val method_operand = self.symbol_to_operand(method_id)
+                val return_type = self.resolved_call_return_type(method_id)
+                var b_op = self.builder
+                val call_result = b_op.emit_call(method_operand, [mir_operand_copy(current), mir_operand_copy(rhs)], return_type)
+                self.builder = b_op
+                if val result_local = call_result:
+                    var return_type_unresolved = true
+                    if val hir_ret = self.resolved_call_hir_return_type(method_id):
+                        self.remember_function_value_return(result_local, hir_ret)
+                        match hir_ret.kind:
+                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                            case _: return_type_unresolved = false
+                    if return_type_unresolved:
+                        val fallback_layout = if layout_name != "": layout_name else: struct_name
+                        if fallback_layout != "":
+                            self.struct_value_syms[result_local.id] = fallback_layout
+                    return Some(result_local)
+                var b_op2 = self.builder
+                val fallback_temp = b_op2.emit_const_int(0)
+                self.builder = b_op2
+                return Some(fallback_temp)
+        self.error_fatal("unresolved method call: operator overload for struct {struct_name} (no matching __add__/__sub__/__mul__/__div__/__mod__ impl)", Some(span))
+        var b_err = self.builder
+        val err_temp = b_err.emit_const_int(0)
+        self.builder = b_err
+        Some(err_temp)
+
+    me unit_word_v1(local: LocalId, layout_name: text) -> LocalId:
+        """[S7] D2(B) #[repr(transparent)]: zero-cost unboxed field projection of a
+        unit/newtype value (never `emit_get_field` on a scalar)."""
+        if layout_name == "" or not self.struct_field_hir_type.contains(layout_name):
+            return local
+        val field_type: HirType = self.struct_field_hir_type[layout_name][0]
+        val field_mir = self.lower_type(field_type)
+        var word = local
+        if self.is_runtime_value_local(local.id) and not self.is_tagged_text_local(local.id) and not self.runtime_array_locals.contains(local.id) and not self.runtime_dict_locals.contains(local.id) and not self.option_value_locals.contains(local.id):
+            val raw_inner = self.unwrap_unit_runtime_word_v1(local)
+            word = self.decode_runtime_value(raw_inner, field_mir)
+        else:
+            var src = local
+            if val cur_mir = self.local_mir_type_of(local):
+                if _sffi_enum_discriminant<MirTypeKind>(cur_mir.kind) != _sffi_enum_discriminant<MirTypeKind>(field_mir.kind) and not self.mir_type_is_str(field_mir):
+                    if (self.mir_type_is_integer(cur_mir) and self.mir_type_is_integer(field_mir)) or (self.mir_type_is_scalar_numeric(Some(cur_mir)) and self.mir_type_is_scalar_numeric(Some(field_mir))):
+                        var bc = self.builder
+                        src = bc.emit_cast(mir_operand_copy(local), field_mir)
+                        self.builder = bc
+            val copy_ty = if self.mir_type_is_str(field_mir): (self.local_mir_type_of(src) ?? field_mir) else: field_mir
+            var b = self.builder
+            word = b.new_temp(copy_ty)
+            b.emit_copy(word, src)
+            self.builder = b
+            if self.is_tagged_text_local(src.id):
+                self.mark_tagged_text_local(word.id)
+            if self.runtime_array_locals.contains(src.id):
+                self.runtime_array_locals[word.id] = true
+            if self.runtime_dict_locals.contains(src.id):
+                self.runtime_dict_locals[word.id] = true
+            if self.option_value_locals.contains(src.id):
+                self.option_value_locals[word.id] = true
+        match field_type.kind:
+            case HirTypeKind.Named(inner_sym, _):
+                val inner_layout = self.struct_symbol_layout_v1(inner_sym)
+                if inner_layout != "":
+                    self.struct_value_syms[word.id] = inner_layout
+            case _: ()
+        self.remember_local_hir_type(word.id, field_type, 0, 0)
+        word
+
+    me unit_layout_of_type_v1(unit_type: HirType) -> text:
+        match unit_type.kind:
+            case HirTypeKind.Named(symbol, _): self.struct_symbol_layout_v1(symbol)
+            case _: ""
+
+    me sffi_unit_field_v1(callee: SymbolId, declared: HirType?) -> HirType?:
+        """The type a foreign function sees for a slot declared as a unit: a unit
+        crosses the SFFI boundary by its field (decision 48)."""
+        if val unit_type = declared:
+            val layout_name = self.unit_layout_of_type_v1(unit_type)
+            if self.layout_is_unit_v1(layout_name) and self.provider_callable_call_origin_v1(callee) == MirCallOrigin.Foreign:
+                return Some(self.struct_field_hir_type[layout_name][0])
+        None
+
+    me unit_of_word_v1(word: LocalId, unit_type: HirType) -> LocalId:
+        match unit_type.kind:
+            case HirTypeKind.Named(symbol, _): self.unit_record_v1(word, unit_type, symbol, self.struct_symbol_layout_v1(symbol))
+            case _: word
+
+    me number_type_of_local_v1(local: LocalId, span: Span) -> HirType:
+        if val known = self.find_local_hir_type(local.id):
+            return known
+        if self.local_is_float(local):
+            return HirType(kind: HirTypeKind.Float(64), span: span)
+        HirType(kind: HirTypeKind.Int(64, true), span: span)
+
+    me mir_unit_int_suffix_type_v1(suffix: text, span: Span) -> HirType?:
+        match suffix:
+            case "i8": Some(HirType(kind: HirTypeKind.Int(8, true), span: span))
+            case "i16": Some(HirType(kind: HirTypeKind.Int(16, true), span: span))
+            case "i32": Some(HirType(kind: HirTypeKind.Int(32, true), span: span))
+            case "i64": Some(HirType(kind: HirTypeKind.Int(64, true), span: span))
+            case "u8": Some(HirType(kind: HirTypeKind.Int(8, false), span: span))
+            case "u16": Some(HirType(kind: HirTypeKind.Int(16, false), span: span))
+            case "u32": Some(HirType(kind: HirTypeKind.Int(32, false), span: span))
+            case "u64": Some(HirType(kind: HirTypeKind.Int(64, false), span: span))
+            case _: None
+
+    me mir_unit_float_suffix_type_v1(suffix: text, span: Span) -> HirType?:
+        match suffix:
+            case "f32": Some(HirType(kind: HirTypeKind.Float(32), span: span))
+            case "f64": Some(HirType(kind: HirTypeKind.Float(64), span: span))
+            case _: None
+
+    me mir_unit_unsuffixed_lit_kind_v1(operand: HirExpr) -> i64:
+        match operand.kind:
+            case HirExprKind.IntLit(_, suf):
+                if suf.is_none(): 1 else: 0
+            case HirExprKind.FloatLit(_, suf) | HirExprKind.FloatLexeme(_, suf):
+                if suf.is_none(): 2 else: 0
+            case HirExprKind.Unary(op, sub):
+                if op == HirUnaryOp.Neg: self.mir_unit_unsuffixed_lit_kind_v1(sub) else: 0
+            case _: 0
+
+    me mir_unit_hir_type_concrete_v1(t: HirType) -> bool:
+        if t == None: return false
+        match t.kind:
+            case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any | HirTypeKind.TypeParam(_, _) | HirTypeKind.Projection(_, _): false
+            case _: true
+
+    me mir_unit_hir_types_equal_v1(a: HirType, b: HirType, depth: i64) -> bool:
+        """Exact structural HirType equality for unit cast admission (decision 48 point 3)."""
+        if depth > 32 or a == None or b == None:
+            return false
+        match (a.kind, b.kind):
+            case (HirTypeKind.Int(b1, s1), HirTypeKind.Int(b2, s2)): b1 == b2 and s1 == s2
+            case (HirTypeKind.Float(b1), HirTypeKind.Float(b2)): b1 == b2
+            case (HirTypeKind.Bool, HirTypeKind.Bool): true
+            case (HirTypeKind.Char, HirTypeKind.Char): true
+            case (HirTypeKind.Str, HirTypeKind.Str): true
+            case (HirTypeKind.Unit, HirTypeKind.Unit): true
+            case (HirTypeKind.Never, HirTypeKind.Never): true
+            case (HirTypeKind.Named(sym1, args1), HirTypeKind.Named(sym2, args2)):
+                if args1.len() != args2.len():
+                    return false
+                val c1 = self.canonical_mir_type_symbol(sym1).id
+                val c2 = self.canonical_mir_type_symbol(sym2).id
+                val l1 = self.struct_symbol_layout_v1(sym1)
+                val l2 = self.struct_symbol_layout_v1(sym2)
+                val same_head = sym1.id == sym2.id or (c1 >= 0 and c1 == c2) or (l1 != "" and l1 == l2)
+                if not same_head:
+                    return false
+                var idx = 0
+                while idx < args1.len():
+                    if not self.mir_unit_hir_types_equal_v1(args1[idx], args2[idx], depth + 1):
+                        return false
+                    idx = idx + 1
+                true
+            case (HirTypeKind.Array(e1, _), HirTypeKind.Array(e2, _)):
+                self.mir_unit_hir_types_equal_v1(e1, e2, depth + 1)
+            case (HirTypeKind.Slice(e1), HirTypeKind.Slice(e2)):
+                self.mir_unit_hir_types_equal_v1(e1, e2, depth + 1)
+            case (HirTypeKind.Tuple(es1), HirTypeKind.Tuple(es2)):
+                if es1.len() != es2.len():
+                    return false
+                var idx = 0
+                while idx < es1.len():
+                    if not self.mir_unit_hir_types_equal_v1(es1[idx], es2[idx], depth + 1):
+                        return false
+                    idx = idx + 1
+                true
+            case (HirTypeKind.Dict(k1, v1), HirTypeKind.Dict(k2, v2)):
+                self.mir_unit_hir_types_equal_v1(k1, k2, depth + 1) and self.mir_unit_hir_types_equal_v1(v1, v2, depth + 1)
+            case (HirTypeKind.Optional(e1), HirTypeKind.Optional(e2)):
+                self.mir_unit_hir_types_equal_v1(e1, e2, depth + 1)
+            case (HirTypeKind.Result(ok1, err1), HirTypeKind.Result(ok2, err2)):
+                self.mir_unit_hir_types_equal_v1(ok1, ok2, depth + 1) and self.mir_unit_hir_types_equal_v1(err1, err2, depth + 1)
+            case _: false
+
+    me mir_resolve_unit_cast_operand_type_v1(operand: HirExpr, operand_local: LocalId, depth: i64) -> HirType?:
+        if depth > 16:
+            return None
+        match operand.kind:
+            case HirExprKind.IntLit(_, suf):
+                if val s = suf:
+                    return self.mir_unit_int_suffix_type_v1(s, operand.span)
+                return None
+            case HirExprKind.FloatLit(_, suf) | HirExprKind.FloatLexeme(_, suf):
+                if val s = suf:
+                    return self.mir_unit_float_suffix_type_v1(s, operand.span)
+                return None
+            case HirExprKind.BoolLit(_): return Some(HirType(kind: HirTypeKind.Bool, span: operand.span))
+            case HirExprKind.CharLit(_): return Some(HirType(kind: HirTypeKind.Char, span: operand.span))
+            case HirExprKind.StringLit(_, _): return Some(HirType(kind: HirTypeKind.Str, span: operand.span))
+            case HirExprKind.UnitLit: return Some(HirType(kind: HirTypeKind.Unit, span: operand.span))
+            case HirExprKind.Unary(op, sub):
+                if op == HirUnaryOp.Neg:
+                    return self.mir_resolve_unit_cast_operand_type_v1(sub, operand_local, depth + 1)
+                if op == HirUnaryOp.Not:
+                    return Some(HirType(kind: HirTypeKind.Bool, span: operand.span))
+            case _: ()
+        if val known = self.find_local_hir_type(operand_local.id):
+            if self.mir_unit_hir_type_concrete_v1(known):
+                return Some(known)
+        if operand.has_type_ and operand.type_ != None:
+            if self.mir_unit_hir_type_concrete_v1(operand.type_):
+                return Some(operand.type_)
+        if val declared = self.receiver_declared_type(operand):
+            if self.mir_unit_hir_type_concrete_v1(declared):
+                return Some(declared)
+        None
+
+    me mir_local_matches_unit_field_v1(operand: HirExpr, operand_local: LocalId, field_type: HirType) -> bool:
+        val mir_opt = self.local_mir_type_of(operand_local)
+        val is_str = self.local_is_str(operand_local) or self.local_hir_type_is_str(operand_local)
+        val is_char = self.local_is_char_v1(operand_local)
+        val has_struct = self.struct_value_syms.contains(operand_local.id)
+        val enum_id = self.local_enum_type_id(operand_local)
+        val is_opt = self.option_value_locals.contains(operand_local.id)
+        match field_type.kind:
+            case HirTypeKind.Int(bits, signed):
+                if is_str or is_char or has_struct or enum_id >= 0 or is_opt:
+                    return false
+                if val mt = mir_opt:
+                    return match (mt.kind, bits, signed):
+                        case (MirTypeKind.I8, 8, true): true
+                        case (MirTypeKind.I16, 16, true): true
+                        case (MirTypeKind.I32, 32, true): true
+                        case (MirTypeKind.I64, 64, true): true
+                        case (MirTypeKind.U8, 8, false): true
+                        case (MirTypeKind.U16, 16, false): true
+                        case (MirTypeKind.U32, 32, false): true
+                        case (MirTypeKind.U64, 64, false): true
+                        case _: false
+                false
+            case HirTypeKind.Float(bits):
+                if is_str or is_char or has_struct or enum_id >= 0 or is_opt:
+                    return false
+                if val mt = mir_opt:
+                    return match (mt.kind, bits):
+                        case (MirTypeKind.F32, 32): true
+                        case (MirTypeKind.F64, 64): true
+                        case _: false
+                false
+            case HirTypeKind.Bool:
+                if val mt = mir_opt:
+                    return mt.kind == MirTypeKind.Bool
+                false
+            case HirTypeKind.Char:
+                if is_char: return true
+                if val mt = mir_opt:
+                    return mt.kind == MirTypeKind.Char
+                false
+            case HirTypeKind.Str:
+                is_str
+            case HirTypeKind.Named(sym, _):
+                val expected_layout = self.struct_symbol_layout_v1(sym)
+                if expected_layout != "":
+                    return has_struct and self.struct_value_syms[operand_local.id] == expected_layout
+                val expected_canon = self.canonical_mir_type_symbol(sym).id
+                if enum_id >= 0 and expected_canon >= 0:
+                    return enum_id == expected_canon
+                false
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                if val mt = mir_opt:
+                    return match mt.kind:
+                        case MirTypeKind.Array(_, _) | MirTypeKind.Slice(_): true
+                        case _: false
+                false
+            case HirTypeKind.Tuple(_):
+                if val mt = mir_opt:
+                    return match mt.kind:
+                        case MirTypeKind.Tuple(_): true
+                        case _: false
+                false
+            case HirTypeKind.Dict(_, _):
+                if val mt = mir_opt:
+                    return match mt.kind:
+                        case MirTypeKind.Dict(_, _): true
+                        case _: false
+                false
+            case HirTypeKind.Optional(_):
+                if is_opt: return true
+                if val op_hir = self.find_local_hir_type(operand_local.id):
+                    match op_hir.kind:
+                        case HirTypeKind.Optional(_): return true
+                        case _: ()
+                false
+            case HirTypeKind.Any: true
+            case _: false
+
+    me lower_cast_to_unit_v1(operand: HirExpr, payload_type: HirType, target: HirType, unit_symbol: SymbolId, unit_layout: text, span: Span) -> LocalId:
+        """`v as T` for unit/newtype `T` (decision 48 point 3): allowed only for
+        `T` itself, another unit with the exact same underlying type, or a value
+        of the exact underlying type of `T`."""
+        val lit_kind = self.mir_unit_unsuffixed_lit_kind_v1(operand)
+        if lit_kind == 1:
+            val expects_int = match payload_type.kind:
+                case HirTypeKind.Int(_, _): true
+                case _: false
+            if not expects_int:
+                self.error_fatal("cannot cast integer literal to unit `{unit_layout}`: operand type does not match underlying type", Some(span))
+                return self.lower_expr(operand)
+            val payload = self.lower_cast_or_convert(operand, payload_type, span, false)
+            return self.unit_record_v1(payload, target, unit_symbol, unit_layout)
+        if lit_kind == 2:
+            val expects_float = match payload_type.kind:
+                case HirTypeKind.Float(_): true
+                case _: false
+            if not expects_float:
+                self.error_fatal("cannot cast float literal to unit `{unit_layout}`: operand type does not match underlying type", Some(span))
+                return self.lower_expr(operand)
+            val payload = self.lower_cast_or_convert(operand, payload_type, span, false)
+            return self.unit_record_v1(payload, target, unit_symbol, unit_layout)
+        val operand_local = self.lower_expr(operand)
+        val op_unit_sym = self.unit_operand_symbol_v1(operand, operand_local)
+        if op_unit_sym.id >= 0:
+            val op_unit_layout = self.struct_symbol_layout_v1(op_unit_sym)
+            if op_unit_layout == unit_layout:
+                return operand_local
+            val op_payload_type: HirType = self.struct_field_hir_type[op_unit_layout][0]
+            if not self.mir_unit_hir_types_equal_v1(op_payload_type, payload_type, 0):
+                self.error_fatal("cannot cast unit `{op_unit_layout}` to unit `{unit_layout}`: underlying types differ", Some(span))
+                return operand_local
+            val extracted = self.unit_word_v1(operand_local, op_unit_layout)
+            return self.unit_record_v1(extracted, target, unit_symbol, unit_layout)
+        if hir_type_is_plain_scalar(payload_type) and self.local_is_declared_scalar_optional(operand_local):
+            if val inner_opt = self.option_inner_hir_type_for_local(operand, operand_local):
+                if self.mir_unit_hir_types_equal_v1(inner_opt, payload_type, 0):
+                    val unwrapped = self.option_scalar_payload_via(operand_local, "rt_unwrap_or_trap")
+                    return self.unit_record_v1(unwrapped, target, unit_symbol, unit_layout)
+        if self.local_is_tagged_runtime_scalar(operand_local):
+            return self.lower_any_cast_to_unit_v1(operand_local, payload_type, target, unit_symbol, unit_layout, span)
+        if val op_hir_type = self.mir_resolve_unit_cast_operand_type_v1(operand, operand_local, 0):
+            if not self.mir_unit_hir_types_equal_v1(op_hir_type, payload_type, 0):
+                self.error_fatal("cannot cast value to unit `{unit_layout}`: operand type does not match underlying type", Some(span))
+                return operand_local
+            return self.unit_record_v1(operand_local, target, unit_symbol, unit_layout)
+        if not self.mir_local_matches_unit_field_v1(operand, operand_local, payload_type):
+            self.error_fatal("cannot cast value to unit `{unit_layout}`: operand type does not match underlying type", Some(span))
+            return operand_local
+        self.unit_record_v1(operand_local, target, unit_symbol, unit_layout)
+
+    me unit_cast_operand_v1(operand: HirExpr, operand_local: LocalId, target: HirType) -> LocalId:
+        """`d as i64` of a `unit`/`newtype` value reads its field, as `d.value`
+        does (decision 48). The value is a record, so the cast used to hand
+        out its address."""
+        match target.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str: ()
+            case _: return operand_local
+        var layout_name = ""
+        if self.struct_value_syms.contains(operand_local.id):
+            layout_name = self.struct_value_syms[operand_local.id]
+        if layout_name == "":
+            if val type_symbol = self.receiver_type_symbol_v1(operand, operand_local):
+                layout_name = self.struct_symbol_layout_v1(type_symbol)
+        if not self.layout_is_unit_v1(layout_name):
+            return operand_local
+        self.unit_word_v1(operand_local, layout_name)
+
+    me lower_cast_or_convert(operand: HirExpr, target: HirType, span: Span, conversion_call: bool) -> LocalId:
+        """Lower casts, extracting a runtime enum's resolved discriminant."""
+        # `v as Dist` builds the record from `v` when its type matches Dist's field.
+        if not conversion_call:
+            match target.kind:
+                case HirTypeKind.Named(unit_symbol, _):
+                    val unit_layout = self.struct_symbol_layout_v1(unit_symbol)
+                    if self.layout_is_unit_v1(unit_layout):
+                        val payload_type: HirType = self.struct_field_hir_type[unit_layout][0]
+                        return self.lower_cast_to_unit_v1(operand, payload_type, target, unit_symbol, unit_layout, span)
+                case _: ()
+        # `idg(n) as f64` casts the scalar the call bound `T` to: read as a
+        # word of unknown kind, a u64 above the i64 range was negative.
+        val read_operand = if self.is_plain_accessor_place_v1(target): self.lower_plain_operand_v1(operand) else: self.lower_expr(operand)
+        var operand_local = self.decode_scalar_call_arm_v1(read_operand, [], None, true)
+        self.emit_unit_range_check_v1(operand_local, target)
+        # `e as Trait`: a trait object is two words (data, vtable); a raw
+        # scalar cast of it drops the trait type and the next method call
+        # cannot dispatch (as_cast_trait_to_trait_unsupported_natively).
+        if not conversion_call and self.native_trait_owner_for_type(target) != "":
+            return self.lower_native_trait_as(operand_local, operand, target, span, false)
+        # `(xs.last() as i64)`: a scalar option converts its payload, and an absent
+        # one stops the program. Read as an enum it gave the discriminant 0.
+        var opened_option = false
+        if self.kept_exists_int_locals.contains(operand_local.id):
+            # A kept `x.?` cast to bool is its truth, also for an absent `x`.
+            match target.kind:
+                case HirTypeKind.Bool: return self.kept_exists_truth_v1(operand_local)
+                case _: ()
+        if hir_type_is_plain_scalar(target) and self.local_is_declared_scalar_optional(operand_local):
+            operand_local = self.option_scalar_payload_via(operand_local, "rt_unwrap_or_trap")
+            opened_option = true
+        if not conversion_call:
+            val unwrap_unit_sym = self.unit_operand_symbol_v1(operand, operand_local)
+            if unwrap_unit_sym.id >= 0:
+                val unwrap_layout = self.struct_symbol_layout_v1(unwrap_unit_sym)
+                if self.layout_is_unit_v1(unwrap_layout):
+                    val unwrap_field: HirType = self.struct_field_hir_type[unwrap_layout][0]
+                    val target_is_scalar_cast = match target.kind:
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str: true
+                        case _: false
+                    if not target_is_scalar_cast and self.mir_unit_hir_types_equal_v1(unwrap_field, target, 0):
+                        return self.unit_word_v1(operand_local, unwrap_layout)
+        operand_local = self.unit_cast_operand_v1(operand, operand_local, target)
+        val mir_target = self.lower_type(target)
+        var target_is_integer = false
+        match target.kind:
+            case HirTypeKind.Int(_, _): target_is_integer = true
+            case _: ()
+        var operand_is_enum = false
+        # Flat/bootstrap HIR frequently leaves expression .type_ unset. Enum
+        # constructors register their result in local_hir_type_values, and let
+        # bindings propagate that entry, so consult the shared local registry
+        # after lowering before falling back to syntax annotations.
+        if self.local_enum_type_id(operand_local) >= 0:
+            operand_is_enum = true
+        if self.option_value_locals.contains(operand_local.id):
+            operand_is_enum = true
+        # `has_type_ == true` does NOT imply `type_ != nil` on the
+        # flat-bootstrap HIR lane: the two fields are set independently and a
+        # node routinely carries the flag with a nil type. Reading
+        # `operand.type_.kind` on such a node is a field access on a nil
+        # receiver -> ud2/SIGILL, which is what killed Stage 3 here (rc 132).
+        # lower_index_expr_from_hir above already pairs the flag with an
+        # explicit `!= nil` test for exactly this reason; mirror it.
+        if not opened_option and operand.has_type_ and operand.type_ != None:
+            match operand.type_.kind:
+                case HirTypeKind.Named(symbol, _):
+                    val enum_name = self.symbols.symbol_name_scalar_raw(symbol.id)
+                    if enum_name != "":
+                        operand_is_enum = self.enum_variant_index.has(enum_name)
+                case HirTypeKind.Optional(_): operand_is_enum = true
+                case HirTypeKind.Result(_, _): operand_is_enum = true
+                case _: ()
+        if target_is_integer and operand_is_enum:
+            var enum_builder = self.builder
+            val disc_func = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_enum_discriminant"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val disc_result = enum_builder.emit_call(disc_func, [mir_operand_copy(operand_local)], MirType.i64())
+            self.builder = enum_builder
+            if val resolved_disc = disc_result:
+                if _sffi_enum_discriminant<MirTypeKind>(mir_target.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64):
+                    return resolved_disc
+                var cast_builder = self.builder
+                val narrowed = cast_builder.emit_cast(mir_operand_copy(resolved_disc), mir_target)
+                self.builder = cast_builder
+                return narrowed
+            self.error_fatal("enum-to-integer cast could not read runtime discriminant", Some(span))
+            return operand_local
+        # A text operand never reaches the backend as a raw MIR Cast: that asks
+        # it to convert a POINTER to i8/f64/..., which has no scalar meaning
+        # (LLVM aborted with "unsupported LLVM value conversion from ptr to
+        # i8"; Cranelift guessed "parse"). The two source forms mean different
+        # things, matching the seed interpreter:
+        #   `x as T`  -- the code point of a ONE-character text, a runtime
+        #                error otherwise (casting.rs cast_to_numeric);
+        #   `T(x)`    -- a value parse (`i64("42")` is 42, lenient).
+        var target_is_float = false
+        var target_name = ""
+        var target_int_code: i64 = 64
+        match target.kind:
+            case HirTypeKind.Int(int_bits, int_signed):
+                target_name = if int_signed: "i{int_bits}" else: "u{int_bits}"
+                target_int_code = if int_signed: int_bits else: -int_bits
+            case HirTypeKind.Float(float_bits):
+                target_is_float = true
+                target_name = "f{float_bits}"
+            case _: ()
+        var operand_is_text = false
+        if (target_is_integer or target_is_float) and not operand_is_enum:
+            operand_is_text = self.local_is_str(operand_local)
+            if not operand_is_text:
+                operand_is_text = self.local_hir_type_is_str(operand_local)
+            if not operand_is_text and operand.has_type_ and operand.type_ != None:
+                match operand.type_.kind:
+                    case HirTypeKind.Str: operand_is_text = true
+                    case _: ()
+        if operand_is_text:
+            val tagged_text = self.ensure_tagged_str(operand_local)
+            if conversion_call:
+                return self.lower_text_parse_to_numeric(tagged_text, mir_target, target_is_float)
+            if target_is_integer:
+                match operand.kind:
+                    case HirExprKind.StringLit(lit_text, interps):
+                        if interps.is_none() and mir_single_scalar_code_point(lit_text).is_none():
+                            self.warn_text_cast_int_v1(target_name, Some(span))
+                    case _: ()
+            return self.lower_text_code_point_cast(tagged_text, mir_target, target_name)
+        if target.kind == HirTypeKind.Char and not operand_is_enum:
+            if self.local_is_char_v1(operand_local):
+                return operand_local
+            var char_cast_is_text = self.local_is_str(operand_local) or self.local_hir_type_is_str(operand_local)
+            if not char_cast_is_text and operand.has_type_ and operand.type_ != None:
+                match operand.type_.kind:
+                    case HirTypeKind.Str: char_cast_is_text = true
+                    case _: ()
+            if char_cast_is_text:
+                val tagged_char_text = self.ensure_tagged_str(operand_local)
+                return self.lower_text_code_point_cast(tagged_char_text, mir_target, "char")
+            if self.is_runtime_value_local(operand_local.id):
+                return self.decode_runtime_value(operand_local, mir_target)
+        # A float conversion's source must be numeric or text. A pointer or
+        # aggregate operand has no scalar floating-point meaning (the seed
+        # rejects it with "cannot convert value to f64"); fail loudly here
+        # at MIR instead of leaking a ptr-to-double cast to the backends.
+        if target_is_float:
+            if val source_type = self.builder.local_type(operand_local):
+                match source_type.kind:
+                    case MirTypeKind.Ptr(_, _) | MirTypeKind.Ref(_, _) | MirTypeKind.FuncPtr(_) | MirTypeKind.Struct(_) | MirTypeKind.Array(_, _) | MirTypeKind.Slice(_) | MirTypeKind.Dict(_, _) | MirTypeKind.Tuple(_):
+                        self.error_fatal("floating-point conversion requires a numeric value or text; pointer/aggregate conversion is unsupported", Some(span))
+                        return operand_local
+                    case _: ()
+        if (target_is_integer or target_is_float) and not operand_is_enum and not operand_is_text and self.local_is_tagged_runtime_scalar(operand_local):
+            val int_helper = if conversion_call: "rt_any_to_int" else: "rt_any_cast_int"
+            if target_is_float:
+                val decoded_f64 = self.emit_runtime_any_float_decode(operand_local, int_helper, conversion_call, conversion_call, true, target_name)
+                if _sffi_enum_discriminant<MirTypeKind>(mir_target.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F64):
+                    return decoded_f64
+                var b_float_narrow = self.builder
+                val narrowed_float = b_float_narrow.emit_cast(mir_operand_copy(decoded_f64), mir_target)
+                self.builder = b_float_narrow
+                return narrowed_float
+            if not conversion_call:
+                val is_nil = self.emit_rt_value_tag_pred_cond("rt_value_is_nil", operand_local)
+                var b_nil_branch = self.builder
+                val nil_panic_block = b_nil_branch.new_block(Some("any_int_cast_nil_panic"))
+                val nil_ok_block = b_nil_branch.new_block(Some("any_int_cast_non_nil"))
+                b_nil_branch.terminate_if(mir_operand_copy(is_nil), nil_panic_block, nil_ok_block)
+                self.builder = b_nil_branch
+
+                var b_nil_panic = self.builder
+                b_nil_panic.switch_to_block(nil_panic_block)
+                self.builder = b_nil_panic
+                self.emit_runtime_panic_unreachable("error: semantic: type mismatch: cannot cast nil to " + target_name)
+
+                var b_nil_ok = self.builder
+                b_nil_ok.switch_to_block(nil_ok_block)
+                self.builder = b_nil_ok
+            val decoded_int = if conversion_call: self.emit_runtime_any_int_decode(operand_local, "rt_any_to_int") else: self.emit_runtime_any_int_cast_checked(operand_local, target_int_code)
+            if _sffi_enum_discriminant<MirTypeKind>(mir_target.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64):
+                return decoded_int
+            var b_int_narrow = self.builder
+            val narrowed_int = b_int_narrow.emit_cast(mir_operand_copy(decoded_int), mir_target)
+            self.builder = b_int_narrow
+            return narrowed_int
+        if mir_target.kind == MirTypeKind.Bool and not operand_is_enum:
+            if val truth = self.cast_truth_v1(operand_local):
+                return truth
+        # `x as text` on a non-string scalar (e.g. `ns.last() as text`): render
+        # it as text instead of emitting an inttoptr cast into Opaque("str").
+        # Bug: native_cast_of_optional_read_other_kinds_wrong_2026-12-24
+        if target.kind == HirTypeKind.Str and not operand_is_enum and not (self.local_is_str(operand_local) or self.local_hir_type_is_str(operand_local)):
+            val rendered_op = self.coerce_concat_operand(operand_local)
+            var did_render = false
+            match rendered_op.kind:
+                case MirOperandKind.Copy(rendered_local) | MirOperandKind.Move(rendered_local):
+                    did_render = rendered_local.id != operand_local.id
+                case _: ()
+            if did_render:
+                val render_cstr_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_interp_cstr"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: mir_target, is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b_text_cast = self.builder
+                val text_cast_res = b_text_cast.emit_call(render_cstr_op, [rendered_op], mir_target)
+                self.builder = b_text_cast
+                if val text_cast_local = text_cast_res:
+                    return text_cast_local
+        var cast_builder = self.builder
+        val result = cast_builder.emit_cast(mir_operand_copy(operand_local), mir_target)
+        self.builder = cast_builder
+        # Preserve tagged RuntimeValue provenance across `v as T` so the
+        # enclosing `-> T` return does not box an already-tagged word again.
+        if self.is_runtime_value_local(operand_local.id) and self.hir_type_is_bare_type_param(target):
+            self.mark_runtime_value_local(result.id)
+        result
+
+    me cast_truth_v1(value: LocalId) -> LocalId?:
+        """`value as bool`: a number that is not 0, a text that is not empty.
+        A backend cast to one bit kept the lowest bit, so `2 as bool` was false.
+        None: a bool already, or a value with no such rule.
+        Bug: native_even_integer_cast_to_bool_is_false_2026-12-25"""
+        if self.local_is_str(value) or self.local_hir_type_is_str(value):
+            val length = self.builder.emit_call(self.text_extern_abi_helper_operand("rt_string_len"), [mir_operand_copy(self.ensure_tagged_str(value))], MirType.i64())
+            return Some(self.builder.emit_binop(MirBinOp.Ne, mir_operand_copy(length ?? value), mir_operand_const_int(0), MirType.bool()))
+        if self.local_is_tagged_runtime_scalar(value):
+            val truthy_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_value_truthy"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            return self.builder.emit_call(truthy_fn, [mir_operand_copy(value)], MirType.bool())
+        val value_type = self.local_mir_type_of(value) ?? MirType.unit()
+        if value_type.kind == MirTypeKind.F64 or value_type.kind == MirTypeKind.F32:
+            val wide = self.builder.emit_cast(mir_operand_copy(value), MirType.f64())
+            val zero = self.builder.emit_const_float(0.0)
+            return Some(self.builder.emit_binop(MirBinOp.Ne, mir_operand_copy(wide), mir_operand_copy(zero), MirType.bool()))
+        if self.mir_type_is_integer(value_type):
+            return Some(self.builder.emit_binop(MirBinOp.Ne, mir_operand_copy(value), mir_operand_const_int(0), MirType.bool()))
+        None
+
+
+    me emit_unit_panic_if(cond: LocalId, block_label: text, msg: text):
+        """Branch to a panicking block when `cond` holds, else continue."""
+        var b = self.builder
+        val fail_block = b.new_block(Some(block_label))
+        val ok_block = b.new_block(Some("{block_label}_ok"))
+        b.terminate_if(mir_operand_copy(cond), fail_block, ok_block)
+        b.switch_to_block(fail_block)
+        val msg_local = b.new_temp(self.bootstrap_text_type())
+        b.emit_const(msg_local, MirConstValue.Str(msg), self.bootstrap_text_type())
+        val panic_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_panic"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [self.bootstrap_text_type()], return_type: MirType.unit(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        b.emit_call(panic_op, [mir_operand_copy(msg_local)], MirType.unit())
+        b.terminate_abort(msg)
+        b.switch_to_block(ok_block)
+        self.builder = b
+
+    me emit_unit_range_panic_if(cond: LocalId, block_label: text, msg: text, value: LocalId, head: text, tail: text):
+        """Like emit_unit_panic_if, but the rt_panic text embeds the offending
+        runtime value: head + value + tail, built as tagged text."""
+        var b = self.builder
+        val fail_block = b.new_block(Some(block_label))
+        val ok_block = b.new_block(Some("{block_label}_ok"))
+        b.terminate_if(mir_operand_copy(cond), fail_block, ok_block)
+        b.switch_to_block(fail_block)
+        self.builder = b
+        var text_local = self.emit_interpolation_segment(head)
+        text_local = self.emit_interpolation_concat(text_local, self.coerce_concat_operand(value))
+        val tail_local = self.emit_interpolation_segment(tail)
+        text_local = self.emit_interpolation_concat(text_local, mir_operand_copy(tail_local))
+        var b2 = self.builder
+        val panic_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_panic"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [self.bootstrap_text_type()], return_type: MirType.unit(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        b2.emit_call(panic_op, [mir_operand_copy(text_local)], MirType.unit())
+        b2.terminate_abort(msg)
+        b2.switch_to_block(ok_block)
+        self.builder = b2
+
+
+    me emit_unit_div_remainder_check(left: LocalId, right: LocalId):
+        """Native twin of the interpreter's refusal: integer unit division by
+        zero, or one that leaves a remainder, stops with SPL-UNIT-002 instead
+        of trapping or silently truncating the ratio."""
+        var b = self.builder
+        val left_word = b.emit_cast(mir_operand_copy(left), self.unit_check_word_type_v1(left))
+        val right_word = b.emit_cast(mir_operand_copy(right), self.unit_check_word_type_v1(right))
+        # Zero divisor: stop before the remainder (Rem and Div by zero are a
+        # hardware trap natively, SIGFPE/SIGILL).
+        val zero_div = b.emit_const_int(0)
+        val div_is_zero = b.emit_binop(MirBinOp.Eq, mir_operand_copy(right_word), mir_operand_copy(zero_div), MirType.bool())
+        self.builder = b
+        self.emit_unit_panic_if(div_is_zero, "unit_div_zero", "SPL-UNIT-002: unit division by zero")
+        b = self.builder
+        val remainder = b.emit_binop(MirBinOp.Rem, mir_operand_copy(left_word), mir_operand_copy(right_word), self.unit_check_word_type_v1(left))
+        val zero = b.emit_const_int(0)
+        val inexact = b.emit_binop(MirBinOp.Ne, mir_operand_copy(remainder), mir_operand_copy(zero), MirType.bool())
+        self.builder = b
+        self.emit_unit_panic_if(inexact, "unit_div_inexact", "SPL-UNIT-002: integer unit division is inexact (remainder is not zero); use an exact ratio")
+
+    fn unit_check_word_type_v1(local: LocalId) -> MirType:
+        if val known = self.local_mir_type_of(local):
+            if known.kind == MirTypeKind.U64:
+                return known
+        MirType.i64()
+
+
+    me emit_unit_range_check_v1(raw: LocalId, target: HirType):
+        """Compiled-path twin of the interpreter's SPL-UNIT-005 boundary check:
+        `raw as Port` / `Port(raw)` on a non-literal integer checks the
+        declared inclusive bounds before the value becomes the unit."""
+        var unit_name = ""
+        match target.kind:
+            case HirTypeKind.Named(unit_sym, _): unit_name = self.symbols.symbol_name_scalar_raw(unit_sym.id)
+            case _: ()
+        self.emit_unit_range_check_by_name_v1(raw, unit_name)
+
+    me emit_unit_range_check_by_name_v1(raw: LocalId, unit_name: text):
+        if unit_name == "" or unit_constraint_find(unit_name) < 0:
+            return
+        if not self.local_is_integer_scalar_v1(raw):
+            return
+        val min_text = unit_constraint_min_text(unit_name)
+        val max_text = unit_constraint_max_text(unit_name)
+        var lo_text = "-inf"
+        if min_text != "":
+            lo_text = min_text
+        var hi_text = "+inf"
+        if max_text != "":
+            hi_text = max_text
+        val range_text = "{lo_text}..{hi_text}"
+        val predicate = unit_constraint_predicate(unit_name)
+        # Static twin (abort terminator text); the rt_panic call renders the
+        # offending value at runtime.
+        val msg = unit_constraint_violation_message(unit_name, "outside {range_text}", predicate)
+        val head_text = "SPL-UNIT-005: value "
+        val tail_text = " violates the constraint of unit `{unit_name}` (`{predicate}`; range {range_text})"
+        # The backend picks signed/unsigned compares from the operand type, so
+        # the bound constants carry the raw value's own integer type (a u64
+        # above i64::MAX must not compare as negative).
+        var bound_type = MirType.i64()
+        if val raw_type = self.local_mir_type_of(raw):
+            bound_type = raw_type
+        if min_text != "":
+            var b_lo = self.builder
+            val lo_const = b_lo.new_temp(bound_type)
+            b_lo.emit_const(lo_const, MirConstValue.Int(unit_range_bound_i64(min_text)), bound_type)
+            val below = b_lo.emit_binop(MirBinOp.Lt, mir_operand_copy(raw), mir_operand_copy(lo_const), MirType.bool())
+            self.builder = b_lo
+            self.emit_unit_range_panic_if(below, "unit_range_below", msg, raw, head_text, tail_text)
+        if max_text != "":
+            var b_hi = self.builder
+            val hi_const = b_hi.new_temp(bound_type)
+            b_hi.emit_const(hi_const, MirConstValue.Int(unit_range_bound_i64(max_text)), bound_type)
+            val above = b_hi.emit_binop(MirBinOp.Gt, mir_operand_copy(raw), mir_operand_copy(hi_const), MirType.bool())
+            self.builder = b_hi
+            self.emit_unit_range_panic_if(above, "unit_range_above", msg, raw, head_text, tail_text)
+

@@ -1,0 +1,1789 @@
+# MIR expression lowering: indexing, bounds checks, bitfield helpers, host GPU lane, return expression lowering, and match-case lowering.
+# Split from expr_dispatch.spl to keep Stage-2 per-module RSS bounded.
+use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_has_v1}
+use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
+use compiler.hir.presence_tested_symbols_v1.{hir_is_list_accessor_v1, hir_operator_reads_value_v1, hir_option_method_name_v1}
+use compiler.mir.mir_instruction_support.{MirCallOrigin}
+use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_bound_symbol_v1, custom_primitive_key_of_symbol_v1, custom_primitive_layout_v1, custom_primitive_bound_or_key_v1}
+use compiler.frontend.core.unit_constraint.{unit_mark_method_v1, unit_constraint_find, unit_constraint_min_text, unit_constraint_max_text, unit_constraint_predicate, unit_constraint_violation_message, unit_radix_bound_bits}
+use std.common.text.{parse_i64}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirBinOp, MirOperand, MirOperandKind, MirUnaryOp}
+use compiler.mir.mir_instruction_graph.{MirInst}
+use compiler.mir.mir_types.{MirConstValue, MirType, MirTypeKind, LocalId}
+use compiler.mir._MirLoweringExpr.result_err_record_owner.*
+use std.nogc_async_mut.io.env_ops.{env_get_nullable}
+use compiler.semantics.match_exhaustiveness.{match_coverage_profile_is_critical}
+use compiler.mir.mir_lowering_stmts.*
+use compiler.mir._MirLoweringStmts.value_copy_resources_v1.*
+use compiler.mir._MirLoweringStmts.assignments_v1.*
+use compiler.mir._MirLoweringStmts.call_args_v1.*
+use compiler.mir._MirLoweringStmts.typed_slots_v1.*
+use compiler.mir._MirLoweringStmts.arm_joins_v1.*
+use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
+use compiler.mir._MirLoweringExpr.result_tuple_payload.*
+use compiler.mir._MirLoweringExpr.optional_collection_receiver_v1.*
+use compiler.mir._MirLoweringExpr.generic_method_result_args_v1.*
+use compiler.mir._MirLoweringExpr.tuple_projection_types.*
+use compiler.mir._MirLoweringExpr.struct_literal_order.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLowering.native_trait_conversion.*
+use compiler.mir._MirLowering.native_trait_registration.*
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
+use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
+use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
+use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
+use compiler.mir._MirLoweringExpr.static_enum_receiver_owner.*
+use compiler.mir._MirLowering.global_initializer_guard.*
+use compiler.mir._MirLowering.provider_globals.mir_global_storage_name
+use compiler.mir._MirLowering.provider_metadata.*
+use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw, mir_nominal_owner_matches}
+use compiler.mir.nominal_owner_diagnostics.{mir_nominal_profile_take_receipt}
+use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
+use compiler.mir._MirLoweringExpr.text_index_ranges.*
+use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{mir_hir_type_is_symbol_free, enum_payload_nominal_kind}
+use compiler.mir._MirLoweringExpr.enum_payload_structural_eq_v1.*
+use compiler.mir._MirLoweringExpr.element_equality_v1.*
+use compiler.mir._MirLoweringExpr.tuple_dict_key_v1.*
+use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
+use compiler.mir.mir_data.*
+use compiler.mir._MirLoweringExpr.function_signature_owner.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.hir.hir_definitions.{hir_plain_int_literal, hir_is_plain_int_literal}
+use compiler.hir.hir_operators.{narrow_int_result_code}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.blocks.value.BlockValue
+use compiler.mir.mir_instructions.{MirPlace}
+use compiler.mir.mir_lowering_types.{MirLowering, MirError, mir_type_map_without, i64_map_without}
+use compiler.mir.array_move.text_accum_release_v1.{text_read_handle_v1}
+use compiler.frontend.resource_registry.{resource_is_declared, resource_method_symbol}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_record}
+use compiler.common.value_access.{compiler_value_discriminant, compiler_value_payload, compiler_value_tuple_at}
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.expr_field_provenance_v1.*
+use compiler.mir._MirLoweringExpr.expr_optional_coalesce_v1.*
+use compiler.mir._MirLoweringExpr.expr_equality_and_boxing_v1.*
+use compiler.mir._MirLoweringExpr.expr_runtime_decode_v1.*
+use compiler.mir._MirLoweringExpr.expr_string_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_enum_dict_interp_v1.*
+use compiler.mir._MirLoweringExpr.expr_call_return_v1.*
+use compiler.mir._MirLoweringExpr.expr_casts_and_units_v1.*
+use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
+
+@always_inline
+fn _sffi_enum_discriminant<T>(value: T) -> i64:
+    compiler_value_discriminant<T>(value)
+
+@always_inline
+fn _sffi_enum_payload<T>(value: T) -> i64:
+    compiler_value_payload<T, i64>(value)
+
+@always_inline
+fn _sffi_tuple_get<T>(tuple: i64, index: i64) -> T?:
+    compiler_value_tuple_at<T>(tuple, index)
+
+@always_inline
+fn _sffi_hir_expr_payload_req(tuple: i64, index: i64) -> HirExpr:
+    val payload: HirExpr? = _sffi_tuple_get<HirExpr>(tuple, index)
+    if val present = payload:
+        return present
+    panic("required tuple payload slot {index} is absent")
+
+# Whether `()` is a legitimate value of the type, so `return ()` may return it.
+fn hir_type_can_hold_unit_v1(declared: HirType) -> bool:
+    match declared.kind:
+        case HirTypeKind.Unit | HirTypeKind.Any | HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.TypeParam(_, _) | HirTypeKind.Projection(_, _) | HirTypeKind.Union(_): true
+        case HirTypeKind.Tuple(items): items.len() == 0
+        case HirTypeKind.Optional(inner): hir_type_can_hold_unit_v1(inner)
+        case _: false
+
+fn hir_expr_is_unit_value_v1(expression: HirExpr) -> bool:
+    match expression.kind:
+        case HirExprKind.UnitLit: true
+        case HirExprKind.TupleLit(items): items.len() == 0
+        case _: false
+
+impl MirLowering:
+    me host_gpu_runtime_func(name: text) -> MirOperand:
+        MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str(name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+
+
+    me emit_host_gpu_runtime_call(name: text, args: [MirOperand]):
+        var b = self.builder
+        b.emit_call(self.host_gpu_runtime_func(name), args, MirType.i64())
+        self.builder = b
+
+    me lower_host_gpu_lane(lane_code: i64, payload_size: i64, marker: HirExpr, body: HirBlock) -> LocalId:
+        self.lower_expr(marker)
+        self.emit_host_gpu_runtime_call("rt_host_gpu_lane_event", [
+            mir_operand_const_int(lane_code),
+            mir_operand_const_int(1)
+        ])
+        if lane_code == 2:
+            self.emit_host_gpu_runtime_call("rt_host_gpu_queue_emit", [
+                mir_operand_const_int(lane_code),
+                mir_operand_const_int(1),
+                mir_operand_const_int(payload_size),
+                mir_operand_const_int(0)
+            ])
+        self.lower_block(body)
+        self.emit_host_gpu_runtime_call("rt_host_gpu_lane_event", [
+            mir_operand_const_int(lane_code),
+            mir_operand_const_int(2)
+        ])
+        var b = self.builder
+        val result = b.new_temp(MirType.unit())
+        self.builder = b
+        result
+
+    me widen_unsigned_word_operand(local: LocalId, target: MirType) -> LocalId:
+        # Direct numeric producers (matches and range bounds) bypass Binary.
+        # Only proven narrow unsigned locals widen into an existing word slot.
+        match target.kind:
+            case MirTypeKind.I64 | MirTypeKind.U64: ()
+            case _: return local
+        if val source = self.local_mir_type_of(local):
+            match source.kind:
+                case MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32:
+                    var builder = self.builder
+                    val widened = builder.emit_cast(mir_operand_copy(local), target)
+                    self.builder = builder
+                    return widened
+                case _: ()
+        local
+
+    me emit_bounds_check_for_index(base_type: HirType?, base_local: LocalId, index_local: LocalId, from_end: bool = false):
+        """Emit an explicit check before MIR indexed access. With `from_end`, an
+        index from -len to -1 passes: only for an access by a runtime getter or
+        setter, which reads element len + i. An access by address needs the plain
+        check, and so does `remove`, where a negative index has no meaning."""
+        # NOTE: avoid Option.unwrap() here -- the seed interpreter mishandles
+        # .unwrap() on a "present" struct optional (a present optional is
+        # stored as the bare payload; see mir_lowering_stmts.spl lower_stmt
+        # and method_calls_literals.spl lower_method_call for the same
+        # documented workaround). Use the explicit `if val` bind instead,
+        # which correctly yields the bare HirType.
+        var len_symbol = ""
+        if val found_base_type = base_type:
+            len_symbol = self.len_runtime_symbol_for_hir_type(found_base_type)
+        if len_symbol == "":
+            if self.local_is_runtime_array(base_local):
+                len_symbol = "rt_array_len"
+            else:
+                # LOUD bailout (SF1 (d), 2026-07-28): no len symbol exists
+                # for this base type, so no conservative check can be
+                # emitted (there is no length source to compare against).
+                # The indexed access proceeds UNCHECKED. Counted via
+                # mir_bounds_check_bailouts(); per-site detail under
+                # SIMPLE_MIR_BOUNDS_DEBUG=1.
+                val bailout_n = self.record_bounds_check_bailout_v1()
+                if (mir_expr_env_get("SIMPLE_MIR_BOUNDS_DEBUG") ?? "") == "1":
+                    print("[mir] bounds-check bailout #{bailout_n}: no len symbol for indexed base local {base_local.id} (access is UNCHECKED)")
+                return
+        val func_operand = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str(len_symbol),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val len_result = b.emit_call(func_operand, [mir_operand_copy(base_local)], MirType.i64())
+        if val len_local = len_result:
+            val optional_dest: LocalId? = None
+            b.emit(MirInst(
+                kind: MirInstKind.Intrinsic(optional_dest, if from_end: self.index_check_name_v1(index_local) else: "bounds_check", [
+                    mir_operand_copy(index_local),
+                    mir_operand_copy(len_local)
+                ]),
+                span: b.current_span
+            ))
+        self.builder = b
+
+    me index_check_name_v1(index_local: LocalId) -> text:
+        """`index_check` lets -len..-1 pass. An unsigned index has no negative
+        value: a u64 from 2^63 on only looks like one, so it keeps `bounds_check`."""
+        if self.current_gpu_lowering_caps.uses_raw_buffer_params: return "bounds_check"
+        if val index_type = self.local_mir_type_of(index_local):
+            match index_type.kind:
+                case MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64: return "bounds_check"
+                case _: ()
+        if val declared = self.find_local_hir_type(index_local.id):
+            match declared.kind:
+                case HirTypeKind.Int(_, false): return "bounds_check"
+                case _: ()
+        "index_check"
+
+
+    me bitfield_field_mask(bit_width: i64) -> i64:
+        """Return a signed i64 mask for a bitfield slice, including full-width fields."""
+        if bit_width <= 0:
+            return 0
+        if bit_width >= 64:
+            return -1
+        (1 << bit_width) - 1
+
+    me bitfield_field_result_type(field: HirBitfieldField) -> MirType:
+        """Choose the MIR result type for a lowered bitfield field read."""
+        match field:
+            case HirBitfieldField(_, _, has_type_, type_, bit_width, _, _, _):
+                if has_type_:
+                    val field_type: HirType = type_
+                    match field_type.kind:
+                        case HirTypeKind.Bool:
+                            return MirType.bool()
+                        case _:
+                            return MirType.bits(bit_width)
+                MirType.bits(bit_width)
+
+    me bitfield_total_width(fields: [HirBitfieldField]) -> i64:
+        """Return the packed storage width for a bitfield definition."""
+        var total = 0
+        for field in fields:
+            match field:
+                case HirBitfieldField(_, _, _, _, bit_width, _, _, _):
+                    total = total + bit_width
+        total
+
+    me lower_return_expr(value: HirExpr?) -> LocalId:
+        self.lower_return_expr_impl_v1(value, false)
+
+    me lower_return_expr_impl_v1(value: HirExpr?, discard_result: bool) -> LocalId:
+        # Return's payload is HirExpr? (Optional): Some(expr) for
+        # `return expr`, nil for a bare `return`.
+        # `return <expr>` inside a function whose MIR signature returns Unit
+        # (e.g. `-> ()` with `return ()`) must terminate exactly like a bare
+        # `return`, as the implicit tail does (function_lowering.spl,
+        # `return_type.kind == MirTypeKind.Unit` -> terminate_return(nil)).
+        # Ret(Some(unit_temp)) made Cranelift emit `return v53` against a
+        # signature with no result (cranelift_unit_fn_return_unit_value_2026-10-24).
+        # The value is still lowered for its side effects.
+        var return_value: HirExpr? = value
+        if val unit_rv = value:
+            if self.current_mir_signature_returns_unit():
+                self.lower_expr(unit_rv)
+                return_value = None
+        # A bare `return` against a declared value return must not reach the
+        # backend as an operand-less Ret: Cranelift rejects it ("arguments of
+        # return must match function signature") and LLVM fabricates
+        # `ret i64 0`. In an Optional function it is `return nil`; anywhere
+        # else it is the explicit twin of the implicit-tail E-SFFI-016
+        # (function_lowering.spl). `main` keeps its backend-owned i64 exit.
+        # bug=cranelift_bare_return_in_valued_fn_verifier_2026-11-18
+        # `return ()` in a value-returning function is the unit twin of a bare
+        # `return`: its tuple pointer would leave as the declared value.
+        if val unit_candidate = return_value:
+            if hir_expr_is_unit_value_v1(unit_candidate):
+                val unit_builder = self.builder
+                match unit_builder.current_function:
+                    case Some(unit_fn):
+                        if unit_fn.name == "main":
+                            return_value = None
+                        else:
+                            val unit_declared: HirType? = self.resolved_call_hir_return_type(unit_fn.symbol)
+                            if val unit_type = unit_declared:
+                                if not hir_type_can_hold_unit_v1(unit_type):
+                                    self.error_fatal(
+                                        "E-SFFI-016: `return ()` in non-unit function '" + unit_fn.name + "'; return a value of the declared type",
+                                        Some(unit_fn.span)
+                                    )
+                    case None:
+                        ()
+        var bare_return = true
+        if val present_rv = value:
+            bare_return = false
+        if bare_return and not self.current_mir_signature_returns_unit():
+            var bare_builder = self.builder
+            match bare_builder.current_function:
+                case Some(bare_fn):
+                    if bare_fn.name != "main":
+                        val bare_declared: HirType? = self.resolved_call_hir_return_type(bare_fn.symbol)
+                        if val bare_type = bare_declared:
+                            match bare_type.kind:
+                                case HirTypeKind.Optional(_):
+                                    return_value = Some(HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: bare_type, span: bare_fn.span))
+                                case HirTypeKind.Unit:
+                                    ()
+                                case _:
+                                    self.error_fatal(
+                                        "E-SFFI-016: bare `return` in non-unit function '" + bare_fn.name + "'; return a value of the declared type",
+                                        Some(bare_fn.span)
+                                    )
+                case None:
+                    ()
+        if val rv = return_value:
+            var br = self.builder
+            # Lower for the DECLARED return slot, so a conditional returned
+            # from a scalar-optional function boxes per arm.
+            var result = LocalId(id: 0)
+            val slot_builder = self.builder
+            val slot_return: HirType? = match slot_builder.current_function:
+                case Some(slot_fn): self.resolved_call_hir_return_type(slot_fn.symbol)
+                case None: None
+            if val slot_return_type = slot_return:
+                if self.is_plain_tuple_conditional_return_v1(slot_return_type, rv):
+                    # `return if c: pick_ok(n) else: (0, false)` from
+                    # `-> (i64, bool)`: narrow each `(A, B)?` arm before the
+                    # join, exactly as the implicit tail does.
+                    match rv.kind:
+                        case HirExprKind.If(cond, then_, else_):
+                            result = self.lower_if(cond, then_, else_, Some(slot_return_type))
+                        case HirExprKind.IfChain(arms, else_):
+                            result = self.lower_if_chain(arms, else_, Some(slot_return_type))
+                        case HirExprKind.MatchCase(scrutinee, arms):
+                            result = self.lower_match_case(scrutinee, arms, Some(slot_return_type))
+                        case _:
+                            result = self.lower_declared_value_v1(rv, slot_return_type)
+                else:
+                    result = self.lower_declared_value_v1(rv, slot_return_type)
+            else:
+                result = self.lower_expr(rv)
+            self.confirm_fresh_object_result_v1(result)
+            # The return payload is evaluated before control transfers; only
+            # then release decisions owned by the abandoned enclosing path.
+            self.emit_mcdc_abort_if_active()
+            # current_function uses a boxed Option on this lane; only the
+            # explicit Some arm unboxes it safely.
+            var cur_builder = self.builder
+            val declared_return: HirType? = match cur_builder.current_function:
+                case Some(active_fn): self.resolved_call_hir_return_type(active_fn.symbol)
+                case None: None
+            if val found_return = declared_return:
+                result = self.coerce_native_trait_object(result, rv, found_return)
+                match found_return.kind:
+                    case HirTypeKind.Optional(_):
+                        val pre_ret_det = if _erased_lambda_opt_ret_inner_v1 == None and _erased_lambda_opt_ret_auto_v1: self.option_inner_hir_type_for_local(rv, result) else: None
+                        result = self.ensure_option_handle(result, found_return)
+                        result = self.encode_lambda_erased_opt_return_if_needed_v1(result, rv, pre_ret_det)
+                    case HirTypeKind.Any:
+                        result = self.box_runtime_value(self.box_unit_for_any_v1(result))
+                    case HirTypeKind.TypeParam(_, _):
+                        # Explicit and implicit returns share the tagged ABI for
+                        # `-> T` EXCEPT non-Dict class-erased containers whose bare
+                        # `T` slots store raw/bitcast words directly.
+                        if not self.current_fn_is_class_erased_container_method_v1():
+                            result = self.box_runtime_value(result)
+                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                        # `return v` with `v: i64?` from a `-> i64` function
+                        # returns the payload, not the Option handle.
+                        result = self.option_payload_for_int_sink(result, found_return)
+                        if val result_hir = self.find_local_hir_type(result.id):
+                            if self.local_needs_erased_decode(result.id, result_hir):
+                                result = self.decode_runtime_value(result, self.lower_type(found_return))
+                    case _:
+                        # `return opt` with `opt: T?` from a declared record /
+                        # text / collection `-> T`: the same narrow as the
+                        # implicit tail (function_lowering.spl), so None traps
+                        # instead of the handle escaping as `T`.
+                        if self.is_plain_payload_return_v1(found_return):
+                            if val result_hir = self.find_local_hir_type(result.id):
+                                if val narrowed_result = self.option_payload_for_plain_sink(result, result_hir):
+                                    result = narrowed_result
+                match found_return.kind:
+                    case HirTypeKind.Named(ret_type_sym, ret_type_args):
+                        # Mirror function_lowering.spl's implicit tail-return
+                        # copy: explicit `return` of a value struct from a
+                        # place/alias-yielding expression must return a fresh
+                        # copy, not the holder's storage. Classes (reference),
+                        # units/newtypes (Decision 2026-12-25), @no_gc(strict),
+                        # and move/short transfers stay uncopied.
+                        if not self.nogc_strict and mir_expr_kind_may_alias_place(rv.kind):
+                            val ret_moves = self.ownership_assignment_requires_move(result, rv.kind, rv.span)
+                            val ret_is_short = self.ownership_assignment_is_short(result)
+                            if not ret_moves and not ret_is_short:
+                                if val ret_sym = self.symbols.get_symbol_raw(ret_type_sym.id):
+                                    if ret_sym.kind == SymbolKind.Struct:
+                                        val ret_layout = self.struct_value_layout_key(ret_sym)
+                                        if ret_layout != "" and not custom_primitive_bound_or_key_v1(self.symbols, mir_expr_symbol_id_value(ret_type_sym), ret_layout) and not self.layout_is_unit_v1(ret_layout):
+                                            if not self.active_return_is_owned_fresh_v1(rv, ret_layout):
+                                                if ret_type_args.len() > 0 and not self.hir_type_mentions_type_param(found_return, self.symbols):
+                                                    var ret_has_generic_args = false
+                                                    if val existing_ret_hir = self.find_local_hir_type(result.id):
+                                                        match existing_ret_hir.kind:
+                                                            case HirTypeKind.Named(_, existing_args):
+                                                                ret_has_generic_args = existing_args.len() > 0
+                                                            case _: ()
+                                                    if not ret_has_generic_args:
+                                                        self.remember_local_hir_type(result.id, found_return, 2, 0)
+                                                if val copied_ret = self.maybe_copy_struct_value(result, Some(ret_layout), true):
+                                                    result = copied_ret
+                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                        if self.m6_value_ownership_enabled_v1():
+                            result = self.m6_materialize_returned_array_v1(rv, result, found_return)
+                    case _:
+                        if self.m6_value_ownership_enabled_v1() and self.hir_is_untyped_list_v1(found_return):
+                            result = self.m6_materialize_returned_array_v1(rv, result, found_return)
+            br = self.builder
+            # WP-E: an explicit `return expr` is a real control-flow exit --
+            # drop every still-owned resource local except `result` itself,
+            # which is being handed back to the caller (a transfer, not a
+            # drop; mirrors the implicit-return handling in
+            # function_lowering.spl).
+            self.emit_pending_resource_drops(Some(result))
+            self.emit_pending_struct_releases_for_return_v1()
+            br = self.builder
+            # Bug iso_transfer_sites_missing_move_return_assign_field
+            # (2026-08-06), item #1's explicit-`return expr` twin of the
+            # implicit-tail-return fix in function_lowering.spl: `result`
+            # reached the Ret terminator as a bare `mir_operand_copy`
+            # operand with no Move instruction backing it. This matters
+            # even though the checker's `record_use` on a Copy operand
+            # already flags a MOVED source read at the return site itself:
+            # `record_use` only CHECKS moved_now, it never ADDS to it, so
+            # an early `return a` inside one branch of an if/else left `a`
+            # NOT marked moved for the checker's block-order forward walk
+            # -- a later use of `a` in a sibling/merge block went
+            # undetected. `record_move` (what a real Move instruction
+            # triggers) does add to moved_now, closing that gap.
+            # The Ret operand carries the transfer itself, exactly once.
+            # No intermediate Move plus second consuming operand is needed.
+            var ret_value_local = result
+            val ret_sig_builder = self.builder
+            match ret_sig_builder.current_function:
+                case Some(ret_sig_fn):
+                    if ret_sig_fn.signature.return_type.kind == MirTypeKind.I64:
+                        if val res_mir_ty = self.local_mir_type_of(ret_value_local):
+                            if res_mir_ty.kind == MirTypeKind.Bool:
+                                var b_ret_bool = self.builder
+                                ret_value_local = b_ret_bool.emit_cast(mir_operand_copy(ret_value_local), MirType.i64())
+                                self.builder = b_ret_bool
+                case None: ()
+            val ret_operand = self.ownership_return_operand(ret_value_local, rv)
+            br = self.builder
+            val ret_box: MirOperand? = Some(ret_operand)
+            br.terminate_return(ret_box)
+            self.builder = br
+        else:
+            self.emit_mcdc_abort_if_active()
+            self.emit_pending_resource_drops(None)
+            self.emit_pending_struct_releases_for_return_v1()
+            var br_void = self.builder
+            br_void.terminate_return(None)
+            self.builder = br_void
+        if discard_result:
+            return LocalId(id: -1)
+        var br2 = self.builder
+        val ret_temp = br2.new_temp(MirType.unit())
+        self.builder = br2
+        ret_temp
+
+    me lower_discarded_stmt_expr_v1(expr: HirExpr):
+        """Lower a statement-position expression whose result is discarded.
+
+        For else-less `if`/`if-chain` and `return` statements, routes through
+        the discard-context lowering helpers so no unreferenced Unit Temp local
+        is allocated (and no sentinel LocalId(-1) can ever escape into value
+        position). Every other expression lowers through `lower_expr` normally.
+        """
+        if expr != None:
+            val nil_span = Span.empty()
+            val nil_expr = HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: HirType(kind: HirTypeKind.Unit, span: nil_span), span: nil_span)
+            val empty_block = HirBlock(stmts: [], has: false, value: nil_expr, span: nil_span)
+            val expr_disc = _sffi_enum_discriminant<HirExprKind>(expr.kind)
+            val if_disc = _sffi_enum_discriminant<HirExprKind>(HirExprKind.If(nil_expr, empty_block, None))
+            val if_chain_disc = _sffi_enum_discriminant<HirExprKind>(HirExprKind.IfChain([], None))
+            val return_disc = _sffi_enum_discriminant<HirExprKind>(HirExprKind.Return(None))
+            if expr_disc == if_disc:
+                match expr.kind:
+                    case HirExprKind.If(if_cond, if_then, if_else):
+                        if if_cond != None and if_then != None and if_else == None:
+                            var b_save = self.builder
+                            val saved_span = b_save.current_span
+                            b_save.current_span = Some(expr.span)
+                            self.builder = b_save
+                            val _ = self.lower_if_impl_v1(if_cond, if_then, None, None, true)
+                            var b_restore = self.builder
+                            b_restore.current_span = saved_span
+                            self.builder = b_restore
+                            return
+                    case _:
+                        ()
+            elif expr_disc == if_chain_disc:
+                val payload = _sffi_enum_payload<HirExprKind>(expr.kind)
+                val arms: [HirIfArm] = _sffi_tuple_get<[HirIfArm]>(payload, 0) ?? []
+                val else_blk: HirBlock? = _sffi_tuple_get<HirBlock>(payload, 1)
+                if arms.len() > 0 and else_blk == None:
+                    var b_save = self.builder
+                    val saved_span = b_save.current_span
+                    b_save.current_span = Some(expr.span)
+                    self.builder = b_save
+                    val _ = self.lower_if_chain_impl_v1(arms, None, None, true)
+                    var b_restore = self.builder
+                    b_restore.current_span = saved_span
+                    self.builder = b_restore
+                    return
+            elif expr_disc == return_disc:
+                match expr.kind:
+                    case HirExprKind.Return(value):
+                        var b_save = self.builder
+                        val saved_span = b_save.current_span
+                        b_save.current_span = Some(expr.span)
+                        self.builder = b_save
+                        val _ = self.lower_return_expr_impl_v1(value, true)
+                        var b_restore = self.builder
+                        b_restore.current_span = saved_span
+                        self.builder = b_restore
+                        return
+                    case _:
+                        ()
+        val stmt_expr_local = self.lower_expr(expr)
+        self.maybe_free_discarded_call_stmt_v1(expr, stmt_expr_local)
+
+    me current_mir_signature_returns_unit() -> bool:
+        # Mirrors the backend's build_signature: `main` always returns i64.
+        var cur_builder = self.builder
+        match cur_builder.current_function:
+            case Some(active_fn):
+                if active_fn.name == "main":
+                    return false
+                match active_fn.signature.return_type.kind:
+                    case MirTypeKind.Unit: true
+                    case _: false
+            case None: false
+
+    me lower_index_expr_from_hir(expr_value: HirExpr) -> LocalId:
+        val payload = _sffi_enum_payload<HirExprKind>(expr_value.kind)
+        val base: HirExpr = _sffi_hir_expr_payload_req(payload, 0)
+        val index: HirExpr = _sffi_hir_expr_payload_req(payload, 1)
+        if base == None or index == None:
+            self.error_fatal("empty HIR Index payload", Some(expr_value.span))
+            return self.builder.emit_const_int(0)
+        val has_result_hir_type = expr_value.has_type_ == true and expr_value.type_ != None
+        self.lower_index_expr(base, index, has_result_hir_type, expr_value.type_)
+
+    me lower_index_expr(base: HirExpr, index: HirExpr, has_index_result_hir_type: bool, index_result_hir_type: HirType, nil_probe: bool = false) -> LocalId:
+        # Bug (array-slice-index SIGSEGV, CONFLICT-FLAG: expr_dispatch.spl
+        # is fenced, touched here per the fence rule's "CONFLICT-FLAG if
+        # must touch" allowance): `a[1:3]` where `a` is a runtime array
+        # parses as an ordinary Index with `index` being a Range HIR
+        # expr. lower_expr(Range) unconditionally calls lower_range
+        # (function_lowering.spl), which is a KNOWN-incomplete stub --
+        # its emitted call operand is a bare `MirConstValue.Int(0)`
+        # ("function symbol -- will be resolved in codegen") that never
+        # actually resolves to a real rt_range/array-slice runtime
+        # symbol. The backend then has no valid callee and the whole
+        # subtree silently collapses to a placeholder `0`, which this
+        # Index arm then treats as a genuine index/pointer value --
+        # inttoptr'ing and GEP/load'ing off address 0 at runtime
+        # (SIGSEGV), the worst form of "silent wrong -> then crash"
+        # this lane must never ship. Array-slice indexing has no
+        # working native lowering today; fail the BUILD loudly and
+        # cleanly (mirrors the existing unsupported-array-element
+        # convention in lower_array_lit) instead of emitting IR that
+        # crashes at runtime.
+        match index.kind:
+            case Range(range_start, range_end, range_inclusive, range_step):
+                if val text_slice = self.try_lower_text_range_index(base, range_start, range_end, range_inclusive, range_step):
+                    return text_slice
+                # NAME THE FORM THAT ACTUALLY FAILED, and declare fatality at
+                # the SITE. This arm fires only on a RANGE index (`a[i..]`,
+                # `a[i..j]`) -- `case Range` above is the whole guard. The
+                # message used to say `a[start:end]`, the COLON form, which on
+                # a text receiver is fully implemented and works in every
+                # spelling (literal, variable, open-start, open-end, and
+                # through a parameter). It named the syntax that works and
+                # never mentioned the one that does not. (A COLON slice on an
+                # ARRAY fails elsewhere and differently, as `unresolved method
+                # call: slice` from the slice_recv_is_array guard in
+                # method_calls_literals.spl -- not this site.)
+                #
+                # `error_fatal`, not `error`: fatality here used to come from
+                # `_mir_error_is_fatal`'s message-prefix allowlist in
+                # 80.driver/driver_pipeline_lowering.spl, which that file
+                # itself marks DEPRECATED precisely because "a reworded message
+                # silently changes build semantics -- with no test, type, or
+                # compiler error to catch it". Rewording this string alone was
+                # measured doing exactly that: `a[2..]` went from a clean build
+                # FAILURE to a build that SUCCEEDED and printed the placeholder
+                # `0` this arm returns -- the fail-open shape the guard exists
+                # to prevent. Declaring fatality at the site makes the wording
+                # free to change.
+                # doc/08_tracking/bug/slice_index_range_form_unimplemented_and_misnamed_2026-08-25.md
+                self.error_fatal("unsupported range index a[start..end] / a[start..] (lower_range has no native lowering; cannot safely lower to a value). The colon slice form a[start:end] IS supported on text -- use it instead", None)
+                return self.builder.emit_const_int(0)
+            case _: ()
+        # Runtime arrays are tagged handles, not raw element pointers.
+        var base_local = self.lower_expr(base)
+        if val collection_payload = self.optional_collection_receiver_payload_v1(base, base_local):
+            base_local = collection_payload
+        if self.tuple_index_literal(index) >= 0:
+            if val tuple_payload = self.narrow_optional_tuple_index_base(base, base_local):
+                base_local = tuple_payload
+        # Dict handles compare keys as tagged heap values, so a `d[k]`
+        # read routes to rt_dict_get with a tagged key -- NOT the raw GEP
+        # array path below (which would treat the string key pointer as
+        # an i64 element offset and emit invalid IR).
+        if self.local_is_runtime_dict(base_local):
+            # Value-type resolution, decode and struct-symbol registration all
+            # live in lower_dict_runtime_get, shared verbatim with the
+            # `d.get(k)` method lowering (method_calls_literals.spl) so the two
+            # readers of rt_dict_get can never drift apart again.
+            val dict_key = self.lower_dict_key(index, Some(base))
+            val made_key = self.take_tuple_key_v1(dict_key)
+            val read = self.lower_dict_runtime_read(base, base_local, dict_key, false, nil_probe)
+            self.release_tuple_key_v1(made_key)
+            return read
+        var index_local = self.lower_plain_operand_v1(index)
+        index_local = self.option_payload_for_int_sink(
+            index_local, HirType(kind: HirTypeKind.Int(64, true), span: index.span))
+        # Index the evaluated array even for CLI-named calls. Ordinary
+        # get_args/get_cli_args wrappers can return a filtered or local array.
+        # Text values are tagged runtime handles, not raw element
+        # pointers. Normalize literals and runtime-produced text to
+        # the same representation before bounds checking and lookup.
+        if self.local_is_str(base_local):
+            val tagged_base = self.ensure_tagged_str(base_local)
+            # The bound is in CODE POINTS (ADR-005 item 5), the unit
+            # rt_string_char_at indexes by; rt_string_len is bytes.
+            val text_len_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_string_char_count"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b_text_len = self.builder
+            val text_check = self.index_check_name_v1(index_local)
+            val text_len_res = b_text_len.emit_call(text_len_op, [mir_operand_copy(tagged_base)], MirType.i64())
+            if val text_len = text_len_res:
+                val optional_dest: LocalId? = None
+                b_text_len.emit(MirInst(
+                    kind: MirInstKind.Intrinsic(optional_dest, text_check, [
+                        mir_operand_copy(index_local),
+                        mir_operand_copy(text_len)
+                    ]),
+                    span: b_text_len.current_span
+                ))
+            self.builder = b_text_len
+            if mir_text_index_char_enabled():
+                var b_idx_char = self.builder
+                val tagged_base_word = b_idx_char.emit_bitcast(mir_operand_copy(tagged_base), MirType.i64())
+                val raw_index_word = b_idx_char.emit_cast(mir_operand_copy(index_local), MirType.i64())
+                val index_char_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_string_index_char"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val index_char_res = b_idx_char.emit_call(index_char_op, [mir_operand_copy(tagged_base_word), mir_operand_copy(raw_index_word)], MirType.i64())
+                self.builder = b_idx_char
+                if val index_char_local = index_char_res:
+                    val decoded_char = self.decode_runtime_value(index_char_local, MirType(kind: MirTypeKind.Char))
+                    self.remember_local_hir_type(decoded_char.id, HirType(kind: HirTypeKind.Char, span: Span.empty()), 0, 0)
+                    return decoded_char
+                return self.emit_char_const_v1(0)
+            # rt_index_get cuts one CODE POINT on both runtimes (the seed's own
+            # `s[i]`). The C rt_string_char_at keeps a one-BYTE policy for its
+            # char_at callers, so `"—x"[1]` read the em dash's second byte.
+            val tagged_index = self.box_runtime_value(index_local)
+            val char_at_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_index_get"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b_char_at = self.builder
+            val char_at_res = b_char_at.emit_call(char_at_op, [mir_operand_copy(tagged_base), mir_operand_copy(tagged_index)], MirType.i64())
+            self.builder = b_char_at
+            if val char_at_local = char_at_res:
+                return self.decode_runtime_value(char_at_local, MirType(kind: MirTypeKind.Opaque("str")))
+            return base_local
+        var result_type = MirType.i64()
+        var result_type_from_base = false
+        var raw_pointer_base = false
+        var base_mir_type = MirType.i64()
+        var has_base_mir_type = false
+        if val type_ = self.builder.local_type(base_local):
+            base_mir_type = type_
+            match type_.kind:
+                case MirTypeKind.Ptr(_, _) | MirTypeKind.Ref(_, _):
+                    raw_pointer_base = true
+                case _:
+                    ()
+            has_base_mir_type = true
+        val gpu_raw_pointer = raw_pointer_base and self.current_gpu_lowering_caps.uses_raw_buffer_params
+        # Runtime-array bounds are emitted after resolving the element type.
+        # Decision 36, step 2 (Option A): typed `[u8]` reads also emit the
+        # generic MIR bounds intrinsic (allowing `-len..-1` wrapping and
+        # trapping `< -len`, `>= len`, and unsigned `>= 2^63`), while direct
+        # `extern fn rt_bytes_u8_at` callers keep their legacy 0-on-OOB contract.
+        # Raw GPU pointers keep their target-specific index normalization.
+        if gpu_raw_pointer and self.current_gpu_lowering_caps.prefers_u32_indexing:
+            index_local = self.gpu_u32_local(index_local)
+        var is_tuple_base = false
+        var base_had_unit_elem = false
+        var tuple_field_mir_types: [MirType] = []
+        if has_base_mir_type:
+            match base_mir_type.kind:
+                case MirTypeKind.Array(element_type, _):
+                    if _sffi_enum_discriminant<MirTypeKind>(element_type.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Unit):
+                        base_had_unit_elem = true
+                    else:
+                        result_type = element_type
+                        result_type_from_base = true
+                case MirTypeKind.Slice(element_type):
+                    if _sffi_enum_discriminant<MirTypeKind>(element_type.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Unit):
+                        base_had_unit_elem = true
+                    else:
+                        result_type = element_type
+                        result_type_from_base = true
+                case MirTypeKind.Ptr(element_type, _) | MirTypeKind.Ref(element_type, _):
+                    result_type = element_type
+                    result_type_from_base = true
+                case MirTypeKind.Dict(_, value_type):
+                    result_type = value_type
+                    result_type_from_base = true
+                case MirTypeKind.Tuple(field_types):
+                    # Bug (native_pushed_tuple_into_empty_literal_list_
+                    # unboxed_2026-08-02, gap (a) follow-up): `t.0`/`t.1`
+                    # desugars to Index(base, IntLit(i)) at HIR-lowering time
+                    # (20.hir/hir_lowering/expressions.spl,
+                    # is_tuple_positional_field). Originally this arm
+                    # deliberately did NOT set result_type from the tuple's
+                    # own MIR field_types because, at the time, those were
+                    # derived from each element's raw HIR `.type_`
+                    # annotation in lower_tuple_lit (_MirLoweringExpr/
+                    # method_calls_literals.spl) -- unreliable for non-i64/mixed-type
+                    # tuples. That source was fixed 2026-08-07
+                    # (lower_tuple_lit now prefers
+                    # `self.local_mir_type_of(local)`, the lowered
+                    # element's own MIR-registered type, over the
+                    # unreliable HIR annotation) -- field_types is now a
+                    # trustworthy per-index type source and is kept here
+                    # (gap (c) fix) as the tuple-index fallback below when
+                    # HIR-sourced `index_result_hir_type` is unavailable
+                    # (observed: `field_tuple_element_type`'s
+                    # `local_tuple_types` lookup does not fire on every
+                    # lowering path that reaches this function, e.g. a
+                    # plain non-interpolated `val s = m.1`, leaving
+                    # `has_index_result_hir_type` false and result_type
+                    # stuck at the untyped i64 default).
+                    is_tuple_base = true
+                    tuple_field_mir_types = field_types
+                    # Bug (tuple_constant_index_out_of_range_reads_oob_no_
+                    # diagnostic_2026-08-08): tuple arity is statically
+                    # known and `t.N` is a compile-time-constant index --
+                    # an out-of-range index is a compile error, not a
+                    # runtime concern. This is a defense-in-depth check
+                    # independent of the primary HIR-level fix (which
+                    # relies on `local_tuple_types`, a Dict whose
+                    # `rt_dict_contains` was observed 2026-08-08 to return
+                    # false immediately after a same-scope insert under
+                    # native-build -- see the bug doc's "HIR-level fix is
+                    # currently inert" note): `field_types` here comes
+                    # straight off the matched MIR type, no Dict involved.
+                    val mir_tuple_lit_idx = self.tuple_index_literal(index)
+                    if field_types.len() > 0 and mir_tuple_lit_idx >= 0 and mir_tuple_lit_idx >= field_types.len():
+                        # error() alone is non-fatal (fatality is decided
+                        # by a deprecated message-text allowlist in
+                        # 80.driver) -- error_fatal() is the documented way
+                        # to guarantee the build aborts instead of silently
+                        # downgrading to a warning while the out-of-bounds
+                        # GEP+load below still gets emitted.
+                        self.error_fatal("tuple index {mir_tuple_lit_idx} is out of range for a {field_types.len()}-element tuple", base.span)
+                case _: ()
+        # Bug (native_index_read_loses_element_type_2026-08-24): the base's MIR
+        # type is the FIRST source consulted above, and for a container born
+        # from an empty `[]` literal (`var a: [text] = []`) it is the ERASED
+        # `Array(i64)` default -- so `result_type_from_base` was set true with
+        # a bogus i64 element type, which then BLOCKED this HIR-typed fallback
+        # entirely. `a[0]` on a `[text]` decoded through the integer arm and
+        # printed the tagged heap-string handle as a number (measured:
+        # 0x55eaba323b61, a heap pointer with TAG bit 1 -- not a shifted
+        # value); `[bool]` printed 1/0. `.first()`/`.last()`
+        # (method_calls_literals.spl) never had this bug because it consults
+        # `find_local_hir_type` FIRST and refuses to guess at all. Treat a
+        # base-derived i64 element type as "not yet known" so the declared HIR
+        # element type still wins. For a genuine `[i64]` this is a no-op (the
+        # HIR element type is i64 too), which is why `[i64]` was the one case
+        # that always worked and why this cannot regress it.
+        var result_type_is_erased_i64 = _sffi_enum_discriminant<MirTypeKind>(result_type.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64)
+        if (mir_expr_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1":
+            var base_mir_disc = -1
+            if has_base_mir_type: base_mir_disc = _sffi_enum_discriminant<MirTypeKind>(base_mir_type.kind)
+            print "[index-base] local={base_local.id} has_mir={has_base_mir_type} mir_disc={base_mir_disc} tuple_base={is_tuple_base} runtime_array={self.local_is_runtime_array(base_local)} hir={self.find_local_hir_type(base_local.id) != None}"
+        # `items[i]` on `items: [T]` inside an erased generic body: the
+        # element's dynamic type is unknown here, so the tagged element word
+        # is handed on AS IS (marked runtime value, HIR type `T`); the typed
+        # consumer decodes it. Decoding it as I64 would shred a record
+        # pointer or a text handle (generics = one erased body, 2026-10-31).
+        var erased_element_hir: HirType? = None
+        # Record identity of a runtime tuple member (`pair[1]` on
+        # `(text, Record)`), consumed where the array-element owner is.
+        var tuple_member_record = ""
+        if (not result_type_from_base or result_type_is_erased_i64) and self.find_local_hir_type(base_local.id) != None:
+            val base_hir_type = self.find_local_hir_type(base_local.id) ?? HirType(kind: HirTypeKind.Error, span: base.span)
+            match base_hir_type.kind:
+                case HirTypeKind.Array(element_type, _) | HirTypeKind.Slice(element_type):
+                    match element_type.kind:
+                        case HirTypeKind.Str:
+                            result_type = self.bootstrap_text_type()
+                        case HirTypeKind.Any:
+                            # The expression's own type may name the kind that a
+                            # literal shows (`H(d: [7, 8]).d[1]`); the element is a
+                            # tagged word all the same.
+                            if result_type_is_erased_i64 and self.noted_runtime_elem_type(base_local).is_none():
+                                result_type = MirType.i64()
+                                erased_element_hir = Some(element_type)
+                            else:
+                                result_type = self.lower_type(element_type)
+                        case _:
+                            if self.hir_type_is_bare_type_param(element_type):
+                                result_type = MirType.i64()
+                                erased_element_hir = Some(element_type)
+                            else:
+                                result_type = self.lower_type(element_type)
+                    result_type_from_base = true
+                case HirTypeKind.Tuple(tuple_members):
+                    # A tuple read through a runtime handle (a `(text, T)`
+                    # dict value projected out of an erased generic result)
+                    # had no arm here, so every member fell to the bootstrap
+                    # `text` default: `pair[1]` on `(text, Record)` went
+                    # through rt_interp_cstr and read the record as a string
+                    # (contextual_callback_native step 12). Type the member
+                    # by its literal index, except when `base_local` is a
+                    # native `MirTypeKind.Tuple` and the member is itself a
+                    # nested `Tuple` (or 1-word `Optional`/`Result` handle),
+                    # where `tuple_field_mir_types` carries the exact physical
+                    # slot ABI (`Opaque("str")`, 1-word handle) that
+                    # `lower_type` would overwrite with fat/inline shapes.
+                    val tuple_member_idx = self.tuple_index_literal(index)
+                    if tuple_member_idx >= 0 and tuple_member_idx < tuple_members.len():
+                        val tuple_member: HirType = tuple_members[tuple_member_idx]
+                        var keep_stored_tuple_slot = false
+                        if is_tuple_base and tuple_member_idx < tuple_field_mir_types.len():
+                            val stored_slot_mir: MirType = tuple_field_mir_types[tuple_member_idx]
+                            match tuple_member.kind:
+                                case HirTypeKind.Tuple(_):
+                                    match stored_slot_mir.kind:
+                                        case MirTypeKind.Tuple(_): keep_stored_tuple_slot = true
+                                        case _: ()
+                                case HirTypeKind.Optional(_) | HirTypeKind.Result(_, _):
+                                    if stored_slot_mir.kind == MirTypeKind.I64:
+                                        keep_stored_tuple_slot = true
+                                case _: ()
+                        if keep_stored_tuple_slot:
+                            result_type = tuple_field_mir_types[tuple_member_idx]
+                            result_type_from_base = true
+                        else:
+                            match tuple_member.kind:
+                                case HirTypeKind.Str:
+                                    result_type = self.bootstrap_text_type()
+                                case _:
+                                    if self.hir_type_is_bare_type_param(tuple_member) or tuple_member.kind == HirTypeKind.Any:
+                                        result_type = MirType.i64()
+                                        erased_element_hir = Some(tuple_member)
+                                    else:
+                                        result_type = self.lower_type(tuple_member)
+                                        tuple_member_record = self.optional_payload_struct_name(tuple_member)
+                            result_type_from_base = true
+                case _: ()
+        if erased_element_hir == None and has_index_result_hir_type:
+            if self.hir_type_is_bare_type_param(index_result_hir_type):
+                erased_element_hir = Some(index_result_hir_type)
+        if not result_type_from_base and not is_tuple_base:
+            if val noted_elem_type = self.noted_runtime_elem_type(base_local):
+                if _sffi_enum_discriminant<MirTypeKind>(noted_elem_type.kind) != _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Unit):
+                    result_type = noted_elem_type
+                    result_type_from_base = true
+        if not result_type_from_base and not is_tuple_base and base_had_unit_elem and has_index_result_hir_type:
+            match index_result_hir_type.kind:
+                case HirTypeKind.Str:
+                    result_type = self.bootstrap_text_type()
+                    result_type_from_base = true
+                case HirTypeKind.Unit | HirTypeKind.Any | HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.TypeParam(_, _):
+                    ()
+                case _:
+                    result_type = self.lower_type(index_result_hir_type)
+                    result_type_from_base = true
+        if not result_type_from_base and base_had_unit_elem:
+            result_type = MirType.i64()
+            result_type_from_base = true
+        if (mir_expr_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1" and not result_type_from_base and not is_tuple_base:
+            result_type = self.bootstrap_text_type()
+        elif not result_type_from_base and has_index_result_hir_type:
+            match index_result_hir_type.kind:
+                case HirTypeKind.Unit | HirTypeKind.Any | HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.TypeParam(_, _):
+                    ()
+                case _:
+                    result_type = self.lower_type(index_result_hir_type)
+        if is_tuple_base and not result_type_from_base:
+            # The tuple's stored MIR field type describes its actual ABI.
+            # A HIR annotation may lower text to a different representation
+            # and cannot replace that type (or its record owner provenance).
+            val lit_field_idx = self.tuple_index_literal(index)
+            if lit_field_idx >= 0 and lit_field_idx < tuple_field_mir_types.len():
+                result_type = tuple_field_mir_types[lit_field_idx]
+        # Store-side refinement (mirror of the dict read above): an
+        # empty `[]` literal fixes the element type at the i64 default;
+        # a later `a.push(0.1)` / `a[i] = 0.1` heap-boxes, so decoding
+        # as i64 would shred the box pointer via `>>3`.
+        if val noted_elem_type = self.noted_runtime_elem_type(base_local):
+            val array_disc = _sffi_enum_discriminant(MirTypeKind.Array(MirType.i64(), 0))
+            val slice_disc = _sffi_enum_discriminant(MirTypeKind.Slice(MirType.i64()))
+            val noted_disc = _sffi_enum_discriminant(noted_elem_type.kind)
+            val result_disc = _sffi_enum_discriminant<MirTypeKind>(result_type.kind)
+            val noted_is_array = noted_disc == array_disc or noted_disc == slice_disc
+            val result_is_array = result_disc == array_disc or result_disc == slice_disc
+            # The erased-i64 gate alone cannot rescue nested arrays in the
+            # freestanding lane: when the base MIR type was never threaded the
+            # SIMPLE_BOOTSTRAP default a few lines up has ALREADY forced `text`,
+            # and rt_interp_cstr on an inner array handle destroys it exactly as
+            # `>> 3` would. A store-side ARRAY observation overrides that
+            # default too — but never a result_type that is already an array,
+            # whose element type came from the base and is the more precise of
+            # the two (it feeds the next nesting level's own Index read).
+            if result_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64) or (noted_is_array and not result_is_array):
+                result_type = noted_elem_type
+        val runtime_array = self.local_is_runtime_array(base_local)
+        var typed_u8_runtime_read = false
+        var typed_u32_runtime_read = false
+        var typed_u64_runtime_read = false
+        if runtime_array:
+            val result_kind: MirTypeKind = result_type.kind
+            typed_u8_runtime_read = _sffi_enum_discriminant(result_kind) == _sffi_enum_discriminant(MirTypeKind.U8)
+            typed_u32_runtime_read = _sffi_enum_discriminant(result_kind) == _sffi_enum_discriminant(MirTypeKind.U32)
+            typed_u64_runtime_read = _sffi_enum_discriminant(result_kind) == _sffi_enum_discriminant(MirTypeKind.U64)
+        # Packed f64 lane: a statically `[f64]` receiver read as f64. Erased
+        # generic elements, tuple members and arrays with a recorded element
+        # owner keep the generic tagged read.
+        var typed_f64_runtime_read = false
+        if runtime_array and erased_element_hir.is_none() and tuple_member_record == "":
+            if _sffi_enum_discriminant(result_type.kind) == _sffi_enum_discriminant(MirTypeKind.F64):
+                typed_f64_runtime_read = self.array_receiver_is_f64_v1(base_local) and (self.array_element_struct_syms.get(base_local.id) ?? "") == ""
+        # Unsafe `Any` read: the receiver is an erased runtime value that may
+        # hold a byte-packed `[u8]`, whose slots are raw octets. A raw GEP+load
+        # (or rt_array_get under SIMPLE_BOOTSTRAP) misreads them, so go through
+        # the flag-aware, tagged-in/tagged-out rt_index_get. The result stays a
+        # tagged runtime value; unsafe code owns decoding it. Typed arrays,
+        # tuples, raw pointers and GPU paths are untouched.
+        # A positional `t.N` read is a native tuple word read even when the
+        # receiver is erased to `Any` (json values are `(tag, payload)`
+        # tuples passed as `value: any`): rt_index_get only knows registered
+        # arrays/strings/dicts and answered nil for the raw tuple block.
+        val tuple_positional_read = self.index_is_tuple_positional(base, index)
+        if not tuple_positional_read and self.is_any_runtime_index_base(base_local, runtime_array, is_tuple_base, raw_pointer_base):
+            return self.lower_any_runtime_index_get(base_local, index_local)
+        val by_getter = (runtime_array or (mir_expr_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1") and not is_tuple_base
+        # A tuple has no length header; its arity was checked above.
+        if not gpu_raw_pointer and not (is_tuple_base and self.tuple_index_literal(index) >= 0):
+            self.emit_bounds_check_for_index(base.type_, base_local, index_local, by_getter)
+        # Bug (native_pushed_tuple_into_empty_literal_list_unboxed_2026-08-02,
+        # gap (a) follow-up, part 2): a tuple's physical storage is a raw
+        # rt_alloc(field_count*8) block with NO rt_array header
+        # (translate_aggregate's `case Tuple` in
+        # 70.backend/backend/_MirToLlvm/aggregate_intrinsics.spl -- "IDENTICAL
+        # physical layout to Struct", explicitly not an rt_array). Routing a
+        # tuple base through rt_array_get here -- which the plain
+        # `SIMPLE_BOOTSTRAP=1` gate below did unconditionally, regardless of
+        # `runtime_array` -- reads the tuple's raw field words as if they
+        # were an SplArray header/length/elements-pointer, an out-of-bounds
+        # or misinterpreted read (observed: `t.0`/`t.1` printed empty
+        # instead of the field value). A tuple base must always take the
+        # plain GEP+load else-branch below, which is the SAME single-index
+        # native-int-word read `lower_tuple_field_raw`
+        # (coerce_tuple_to_raw_str's helper, above in this file) and
+        # `translate_get_field` already use for tuple/struct field reads.
+        # (`is_tuple_base` was already computed above from the same
+        # base_mir_type match -- no need to re-scan self.builder.locals.)
+        if by_getter:
+            # `[u8]` has two runtime layouts: packed bytes from byte-producing
+            # APIs and tagged word slots from ordinary array construction.
+            # `rt_array_get` returns those representations differently, so
+            # feeding its result to decode_runtime_value(U8) corrupts packed
+            # values (`0x80 >> 3`). The generic MIR bounds check emitted above
+            # enforces fatal out-of-bounds traps (`-len..-1` wrapping; `< -len`,
+            # `>= len`, and unsigned `>= 2^63` trap), and `rt_bytes_u8_at`
+            # normalizes both layouts to one raw octet, O(1), allocation-free,
+            # and one direct runtime dispatch (direct `extern fn` callers keep
+            # the legacy 0-on-OOB contract).
+            # Checked word getters also normalize boxed and packed layouts.
+            # Their result is raw bits, so it must bypass tagged-value decode.
+            if typed_f64_runtime_read:
+                # rt_typed_f64_at returns the raw double for a packed array and
+                # unboxes an ordinary one itself: no rt_array_get, no decode,
+                # and never an int->float cast of the result.
+                val f64_value = self.emit_typed_f64_at_v1(base_local, index_local)
+                self.remember_array_index_projection_provenance(base_local, f64_value)
+                return f64_value
+            val getter_name = if typed_u8_runtime_read:
+                "rt_bytes_u8_at"
+            elif typed_u32_runtime_read:
+                "rt_typed_words_u32_at"
+            elif typed_u64_runtime_read:
+                "rt_typed_words_u64_at"
+            else:
+                "rt_array_get"
+            var getter_result: LocalId? = None
+            if getter_name == "rt_array_get" and runtime_array and self.array_elem_is_erased_v1(base_local):
+                # A `[u8]` can arrive as `list` or `[T]`; rt_array_get would
+                # answer its raw octet where a tagged word is decoded below.
+                getter_result = Some(self.emit_array_slot_word_v1(base_local, index_local, None))
+            else:
+                val getter = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str(getter_name),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(result_type, false), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var bg = self.builder
+                getter_result = bg.emit_call(getter, [mir_operand_copy(base_local), mir_operand_copy(index_local)], MirType.i64())
+                self.builder = bg
+            if val getter_local = getter_result:
+                if val optional_element = self.scalar_optional_element_type(base_local):
+                    return self.optional_slot_value_v1(getter_local, optional_element)
+                if typed_u8_runtime_read or typed_u32_runtime_read or typed_u64_runtime_read:
+                    var b_typed = self.builder
+                    val typed_value = b_typed.emit_cast(mir_operand_copy(getter_local), result_type)
+                    self.builder = b_typed
+                    if not typed_u8_runtime_read:
+                        self.remember_array_index_projection_provenance(base_local, typed_value)
+                    return typed_value
+                # Bug s54/s54c/s54d: array_element_struct_syms is
+                # registered (lower_array_lit for local literals,
+                # function_lowering.spl's param-array Named-element
+                # case for typed params -- root-fixed in s54d, see
+                # 10.frontend/_FlatAstBridge/convert_nodes.spl's
+                # array-generic-tag decode) with the REAL element
+                # struct name whenever the element is a named
+                # class/struct, and with "" / "__runtime_array__" (or
+                # absent) for plain value-typed arrays (int/text/
+                # bool/etc). Gate the Opaque decode strictly on a
+                # real name so this stays a no-op for int arrays --
+                # an earlier attempt that unconditionally marked
+                # every runtime-array element as runtime_value
+                # (regardless of element kind) corrupted int-array
+                # reads (8x-too-large values from the un-skipped >>3
+                # untag); see the revert commit for the falsified
+                # unconditional version.
+                val elem_struct_name = self.array_element_struct_syms.get(base_local.id)
+                var esn = elem_struct_name ?? ""
+                # WA-MIR-UNRESOLVED-slice root fix: a local bound from a call
+                # result or a typed let (`val lines: [Line] = make_lines(s)`)
+                # carries its Array HIR type (remember_call_hir_return /
+                # remember_local_hir_type) but no array_element_struct_syms
+                # row, so `lines[i]` decoded an untyped word, `.field` lost
+                # its declared type and `cl.raw.slice(..)` became
+                # "unresolved method call: slice". Recover the element owner
+                # from that HIR type through the same fail-closed
+                # Struct/Class + known-layout gate the Named-return arm uses.
+                if esn == "":
+                    if val base_hir_type = self.find_local_hir_type(base_local.id):
+                        match base_hir_type.kind:
+                            case HirTypeKind.Array(base_elem_type, _) | HirTypeKind.Slice(base_elem_type):
+                                val recovered_elem_owner = self.optional_payload_struct_name(base_elem_type)
+                                if recovered_elem_owner != "":
+                                    esn = recovered_elem_owner
+                                    self.array_element_struct_syms[base_local.id] = recovered_elem_owner
+                                else:
+                                    val unit_elem_owner = self.unit_layout_of_type_v1(base_elem_type)
+                                    if self.layout_is_unit_v1(unit_elem_owner):
+                                        esn = unit_elem_owner
+                                        self.array_element_struct_syms[base_local.id] = unit_elem_owner
+                            case _: ()
+                if esn == "" and tuple_member_record != "":
+                    # Per-member identity: never recorded on the base, which
+                    # would claim it for every member of the tuple.
+                    esn = tuple_member_record
+                val is_unit_elem = self.layout_is_unit_v1(esn)
+                val has_real_struct_name = esn != "" and esn != "__runtime_array__" and not is_unit_elem
+                # A1 (bug cranelift_native_aggregate_return_nil_receiver_
+                # hosted_wm_2026-07-26): an element that is ITSELF an array
+                # (`[[text]]`, `[[i64]]`) sits in the outer slot as a runtime
+                # array HANDLE, exactly like a named-struct element -- but
+                # only the named-struct branch marked the raw `rt_array_get`
+                # result as a runtime value, so an array element went down the
+                # scalar decode (`>>3` shreds the handle) and the decoded
+                # local was never registered in `runtime_array_locals`.
+                # `nested[i].len()` / `nested[i][j]` then lowered off a
+                # non-array local. Detected only when `result_type` did NOT
+                # already derive to an Array/Slice from the base's MIR/HIR
+                # type -- in that case the existing decode already takes the
+                # Array arm. Registration mirrors
+                # `emit_resolved_direct_call`'s Array/Slice return handling
+                # (switch_operators_calls.spl): route the decode through an
+                # Array-typed `decode_type` so `decode_runtime_value`'s
+                # Array/Slice arm copies the handle untouched and sets both
+                # `runtime_array_locals` and `mark_runtime_value_local` on the
+                # decoded element. The inner element type is the best guess
+                # available here (`result_type`, i.e. the scalar leaf default)
+                # -- recovering the real one is the A2 lane's job.
+                var elem_is_runtime_array = false
+                if esn == "__runtime_array__":
+                    match result_type.kind:
+                        # rationale: an already Array/Slice-typed result_type
+                        # reaches decode_runtime_value's Array arm on its own,
+                        # which does this registration -- nothing to add.
+                        case MirTypeKind.Array(_, _) | MirTypeKind.Slice(_): ()
+                        case _: elem_is_runtime_array = true
+                val decode_type = if has_real_struct_name:
+                    MirType(kind: MirTypeKind.Opaque(esn))
+                elif elem_is_runtime_array:
+                    MirType(kind: MirTypeKind.Slice(result_type))
+                else:
+                    result_type
+                if has_real_struct_name or elem_is_runtime_array:
+                    self.mark_runtime_value_local(getter_local.id)
+                if val erased_elem_t = erased_element_hir:
+                    if not has_real_struct_name and not elem_is_runtime_array:
+                        self.mark_runtime_value_local(getter_local.id)
+                        self.remember_local_hir_type(getter_local.id, erased_elem_t, 0, 0)
+                        self.remember_array_index_projection_provenance(base_local, getter_local)
+                        return getter_local
+                val decoded_elem = self.decode_runtime_value(getter_local, decode_type)
+                # Bug (array-of-structs field misread): propagate the
+                # array's known element struct name onto THIS decoded
+                # element so a further `.field` access
+                # (resolve_field_index's struct_value_syms fallback)
+                # can find the real field order instead of silently
+                # defaulting to field index 0 for every field name.
+                if has_real_struct_name or is_unit_elem:
+                    self.struct_value_syms[decoded_elem.id] = esn
+                    # An element of `[W<text>]` keeps its instance arguments
+                    # on the decoded local, so a type-param field read off it
+                    # (`xs[0].v`) is typed by that instance, not the template.
+                    if val indexed_base_hir = self.find_local_hir_type(base_local.id):
+                        match indexed_base_hir.kind:
+                            case HirTypeKind.Array(indexed_elem_hir, _) | HirTypeKind.Slice(indexed_elem_hir):
+                                match indexed_elem_hir.kind:
+                                    case HirTypeKind.Named(_, indexed_elem_args):
+                                        if indexed_elem_args.len() > 0 and not self.hir_type_mentions_type_param(indexed_elem_hir, self.symbols):
+                                            self.remember_local_hir_type(decoded_elem.id, indexed_elem_hir, 0, 0)
+                                    case _: ()
+                            case _: ()
+                self.remember_array_index_projection_provenance(base_local, decoded_elem)
+                decoded_elem
+            else:
+                base_local
+        elif is_tuple_base and self.tuple_index_literal(index) >= 0:
+            # Bug (native_pushed_tuple_into_empty_literal_list_unboxed_2026-08-02,
+            # gap (c), mixed-type tuple field READS): the plain
+            # emit_gep/emit_load pair below loads the field's raw 8-byte
+            # storage word straight into `result_type` with NO
+            # storage-vs-logical reconciliation -- correct only when
+            # `result_type` happens to already be a native-int-shaped type.
+            # A str/bool/f64 tuple field's physical storage is still one
+            # native-int word (same "every field is one word" layout
+            # `translate_get_field` documents), so loading it directly as
+            # "ptr"/"i1"/"double" is an `llc` type mismatch or a silent
+            # bit-reinterpretation bug -- observed as `(1, "x").1` printing
+            # a raw pointer-as-decimal instead of "x". `emit_get_field` +
+            # its LLVM translation `translate_get_field`
+            # (`70.backend/backend/_MirToLlvm/aggregate_intrinsics.spl`)
+            # already implement exactly this dest_ty-keyed reconciliation
+            # (ptr: load-then-inttoptr; float: load-then-bitcast; narrow
+            # int/bool: load-then-trunc) for struct/tuple field reads
+            # elsewhere in this file (e.g. line ~2108, ~3606) -- route the
+            # tuple-index-desugared read through the same helper instead of
+            # the raw GEP+load pair, rather than reinventing the
+            # reconciliation here.
+            var bf = self.builder
+            val field_local = bf.emit_get_field(mir_operand_copy(base_local), self.tuple_index_literal(index), result_type)
+            self.builder = bf
+            # Native tuple storage already contains decoded scalars or intact
+            # runtime handles. Do not decode the field a second time. Restore
+            # the semantic owner/container markers on this fresh projection
+            # so destructured records resolve fields and methods by name.
+            self.mark_native_tuple_projection(field_local, result_type)
+            self.remember_native_tuple_member_hir_type(base_local, self.tuple_index_literal(index), field_local)
+            self.remember_result_try_tuple_projection(base_local, self.tuple_index_literal(index), field_local)
+            if val erased_member_hir = erased_element_hir:
+                self.remember_local_hir_type(field_local.id, erased_member_hir, 0, 0)
+                self.mark_runtime_value_local(field_local.id)
+            field_local
+        else:
+            var b = self.builder
+            val ptr = b.emit_gep(
+                mir_operand_copy(base_local),
+                [mir_operand_copy(index_local)],
+                MirType.ptr(result_type, false)
+            )
+            val loaded = b.emit_load(mir_operand_copy(ptr), result_type)
+            self.builder = b
+            # A member read off a tuple carried as an erased handle (`parsed.2`
+            # on a `case Ok(parsed)` binder of `Result<(V, D, [Issue]), E>`)
+            # took its MIR type from the HIR tuple member above, but no
+            # semantic owner: `for issue in parsed.2` then iterated untyped
+            # elements and `issue.line.to_text()` fell to `owner=` runtime
+            # fallback. Transfer the declared member metadata (a no-op unless
+            # the base's HIR type is a Tuple and the index is a literal).
+            self.remember_native_tuple_member_hir_type(base_local, self.tuple_index_literal(index), loaded)
+            if tuple_member_record != "":
+                self.struct_value_syms[loaded.id] = tuple_member_record
+            if val erased_member_hir = erased_element_hir:
+                self.remember_local_hir_type(loaded.id, erased_member_hir, 0, 0)
+                self.mark_runtime_value_local(loaded.id)
+            loaded
+
+    fn is_any_runtime_index_base(base_local: LocalId, runtime_array: bool, is_tuple_base: bool, raw_pointer_base: bool) -> bool:
+        """True for an index base that is a positive `Any` runtime-value local."""
+        if runtime_array or is_tuple_base or raw_pointer_base:
+            return false
+        if not self.is_runtime_value_local(base_local.id):
+            return false
+        if val base_hir_type = self.find_local_hir_type(base_local.id):
+            return base_hir_type.kind == HirTypeKind.Any
+        false
+
+    fn index_is_tuple_positional(base: HirExpr, index: HirExpr) -> bool:
+        """True for the HIR desugar of positional `t.N` (expression_core.spl
+        numeric-field branch): its synthesized IntLit index carries the base's
+        own span. A source subscript `x[N]` literal has its own token span, so
+        it never matches. Synthesized nodes often carry `Span.empty()` on both
+        base and index, so an empty base span never counts as positional."""
+        if self.tuple_index_literal(index) < 0:
+            return false
+        if base.span.end <= base.span.start:
+            return false
+        index.span.start == base.span.start and index.span.end == base.span.end
+
+    me lower_any_runtime_index_get(base_local: LocalId, index_local: LocalId) -> LocalId:
+        val tagged_index = self.box_runtime_value(index_local)
+        val getter = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_index_get"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val got = b.emit_call(getter, [mir_operand_copy(base_local), mir_operand_copy(tagged_index)], MirType.i64())
+        self.builder = b
+        val result = got ?? base_local
+        self.mark_runtime_value_local(result.id)
+        self.remember_local_hir_type(result.id, HirType(kind: HirTypeKind.Any, span: Span.empty()), 0, 0)
+        result
+
+    me mark_native_tuple_projection(local: LocalId, field_type: MirType):
+        match field_type.kind:
+            case MirTypeKind.Struct(symbol):
+                val owner = self.mir_struct_symbol_name(symbol)
+                if owner != "":
+                    self.struct_value_syms[local.id] = owner
+            case MirTypeKind.Opaque(owner):
+                if owner != "" and owner != "str" and owner != "__runtime_array__":
+                    self.struct_value_syms[local.id] = owner
+            case MirTypeKind.Array(element, _) | MirTypeKind.Slice(element):
+                self.runtime_array_locals[local.id] = true
+                self.mark_runtime_value_local(local.id)
+                match element.kind:
+                    case MirTypeKind.Struct(symbol):
+                        val owner = self.mir_struct_symbol_name(symbol)
+                        if owner != "" and not self.mir_layout_or_runtime_key_is_enum(owner):
+                            self.array_element_struct_syms[local.id] = owner
+                    case MirTypeKind.Opaque(owner):
+                        if owner != "" and owner != "str" and owner != "__runtime_array__":
+                            self.array_element_struct_syms[local.id] = owner
+                    case _: ()
+            case MirTypeKind.Dict(_, _):
+                self.runtime_dict_locals[local.id] = true
+                self.mark_runtime_value_local(local.id)
+            case _: ()
+
+    me tuple_index_literal(index: HirExpr) -> i64:
+        """Recover the literal field index from a `t.N` desugared Index
+        expression (HirExprKind.IntLit), or -1 if `index` is not a literal
+        int (e.g. a genuinely dynamic index on a tuple, which this lane does
+        not support -- falls back to the plain GEP+load path)."""
+        match index.kind:
+            case IntLit(value, _):
+                return value
+            case _: ()
+        -1
+
+
+
+    # ========================================================================
+    # B5b Phase 1 — MatchCase lowering (integer-literal patterns only)
+    # ========================================================================
+
+    me lower_match_case(scrutinee: HirExpr, arms: [HirMatchArm], expected_type: HirType?) -> LocalId:
+        """Lower one HIR `match`, then check the guard-count invariant (3a):
+        the number of guarded arms HIR handed over must equal the number of
+        guard branches MIR emitted for it. A guard that was parsed but not
+        lowered makes its arm run whenever the pattern matches -- wrong code
+        with no other symptom (the 8759c630e05 class).
+
+        Both counts live on the lowering (`match_guards_expected` /
+        `match_guards_lowered`) so every arm shape and every dispatch path is
+        covered by the same comparison; the only sites allowed to adjust the
+        expectation are the or-arm split (one guard per alternative) and the
+        unreachable-arm skips. Saved and restored here, so a match nested in
+        an arm body is checked on its own.
+
+        Reported as the lowering advisory E-MIR-MATCH-GUARD (`mir_advisories`,
+        never `errors`; SIMPLE_MIR_VERIFY_LEVELS error | warning | off, and
+        `off` skips the counting, not just the report)."""
+        # E-MATCH-NONEXHAUSTIVE-VALUE: diagnostic only, never alters lowering.
+        self.vm_check_value_match(scrutinee, arms)
+        if self.mir_advisory_level("E-MIR-MATCH-GUARD") == "off":
+            return self.lower_match_case_unchecked(scrutinee, arms, expected_type)
+        var guarded_arms = 0
+        var guard_scan = 0
+        while guard_scan < arms.len():
+            val guard_scan_arm: HirMatchArm = arms[guard_scan]
+            if guard_scan_arm.has_guard:
+                guarded_arms = guarded_arms + 1
+            guard_scan = guard_scan + 1
+        if guarded_arms == 0:
+            return self.lower_match_case_unchecked(scrutinee, arms, expected_type)
+        val outer_expected = self.match_guards_expected
+        val outer_lowered = self.match_guards_lowered
+        self.match_guards_expected = guarded_arms
+        self.match_guards_lowered = 0
+        val lowered_local = self.lower_match_case_unchecked(scrutinee, arms, expected_type)
+        val want_guards = self.match_guards_expected
+        val got_guards = self.match_guards_lowered
+        self.match_guards_expected = outer_expected
+        self.match_guards_lowered = outer_lowered
+        if want_guards != got_guards:
+            var guard_fn_name = "<module-level>"
+            if val guard_fn = self.builder.current_function:
+                guard_fn_name = guard_fn.name
+            self.advisory("E-MIR-MATCH-GUARD", "match in fn {guard_fn_name} (module {self.current_module_id}) has {want_guards} guard(s) to evaluate but lowered {got_guards} guard branch(es); a guard was dropped and its arm would run unconditionally", Some(scrutinee.span))
+        lowered_local
+
+    me lower_match_case_unchecked(scrutinee: HirExpr, arms: [HirMatchArm], expected_type: HirType?) -> LocalId:
+        """Lower a `match` expression on integer-literal patterns.
+
+        Phase 1 supports:
+          - HirPatternKind.Wildcard            (default arm)
+          - HirPatternKind.Literal(IntLit n)   (constant int arm)
+
+        Phase 2a (this revision) additionally supports:
+          - HirPatternKind.Binding(symbol, _)  (irrefutable default arm
+            that also binds the scrutinee to a local symbol; mutability
+            flag is irrelevant at MIR-lowering time and is ignored here)
+          - HirPatternKind.Or(patterns) when every alternative is
+            Literal(IntLit n) (each alternative becomes its own
+            int_cases entry pointing at the shared arm body)
+
+        Anything else (Tuple, Array, Struct, Enum, Range, non-IntLit
+        Literal, Or with non-IntLit alternatives, or any guard) yields a
+        clear diagnostic so users get a real error instead of
+        `unsupported MIR expression`.
+
+        Dense int matches (>=4 cases, key-span <= 1024) emit
+        MirTerminator.Switch so the backend can produce a jump table; sparse
+        / smaller matches fall back to a chained If terminator. The
+        scrutinee is evaluated once into a temp to avoid duplicating side
+        effects.
+        """
+        # The opted HIR owner retains original source arms, including root Or.
+        # Send the exact list to bounded semantic expansion before any ordinary
+        # normalization can erase original arm indices. Built-in Result/Option
+        # keep their pre-existing producer and witness route.
+        if self.enum_semantic_capture_enabled:
+            if val declared = self.enum_match_expr_type(scrutinee):
+                match declared.kind:
+                    case HirTypeKind.Named(owner, _):
+                        if self.enum_semantic_source_owners.has(owner.id):
+                            return self.lower_enum_match(scrutinee, arms, expected_type)
+                    case _: ()
+        # An explicit enum-only match needs no Binding -> Enum repair. Route
+        # its original arm carrier directly into lower_enum_match before
+        # constructing `norm_arms`: under the admitted Stage-2 engine, pushing
+        # HirMatchArm values into a fresh array erases their composite element
+        # shape, and the later `norm_arms[i].pattern.kind` read terminates MIR
+        # lowering at statement 0. This is the exact `values_equal` Stage-3
+        # bootstrap failure. Wildcard is allowed as the ordinary default arm;
+        # any Binding or other pattern keeps the normalization path below.
+        var direct_enum_only = true
+        var direct_enum_seen = false
+        var direct_enum_i = 0
+        while direct_enum_i < arms.len():
+            # Stage-2 stores array elements through ANY. Rebind the extracted
+            # composite before reading fields so its HirMatchArm layout is
+            # restored on the self-hosted native path.
+            val direct_arm: HirMatchArm = arms[direct_enum_i]
+            match direct_arm.pattern.kind:
+                case Enum(_, _, _):
+                    direct_enum_seen = true
+                case Wildcard:
+                    ()
+                case _:
+                    direct_enum_only = false
+            direct_enum_i = direct_enum_i + 1
+        if direct_enum_seen and direct_enum_only:
+            return self.lower_enum_match(scrutinee, arms, expected_type)
+
+        # Bare payload-less variant patterns (`case Green:`) arrive here as
+        # HirPatternKind.Binding(symbol, _): the frontend (convert_nodes.spl)
+        # cannot tell an unqualified enum-variant name from a genuine capture
+        # variable without the enum registry, which only exists here at
+        # MIR-lowering time (self.enum_variant_index). Reclassify a Binding
+        # arm into an Enum arm ONLY when its symbol's name is registered as a
+        # unit variant of the subject's known enum. Only when the subject type
+        # is unavailable may a globally unique unit-variant owner be used.
+        # Payload variants, unknown names, and actual bindings remain bindings.
+        val match_subject_type = self.enum_match_expr_type(scrutinee)
+        var match_subject_owner = ""
+        if val typed_subject = match_subject_type:
+            match_subject_owner = self.enum_match_type_owner_key(typed_subject)
+        var norm_arms: [HirMatchArm] = []
+        # HIR defined each reclassified Binding's symbol as a binding of the
+        # whole subject; its arm body may still name it (`case Leaf: if Leaf
+        # == KindA.Leaf: ...`). The symbol is dropped from the Enum pattern
+        # below, so lower_enum_match_flat binds these ids to the scrutinee
+        # local once it exists (like its own re-own loop and bind_catch_all_arm).
+        var reowned_binding_syms: [i64] = []
+        var norm_i = 0
+        while norm_i < arms.len():
+            val arm0: HirMatchArm = arms[norm_i]
+            match arm0.pattern.kind:
+                case Binding(bsym, _):
+                    val bname = self.symbols.symbol_name_scalar_raw(bsym.id)
+                    var selected_owner = ""
+                    var selected_type: HirType? = None
+                    if match_subject_owner != "" and
+                            self.enum_variant_discriminant(match_subject_owner, bname) >= 0 and
+                            self.enum_variant_is_unit(match_subject_owner, bname):
+                        selected_owner = match_subject_owner
+                        selected_type = match_subject_type
+                    # match_unqualified_imported_enum_variant_default_arms_2026-10-24:
+                    # a bare Capitalized arm naming a PAYLOAD variant of the
+                    # subject's known enum (`case Clocked:` over a
+                    # VhdlProcessKind) is that variant's payload-ignoring test,
+                    # not a catch-all capture; as a Binding the second such arm
+                    # tripped the B5b multiple-default check.
+                    if selected_owner == "" and match_subject_owner != "" and bname != "" and
+                            "ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(bname[0:1]) and
+                            self.enum_variant_discriminant(match_subject_owner, bname) >= 0:
+                        selected_owner = match_subject_owner
+                        selected_type = match_subject_type
+                    # A subject KNOWN to be something else (a registered enum that
+                    # does not own `bname`, or a non-nominal type such as i64) never
+                    # borrows an unrelated enum's variant: the arm stays a binding.
+                    var unique_owner_allowed = true
+                    if val owner_probe_type = match_subject_type:
+                        unique_owner_allowed = false
+                        if match_subject_owner == "":
+                            match owner_probe_type.kind:
+                                case Named(_, _): unique_owner_allowed = true
+                                case _: ()
+                    if selected_owner == "" and bname != "" and unique_owner_allowed:
+                        # Unique-owner inference whenever the subject route
+                        # missed — not only when the subject type is absent.
+                        # Measured (site-19): an enum whose declaration was
+                        # re-materialized through an unresolvable builtin-
+                        # container payload reaches a `case Variant:` arm as
+                        # an unresolved Binding because the subject's enum
+                        # owner key did not name any registered variant; the
+                        # old `match_subject_owner == ""` precondition left
+                        # the arm a binding, and a trailing `case _:` then
+                        # tripped the multiple-default-arm check in the
+                        # scalar gate (lib.common.sdn.value.SdnValue.is_null,
+                        # 2026-10-16). Globally unique owner + unit-variant
+                        # proof is unchanged; genuine ambiguity still fails.
+                        val candidate_owners = self.variant_owner_keys(bname)
+                        if candidate_owners.len() == 1 and
+                                self.enum_variant_is_unit(candidate_owners[0], bname):
+                            selected_owner = candidate_owners[0]
+                    if selected_owner != "":
+                        var pattern_type: HirType = HirType(kind: HirTypeKind.Error, span: arm0.pattern.span)
+                        if val known_type = selected_type:
+                            pattern_type = known_type
+                        val enum_pat = HirPattern(
+                            kind: HirPatternKind.Enum(
+                                pattern_type,
+                                bname,
+                                None
+                            ),
+                            has_type_: false,
+                            type_: HirType(kind: HirTypeKind.Unit, span: arm0.pattern.span),
+                            span: arm0.pattern.span
+                        )
+                        norm_arms = norm_arms.push(HirMatchArm(
+                            pattern: enum_pat,
+                            has_guard: arm0.has_guard,
+                            guard: arm0.guard,
+                            body: arm0.body,
+                            span: arm0.span
+                        ))
+                        reowned_binding_syms = reowned_binding_syms.push(bsym.id)
+                    else:
+                        # SIMPLE_ENUM_REG_TRACE=1 (cycle-51/52 discriminator):
+                        # the bare-variant Binding arm stayed a default because
+                        # the registry could not prove `bname` a unit variant.
+                        # This receipt names WHICH link failed: an empty
+                        # subject owner, a missing discriminant, empty
+                        # unique-owner candidates, an unresolvable (remapped)
+                        # binding symbol, or an empty registry altogether.
+                        if (mir_expr_env_get("SIMPLE_ENUM_REG_TRACE") ?? "") == "1":
+                            val trace_subject = if match_subject_type != None: "present" else: "absent"
+                            val trace_qkey = match_subject_owner + "::" + bname
+                            val trace_bare = self.enum_bare_of(match_subject_owner)
+                            val trace_pk_has_q = self.enum_variant_payload_kind.has(trace_qkey)
+                            var trace_pk_kind_q = "<absent>"
+                            if trace_pk_has_q:
+                                trace_pk_kind_q = self.enum_variant_payload_kind[trace_qkey]
+                            val trace_pk_has_bare = self.enum_variant_payload_kind.has(trace_bare + "::" + bname)
+                            eprint("[enum-reg] upgrade-miss module={self.current_module_id} arm={norm_i} bname='{bname}' subject_owner='{match_subject_owner}' subject_type={trace_subject} disc={self.enum_variant_discriminant(match_subject_owner, bname)} is_unit_now={self.enum_variant_is_unit(match_subject_owner, bname)} pk_has_q={trace_pk_has_q} pk_kind_q='{trace_pk_kind_q}' bare_of='{trace_bare}' pk_has_bare={trace_pk_has_bare} candidates={self.variant_owner_keys(bname).len()} bare_registry={self.enum_variant_index.len()} q_registry={self.enum_variant_index_q.len()}")
+                        norm_arms = norm_arms.push(arm0)
+                case _:
+                    norm_arms = norm_arms.push(arm0)
+            norm_i = norm_i + 1
+
+        # Route enum-pattern matches (case Variant(x):) to the enum path, which
+        # dispatches on rt_enum_discriminant + binds payloads via rt_enum_payload.
+        var has_enum_arm = false
+        var only_catchall_arms = norm_arms.len() > 0
+        var scan_i = 0
+        while scan_i < norm_arms.len():
+            match norm_arms[scan_i].pattern.kind:
+                case Enum(_, _, _):
+                    has_enum_arm = true
+                    only_catchall_arms = false
+                case Wildcard | Binding(_, _):
+                    ()
+                case _:
+                    only_catchall_arms = false
+            scan_i = scan_i + 1
+        if has_enum_arm:
+            return self.lower_enum_match(scrutinee, norm_arms, expected_type, reowned_binding_syms)
+
+        # Wildcard/capture-only matches bypass lower_enum_match. Validate their
+        # static coverage from already-resolved subject metadata, without
+        # evaluating the subject or changing its ordinary runtime dispatch.
+        if only_catchall_arms and match_subject_owner != "":
+            val static_profile = env_get_nullable("SIMPLE_SAFETY_PROFILE") ?? ""
+            if match_coverage_profile_is_critical(static_profile):
+                if val static_subject = match_subject_type:
+                    match static_subject.kind:
+                        case HirTypeKind.Named(static_symbol, _):
+                            self.check_critical_enum_static_coverage(
+                                static_symbol.id, self.enum_bare_of(match_subject_owner),
+                                match_subject_owner, [], true, scrutinee.span, static_profile)
+                        case _: ()
+
+        var has_symbolic_constant = false
+        for constant_arm in arms:
+            match constant_arm.pattern.kind:
+                case HirPatternKind.Literal(constant_expr):
+                    if self.scalar_constant_pattern_expr(constant_expr):
+                        has_symbolic_constant = true
+                case HirPatternKind.Or(constant_patterns):
+                    for constant_pattern in constant_patterns:
+                        match constant_pattern.kind:
+                            case HirPatternKind.Literal(constant_expr):
+                                if self.scalar_constant_pattern_expr(constant_expr):
+                                    has_symbolic_constant = true
+                            case _: ()
+                case _: ()
+        if has_symbolic_constant:
+            return self.lower_guarded_scalar_match(scrutinee, arms, expected_type)
+
+        # Phase 1+2a gate: every arm must be (Wildcard | Binding |
+        # Literal(IntLit) | Or(of IntLit)) with no guard. If anything else
+        # is present, emit a Phase 2 diagnostic naming the offending kind
+        # and bail out with a unit temp.
+        var int_cases: [(i64, HirBlock)] = []
+        var has_default_body = false
+        var default_body_value = HirBlock(stmts: [], has: false, value: HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: scrutinee.span), span: scrutinee.span), span: scrutinee.span)
+        var has_default_binding = false
+        var default_binding_value = SymbolId.new(-1)
+        var idx = 0
+        while idx < arms.len():
+            val arm: HirMatchArm = arms[idx]
+            if arm.has_guard:
+                # Guards are lowered in source order by the guarded chain
+                # (pattern test, bind, guard branch per arm).
+                return self.lower_guarded_scalar_match(scrutinee, arms, expected_type)
+            match arm.pattern.kind:
+                case Wildcard:
+                    if has_default_body:
+                        # Keep rejection strict, but identify its owner even
+                        # when the lowered arm span has no source location.
+                        var duplicate_wildcard_fn_name = "?"
+                        if val duplicate_wildcard_fn = self.builder.current_function:
+                            duplicate_wildcard_fn_name = duplicate_wildcard_fn.name
+                        self.error_fatal(
+                            "B5b: match has multiple wildcard arms (arm {idx} in fn {duplicate_wildcard_fn_name}, module {self.current_module_id})",
+                            Some(arm.span)
+                        )
+                        var b_err2 = self.builder
+                        val err_temp2 = b_err2.new_temp(MirType.unit())
+                        self.builder = b_err2
+                        return err_temp2
+                    has_default_body = true
+                    default_body_value = arm.body
+                case Literal(lit_expr):
+                    match lit_expr.kind:
+                        case IntLit(n, _):
+                            int_cases = int_cases.push((n, arm.body))
+                        case _:
+                            self.error_fatal(
+                                "B5b Phase 2 not yet implemented: pattern kind Literal(non-IntLit)",
+                                Some(arm.pattern.span)
+                            )
+                            var b_err3 = self.builder
+                            val err_temp3 = b_err3.new_temp(MirType.unit())
+                            self.builder = b_err3
+                            return err_temp3
+                case Binding(symbol, _):
+                    # Phase 2a: irrefutable binding pattern acts like a
+                    # wildcard default but also binds the scrutinee to a
+                    # local symbol. Mutability flag is ignored at MIR
+                    # level (it only matters for borrow-check).
+                    if has_default_body:
+                        # Name the binding and its owner: arm spans are often
+                        # (0,0) here, so the bare message was location-blind.
+                        # A bare enum variant (`case Pass:`) whose enum the
+                        # pattern lowering could not see arrives as exactly
+                        # such a Binding, which the name makes obvious.
+                        val dup_binding_name = self.symbols.symbol_name_scalar_raw(symbol.id)
+                        var dup_fn_name = "?"
+                        if val dup_fn = self.builder.current_function:
+                            dup_fn_name = dup_fn.name
+                        self.error_fatal(
+                            "B5b: match has multiple wildcard/binding default arms (binding `{dup_binding_name}` in fn {dup_fn_name}, module {self.current_module_id})",
+                            Some(arm.span)
+                        )
+                        var b_dup = self.builder
+                        val t_dup = b_dup.new_temp(MirType.unit())
+                        self.builder = b_dup
+                        return t_dup
+                    has_default_body = true
+                    default_body_value = arm.body
+                    has_default_binding = true
+                    default_binding_value = symbol
+                case Or(sub_patterns):
+                    # Phase 2a: Or-of-IntLit alternatives expand into one
+                    # int_cases entry per alternative, all pointing at the
+                    # same shared arm body. Any non-IntLit sub-pattern
+                    # falls through to the Phase 2 diagnostic below.
+                    var or_ok = true
+                    var oi = 0
+                    while oi < sub_patterns.len() and or_ok:
+                        val sp: HirPattern = sub_patterns[oi]
+                        match sp.kind:
+                            case Literal(sp_lit):
+                                match sp_lit.kind:
+                                    case IntLit(sn, _):
+                                        int_cases = int_cases.push((sn, arm.body))
+                                    case _:
+                                        or_ok = false
+                            case _:
+                                or_ok = false
+                        oi = oi + 1
+                    if not or_ok:
+                        self.error_fatal(
+                            "B5b Phase 2 not yet implemented: pattern kind Or with non-IntLit alternatives",
+                            Some(arm.pattern.span)
+                        )
+                        var b_o2 = self.builder
+                        val t_o2 = b_o2.new_temp(MirType.unit())
+                        self.builder = b_o2
+                        return t_o2
+                case Tuple(_):
+                    self.error_fatal(
+                        "B5b Phase 2 not yet implemented: pattern kind Tuple",
+                        Some(arm.pattern.span)
+                    )
+                    var b_t = self.builder
+                    val t_t = b_t.new_temp(MirType.unit())
+                    self.builder = b_t
+                    return t_t
+                case Array(_, _):
+                    self.error_fatal(
+                        "B5b Phase 2 not yet implemented: pattern kind Array",
+                        Some(arm.pattern.span)
+                    )
+                    var b_a = self.builder
+                    val t_a = b_a.new_temp(MirType.unit())
+                    self.builder = b_a
+                    return t_a
+                case Struct(_, _):
+                    self.error_fatal(
+                        "B5b Phase 2 not yet implemented: pattern kind Struct",
+                        Some(arm.pattern.span)
+                    )
+                    var b_s = self.builder
+                    val t_s = b_s.new_temp(MirType.unit())
+                    self.builder = b_s
+                    return t_s
+                case Enum(_, _, _):
+                    self.error_fatal(
+                        "B5b Phase 2 not yet implemented: pattern kind Enum",
+                        Some(arm.pattern.span)
+                    )
+                    var b_e = self.builder
+                    val t_e = b_e.new_temp(MirType.unit())
+                    self.builder = b_e
+                    return t_e
+                case Range(_, _, _):
+                    self.error_fatal(
+                        "B5b Phase 2 not yet implemented: pattern kind Range",
+                        Some(arm.pattern.span)
+                    )
+                    var b_r = self.builder
+                    val t_r = b_r.new_temp(MirType.unit())
+                    self.builder = b_r
+                    return t_r
+                case HirPatternKind.Error:
+                    self.error_fatal(
+                        "B5b: match arm has Error pattern (parser/HIR error)",
+                        Some(arm.pattern.span)
+                    )
+                    var b_x = self.builder
+                    val t_x = b_x.new_temp(MirType.unit())
+                    self.builder = b_x
+                    return t_x
+                case CompleteRegion(binder):
+                    self.error_fatal(
+                        "E-COMPLETE-UNLOWERED: `case complete {binder}:` reached MIR lowering without region lowering",
+                        Some(arm.pattern.span)
+                    )
+                    var b_complete = self.builder
+                    val t_complete = b_complete.new_temp(MirType.unit())
+                    self.builder = b_complete
+                    return t_complete
+                case DynRegion(binder):
+                    self.error_fatal(
+                        "E-COMPLETE-UNLOWERED: `case dyn {binder}:` reached MIR lowering without region lowering",
+                        Some(arm.pattern.span)
+                    )
+                    var b_dyn = self.builder
+                    val t_dyn = b_dyn.new_temp(MirType.unit())
+                    self.builder = b_dyn
+                    return t_dyn
+                case TypeTest(type_name, binder):
+                    # Valid union type patterns are rewritten to Enum before
+                    # MIR lowering. A surviving TypeTest has no MIR semantics;
+                    # do not turn it into an unconditional/default arm.
+                    self.error_fatal(
+                        "E-NARROW-001: unnormalized type pattern `case {type_name} {binder}:` reached MIR lowering; expected union normalization to rewrite it to an enum pattern",
+                        Some(arm.pattern.span)
+                    )
+                    var b_type_test = self.builder
+                    val t_type_test = b_type_test.new_temp(MirType.unit())
+                    self.builder = b_type_test
+                    return t_type_test
+            idx = idx + 1
+
+        # Phase 1 also requires a wildcard default arm; without one we'd
+        # need exhaustiveness analysis (Phase 2). Reject cleanly.
+        if not has_default_body:
+            self.error_fatal(
+                "B5b Phase 2 not yet implemented: match without wildcard default arm",
+                None
+            )
+            var b_nd = self.builder
+            val t_nd = b_nd.new_temp(MirType.unit())
+            self.builder = b_nd
+            return t_nd
+
+        # Evaluate scrutinee once into a temp.
+        val scrut_local = self.lower_expr(scrutinee)
+
+        # Decide dense vs sparse. Same heuristic as Rust seed:
+        #   arms >= 4 and (max - min) <= 1024  =>  Switch
+        #   otherwise                          =>  If chain
+        val use_switch = self.should_emit_switch(int_cases)
+        val default_binding = if has_default_binding: Some(default_binding_value) else: None
+
+        if use_switch:
+            self.emit_switch_dispatch(scrut_local, int_cases, default_body_value, default_binding, expected_type)
+        else:
+            self.emit_if_chain_dispatch(scrut_local, int_cases, default_body_value, default_binding, expected_type)
+
