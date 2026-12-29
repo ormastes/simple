@@ -16,7 +16,7 @@ The plans were re-checked against source on `release/1.0.0`. Each report has its
 | There is no per-attempt CI lease | New work in the Orchestrator. Existing `lease_epoch` fields for panes and memory placement are unrelated. |
 | `ssecd` has no listener and `ssod` has no token exchange | Broker daemon and agent delegation are new SSSO work. |
 | Release has an SSH client tied to SimpleOS modules. By source reading, its server cannot serve a session on Linux, and it has no fixed-command restriction | Extract a shared SSH library into `simple`, add a hosted server driver, and add the restricted `sci-sign-v1` endpoint. `src/os` is frozen, so SimpleOS caller changes go to `simple-os`. |
-| Native Ed25519 takes 4.8 ms to sign and 19.8 ms to verify (p50, x86_64, 2026-12-28; [S0 result](../simple_ci_components/10_kms.md#s0-measurement-2026-12-28)) | The 100 ms central target has room. The 2 ms local target cannot be met with this implementation. |
+| Native Ed25519 takes 1.2 ms to sign and 13.5 ms to verify (p50, x86_64, 2026-12-29; [result](../simple_ci_components/10_kms.md#after-the-2026-12-29-speedup)) | The 100 ms central target has room. The 2 ms local target has room for one signature and little else. |
 | Local receipts and host attestation already exist | [05](../simple_ci_components/05_sci.md) states what happens to each one. |
 | `SourceSnapshotV1` is already defined three times | The CI record is `CiSourceSnapshotV1`. |
 | Release is 9,430 commits ahead of main, and main is 8 ahead | All Simple work targets `release/1.0.0`. Nothing waits for a port from main. |

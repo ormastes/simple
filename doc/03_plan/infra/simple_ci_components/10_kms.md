@@ -140,8 +140,22 @@ Measure cold connection setup, channel setup, authorization, evidence reads, pro
 | Verify | 19.8 ms | 20.8 to 21.1 ms | 28.6 ms |
 
 - Central: one signature and one verification take about 27 ms at p95, inside the 100 ms budget before network, evidence and audit.
-- Local: one signature alone exceeds 2 ms. Either the target excludes the signature or the implementation gets faster. Decide before K1.
+- Local: one signature alone exceeded 2 ms. It no longer does; see the next section.
 - Verification costs four times a signature, so a gate that checks several shards pays about 20 ms for each.
 - Only `std.common.crypto.ed25519` was measured, not `os.crypto.ed25519`. The first call was not timed separately, and the constant-time review has not run.
 
 Earlier records: about 20 ms for a signed token, native on aarch64 with rc.78 under heavy load ([record](../../../08_tracking/bug/ed25519_sign_leaves_39000_objects_2026-12-24.md)), and 17,641 ms for two interpreted sign and verify cycles (section 3 of the [qualification report](../security/security_sso_qualification_report_v1.md)).
+
+### After the 2026-12-29 speedup
+
+Same program, compiler and host as above, old and new runs taken the same night at load 4 to 6. The old code gave sign p50 5.3 to 5.5 ms and verify p50 21.8 to 22.6 ms in those runs.
+
+| Operation | p50 | p95 | max |
+|---|---|---|---|
+| Sign | 1.2 ms | 1.3 to 1.7 ms | 2.3 ms |
+| Verify | 13.5 ms | 14.9 ms | 18.5 ms |
+
+- Field carries divided by a module value, which compiled to 21 `div` instructions in each multiply. They are shifts now. Division time can depend on the operand, so this also removes a possible timing leak.
+- Signing uses a precomputed table of base-point multiples (`ed25519_base_table.spl`) and a dedicated square. Each lookup reads all 16 entries.
+- 300 keys and signatures match an independent library. The constant-time review is still open.
+- The 2 ms local target is met by the signature alone. The rest of the broker operation has not been measured.
