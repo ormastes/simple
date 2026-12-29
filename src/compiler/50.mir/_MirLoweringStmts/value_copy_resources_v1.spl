@@ -48,6 +48,7 @@ use compiler.mir._MirLowering.global_initializer_guard.*
 use compiler.mir._MirLowering.script_main_v1.*
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
+use compiler.hir.generated.hir_visit.{HirNode, hir_children_of}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.value_access.{compiler_value_discriminant}
 use compiler.mir.mir_lowering_types.{MirLowering, i64_map_without}
@@ -922,6 +923,7 @@ impl MirLowering:
         # keep the bit-preserving raw-word path below.
         var copy_is_u8_array = false
         var copy_is_u64_array = false
+        var copy_is_f64_array = false
         var source_type_observed = false
         var source_element_type_known = false
         if val source_hir_type = self.find_local_hir_type(init_local.id):
@@ -931,6 +933,7 @@ impl MirLowering:
                     source_element_type_known = true
                     copy_is_u8_array = element_hir_type.kind == HirTypeKind.Int(8, false)
                     copy_is_u64_array = element_hir_type.kind == HirTypeKind.Int(64, false)
+                    copy_is_f64_array = element_hir_type.kind == HirTypeKind.Float(64)
                 case _: ()
         if val source_mir_type = self.local_mir_type_of(init_local):
             source_type_observed = true
@@ -940,6 +943,7 @@ impl MirLowering:
                         source_element_type_known = true
                         copy_is_u8_array = element_mir_type.kind == MirTypeKind.U8
                         copy_is_u64_array = element_mir_type.kind == MirTypeKind.U64
+                        copy_is_f64_array = element_mir_type.kind == MirTypeKind.F64
                     case _: ()
         # Only use the destination as the final fallback when source metadata
         # is absent. In particular, an Any destination must not erase a known
@@ -949,6 +953,7 @@ impl MirLowering:
                 case MirTypeKind.Array(element_mir_type, _):
                     copy_is_u8_array = element_mir_type.kind == MirTypeKind.U8
                     copy_is_u64_array = element_mir_type.kind == MirTypeKind.U64
+                    copy_is_f64_array = element_mir_type.kind == MirTypeKind.F64
                 case _: ()
 
         # `rt_array_copy` keeps packed bytes and packed u64 words packed; the
@@ -1025,11 +1030,41 @@ impl MirLowering:
         var b_get = self.builder
         var elem_tagged = b_get.new_temp(MirType.i64())
         if as_list:
-            # rt_index_get answers a tagged word for packed bytes, words and floats too.
-            self.builder = b_get
-            val listed_word = self.lower_any_runtime_index_get(init_local, counter)
-            b_get = self.builder
-            b_get.emit_copy(elem_tagged, listed_word)
+            if copy_is_f64_array and self.packed_f64_lane_target_v1():
+                # Read raw f64 and box via rt_value_float so boxed_number_rc_v1
+                # tracks every HeapFloat box under both default and RC=3.
+                val f64_getter = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_typed_f64_at"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                        params: [MirType(kind: MirTypeKind.Ptr(MirType.f64(), false)), MirType.i64()],
+                        return_type: MirType.f64(), is_variadic: false, params_known: true)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val raw_f64 = b_get.emit_call_value(f64_getter,
+                    [mir_operand_copy(init_local), mir_operand_copy(counter)], MirType.f64())
+                self.builder = b_get
+                elem_tagged = self.box_runtime_value(raw_f64)
+                b_get = self.builder
+            elif copy_is_u64_array and self.packed_f64_lane_target_v1():
+                # Read raw u64 and box via rt_value_u64_compact so boxed_number_rc_v1
+                # tracks wide HeapUInt boxes under both default and RC=3.
+                val u64_type = MirType(kind: MirTypeKind.U64)
+                val u64_getter = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_typed_words_u64_at"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                        params: [MirType(kind: MirTypeKind.Ptr(MirType.i64(), false)), MirType.i64()],
+                        return_type: u64_type, is_variadic: false, params_known: true)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val raw_u64 = b_get.emit_call_value(u64_getter,
+                    [mir_operand_copy(init_local), mir_operand_copy(counter)], u64_type)
+                self.builder = b_get
+                elem_tagged = self.box_runtime_value(raw_u64)
+                b_get = self.builder
+            else:
+                # rt_index_get answers a tagged word for packed bytes, words and floats too.
+                self.builder = b_get
+                val listed_word = self.lower_any_runtime_index_get(init_local, counter)
+                b_get = self.builder
+                b_get.emit_copy(elem_tagged, listed_word)
         elif copy_is_u8_array:
             val u8_type = MirType(kind: MirTypeKind.U8)
             val byte_getter = MirOperand(kind: MirOperandKind.Const(
@@ -1125,6 +1160,189 @@ impl MirLowering:
             [mir_operand_copy(array)], MirType.unit())
         self.builder = b
 
+    me emit_rc_release_or_array_free_v1(array: LocalId, deep: bool):
+        """Release `array`: under `SIMPLE_NATIVE_TEXT_RC=3`, try `rt_rc_release_value`
+        first (which cascades RC=3 children and num-rc scalar boxes); fall back
+        to `rt_array_free_deep`/`rt_array_free` only when `array` is not RC-rooted."""
+        if (env_get_opt("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
+            val rel_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: true)))
+            var b = self.builder
+            val handled = b.emit_call(MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_rc_release_value"), rel_type), call_origin: MirCallOrigin.Runtime),
+                [mir_operand_copy(array)], MirType.i64()) ?? b.new_temp(MirType.i64())
+            val zero = b.emit_const_int(0)
+            val not_rc = b.emit_binop(MirBinOp.Eq, mir_operand_copy(handled), mir_operand_copy(zero), MirType.bool())
+            val fallback_blk = b.new_block(Some("arr_rc_release_fallback"))
+            val done_blk = b.new_block(Some("arr_rc_release_done"))
+            b.terminate_if(mir_operand_copy(not_rc), fallback_blk, done_blk)
+            b.switch_to_block(fallback_blk)
+            self.builder = b
+            if deep:
+                self.emit_array_deep_or_buffer_free_v1(array)
+            else:
+                self.emit_array_buffer_free_v1(array)
+            var b2 = self.builder
+            b2.terminate_goto(done_blk)
+            b2.switch_to_block(done_blk)
+            self.builder = b2
+            return
+        if deep:
+            self.emit_array_deep_or_buffer_free_v1(array)
+        else:
+            self.emit_array_buffer_free_v1(array)
+
+    fn rsf_buffer_only_array_call_link_v1(kind: HirExprKind) -> text:
+        """Link name of a direct call returning a fresh buffer-only array
+        (primitive or text elements), else \"\"."""
+        val link = self.rsf_kind_array_call_link_v1(kind)
+        if link != "" and rsf_buffer_only_layout_v1(self.fresh_array_returns[link]):
+            return link
+        ""
+
+    me emit_array_deep_or_buffer_free_v1(array: LocalId):
+        """Release `array` together with its exclusively owned scalar/string
+        elements via `rt_array_free_deep`, falling back to shallow `rt_array_free`
+        when deep-free refuses (e.g. shared/interned string literals)."""
+        val deep_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: true)))
+        var b = self.builder
+        val ok = b.emit_call(MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_free_deep"), deep_type), call_origin: MirCallOrigin.Runtime),
+            [mir_operand_copy(array)], MirType.i64()) ?? b.new_temp(MirType.i64())
+        val zero = b.emit_const_int(0)
+        val refused = b.emit_binop(MirBinOp.Eq, mir_operand_copy(ok), mir_operand_copy(zero), MirType.bool())
+        val shallow_blk = b.new_block(Some("arr_field_deep_fallback"))
+        val done_blk = b.new_block(Some("arr_field_deep_done"))
+        b.terminate_if(mir_operand_copy(refused), shallow_blk, done_blk)
+        b.switch_to_block(shallow_blk)
+        self.builder = b
+        self.emit_array_buffer_free_v1(array)
+        var b2 = self.builder
+        b2.terminate_goto(done_blk)
+        b2.switch_to_block(done_blk)
+        self.builder = b2
+
+    fn rsf_expr_is_elems_owned_rhs_v1(fn_: HirFunction, expr: HirExpr, target_is_list: bool) -> bool:
+        """True when storing `expr` into an exclusively-owned array/list field
+        yields elements that have no external holder (empty literal, fresh
+        primitive array call, or packed `[u8]`/`[u64]`/`[f64]` variable copied
+        into fresh tagged words by `list_of_typed_array_v1`)."""
+        match expr.kind:
+            case HirExprKind.ArrayLit(elems, _):
+                return elems.len() == 0
+            case _: ()
+        if self.rsf_prim_array_call_link_v1(expr.kind) != "":
+            return true
+        if target_is_list:
+            val vsid = m6_expr_bare_sym_v1(expr)
+            if vsid >= 0:
+                if val vinfo = self.symbols.get_symbol_raw(vsid):
+                    if val vty = vinfo.type_:
+                        match vty.kind:
+                            case HirTypeKind.Array(el, _):
+                                return el.kind == HirTypeKind.Int(8, false) or el.kind == HirTypeKind.Int(64, false) or el.kind == HirTypeKind.Float(64)
+                            case _: ()
+        false
+
+    fn rsf_check_array_field_elems_owned_expr_v1(fn_: HirFunction, expr: HirExpr, sid: i64, field_name: text, target_is_list: bool) -> bool:
+        """True when `sid.field_name` has no element reads (`Index`, `get`,
+        `first`, `last`, `pop`), no element pushes, and every overwrite RHS
+        produces exclusively-owned elements."""
+        if self.rsf_is_field_of_sym_v1(expr, sid, field_name):
+            return false
+        match expr.kind:
+            case HirExprKind.MethodCall(receiver, method, args, _):
+                if self.rsf_is_field_of_sym_v1(receiver, sid, field_name):
+                    if method != "len" and method != "is_empty" and method != "clear":
+                        return false
+                    for arg in args:
+                        if not self.rsf_check_array_field_elems_owned_expr_v1(fn_, arg.value, sid, field_name, target_is_list):
+                            return false
+                    return true
+                if not self.rsf_check_array_field_elems_owned_expr_v1(fn_, receiver, sid, field_name, target_is_list):
+                    return false
+                for arg in args:
+                    if not self.rsf_check_array_field_elems_owned_expr_v1(fn_, arg.value, sid, field_name, target_is_list):
+                        return false
+                return true
+            case HirExprKind.Index(base, idx):
+                if self.rsf_is_field_of_sym_v1(base, sid, field_name):
+                    return false
+                return self.rsf_check_array_field_elems_owned_expr_v1(fn_, base, sid, field_name, target_is_list) and self.rsf_check_array_field_elems_owned_expr_v1(fn_, idx, sid, field_name, target_is_list)
+            case HirExprKind.If(cond, then_, else_):
+                if not self.rsf_check_array_field_elems_owned_expr_v1(fn_, cond, sid, field_name, target_is_list):
+                    return false
+                if not self.rsf_check_array_field_elems_owned_block_v1(fn_, then_, sid, field_name, target_is_list):
+                    return false
+                if val eb = else_:
+                    if not self.rsf_check_array_field_elems_owned_block_v1(fn_, eb, sid, field_name, target_is_list):
+                        return false
+                return true
+            case HirExprKind.IfChain(arms, else_):
+                for arm in arms:
+                    if not self.rsf_check_array_field_elems_owned_expr_v1(fn_, arm.cond, sid, field_name, target_is_list):
+                        return false
+                    if not self.rsf_check_array_field_elems_owned_block_v1(fn_, arm.then_, sid, field_name, target_is_list):
+                        return false
+                if val eb = else_:
+                    if not self.rsf_check_array_field_elems_owned_block_v1(fn_, eb, sid, field_name, target_is_list):
+                        return false
+                return true
+            case HirExprKind.While(cond, body, _):
+                return self.rsf_check_array_field_elems_owned_expr_v1(fn_, cond, sid, field_name, target_is_list) and self.rsf_check_array_field_elems_owned_block_v1(fn_, body, sid, field_name, target_is_list)
+            case HirExprKind.Loop(body, _):
+                return self.rsf_check_array_field_elems_owned_block_v1(fn_, body, sid, field_name, target_is_list)
+            case HirExprKind.For(_, iterable, body, _):
+                return self.rsf_check_array_field_elems_owned_expr_v1(fn_, iterable, sid, field_name, target_is_list) and self.rsf_check_array_field_elems_owned_block_v1(fn_, body, sid, field_name, target_is_list)
+            case HirExprKind.Block(inner):
+                return self.rsf_check_array_field_elems_owned_block_v1(fn_, inner, sid, field_name, target_is_list)
+            case _:
+                for child in hir_children_of(HirNode.Expr(expr)):
+                    match child:
+                        case HirNode.Expr(ce):
+                            if not self.rsf_check_array_field_elems_owned_expr_v1(fn_, ce, sid, field_name, target_is_list):
+                                return false
+                        case HirNode.Stmt(cs):
+                            if not self.rsf_check_array_field_elems_owned_stmt_v1(fn_, cs, sid, field_name, target_is_list):
+                                return false
+                        case _: ()
+                return true
+
+    fn rsf_check_array_field_elems_owned_stmt_v1(fn_: HirFunction, stmt: HirStmt, sid: i64, field_name: text, target_is_list: bool) -> bool:
+        match stmt.kind:
+            case HirStmtKind.Assign(target, op, value):
+                if self.rsf_is_field_of_sym_v1(target, sid, field_name):
+                    if op.? or not self.rsf_expr_is_elems_owned_rhs_v1(fn_, value, target_is_list):
+                        return false
+                    return self.rsf_check_array_field_elems_owned_expr_v1(fn_, value, sid, field_name, target_is_list)
+                return self.rsf_check_array_field_elems_owned_expr_v1(fn_, target, sid, field_name, target_is_list) and self.rsf_check_array_field_elems_owned_expr_v1(fn_, value, sid, field_name, target_is_list)
+            case HirStmtKind.Expr(e):
+                return self.rsf_check_array_field_elems_owned_expr_v1(fn_, e, sid, field_name, target_is_list)
+            case HirStmtKind.Block(nested):
+                return self.rsf_check_array_field_elems_owned_block_v1(fn_, nested, sid, field_name, target_is_list)
+            case HirStmtKind.Let(let_sym, _, init):
+                if let_sym.id == sid:
+                    return true
+                return self.rsf_check_array_field_elems_owned_expr_v1(fn_, init, sid, field_name, target_is_list)
+            case _:
+                for child in hir_children_of(HirNode.Stmt(stmt)):
+                    match child:
+                        case HirNode.Expr(ce):
+                            if not self.rsf_check_array_field_elems_owned_expr_v1(fn_, ce, sid, field_name, target_is_list):
+                                return false
+                        case HirNode.Stmt(cs):
+                            if not self.rsf_check_array_field_elems_owned_stmt_v1(fn_, cs, sid, field_name, target_is_list):
+                                return false
+                        case _: ()
+                return true
+
+    fn rsf_check_array_field_elems_owned_block_v1(fn_: HirFunction, blk: HirBlock, sid: i64, field_name: text, target_is_list: bool) -> bool:
+        for stmt in blk.stmts:
+            if not self.rsf_check_array_field_elems_owned_stmt_v1(fn_, stmt, sid, field_name, target_is_list):
+                return false
+        if blk.has:
+            return self.rsf_check_array_field_elems_owned_expr_v1(fn_, blk.value, sid, field_name, target_is_list)
+        true
+
     me list_of_typed_array_v1(source: HirExprKind, value: LocalId, declared: HirType?) -> LocalId?:
         """`var g: list = a` with a typed array `a`: a copy that holds tagged words.
         The storage of a `[u8]`, `[u64]` or `[f64]` is packed and takes no other kind.
@@ -1140,7 +1358,7 @@ impl MirLowering:
                             match element.kind:
                                 case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str:
                                     val word_array = MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
-                                    val fresh = self.rsf_prim_array_call_link_v1(source) != ""
+                                    val fresh = self.rsf_buffer_only_array_call_link_v1(source) != ""
                                     val packed = element.kind == HirTypeKind.Int(8, false) or element.kind == HirTypeKind.Int(64, false) or element.kind == HirTypeKind.Float(64)
                                     if fresh and not packed:
                                         var b_same = self.builder
@@ -1152,8 +1370,10 @@ impl MirLowering:
                                         self.read_as_list_of_any_v1(same)
                                         return Some(same)
                                     val copied = self.maybe_copy_array_value(value, word_array, true, true)
+                                    if val cid = copied:
+                                        self.m6_copied_array_locals[cid.id] = true
                                     if fresh and copied.is_some():
-                                        self.emit_array_buffer_free_v1(value)
+                                        self.emit_rc_release_or_array_free_v1(value, false)
                                     return copied
                                 case _: ()
                         case _: ()
@@ -1225,6 +1445,8 @@ impl MirLowering:
         if not self.m6_value_ownership_enabled_v1() or self.m6_in_pointer_identity_context_v1():
             return value_local
         if not self.local_is_runtime_array(value_local):
+            return value_local
+        if self.m6_copied_array_locals.has(value_local.id) and not self.local_is_symbol_bound(value_local):
             return value_local
         if self.local_hir_type_isolation_state(value_local.id) == 1:
             return value_local

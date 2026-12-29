@@ -1,0 +1,251 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @cover src/compiler/50.mir/array_move/boxed_number_rc_v1.spl
+# @cover src/runtime/runtime_native.c
+# @req REQ-SSPEC-UNIT
+"""
+# Native list-field typed-array store releases copy and replaced list
+
+Reproducer for `native_list_field_store_leaks_copy_and_replaced_list_2026-12-24`:
+Storing typed arrays (`[f64]`, wide `[i64]`, `[u64]`, `[u8]`, `[text]`, and
+place variables) into a struct field `l: list` previously leaked:
+1. Packed `[f64]` / wide `[i64]` / wide `[u64]` scalar boxes when overwriting
+   `h.l` (shallow `rt_array_free` stranded boxed scalars, and `rt_index_get`
+   produced unrooted slab floats hidden from `boxed_number_rc_v1`).
+2. Double-copied `list` buffers for variable sources (`val src = mk_u8(n);
+   h.l = src`) where `m6_materialize_stored_array_v1` re-copied the fresh
+   copy produced by `list_of_typed_array_v1`.
+3. Under `SIMPLE_NATIVE_TEXT_RC=3`: `rt_index_get` was missing from
+   `RCS_ARRAY_RECEIVER_FNS` (retaining `src` on every loop iteration),
+   `[text]` callees were excluded from `fresh_array_returns` (skipping handle
+   reuse and field replacement release), and `maybe_free_replaced_array_field_v1`
+   and `list_of_typed_array_v1` omitted `rt_rc_release_value`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.env.variables.{env_get, env_set, env_unset}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options}
+
+fn lower_mir_for_rc_mode(src: text, rc_val: text) -> MirModule:
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC")
+    if rc_val == "":
+        env_unset("SIMPLE_NATIVE_TEXT_RC")
+    else:
+        env_set("SIMPLE_NATIVE_TEXT_RC", rc_val)
+    val ast: ParserModule = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    val ctx = mir_target_context_from("aarch64-apple-darwin", "aarch64", "macos", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    val mir = ml.lower_module(hir)
+    if prev == "":
+        env_unset("SIMPLE_NATIVE_TEXT_RC")
+    else:
+        env_set("SIMPLE_NATIVE_TEXT_RC", prev)
+    mir
+
+fn callee_name_of_inst(inst: MirInst) -> text:
+    match inst.kind:
+        case Call(_, func_op, _):
+            match func_op.kind:
+                case Const(cv, _):
+                    match cv:
+                        case Str(name): name
+                        case _: ""
+                case _: ""
+        case _: ""
+
+fn find_mir_fn(mir: MirModule, fn_name: text) -> MirFunction?:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with("." + fn_name):
+            return Some(f)
+    None
+
+fn count_blocks_prefix(f: MirFunction, prefix: text) -> i64:
+    var count = 0
+    for bb in f.blocks:
+        if (bb.label ?? "").starts_with(prefix):
+            count = count + 1
+    count
+
+fn count_calls_in_fn(f: MirFunction, target: text) -> i64:
+    var count = 0
+    for bb in f.blocks:
+        for inst in bb.instructions:
+            if callee_name_of_inst(inst) == target:
+                count = count + 1
+    count
+
+fn count_retains_of_index_get_receiver(f: MirFunction) -> i64:
+    var receivers: Dict<i64, bool> = {}
+    for bb in f.blocks:
+        if (bb.label ?? "").starts_with("arrcopy_body"):
+            for inst in bb.instructions:
+                match inst.kind:
+                    case Call(_, func_op, args):
+                        if callee_name_of_inst(inst) == "rt_index_get" and args.len() > 0:
+                            match args[0].kind:
+                                case Copy(lid) | Move(lid):
+                                    receivers[lid.id] = true
+                                case _: ()
+                    case _: ()
+    var bad = 0
+    for bb in f.blocks:
+        if (bb.label ?? "").starts_with("arrcopy_body"):
+            for inst in bb.instructions:
+                match inst.kind:
+                    case Call(_, _, args):
+                        if callee_name_of_inst(inst) == "rt_rc_retain_value" and args.len() > 0:
+                            match args[0].kind:
+                                case Copy(lid) | Move(lid):
+                                    if receivers.contains(lid.id):
+                                        bad = bad + 1
+                                case _: ()
+                    case _: ()
+    bad
+
+val REPRO_SRC = r"""struct Holder:
+    l: list
+
+fn mk_f64(n: i64) -> [f64]:
+    var a: [f64] = []
+    var i = 0
+    while i < n:
+        a.push((i as f64) + 0.25)
+        i = i + 1
+    a
+
+fn mk_wide_i64(n: i64) -> [i64]:
+    var a: [i64] = []
+    var i = 0
+    val base: i64 = 1152921504606846976
+    while i < n:
+        a.push(base + i)
+        i = i + 1
+    a
+
+fn mk_u8(n: i64) -> [u8]:
+    var a: [u8] = []
+    var i = 0
+    while i < n:
+        a.push((i % 251) as u8)
+        i = i + 1
+    a
+
+fn mk_text(n: i64) -> [text]:
+    var a: [text] = []
+    var i = 0
+    while i < n:
+        a.push("item_{i}")
+        i = i + 1
+    a
+
+fn run_f64(iters: i64, n: i64) -> i64:
+    var h = Holder(l: [])
+    var i = 0
+    while i < iters:
+        h.l = mk_f64(n)
+        i = i + 1
+    h.l.len()
+
+fn run_wide_i64(iters: i64, n: i64) -> i64:
+    var h = Holder(l: [])
+    var i = 0
+    while i < iters:
+        h.l = mk_wide_i64(n)
+        i = i + 1
+    h.l.len()
+
+fn run_u8(iters: i64, n: i64) -> i64:
+    var h = Holder(l: [])
+    var i = 0
+    while i < iters:
+        h.l = mk_u8(n)
+        i = i + 1
+    h.l.len()
+
+fn run_text(iters: i64, n: i64) -> i64:
+    var h = Holder(l: [])
+    var i = 0
+    while i < iters:
+        h.l = mk_text(n)
+        i = i + 1
+    h.l.len()
+
+fn run_var_u8(iters: i64, n: i64) -> i64:
+    val src = mk_u8(n)
+    var h = Holder(l: [])
+    var i = 0
+    while i < iters:
+        h.l = src
+        i = i + 1
+    h.l.len() + src.len()
+"""
+
+describe "List field store releases copy and replaced list, MIR repro":
+    it "reclaims scalar boxes and avoids double-copy in default mode":
+        step("Lower reproducer module under default mode")
+        val mir = lower_mir_for_rc_mode(REPRO_SRC, "")
+
+        val f_f64 = find_mir_fn(mir, "run_f64").unwrap()
+        expect(count_blocks_prefix(f_f64, "arr_field_replace_free")).to_equal(1)
+        expect(count_calls_in_fn(f_f64, "rt_array_free_deep")).to_equal(1)
+        expect(count_calls_in_fn(f_f64, "rt_typed_f64_at")).to_equal(1)
+        expect(count_calls_in_fn(f_f64, "rt_value_float")).to_equal(1)
+        expect(count_calls_in_fn(f_f64, "rt_num_box_rc_share_fresh")).to_be_greater_than(0)
+        expect(count_blocks_prefix(f_f64, "arrcopy_body")).to_equal(1)
+
+        val f_wide = find_mir_fn(mir, "run_wide_i64").unwrap()
+        expect(count_blocks_prefix(f_wide, "arr_field_replace_free")).to_equal(1)
+        expect(count_calls_in_fn(f_wide, "rt_array_free_deep")).to_equal(1)
+        expect(count_blocks_prefix(f_wide, "arrcopy_body")).to_equal(0)
+
+        val f_var = find_mir_fn(mir, "run_var_u8").unwrap()
+        expect(count_blocks_prefix(f_var, "arr_field_replace_free")).to_equal(1)
+        expect(count_blocks_prefix(f_var, "arrcopy_body")).to_equal(1)
+
+    it "releases replaced list and packed source without loop retain under RC=3":
+        step("Lower reproducer module under SIMPLE_NATIVE_TEXT_RC=3")
+        val mir = lower_mir_for_rc_mode(REPRO_SRC, "3")
+
+        val f_u8 = find_mir_fn(mir, "run_u8").unwrap()
+        expect(count_blocks_prefix(f_u8, "arr_field_replace_free")).to_equal(1)
+        expect(count_calls_in_fn(f_u8, "rt_rc_release_value")).to_be_greater_than(1)
+        expect(count_calls_in_fn(f_u8, "rt_index_get")).to_equal(1)
+        expect(count_retains_of_index_get_receiver(f_u8)).to_equal(0)
+
+        val f_f64 = find_mir_fn(mir, "run_f64").unwrap()
+        expect(count_blocks_prefix(f_f64, "arr_field_replace_free")).to_equal(1)
+        expect(count_calls_in_fn(f_f64, "rt_rc_release_value")).to_be_greater_than(1)
+        expect(count_calls_in_fn(f_f64, "rt_typed_f64_at")).to_equal(1)
+        expect(count_calls_in_fn(f_f64, "rt_value_float")).to_equal(1)
+
+        val f_text = find_mir_fn(mir, "run_text").unwrap()
+        expect(count_blocks_prefix(f_text, "arr_field_replace_free")).to_equal(1)
+        expect(count_blocks_prefix(f_text, "arrcopy_body")).to_equal(0)
+        expect(count_calls_in_fn(f_text, "rt_rc_release_value")).to_be_greater_than(0)
+
+        val f_var = find_mir_fn(mir, "run_var_u8").unwrap()
+        expect(count_blocks_prefix(f_var, "arr_field_replace_free")).to_equal(1)
+        expect(count_blocks_prefix(f_var, "arrcopy_body")).to_equal(1)

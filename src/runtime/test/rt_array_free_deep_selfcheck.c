@@ -45,6 +45,15 @@ extern int64_t rt_array_len(SplArray* array);
 extern void rt_array_free(SplArray* array);
 extern int64_t rt_array_free_deep(int64_t value);
 extern int64_t rt_enum_new(int32_t enum_id, int32_t discriminant, int64_t payload);
+extern int64_t rt_value_float(double v);
+extern double rt_value_as_float(int64_t v);
+extern int64_t rt_value_int_wide(int64_t v);
+extern int64_t rt_value_u64_compact(int64_t v);
+extern int64_t rt_num_box_rc_share_fresh(int64_t value);
+extern int64_t rt_num_box_rc_retain(int64_t value);
+extern int64_t rt_num_box_rc_release(int64_t value);
+extern int64_t rt_rc_share_fresh_value(int64_t value);
+extern int64_t rt_rc_release_value(int64_t value);
 
 static int failures = 0;
 
@@ -223,6 +232,67 @@ int main(void) {
     SplArray* post = rt_array_new(4);
     rt_array_push(post, mkstr("post-churn allocation must still register and free"));
     check(rt_array_free_deep(handle(post)) == 1, "post-churn structure frees");
+
+    /* ---- 11. boxed scalar elements (unrooted + num-rc + RC=3 cascade) ---- */
+    base = rt_heap_registry_count();
+    SplArray* scalars = rt_array_new(4);
+    rt_array_push(scalars, rt_value_float(3.25));
+    rt_array_push(scalars, rt_value_int_wide((int64_t)1LL << 61));
+    rt_array_push(scalars, rt_value_u64_compact((int64_t)((uint64_t)1ULL << 62)));
+    check(rt_heap_registry_count() == base + 4, "array + 3 unrooted scalar boxes registered");
+    check(rt_array_free_deep(handle(scalars)) == 1, "array of unrooted scalar boxes deep-freed");
+    check(rt_heap_registry_count() == base, "all 3 unrooted scalar boxes reclaimed");
+
+    /* Duplicate unrooted scalar box still refuses rather than double-freeing */
+    base = rt_heap_registry_count();
+    SplArray* dup_scalar = rt_array_new(4);
+    int64_t unrooted_f = rt_value_float(7.5);
+    rt_array_push(dup_scalar, unrooted_f);
+    rt_array_push(dup_scalar, unrooted_f);
+    peak = rt_heap_registry_count();
+    check(rt_array_free_deep(handle(dup_scalar)) == 0, "duplicate unrooted scalar box refused");
+    check(rt_heap_registry_count() == peak, "duplicate scalar refusal freed nothing");
+    rt_array_set(dup_scalar, 1, 0);
+    check(rt_array_free_deep(handle(dup_scalar)) == 1, "unrooted scalar frees once duplicate cleared");
+    check(rt_heap_registry_count() == base, "unrooted scalar reclaimed after clearing duplicate");
+
+    /* num-rc rooted boxes: rc==1 reclaimed, rc==2 survives, duplicate [x, x] releases both */
+    base = rt_heap_registry_count();
+    SplArray* numrc_arr = rt_array_new(4);
+    int64_t nf_only = rt_value_float(1.5);
+    check(rt_num_box_rc_share_fresh(nf_only) == 1, "nf_only num-rc rooted");
+    int64_t nf_shared = rt_value_float(2.5);
+    check(rt_num_box_rc_share_fresh(nf_shared) == 1, "nf_shared num-rc rooted");
+    check(rt_num_box_rc_retain(nf_shared) == 1, "nf_shared retained for outer holder");
+    int64_t nw_dup = rt_value_int_wide((int64_t)1LL << 61);
+    check(rt_num_box_rc_share_fresh(nw_dup) == 1, "nw_dup num-rc rooted");
+    check(rt_num_box_rc_retain(nw_dup) == 1, "nw_dup retained for second slot");
+    rt_array_push(numrc_arr, nf_only);
+    rt_array_push(numrc_arr, nf_shared);
+    rt_array_push(numrc_arr, nw_dup);
+    rt_array_push(numrc_arr, nw_dup);
+    check(rt_array_free_deep(handle(numrc_arr)) == 1, "num-rc scalar array deep-freed");
+    check(rt_heap_registry_count() == base + 1, "rc==1 and duplicate rc==2 reclaimed, outer rc==2 survived");
+    check(rt_value_as_float(nf_shared) == 2.5, "surviving outer num-rc float intact");
+    check(rt_num_box_rc_release(nf_shared) == 1, "outer num-rc float released");
+    check(rt_heap_registry_count() == base, "all num-rc boxes reclaimed");
+
+    /* RC=3 rooted array cascading release into num-rc boxes */
+    base = rt_heap_registry_count();
+    SplArray* rc3_arr = rt_array_new(4);
+    check(rt_rc_share_fresh_value(handle(rc3_arr)) == 1, "rc3_arr rc-rooted");
+    int64_t rc3_f1 = rt_value_float(9.25);
+    check(rt_num_box_rc_share_fresh(rc3_f1) == 1, "rc3_f1 num-rc rooted");
+    int64_t rc3_f2 = rt_value_float(11.75);
+    check(rt_num_box_rc_share_fresh(rc3_f2) == 1, "rc3_f2 num-rc rooted");
+    check(rt_num_box_rc_retain(rc3_f2) == 1, "rc3_f2 retained for outer holder");
+    rt_array_push(rc3_arr, rc3_f1);
+    rt_array_push(rc3_arr, rc3_f2);
+    check(rt_rc_release_value(handle(rc3_arr)) == 1, "rc3_arr released via rt_rc_release_value");
+    check(rt_heap_registry_count() == base + 1, "rc3 cascade freed rc==1 box and kept outer rc==2 box");
+    check(rt_value_as_float(rc3_f2) == 11.75, "outer rc3_f2 float intact");
+    check(rt_num_box_rc_release(rc3_f2) == 1, "outer rc3_f2 released");
+    check(rt_heap_registry_count() == base, "rc3 + num-rc cascade reclaimed completely");
 
     printf("%s (%d failure%s)\n", failures ? "SELFCHECK FAILED" : "SELFCHECK PASSED",
            failures, failures == 1 ? "" : "s");

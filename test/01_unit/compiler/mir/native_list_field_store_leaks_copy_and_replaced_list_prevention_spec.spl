@@ -1,0 +1,235 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @cover src/compiler/50.mir/array_move/boxed_number_rc_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention for list-field store deep-free and RC=3 ownership exclusions
+
+Verifies safety boundaries so deep-free and RC=3 field-overwrite releases never
+free caller-held elements or aliased lists:
+1. Element reads (`val x: f64 = h.l[0]`) disable `rt_array_free_deep` and keep
+   shallow `rt_array_free` so extracted scalar boxes survive.
+2. `[text]` and untyped `list` callees (`mk_text_one(s)`, `mk_list_one(s)`) are
+   classified `RSF_TEXT_LAYOUT_V1` (not `RSF_PRIM_LAYOUT_V1`), so default mode
+   never emits `rt_array_free_deep` on them and caller-held strings survive.
+3. Field aliases (`val a = h.l`) and active `for`-in loops (`for x in h.l: ...`)
+   emit zero `arr_field_replace_free` blocks.
+4. Under `SIMPLE_NATIVE_TEXT_RC=3`, plain local `[text]` bindings from fresh
+   callees emit zero shallow `rt_array_free` calls so `RC=3` cascades their
+   string elements cleanly.
+5. Packed `[u64]` variable stores into `list` read via `rt_typed_words_u64_at`
+   and box via `rt_value_u64_compact` so `boxed_number_rc_v1` tracks wide boxes.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.env.variables.{env_get, env_set, env_unset}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options}
+
+fn lower_prev_mir(src: text, rc_val: text) -> MirModule:
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC")
+    if rc_val == "":
+        env_unset("SIMPLE_NATIVE_TEXT_RC")
+    else:
+        env_set("SIMPLE_NATIVE_TEXT_RC", rc_val)
+    val ast: ParserModule = parse_full_frontend(src, "app/prev.spl", "app.prev", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.prev"] = ast
+    val sources = [SourceFile(path: "app/prev.spl", content: src, module_name: "app.prev")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.prev", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.prev"] = hir
+    val ctx = mir_target_context_from("aarch64-apple-darwin", "aarch64", "macos", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.prev")
+    val mir = ml.lower_module(hir)
+    if prev == "":
+        env_unset("SIMPLE_NATIVE_TEXT_RC")
+    else:
+        env_set("SIMPLE_NATIVE_TEXT_RC", prev)
+    mir
+
+fn prev_callee_name(inst: MirInst) -> text:
+    match inst.kind:
+        case Call(_, func_op, _):
+            match func_op.kind:
+                case Const(cv, _):
+                    match cv:
+                        case Str(name): name
+                        case _: ""
+                case _: ""
+        case _: ""
+
+fn prev_find_fn(mir: MirModule, fn_name: text) -> MirFunction?:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with("." + fn_name):
+            return Some(f)
+    None
+
+fn prev_count_blocks(f: MirFunction, prefix: text) -> i64:
+    var count = 0
+    for bb in f.blocks:
+        if (bb.label ?? "").starts_with(prefix):
+            count = count + 1
+    count
+
+fn prev_count_calls(f: MirFunction, target: text) -> i64:
+    var count = 0
+    for bb in f.blocks:
+        for inst in bb.instructions:
+            if prev_callee_name(inst) == target:
+                count = count + 1
+    count
+
+val PREV_SRC = r"""struct Holder:
+    l: list
+
+fn mk_f64(n: i64) -> [f64]:
+    var a: [f64] = []
+    var i = 0
+    while i < n:
+        a.push((i as f64) + 0.5)
+        i = i + 1
+    a
+
+fn mk_wide_u64(n: i64) -> [u64]:
+    var a: [u64] = []
+    var i = 0
+    val base: u64 = 4611686018427387904
+    while i < n:
+        a.push(base + (i as u64))
+        i = i + 1
+    a
+
+fn mk_u8(n: i64) -> [u8]:
+    var a: [u8] = []
+    var i = 0
+    while i < n:
+        a.push((i % 251) as u8)
+        i = i + 1
+    a
+
+fn mk_text(n: i64) -> [text]:
+    var a: [text] = []
+    var i = 0
+    while i < n:
+        a.push("item_{i}")
+        i = i + 1
+    a
+
+fn mk_text_one(s: text) -> [text]:
+    [s]
+
+fn mk_list_one(s: text) -> list:
+    [s]
+
+fn neg_elem_read() -> f64:
+    var h = Holder(l: [])
+    h.l = mk_f64(8)
+    val saved: f64 = h.l[3]
+    h.l = mk_f64(4)
+    saved
+
+fn neg_text_one_shared() -> i64:
+    val dyn_s = "alive_" + "{42}"
+    var h = Holder(l: [])
+    h.l = mk_text_one(dyn_s)
+    h.l = mk_text(4)
+    dyn_s.len()
+
+fn neg_list_one_shared() -> i64:
+    val dyn_s = "list_" + "{77}"
+    var h = Holder(l: [])
+    h.l = mk_list_one(dyn_s)
+    h.l = mk_f64(4)
+    dyn_s.len()
+
+fn neg_aliased_field() -> i64:
+    var h = Holder(l: [])
+    h.l = mk_u8(8)
+    val alias = h.l
+    h.l = mk_u8(4)
+    alias.len()
+
+fn neg_for_iter() -> i64:
+    var h = Holder(l: mk_f64(4))
+    var acc = 0
+    for x in h.l:
+        acc = acc + 1
+        h.l = mk_f64(2)
+    acc
+
+fn local_text_let_rc3() -> i64:
+    val a = mk_text(4)
+    a.len()
+
+fn var_wide_u64_to_list() -> i64:
+    val src = mk_wide_u64(4)
+    var h = Holder(l: [])
+    var i = 0
+    while i < 3:
+        h.l = src
+        i = i + 1
+    h.l.len() + src.len()
+"""
+
+describe "List field store safety exclusions, MIR prevention":
+    it "refuses deep-free on element reads, [text]/list callees, aliases, and for-iter in default mode":
+        step("Lower prevention module under default mode")
+        val mir = lower_prev_mir(PREV_SRC, "")
+
+        val f_read = prev_find_fn(mir, "neg_elem_read").unwrap()
+        expect(prev_count_calls(f_read, "rt_array_free_deep")).to_equal(0)
+
+        val f_text_one = prev_find_fn(mir, "neg_text_one_shared").unwrap()
+        expect(prev_count_blocks(f_text_one, "arr_field_replace_free")).to_be_greater_than(0)
+        expect(prev_count_calls(f_text_one, "rt_array_free_deep")).to_equal(0)
+
+        val f_list_one = prev_find_fn(mir, "neg_list_one_shared").unwrap()
+        expect(prev_count_blocks(f_list_one, "arr_field_replace_free")).to_be_greater_than(0)
+        expect(prev_count_calls(f_list_one, "rt_array_free_deep")).to_equal(0)
+
+        val f_alias = prev_find_fn(mir, "neg_aliased_field").unwrap()
+        expect(prev_count_blocks(f_alias, "arr_field_replace_free")).to_equal(0)
+
+        val f_for = prev_find_fn(mir, "neg_for_iter").unwrap()
+        expect(prev_count_blocks(f_for, "arr_field_replace_free")).to_equal(0)
+
+        val f_u64 = prev_find_fn(mir, "var_wide_u64_to_list").unwrap()
+        expect(prev_count_calls(f_u64, "rt_typed_words_u64_at")).to_equal(1)
+        expect(prev_count_calls(f_u64, "rt_value_u64_compact")).to_equal(1)
+        expect(prev_count_calls(f_u64, "rt_array_free_deep")).to_equal(1)
+
+    it "keeps local [text] under RC=3 free of shallow rt_array_free and excludes aliases":
+        step("Lower prevention module under SIMPLE_NATIVE_TEXT_RC=3")
+        val mir = lower_prev_mir(PREV_SRC, "3")
+
+        val f_local_text = prev_find_fn(mir, "local_text_let_rc3").unwrap()
+        expect(prev_count_calls(f_local_text, "rt_array_free")).to_equal(0)
+        expect(prev_count_calls(f_local_text, "rt_rc_release_value")).to_be_greater_than(0)
+
+        val f_alias = prev_find_fn(mir, "neg_aliased_field").unwrap()
+        expect(prev_count_blocks(f_alias, "arr_field_replace_free")).to_equal(0)
+
+        val f_for = prev_find_fn(mir, "neg_for_iter").unwrap()
+        expect(prev_count_blocks(f_for, "arr_field_replace_free")).to_equal(0)
+
+        val f_u64 = prev_find_fn(mir, "var_wide_u64_to_list").unwrap()
+        expect(prev_count_calls(f_u64, "rt_typed_words_u64_at")).to_equal(1)
+        expect(prev_count_calls(f_u64, "rt_value_u64_compact")).to_equal(1)
+        expect(prev_count_blocks(f_u64, "arr_field_replace_free")).to_equal(1)

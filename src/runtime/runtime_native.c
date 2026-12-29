@@ -13117,6 +13117,8 @@ void rt_array_free(SplArray* value) {
 #define RT_CORE_DEEP_FREE_ARRAY 2
 #define RT_CORE_DEEP_FREE_REFUSE 3
 #define RT_CORE_DEEP_FREE_DICT 4
+#define RT_CORE_DEEP_FREE_SCALAR_BOX 5
+#define RT_CORE_DEEP_FREE_NUM_RC 6
 
 /* Dynamically grows with overflow checks; allocator OOM refuses atomically. */
 
@@ -13205,6 +13207,12 @@ static int rt_core_deep_free_classify(int64_t value, void** out_ptr) {
     if (raw < 4096) return RT_CORE_DEEP_FREE_LEAF;
     if ((raw & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return RT_CORE_DEEP_FREE_LEAF;
     void* p = (void*)(raw & ~RT_VALUE_TAG_MASK);
+    if (core_float_slab_live(p)) {
+        if (core_rc_is_rooted(p)) return RT_CORE_DEEP_FREE_REFUSE;
+        *out_ptr = p;
+        if (core_num_rc_is_rooted(p)) return RT_CORE_DEEP_FREE_NUM_RC;
+        return RT_CORE_DEEP_FREE_SCALAR_BOX;
+    }
     if (rt_core_is_registered_immortal_ptr(p)) {
         uint32_t kind = rt_core_registered_object_kind(p);
         if (kind == RT_VALUE_HEAP_ARRAY) {
@@ -13230,6 +13238,12 @@ static int rt_core_deep_free_classify(int64_t value, void** out_ptr) {
             if (!d) return RT_CORE_DEEP_FREE_REFUSE;
             *out_ptr = d;
             return RT_CORE_DEEP_FREE_DICT;
+        }
+        if (kind == RT_VALUE_HEAP_FLOAT || kind == RT_VALUE_HEAP_INT || kind == RT_VALUE_HEAP_UINT) {
+            if (core_rc_is_rooted(p)) return RT_CORE_DEEP_FREE_REFUSE;
+            *out_ptr = p;
+            if (core_num_rc_is_rooted(p)) return RT_CORE_DEEP_FREE_NUM_RC;
+            return RT_CORE_DEEP_FREE_SCALAR_BOX;
         }
     }
     return RT_CORE_DEEP_FREE_REFUSE;
@@ -13295,7 +13309,9 @@ static int64_t rt_core_deep_free_run(void* root, int root_kind) {
                 for (int k = 0; k < 2; k++) {
                     void* child = NULL;
                     int kind = rt_core_deep_free_classify(inline_slots[k], &child);
-                    if (kind == RT_CORE_DEEP_FREE_LEAF) continue;
+                    /* core_aux_dict_entries_free already calls
+                     * core_dict_release_num_boxes(d, 0) in Phase 2. */
+                    if (kind == RT_CORE_DEEP_FREE_LEAF || kind == RT_CORE_DEEP_FREE_NUM_RC) continue;
                     if (kind == RT_CORE_DEEP_FREE_REFUSE) { refused = 1; break; }
                     if (rt_core_deep_free_seen_insert(&plan, (uintptr_t)child) != 1) {
                         refused = 1;
@@ -13318,8 +13334,12 @@ static int64_t rt_core_deep_free_run(void* root, int root_kind) {
                 refused = 1;
                 break;
             }
-            /* 0 = alias or cycle, -1 = planner out of memory: both refuse */
-            if (rt_core_deep_free_seen_insert(&plan, (uintptr_t)child) != 1) {
+            /* 0 = alias or cycle, -1 = planner out of memory: both refuse.
+             * A num-rc box owns one count per slot (boxed_number_rc_v1 retains
+             * on every rt_array_push/set), so duplicate slots release once per
+             * slot rather than refusing or double-freeing. */
+            if (kind != RT_CORE_DEEP_FREE_NUM_RC &&
+                    rt_core_deep_free_seen_insert(&plan, (uintptr_t)child) != 1) {
                 refused = 1;
                 break;
             }
@@ -13347,6 +13367,11 @@ static int64_t rt_core_deep_free_run(void* root, int root_kind) {
                     core_aux_dict_entries_free(d);
                     free(d);
                 }
+            } else if (plan.nodes[i].kind == RT_CORE_DEEP_FREE_SCALAR_BOX) {
+                void* b = plan.nodes[i].ptr;
+                if (rt_core_unregister_immortal_ptr(b)) core_registered_object_free(b);
+            } else if (plan.nodes[i].kind == RT_CORE_DEEP_FREE_NUM_RC) {
+                rt_num_box_rc_release((int64_t)(((uintptr_t)plan.nodes[i].ptr) | RT_VALUE_TAG_HEAP));
             } else {
                 RtCoreString* s = (RtCoreString*)plan.nodes[i].ptr;
                 if (rt_core_unregister_string(s)) free(s);
@@ -14176,8 +14201,11 @@ int64_t rt_rc_release_value(int64_t value) {
             int64_t child_value;
             RtCoreRcNode child;
             uint32_t* krc;
-            if (!core_rc_child_at(&n, j, &child_value) ||
-                    !core_rc_find_root(child_value, &child, &krc)) continue;
+            if (!core_rc_child_at(&n, j, &child_value)) continue;
+            if (!core_rc_find_root(child_value, &child, &krc)) {
+                core_num_rc_release_locked(child_value);
+                continue;
+            }
             if (--(*krc) == 0) {
                 core_rc_set_erase(&rt_core_rc_table, (uintptr_t)child.ptr);
                 ok = core_rc_walk_push(&dead, child);
