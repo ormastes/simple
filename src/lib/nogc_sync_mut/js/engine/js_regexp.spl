@@ -32,13 +32,13 @@ fn _split_chars_and_cps(s: text, out_chars: [text], out_cps: [i64]):
         i = i + 1
 
 fn _slice_chars(chars: [text], start: i64, end_idx: i64) -> text:
-    var out = ""
-    var i = start
+    var parts: [text] = []
+    var i = if start < 0: 0 else: start
     val n = chars.len()
     while i < end_idx and i < n:
-        out = out + chars[i]
+        parts.push(chars[i])
         i = i + 1
-    out
+    parts.join("")
 
 fn _hex_val(ch: text) -> i64:
     if ch.byte_len() != 1:
@@ -207,6 +207,9 @@ val RX_LOOKAHEAD: i64 = 8
 val RX_LOOKBEHIND: i64 = 9
 val RX_BACKREF: i64 = 10
 val RX_MANY: i64 = 100000
+val _RX_MAX_DEPTH: i64 = 128
+val _RX_MAX_STEPS: i64 = 20000
+var _rx_steps: i64 = 0
 
 class RxNode:
     kind: i64
@@ -254,6 +257,7 @@ class RxParser:
     nodes: [RxNode]
     seqs: [[i64]]
     ncap: i64
+    depth: i64
 
     me peek() -> text:
         if self.pos < self.pchars.len():
@@ -354,11 +358,15 @@ class RxParser:
         _text_codepoint(e)
 
     me parse_alternatives() -> [i64]:
+        if self.depth >= _RX_MAX_DEPTH:
+            return []
+        self.depth = self.depth + 1
         var alts: [i64] = []
         alts.push(self.parse_sequence())
         while self.peek() == "|":
             self.pos = self.pos + 1
             alts.push(self.parse_sequence())
+        self.depth = self.depth - 1
         alts
 
     me parse_sequence() -> i64:
@@ -591,14 +599,18 @@ fn _parse_int(s: text) -> i64:
     var n = 0
     for ch in s:
         if _is_digit(ch):
+            if n >= RX_MANY:
+                return RX_MANY
             n = n * 10 + _digit_value(ch)
+            if n > RX_MANY:
+                return RX_MANY
     n
 
 fn rx_compile(source: text, ignore_case: bool, multiline: bool, dot_all: bool = false, sticky: bool = false) -> RxProgram:
     var pchars: [text] = []
     var pcps: [i64] = []
     _split_chars_and_cps(source, pchars, pcps)
-    var parser = RxParser(pchars: pchars, pcps: pcps, pos: 0, nodes: [], seqs: [], ncap: 0)
+    var parser = RxParser(pchars: pchars, pcps: pcps, pos: 0, nodes: [], seqs: [], ncap: 0, depth: 0)
     val alts = parser.parse_alternatives()
     var root = parser.simple_node(RX_GROUP, "", -1)
     root.alts = alts
@@ -617,11 +629,14 @@ fn rx_search(prog: RxProgram, input: text, start: i64) -> MatchResult:
     rx_search_pre(prog, chars, cps, start)
 
 fn rx_search_pre(prog: RxProgram, chars: [text], cps: [i64], start: i64) -> MatchResult:
+    _rx_steps = 0
     var i = start
     val n = chars.len()
     if i < 0:
         i = 0
     while i <= n:
+        if _rx_steps >= _RX_MAX_STEPS:
+            break
         val outcome = rx_match_at_pre(prog, chars, cps, i)
         if outcome.ok:
             var groups: [text] = []
@@ -674,6 +689,9 @@ fn _rx_pop(cont: [RxFrame]) -> [RxFrame]:
     out
 
 fn _rx_cont(prog: RxProgram, chars: [text], cps: [i64], pos: i64, caps: [i64], cont: [RxFrame]) -> RxOutcome:
+    _rx_steps = _rx_steps + 1
+    if _rx_steps > _RX_MAX_STEPS:
+        return _rx_fail()
     if cont.len() == 0:
         return RxOutcome(ok: true, end_pos: pos, caps: caps)
     val frame = cont[cont.len() - 1]
@@ -703,6 +721,9 @@ fn _rx_seq(prog: RxProgram, seq: i64, idx: i64, chars: [text], cps: [i64], pos: 
     _rx_rep(prog, items[idx], 0, chars, cps, pos, caps, next_cont)
 
 fn _rx_rep(prog: RxProgram, node_id: i64, count: i64, chars: [text], cps: [i64], pos: i64, caps: [i64], cont: [RxFrame]) -> RxOutcome:
+    _rx_steps = _rx_steps + 1
+    if _rx_steps > _RX_MAX_STEPS:
+        return _rx_fail()
     val node = prog.nodes[node_id]
     if count == 0 and _rx_is_single(node.kind):
         return _rx_rep_single(prog, node, chars, cps, pos, caps, cont)
