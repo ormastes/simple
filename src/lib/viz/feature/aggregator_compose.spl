@@ -13,6 +13,8 @@ use std.viz.entity.surface_id.{SurfaceId}
 # ============================================================================
 
 val BLEND_MODE_SRC_OVER: i32 = 0
+val COMPOSE_MAX_TREE_DEPTH: i32 = 256
+val COMPOSE_MAX_CACHE_ENTRIES: i32 = 4096
 
 # ============================================================================
 # compose_transforms
@@ -110,10 +112,14 @@ class TransformComposer:
         None
 
     me _store(id: i32, mat: Matrix3x3):
+        if me.cache_ids.len().to_i32() >= COMPOSE_MAX_CACHE_ENTRIES:
+            return
         me.cache_ids.push(id)
         me.cache_mats.push(mat)
 
-    me accumulated(node_id: i32, tree: TransformTree) -> Matrix3x3:
+    me _accumulated_bounded(node_id: i32, tree: TransformTree, depth: i32) -> Matrix3x3:
+        if depth >= COMPOSE_MAX_TREE_DEPTH:
+            return Matrix3x3.identity()
         val cached = me._lookup(node_id)
         if val Some(m) = cached:
             return m
@@ -122,10 +128,13 @@ class TransformComposer:
         val result = if node.parent_id < 0:
             local_mat
         else:
-            val parent_mat = me.accumulated(node.parent_id, tree)
+            val parent_mat = me._accumulated_bounded(node.parent_id, tree, depth + 1)
             compose_transforms(parent_mat, local_mat)
         me._store(node_id, result)
         result
+
+    me accumulated(node_id: i32, tree: TransformTree) -> Matrix3x3:
+        me._accumulated_bounded(node_id, tree, 0)
 
 # ============================================================================
 # effective_transform_for_surface
@@ -154,14 +163,19 @@ fn _clip_node_rect(node: ClipNode) -> SkRect:
         bottom: node.clip_y + node.clip_h
     )
 
-fn _accumulate_clip(node_id: i32, tree: ClipTree) -> SkRect:
+fn _accumulate_clip_bounded(node_id: i32, tree: ClipTree, depth: i32) -> SkRect:
+    if depth >= COMPOSE_MAX_TREE_DEPTH:
+        return SkRect(left: 0.0, top: 0.0, right: 0.0, bottom: 0.0)
     val node = tree.get(node_id)
     val local_rect = _clip_node_rect(node)
     if node.parent_id < 0:
         local_rect
     else:
-        val parent_rect = _accumulate_clip(node.parent_id, tree)
+        val parent_rect = _accumulate_clip_bounded(node.parent_id, tree, depth + 1)
         intersect_clips(parent_rect, local_rect)
+
+fn _accumulate_clip(node_id: i32, tree: ClipTree) -> SkRect:
+    _accumulate_clip_bounded(node_id, tree, 0)
 
 fn effective_clip_for_surface(surface_id: SurfaceId, tree: ClipTree) -> SkRect:
     """Return the accumulated clip rect (intersection to root) for the given surface."""
@@ -174,13 +188,16 @@ fn effective_clip_for_surface(surface_id: SurfaceId, tree: ClipTree) -> SkRect:
 # composing all effects.
 # ============================================================================
 
-fn _accumulate_effect(node_id: i32, tree: EffectTree) -> EffectNode:
+fn _accumulate_effect_bounded(node_id: i32, tree: EffectTree, depth: i32) -> EffectNode:
     val node = tree.get(node_id)
-    if node.parent_id < 0:
+    if node.parent_id < 0 or depth >= COMPOSE_MAX_TREE_DEPTH:
         node
     else:
-        val parent_effect = _accumulate_effect(node.parent_id, tree)
+        val parent_effect = _accumulate_effect_bounded(node.parent_id, tree, depth + 1)
         compose_effects(parent_effect, node)
+
+fn _accumulate_effect(node_id: i32, tree: EffectTree) -> EffectNode:
+    _accumulate_effect_bounded(node_id, tree, 0)
 
 fn effective_effect_for_surface(surface_id: SurfaceId, tree: EffectTree) -> EffectNode:
     """Return the composed EffectNode (opacity/blend accumulated to root) for the given surface."""

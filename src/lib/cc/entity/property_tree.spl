@@ -106,6 +106,8 @@ struct ScrollNode:
 # The compute_*_to_root methods reuse the aggregator_compose helpers. For an
 # idx outside the node array they return the root value: identity matrix,
 # the root clip rect (+-1e9), opacity 1.0 and scroll offset (0.0, 0.0).
+val CC_MAX_PROPERTY_NODES: i64 = 16384
+
 class PropertyTrees:
     transform_nodes: [TransformNode]
     clip_nodes: [ClipNode]
@@ -114,7 +116,7 @@ class PropertyTrees:
 
     me add_transform(local: Matrix3x3, parent: i64) -> i64:
         val idx = me.transform_nodes.len().to_i64()
-        if parent < 0 or parent >= idx:
+        if idx >= CC_MAX_PROPERTY_NODES or parent < 0 or parent >= idx:
             return -1
         me.transform_nodes.push(TransformNode(id: idx.to_i32(), parent_id: parent.to_i32(), local: [
             local.m00.to_f32(), local.m01.to_f32(), local.m02.to_f32(),
@@ -124,21 +126,26 @@ class PropertyTrees:
 
     me add_clip(rect: SkRect, parent: i64) -> i64:
         val idx = me.clip_nodes.len().to_i64()
-        if parent < 0 or parent >= idx:
+        if idx >= CC_MAX_PROPERTY_NODES or parent < 0 or parent >= idx:
             return -1
         me.clip_nodes.push(ClipNode(id: idx.to_i32(), parent_id: parent.to_i32(), clip_x: rect.left, clip_y: rect.top, clip_w: rect.width(), clip_h: rect.height()))
         idx
 
     me add_effect(opacity: f64, parent: i64, has_filter: bool) -> i64:
         val idx = me.effect_nodes.len().to_i64()
-        if parent < 0 or parent >= idx:
+        if idx >= CC_MAX_PROPERTY_NODES or parent < 0 or parent >= idx:
             return -1
-        me.effect_nodes.push(EffectNode(id: idx.to_i32(), parent_id: parent.to_i32(), opacity: opacity, blend_mode: 0, has_render_surface: false, clip_id: 0, transform_id: 0, has_filter: has_filter))
+        var safe_op = if opacity == opacity: opacity else: 1.0
+        if safe_op < 0.0:
+            safe_op = 0.0
+        elif safe_op > 1.0:
+            safe_op = 1.0
+        me.effect_nodes.push(EffectNode(id: idx.to_i32(), parent_id: parent.to_i32(), opacity: safe_op, blend_mode: 0, has_render_surface: false, clip_id: 0, transform_id: 0, has_filter: has_filter))
         idx
 
     me add_scroll(offset_x: f64, offset_y: f64, parent: i64) -> i64:
         val idx = me.scroll_nodes.len().to_i64()
-        if parent < 0 or parent >= idx:
+        if idx >= CC_MAX_PROPERTY_NODES or parent < 0 or parent >= idx:
             return -1
         me.scroll_nodes.push(ScrollNode(id: idx.to_i32(), parent_id: parent.to_i32(), offset_x: offset_x, offset_y: offset_y))
         idx
@@ -167,11 +174,14 @@ class PropertyTrees:
         var sx = 0.0
         var sy = 0.0
         var p = idx
-        while p >= 0 and p < me.scroll_nodes.len().to_i64():
+        var steps: i64 = 0
+        val limit = me.scroll_nodes.len().to_i64()
+        while p >= 0 and p < limit and steps < limit:
             val n = me.scroll_nodes[p]
             sx = sx + n.offset_x
             sy = sy + n.offset_y
             p = n.parent_id.to_i64()
+            steps = steps + 1
         (sx, sy)
 
 fn property_trees_new() -> PropertyTrees:

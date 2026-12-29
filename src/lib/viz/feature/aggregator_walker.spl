@@ -34,6 +34,8 @@ class WalkerContext:
         WalkerContext(known_frames: known_frames, deferred_ids: [])
 
     me mark_deferred(id: SurfaceId):
+        if me.deferred_ids.len().to_i32() >= AGGREGATE_MAX_UNIQUE_SURFACES:
+            return
         me.deferred_ids.push(id)
 
     me resolve(id: SurfaceId) -> SurfaceResolution:
@@ -73,14 +75,10 @@ fn walk_referenced_surfaces(root_frame: CompositorFrame, context: WalkerContext)
     var result: [SurfaceId] = []
     var visited: [SurfaceId] = []
     var queue: [SurfaceId] = root_frame.referenced_surfaces
-    while queue.len().to_i32() > 0:
-        val head = queue[0]
-        var tail: [SurfaceId] = []
-        var qi = 1
-        while qi < queue.len().to_i32():
-            tail.push(queue[qi.to_i64()])
-            qi = qi + 1
-        queue = tail
+    var head_idx = 0
+    while head_idx < queue.len().to_i32() and visited.len().to_i32() < AGGREGATE_MAX_UNIQUE_SURFACES:
+        val head = queue[head_idx.to_i64()]
+        head_idx = head_idx + 1
         if _sid_already_visited(visited, head):
             pass_do_nothing
         else:
@@ -90,6 +88,8 @@ fn walk_referenced_surfaces(root_frame: CompositorFrame, context: WalkerContext)
             if val Some(child_frame) = maybe_frame:
                 var ci = 0
                 while ci < child_frame.referenced_surfaces.len().to_i32():
+                    if queue.len().to_i32() >= AGGREGATE_MAX_INPUT_REFERENCED_SURFACES:
+                        break
                     val child_ref = child_frame.referenced_surfaces[ci.to_i64()]
                     if _sid_already_visited(visited, child_ref):
                         pass_do_nothing
@@ -125,6 +125,12 @@ fn inline_render_pass(parent_pass: RenderPass, child_frame: CompositorFrame) -> 
         return parent_pass
     val child_root_pass = child_frame.render_pass_list[(child_pass_count - 1).to_i64()]
     val sqs_offset = parent_pass.shared_quad_states.len().to_i32()
+    val child_sqs_count = child_root_pass.shared_quad_states.len().to_i32()
+    val child_quad_count = child_root_pass.quads.len().to_i32()
+    if sqs_offset > AGGREGATE_MAX_OUTPUT_SQS - child_sqs_count:
+        return parent_pass
+    if parent_pass.quads.len().to_i32() > AGGREGATE_MAX_OUTPUT_QUADS - child_quad_count:
+        return parent_pass
     var merged_sqs = parent_pass.shared_quad_states
     var ci = 0
     while ci < child_root_pass.shared_quad_states.len().to_i32():

@@ -1,0 +1,277 @@
+# @cover src/lib/blink/url/url_parser.spl 60%
+# @cover src/lib/blink/dom/node.spl 60%
+# @cover src/lib/blink/css_parser/selector.spl 60%
+# @cover src/lib/blink/paint/effects.spl 60%
+# @cover src/lib/cc/entity/property_tree.spl 60%
+# @cover src/lib/viz/feature/damage.spl 60%
+# @cover src/lib/viz/feature/frame_scheduler.spl 60%
+# @cover src/lib/nogc_async_immut/persistent_trie/trie_node.spl 60%
+# @cover src/lib/nogc_async_immut/persistent_vec/rrb_node.spl 60%
+"""
+# Blink / CC / Viz / nogc_async_immut Hardening Specification
+
+Unit tests covering bounds caps, cycle guards, injection rejection,
+finite numeric handling, and edge-case correctness across the hardened
+blink, cc, viz, and nogc_async_immut library modules.
+"""
+
+use std.spipe.*
+use std.blink.url.url_parser.{parse_url, percent_decode, query_string_parse}
+use std.blink.network.fetch.{fetch_text}
+use std.blink.navigation.controller.{navigation_controller_new}
+use std.blink.html_parser.tokenizer.{tokenize_html}
+use std.blink.html_parser.tree_builder.{build_html_tree}
+use std.blink.dom.node.{dom_tree_new}
+use std.blink.css_parser.tokenizer.{tokenize_css}
+use std.blink.css_parser.parser.{CssDeclaration, CssStyleRule, CssStyleSheet, parse_css}
+use std.blink.css_parser.selector.{parse_selector, str_trim}
+use std.blink.style.cascade.{parse_f64_value}
+use std.blink.layout.block_flow.{box_geometry_new, block_flow_box_new, layout_context_new}
+use std.blink.layout.flex.{flex_container_row, flex_item_new, layout_flex}
+use std.blink.layout.inline_flow.{inline_text, layout_inline_flow, estimate_text_width}
+use std.blink.scroll.manager.{scrollable_area_new}
+use std.blink.input.hit_test.{hit_test}
+use std.blink.lane.html_pixels.{blink_render_html_to_pixel_array}
+use std.blink.paint.effects.{parse_box_shadow, parse_linear_gradient, parse_transform, LinearGradient, GradientStop}
+use std.blink.paint.effect_paint.{paint_box_shadow, paint_linear_gradient}
+use std.common.color.types.{from_rgba}
+use std.common.ui.render_opt.paint_chunk_rasterizer.{PaintChunkRects}
+use std.skia.entity.geometry.{SkRect}
+use std.skia.entity.matrix.{Matrix3x3}
+use std.skia.capability.{SkCapability, sk_capability_cpu}
+use std.cc.entity.layer_base.{layer_id_new, layer_new, LayerType}
+use std.cc.entity.property_tree.{
+    property_trees_new,
+    TransformNode, TransformTree,
+    ClipNode, ClipTree,
+    EffectNode, EffectTree,
+    ScrollNode
+}
+use std.cc.feature.raster_buffer_provider.{RasterBufferProvider}
+use std.viz.entity.compositor_frame.{CompositorFrame, FrameMetadata}
+use std.viz.entity.render_pass.{RenderPass}
+use std.viz.entity.surface_id.{SurfaceId, FrameSinkId, LocalSurfaceId}
+use std.viz.feature.frame_scheduler.{frame_scheduler_new}
+use std.viz.feature.damage.{aggregate_damage, union_rects, intersect_rect}
+use std.viz.feature.aggregator_compose.{TransformComposer, _accumulate_clip, _accumulate_effect}
+use std.viz.feature.aggregator_walker.{WalkerContext, walk_referenced_surfaces}
+use std.nogc_async_immut.versioned.{VersionedSnapshot}
+use std.nogc_async_immut.persistent_trie.trie_node.{
+    trie_set, trie_get, trie_contains, trie_remove,
+    trie_keys_with_prefix, trie_longest_prefix
+}
+use std.nogc_async_immut.persistent_vec.rrb_node.{
+    rrb_leaf, rrb_branch, rrb_get, rrb_set, rrb_rightmost_leaf, rrb_pop_tail
+}
+use std.nogc_async_immut.persistent_map.hamt_node.{hamt_leaf, hamt_get, hamt_set, hamt_remove}
+
+fn _repeat_text(unit: text, count: i64) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < count:
+        parts.push(unit)
+        i = i + 1
+    parts.join("")
+
+fn _sid(cid: i32, sid: i32) -> SurfaceId:
+    SurfaceId(
+        frame_sink_id: FrameSinkId(client_id: cid, sink_id: sid),
+        local_surface_id: LocalSurfaceId(parent_sequence_number: 1, child_sequence_number: 1)
+    )
+
+describe "blink url, fetch, and navigation hardening":
+    it "rejects dangerous schemes, control bytes, overlong URLs, and invalid ports":
+        expect(parse_url("javascript://%0aalert(1)").is_valid).to_equal(false)
+        expect(parse_url("vbscript://msgbox").is_valid).to_equal(false)
+        expect(parse_url("data://text/html,hi").is_valid).to_equal(false)
+        expect(parse_url("https://example.com/\r\ninjected").is_valid).to_equal(false)
+        expect(parse_url("https://example.com:65536/").is_valid).to_equal(false)
+        expect(parse_url("https://example.com:99999999/").is_valid).to_equal(false)
+        val long_url = "https://example.com/" + _repeat_text("a", 8200)
+        expect(parse_url(long_url).is_valid).to_equal(false)
+        expect(parse_url("https://example.com:8443/ok").port).to_equal(8443)
+        expect(parse_url("https://example.com:8443/ok").is_valid).to_equal(true)
+
+    it "caps query_string_parse fields and decodes percent escapes":
+        val q = _repeat_text("k=v&", 300)
+        val pairs = query_string_parse(q)
+        expect(pairs.len().to_i64()).to_equal(256)
+        expect(percent_decode("hello%20world")).to_equal("hello world")
+
+    it "rejects control bytes and overlong file:// URLs in fetch and navigation":
+        val ctrl_fetch = fetch_text("file:///tmp/a\nb.html")
+        expect(ctrl_fetch.is_ok()).to_equal(false)
+        val long_fetch = fetch_text("file:///" + _repeat_text("a", 8200))
+        expect(long_fetch.is_ok()).to_equal(false)
+        val nc = navigation_controller_new()
+        expect(nc.navigate("file:///tmp/a\rb.html", 1.0)).to_be_nil()
+        expect(nc.navigate("file:///" + _repeat_text("a", 8200), 2.0)).to_be_nil()
+        expect(nc.history_count()).to_equal(0)
+
+describe "blink html and dom hardening":
+    it "bounds open element nesting depth in build_html_tree":
+        val html = _repeat_text("<div>", 300) + "ok" + _repeat_text("</div>", 300)
+        val tokens = tokenize_html(html)
+        val tree = build_html_tree(tokens)
+        expect(tree.nodes.len().to_i64()).to_be_greater_than(300)
+
+    it "rejects self-cycles and ancestor cycles in DomTree":
+        var tree = dom_tree_new()
+        val a = tree.create_element("div")
+        val b = tree.create_element("span")
+        tree.append_child(tree.root_id, a)
+        tree.append_child(a, b)
+        # Self cycle and ancestor cycle must be ignored.
+        tree.append_child(a, a)
+        tree.append_child(b, a)
+        tree.insert_before(b, a, -1)
+        expect(tree.get_node(a).unwrap().parent).to_equal(tree.root_id)
+        expect(tree.get_node(b).unwrap().parent).to_equal(a)
+
+describe "blink css parser, selector, and cascade hardening":
+    it "tokenizes css and enforces selector length and compound caps":
+        val tokens = tokenize_css("div { color: red; }")
+        expect(tokens.len().to_i64()).to_be_greater_than(4)
+        expect(str_trim("  \t hello \t ")).to_equal("hello")
+        expect(str_trim("   \t  ")).to_equal("")
+        val long_sel = _repeat_text("a", 4100)
+        expect(parse_selector(long_sel)).to_be_nil()
+        val many_compounds = _repeat_text("div ", 70) + "span"
+        expect(parse_selector(many_compounds)).to_be_nil()
+
+    it "sanitizes non-finite and invalid values in parse_f64_value":
+        expect(parse_f64_value("not-a-number")).to_equal(0.0)
+        expect(parse_f64_value("1e400")).to_equal(0.0)
+        expect(parse_f64_value("0.5")).to_equal(0.5)
+
+describe "blink layout, scroll, hit_test, and render lane hardening":
+    it "terminates on cyclic block_flow children_ids and hit_test":
+        var ctx = layout_context_new(200.0, 200.0)
+        var a = block_flow_box_new(1, box_geometry_new(100.0, 100.0, 0.0, 0.0, 0.0))
+        var b = block_flow_box_new(2, box_geometry_new(50.0, 50.0, 0.0, 0.0, 0.0))
+        a.children_ids = [2]
+        b.children_ids = [1]
+        ctx.add_box(a)
+        ctx.add_box(b)
+        ctx.set_root(1)
+        ctx.compute_layout()
+        val ht = hit_test(ctx, 10.0, 10.0)
+        expect(ht.hit_box_id).to_be_greater_than(0)
+
+    it "sanitizes negative sizes in flex, inline_flow, scroll, and pixel render":
+        var container = flex_container_row(-50.0, -20.0)
+        var item = flex_item_new(-10.0, -5.0)
+        val out = layout_flex(container, [item])
+        expect(out[0].main_size).to_equal(0.0)
+        expect(out[0].cross_size).to_equal(0.0)
+        expect(estimate_text_width("abc", -12.0)).to_equal(0.0)
+        val il = layout_inline_flow([inline_text("x", -10.0, -5.0)], -100.0)
+        expect(il.total_height).to_equal(0.0)
+        var sa = scrollable_area_new(1, -10.0, -10.0, -5.0, -5.0)
+        val nan = 0.0 / 0.0
+        sa.scroll_by(nan, nan)
+        expect(sa.scroll_x).to_equal(0.0)
+        expect(sa.scroll_y).to_equal(0.0)
+        expect(blink_render_html_to_pixel_array("<div></div>", 0, 10).len().to_i64()).to_equal(0)
+        expect(blink_render_html_to_pixel_array("<div></div>", -5, 10).len().to_i64()).to_equal(0)
+        expect(blink_render_html_to_pixel_array("<div></div>", 10000, 10).len().to_i64()).to_equal(0)
+
+describe "blink paint effects and invalidation hardening":
+    it "reduces huge rotation angles without hanging and caps layer/stop/band counts":
+        val t = parse_transform("rotate(100000000000000000000deg)")
+        expect(t.is_ok()).to_equal(true)
+        val many_shadows = _repeat_text("1px 1px red, ", 17) + "1px 1px red"
+        expect(parse_box_shadow(many_shadows).is_ok()).to_equal(false)
+        val many_stops = _repeat_text("red, ", 65) + "blue"
+        expect(parse_linear_gradient("linear-gradient(" + many_stops + ")").is_ok()).to_equal(false)
+        var rects = PaintChunkRects.create()
+        val grad = LinearGradient(angle_deg: 180.0, stops: [
+            GradientStop(color: from_rgba(255, 0, 0, 255), position: 0.0),
+            GradientStop(color: from_rgba(0, 0, 255, 255), position: 1.0)
+        ])
+        expect(paint_linear_gradient(rects, 0.0, 0.0, 10.0, 10.0, grad, 2000).is_ok()).to_equal(false)
+
+describe "cc and viz hardening":
+    it "guards layer opacity NaN, self-child, property tree cycles, and huge tile allocation":
+        var layer = layer_new(layer_id_new(7), SkRect(left: 0.0, top: 0.0, right: 10.0, bottom: 10.0), LayerType.Content)
+        layer.set_opacity(0.5)
+        layer.set_opacity(0.0 / 0.0)
+        expect(layer.opacity).to_equal(0.5)
+        layer.add_child(7)
+        expect(layer.child_count()).to_equal(0)
+
+        var pts = property_trees_new()
+        val eidx = pts.add_effect(0.0 / 0.0, 0, false)
+        expect(pts.effect_nodes[eidx].opacity).to_equal(1.0)
+        pts.scroll_nodes = [
+            ScrollNode(id: 0, parent_id: 1, offset_x: 1.0, offset_y: 2.0),
+            ScrollNode(id: 1, parent_id: 0, offset_x: 3.0, offset_y: 4.0)
+        ]
+        val sc = pts.compute_scroll_to_root(0)
+        expect(sc.0).to_equal(4.0)
+
+        val rp = RasterBufferProvider.new(sk_capability_cpu())
+        val bmp = rp.allocate_tile_bitmap(10000, -5)
+        expect(bmp.width).to_equal(4096)
+        expect(bmp.height).to_equal(1)
+
+    it "guards frame_scheduler div-by-zero, cyclic compose trees, damage mismatch, and surface cycles":
+        var fs = frame_scheduler_new(0.0)
+        expect(fs.target_fps()).to_equal(0.0)
+        expect(fs.advance(10.0)).to_be_nil()
+
+        val ttree = TransformTree(nodes: [TransformNode(id: 0, parent_id: 0, local: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])])
+        var composer = TransformComposer.new()
+        val _m = composer.accumulated(0, ttree)
+        val ctree = ClipTree(nodes: [ClipNode(id: 0, parent_id: 0, clip_x: 0.0, clip_y: 0.0, clip_w: 10.0, clip_h: 10.0)])
+        val _cr = _accumulate_clip(0, ctree)
+        val etree = EffectTree(nodes: [EffectNode(id: 0, parent_id: 0, opacity: 1.0, blend_mode: 0, has_render_surface: false, clip_id: 0, transform_id: 0)])
+        val _er = _accumulate_effect(0, etree)
+
+        val vp = SkRect(left: 0.0, top: 0.0, right: 100.0, bottom: 100.0)
+        var rp_pass = RenderPass.new(1, vp)
+        rp_pass.damage_rect = SkRect(left: 10.0, top: 10.0, right: 20.0, bottom: 20.0)
+        val meta = FrameMetadata(device_scale_factor: 1.0, root_scroll_offset_x: 0.0, root_scroll_offset_y: 0.0, frame_token: 1)
+        val root_frame = CompositorFrame(metadata: meta, render_pass_list: [rp_pass], referenced_surfaces: [_sid(1, 1)], device_viewport_rect: vp)
+        val dmg = aggregate_damage(root_frame, [root_frame], [])
+        expect(dmg.left).to_equal(10.0)
+        val nan_rect = SkRect(left: 0.0 / 0.0, top: 0.0, right: 10.0, bottom: 10.0)
+        expect(intersect_rect(nan_rect, vp).right).to_equal(0.0)
+        expect(union_rects(nan_rect, nan_rect).right).to_equal(0.0)
+
+        val walked = walk_referenced_surfaces(root_frame, WalkerContext.new([]))
+        expect(walked.len().to_i64()).to_equal(1)
+
+describe "nogc_async_immut hardening":
+    it "clamps VersionedSnapshot max_history to at least 1":
+        var vs = VersionedSnapshot.with_history("v0", 0)
+        vs.update("v1")
+        vs.update("v2")
+        expect(vs.version_count()).to_equal(1)
+        expect(vs.current()).to_equal("v2")
+
+    it "guards out-of-range depth in persistent_trie, bounds in rrb_node, and shifts in hamt_node":
+        val node = trie_set(None, "abc", 42, -5)
+        expect(trie_get(node, "abc", 0)).to_equal(42)
+        expect(trie_get(node, "abc", -1)).to_be_nil()
+        expect(trie_contains(node, "abc", 99)).to_equal(false)
+        expect(trie_keys_with_prefix(node, "a", -1, "a").len().to_i64()).to_equal(0)
+        expect(trie_longest_prefix(node, "abc", 99, None)).to_be_nil()
+        expect(trie_remove(node, "abc", -1).value).to_be_nil()
+
+        val leaf = rrb_leaf([10, 20])
+        expect(rrb_get(leaf, -1, 0)).to_be_nil()
+        expect(rrb_get(leaf, 5, 0)).to_be_nil()
+        expect(rrb_get(leaf, 1, 0)).to_equal(20)
+        val empty_branch = rrb_branch([], None)
+        expect(rrb_get(empty_branch, 0, 5)).to_be_nil()
+        expect(rrb_rightmost_leaf(empty_branch)).to_be_nil()
+        expect(rrb_pop_tail(empty_branch, 5)).to_be_nil()
+
+        val hnode = hamt_leaf(123, "k", "v")
+        val hbranch = hamt_set(hnode, "k2", "v2", 456, 0)
+        expect(hamt_get(hbranch, "k", 123, -5)).to_be_nil()
+        expect(hamt_get(hbranch, "k", 123, 100)).to_be_nil()
+        expect(hamt_get(hbranch, "k", 123, 0)).to_equal("v")
+        val _unchanged = hamt_remove(hbranch, "k", 123, -5)
+        expect(hamt_get(_unchanged, "k", 123, 0)).to_equal("v")
