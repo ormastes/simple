@@ -21,9 +21,9 @@ key of static type `K` no check is emitted.
 | Step | What | State |
 |---|---|---|
 | 1 | Type inference: warning `W-DICT-OPTIONAL-KEY`, counted over the built code by the next Phase 3 compiler (frozen directories counted, not edited, a list for the owner); then the error | warning written, not counted |
-| 2a | Native: the stop at run time for text, integer and enum keys of static type `K?`, and for a struct key the same text | open |
-| 2b | Native: the stop for a key whose static type is unknown (a type parameter, `any`), rule 3 of the decision | open, needs more than 2a, see below |
-| 3 | HIR interpreter: the same stop and text | open |
+| 2a | Native: the stop at run time for text, integer and enum keys of static type `K?`, and for a struct key the same text | done (Wave 5F-1, `src/compiler/50.mir/**`, `test/01_unit/compiler/mir/dict_absent_key_native_spec.spl`) |
+| 2b | Native: the stop for a key whose static type is unknown (a type parameter, `any`), rule 3 of the decision | done (Wave 5F-1, `src/compiler/50.mir/**`, `test/01_unit/compiler/mir/dict_absent_key_native_spec.spl`) |
+| 3 | HIR interpreter: the same stop and text | done (`ad0b322c1c`) |
 | 4 | Seed, interpreter and JIT: the same stop and text | open (lane A) |
 
 One program is the oracle of steps 2 to 4: five key types (text, integer, enum, struct, class) times read, `contains`,

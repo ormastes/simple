@@ -1445,48 +1445,23 @@ impl MirLowering:
                 self.option_payload_for_int_sink(local, slot, float_only)
 
     me option_dict_key_payload_v1(dict_expr: HirExpr, key_expr: HirExpr, local: LocalId) -> LocalId:
-        """Key of type `K?` supplied to a dictionary whose declared key type is
-        non-optional `K` (`Dict<text, V>`, `Dict<SymbolId, V>`): unwrap the
-        canonical Option box so `rt_dict_set`/`rt_dict_get` key on `K`, not the
-        `Option::Some` enum handle."""
+        """Guard and unwrap a dictionary key (Decision 32 Steps 2a & 2b):
+        absent keys stop with 'dictionary key is absent', and present `K?`
+        keys unwrap to their payload so `rt_dict_set`/`rt_dict_get` key on `K`,
+        not on the `Option::Some` enum handle."""
         var dict_key_hir: HirType? = None
         if dict_expr.has_type_ == true and dict_expr.type_ != None:
             dict_key_hir = self.runtime_dict_key_hir_type(dict_expr.type_)
         if dict_key_hir == None:
             if val declared_dict = self.receiver_declared_type(dict_expr):
                 dict_key_hir = self.runtime_dict_key_hir_type(declared_dict)
+        val guarded = self.guard_dict_key_present_v1(key_expr, local, dict_key_hir)
         if val expected_key = dict_key_hir:
             match expected_key.kind:
-                case HirTypeKind.Named(key_owner, _):
-                    # An absent key has no field to key by: it stops here, as for `d.set(k, v)`.
-                    val key_name = self.mir_struct_symbol_name(key_owner)
-                    if self.dict_key_struct_is_word_v1(key_name):
-                        if val inner = self.option_inner_hir_type_for_local(key_expr, local):
-                            match inner.kind:
-                                case HirTypeKind.Named(payload_owner, _):
-                                    if payload_owner.id == key_owner.id:
-                                        val payload = self.dict_key_some_payload_v1(local, key_name)
-                                        self.remember_local_hir_type(payload.id, inner, 0, 0)
-                                        return payload
-                                case _: ()
-                    return self.option_record_argument_payload_v1(key_expr, local, expected_key)
-                case HirTypeKind.Str:
-                    if val inner = self.option_inner_hir_type_for_local(key_expr, local):
-                        match inner.kind:
-                            case HirTypeKind.Str:
-                                val payload_word = self.option_payload_or_self(local)
-                                var str_key_b = self.builder
-                                val str_key_local = str_key_b.emit_bitcast(mir_operand_copy(payload_word), self.bootstrap_text_type())
-                                self.builder = str_key_b
-                                self.remember_local_hir_type(str_key_local.id, inner, 0, 0)
-                                return str_key_local
-                            case _: ()
                 case HirTypeKind.Tuple(_):
-                    return self.declared_tuple_key_v1(key_expr, local, Some(expected_key))
-                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
-                    return self.scalar_option_word_v1(local, true)
+                    return self.declared_tuple_key_v1(key_expr, guarded, Some(expected_key))
                 case _: ()
-        local
+        guarded
 
     me option_bool_value(value_local: LocalId) -> LocalId:
         """Decode an `Option<bool>` receiver back to a genuine i1.

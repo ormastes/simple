@@ -1835,13 +1835,26 @@ impl MirLowering:
         # d.set(k, v)` leaves `d` and `e` both mutated/aliased).
         if receiver_is_dict and method == "set" and args.len() == 2:
             var receiver_local = if dict_recv_lowered: dict_recv_local else: self.lower_expr(receiver)
-            var raw_key_local = self.lower_expr(args[0].value)
             var set_key_is_any = false
+            var set_key_is_char = false
+            var set_dk_opt: HirType? = None
             if val dict_type = self.receiver_declared_or_result_type(receiver, receiver_local):
-                val dk_opt = self.runtime_dict_key_hir_type(dict_type)
-                if val dk_t = dk_opt:
+                set_dk_opt = self.runtime_dict_key_hir_type(dict_type)
+                if val dk_t = set_dk_opt:
+                    set_key_is_char = dk_t.kind == HirTypeKind.Char
                     set_key_is_any = dk_t.kind == HirTypeKind.Any or (self.hir_type_is_bare_type_param(dk_t) and not self.current_fn_is_class_erased_container_method_v1())
-                raw_key_local = self.declared_tuple_key_v1(args[0].value, raw_key_local, dk_opt)
+            val set_key_is_char_lit = match args[0].value.kind:
+                case HirExprKind.CharLit(_) | HirExprKind.StringLit(_, _): true
+                case _: false
+            var raw_key_local = if set_key_is_char and set_key_is_char_lit:
+                self.lower_expr_for_char_slot_v1(args[0].value)
+            else:
+                self.lower_expr(args[0].value)
+            raw_key_local = self.guard_dict_key_present_v1(args[0].value, raw_key_local, set_dk_opt)
+            if set_dk_opt.?:
+                raw_key_local = self.declared_tuple_key_v1(args[0].value, raw_key_local, set_dk_opt)
+            if set_key_is_char and not set_key_is_char_lit:
+                raw_key_local = self.coerce_local_to_char_v1(raw_key_local, args[0].value.span)
             self.refuse_struct_key_on_erased_dict_v1(receiver, raw_key_local)
             if set_key_is_any:
                 raw_key_local = self.box_unit_for_any_v1(raw_key_local)
