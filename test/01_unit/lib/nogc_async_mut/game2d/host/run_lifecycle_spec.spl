@@ -1,0 +1,170 @@
+# Purpose and audience: run lifecycle of the 2D and 3D game hosts, for SDK engineers.
+# @req REQ-SSPEC-UNIT
+# plan: doc/03_plan/app/product_primitives/replan_2026-12-29.md (R1)
+# @cover src/lib/nogc_async_mut/game2d/host/live_window_host.spl 50%
+#
+# A scripted window stands in for the OS window. No case here opens a real one.
+
+use std.spec.{describe, it, expect}
+use std.common.game.actions.{GameRunMode, game_run_mode_without_limit}
+use std.common.game.web_shell.{GameUiCommand}
+use std.nogc_sync_mut.ui.gui_renderer.{GuiWindowEvent, GUI_EVT_CLOSE}
+use std.nogc_async_mut.game2d.app.app.{App}
+use std.nogc_async_mut.game2d.app.run.{run_opened_window}
+use std.nogc_async_mut.game2d.backend.sdl_backend.{SdlBackend}
+use std.nogc_async_mut.game2d.host.game2d_host.{Game2D}
+use std.nogc_async_mut.game2d.host.live_window_host.{GameScriptedWindow, GameWindowStep}
+use std.nogc_async_mut.game3d.game3d_host.{Game3D}
+
+val TICK_US: i64 = 16667
+
+fn _open2() -> Game2D:
+    Game2D.open("examples/11_advanced/game2d/coin_garden/data/game.sdn").unwrap()
+
+fn _open3() -> Game3D:
+    Game3D.open("examples/11_advanced/game3d/sky_steps/data/game.sdn").unwrap()
+
+fn _close_event() -> GuiWindowEvent:
+    GuiWindowEvent(native_id: 0, kind: GUI_EVT_CLOSE, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 0.0, y: 0.0)
+
+fn _window_closing_after(frames: i64) -> GameScriptedWindow:
+    var steps: [GameWindowStep] = []
+    var i: i64 = 1
+    while i < frames:
+        steps.push(GameWindowStep.idle(TICK_US))
+        i = i + 1
+    steps.push(GameWindowStep.with_events(TICK_US, [_close_event()]))
+    GameScriptedWindow.of(steps)
+
+fn _mode_name(mode: GameRunMode) -> text:
+    match mode:
+        case GameRunMode.Interactive: "interactive"
+        case GameRunMode.Headless(frames, _): "headless:{frames}"
+
+class QuietApp:
+    loads: i64
+
+impl App for QuietApp:
+    fn load(self):
+        self.loads = self.loads + 1
+
+describe "interactive run":
+    it "lives past frame 1 and ends when the window closes":
+        var g2 = _open2()
+        g2.window_script = Some(_window_closing_after(6))
+        expect(g2.run_with_profile("software_window", 0).unwrap()).to_equal(6)
+        expect(g2.tick).to_equal(5)
+        expect(g2.is_closed).to_equal(true)
+        var g3 = _open3()
+        g3.window_script = Some(_window_closing_after(6))
+        expect(g3.run_with_profile("software_window", 0).unwrap()).to_equal(6)
+        expect(g3.tick).to_equal(5)
+        expect(g3.is_closed).to_equal(true)
+
+    it "ends on the shell Quit command":
+        val script = GameScriptedWindow.of([
+            GameWindowStep.idle(TICK_US),
+            GameWindowStep.with_command(TICK_US, GameUiCommand.Quit),
+            GameWindowStep.idle(TICK_US)
+        ])
+        var g2 = _open2()
+        g2.window_script = Some(script)
+        expect(g2.run_with_mode("software_window", GameRunMode.Interactive).unwrap()).to_equal(2)
+        var g3 = _open3()
+        g3.window_script = Some(script)
+        expect(g3.run_with_mode("software_window", GameRunMode.Interactive).unwrap()).to_equal(2)
+
+    it "ends without another frame once the game has requested a quit":
+        var g2 = _open2()
+        g2.window_script = Some(_window_closing_after(6))
+        g2.request_quit()
+        expect(g2.run_with_mode("software_window", GameRunMode.Interactive).unwrap()).to_equal(0)
+        var g3 = _open3()
+        g3.window_script = Some(_window_closing_after(6))
+        g3.request_quit()
+        expect(g3.run_with_mode("software_window", GameRunMode.Interactive).unwrap()).to_equal(0)
+
+    it "returns an error when the window cannot open":
+        var g2 = _open2()
+        g2.window_script = Some(GameScriptedWindow.refused())
+        val r2 = g2.run_with_mode("software_window", GameRunMode.Interactive)
+        expect(r2.is_err()).to_equal(true)
+        expect(r2.unwrap_err().code).to_equal("GAME-WINDOW-001")
+        expect(g2.tick).to_equal(0)
+        expect(g2.is_closed).to_equal(true)
+        var g3 = _open3()
+        g3.window_script = Some(GameScriptedWindow.refused())
+        val r3 = g3.run_with_mode("software_window", GameRunMode.Interactive)
+        expect(r3.is_err()).to_equal(true)
+        expect(r3.unwrap_err().code).to_equal("GAME-WINDOW-001")
+
+    it "returns an error when the window disappears without a close event":
+        var g2 = _open2()
+        g2.window_script = Some(GameScriptedWindow.of([GameWindowStep.idle(TICK_US)]))
+        val r2 = g2.run_with_mode("software_window", GameRunMode.Interactive)
+        expect(r2.is_err()).to_equal(true)
+        expect(r2.unwrap_err().code).to_equal("GAME-WINDOW-002")
+
+    it "runs fixed ticks by elapsed time and bounds the catch-up":
+        val script = GameScriptedWindow.of([
+            GameWindowStep.idle(TICK_US * 3),
+            GameWindowStep.idle(1000),
+            GameWindowStep.idle(5000000),
+            GameWindowStep.with_events(TICK_US, [_close_event()])
+        ])
+        var g2 = _open2()
+        g2.window_script = Some(script)
+        expect(g2.run_with_mode("software_window", GameRunMode.Interactive).unwrap()).to_equal(4)
+        # 3 ticks, 0 ticks, then 5 of the 300 that five seconds would need
+        expect(g2.tick).to_equal(8)
+
+    it "fails in the canvas app loop too when there is no window":
+        var app = QuietApp(loads: 0)
+        val res = run_opened_window(app, SdlBackend.create(), 60, 0)
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err().code).to_equal("GAME-WINDOW-001")
+        expect(app.loads).to_equal(0)
+
+describe "headless and limited runs":
+    it "keeps explicit limits as they were":
+        for profile in ["software", "headless"]:
+            var g2 = _open2()
+            expect(g2.run_with_profile(profile, 3).unwrap()).to_equal(3)
+            expect(g2.tick).to_equal(3)
+            var g3 = _open3()
+            expect(g3.run_with_profile(profile, 3).unwrap()).to_equal(3)
+            expect(g3.tick).to_equal(3)
+
+    it "stops a headless run at its limit without opening a window":
+        for profile in ["software_window", "headless"]:
+            var g2 = _open2()
+            g2.window_script = Some(GameScriptedWindow.refused())
+            expect(g2.run_with_mode(profile, GameRunMode.Headless(4, 600000)).unwrap()).to_equal(4)
+            expect(g2.tick).to_equal(4)
+            var g3 = _open3()
+            expect(g3.run_with_mode(profile, GameRunMode.Headless(4, 600000)).unwrap()).to_equal(4)
+            expect(g3.tick).to_equal(4)
+
+    it "stops a headless run that outlives its watchdog":
+        for profile in ["software_window", "headless"]:
+            var g2 = _open2()
+            val r2 = g2.run_with_mode(profile, GameRunMode.Headless(100000000, 1))
+            expect(r2.is_err()).to_equal(true)
+            expect(r2.unwrap_err().code).to_equal("GAME-RUN-002")
+            expect(g2.is_closed).to_equal(true)
+            var g3 = _open3()
+            val r3 = g3.run_with_mode(profile, GameRunMode.Headless(100000000, 1))
+            expect(r3.is_err()).to_equal(true)
+            expect(r3.unwrap_err().code).to_equal("GAME-RUN-002")
+
+    it "refuses a headless run without a limit or watchdog":
+        var g2 = _open2()
+        expect(g2.run_with_mode("headless", GameRunMode.Headless(0, 1000)).unwrap_err().code).to_equal("GAME-RUN-001")
+        expect(g2.run_with_mode("headless", GameRunMode.Headless(5, 0)).unwrap_err().code).to_equal("GAME-RUN-001")
+        expect(g2.tick).to_equal(0)
+
+    it "is interactive by default and one frame when headless":
+        expect(_mode_name(game_run_mode_without_limit(false, "vulkan"))).to_equal("interactive")
+        expect(_mode_name(game_run_mode_without_limit(false, "software"))).to_equal("interactive")
+        expect(_mode_name(game_run_mode_without_limit(true, "vulkan"))).to_equal("headless:1")
+        expect(_mode_name(game_run_mode_without_limit(false, "headless"))).to_equal("headless:1")

@@ -25,6 +25,17 @@ For headless automated smoke runs of a starter `src/main.spl`, set:
 SIMPLE_GAME_HEADLESS=1 SIMPLE_GAME_MAX_FRAMES=5 simple run src/main.spl
 ```
 
+How a run of `Game2D` or `Game3D` ends:
+
+| Start | Window | Ends |
+|---|---|---|
+| `run()` with no limit, or `run_with_mode(profile, GameRunMode.Interactive)` | required; error `GAME-WINDOW-001` if it cannot open | window close, `request_quit()`, or the shell `Quit` command |
+| `run_with_mode(profile, GameRunMode.Headless(frames, watchdog_ms))` | never opened | after `frames`, or error `GAME-RUN-002` when the watchdog time has passed |
+| `SIMPLE_GAME_HEADLESS=1` with no limit | never opened | after one frame |
+| `SIMPLE_GAME_MAX_FRAMES=n`, or `run_with_profile(profile, n)` | opened if `DISPLAY` or `WAYLAND_DISPLAY` is set, else offscreen | after `n` frames or window close |
+
+The watchdog is checked between frames. It cannot stop a callback that never returns.
+
 ---
 
 ## 2. Shared Author Contracts (`std.game`)

@@ -7,6 +7,7 @@
 # server (DISPLAY / WAYLAND_DISPLAY) and libspl_winit cdylib are available.
 
 use std.io_runtime.{env_get}
+use std.nogc_async_mut.io.time_ops.{time_now_micros, sleep_ms}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback}
 use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_status_text}
@@ -17,6 +18,7 @@ use std.common.game.actions.{Action, ActionFrame, DeviceKind, InputContext}
 use std.common.game.event_router.{
     EventRouteOutcome, GameEventRouter, GameInputEvent, InputEventKind
 }
+use std.common.game.errors.{GameError}
 use std.common.game.web_shell.{GameWebShellBridge, GameUiCommand}
 use std.common.ui.viewport_slot.{
     ViewportColorSpace, ViewportRect, ViewportSlotRegistry, ViewportSurfaceMode
@@ -215,6 +217,40 @@ fn _open_engine_with_fallback(w: i64, h: i64, preferred_backend: text) -> _Engin
         diagnostic: "software engine initialized"
     )
 
+# Most fixed ticks one interactive frame may run to catch up with real time.
+# Time beyond that is dropped and counted in dropped_ticks.
+val MAX_TICKS_PER_FRAME: i64 = 5
+
+# One poll of a scripted window: what the window reports after a frame, and how
+# much time passed since the previous poll.
+struct GameWindowStep:
+    elapsed_us: i64
+    events: [GuiWindowEvent]
+    command: GameUiCommand?
+
+impl GameWindowStep:
+    static fn idle(elapsed_us: i64) -> GameWindowStep:
+        GameWindowStep(elapsed_us: elapsed_us, events: [], command: None)
+
+    static fn with_events(elapsed_us: i64, events: [GuiWindowEvent]) -> GameWindowStep:
+        GameWindowStep(elapsed_us: elapsed_us, events: events, command: None)
+
+    static fn with_command(elapsed_us: i64, command: GameUiCommand) -> GameWindowStep:
+        GameWindowStep(elapsed_us: elapsed_us, events: [], command: Some(command))
+
+# Stands in for the OS window and its clock so lifecycle and input can be
+# tested without a display. A script that runs out counts as a lost window, so
+# a scripted run always ends.
+class GameScriptedWindow:
+    opens: bool
+    steps: [GameWindowStep]
+
+    static fn of(steps: [GameWindowStep]) -> GameScriptedWindow:
+        GameScriptedWindow(opens: true, steps: steps)
+
+    static fn refused() -> GameScriptedWindow:
+        GameScriptedWindow(opens: false, steps: [])
+
 class GameLiveWindowHost:
     config: GameLiveWindowConfig
     shell: GameWebShellBridge
@@ -239,8 +275,33 @@ class GameLiveWindowHost:
     active_lease_id: i64
     retired_lease_count: i64
     is_closed: bool
+    script: GameScriptedWindow?
+    script_index: i64
+    script_clock_us: i64
+    last_clock_us: i64
+    tick_debt_us: i64
+    dropped_ticks: i64
+    window_lost: bool
 
     static fn open(config: GameLiveWindowConfig) -> GameLiveWindowHost:
+        """Open a window when config.interactive and a display variable is set;
+        otherwise compose offscreen. window_backend tells which one happened."""
+        val display = (env_get("DISPLAY") ?? "").trim()
+        val wayland = (env_get("WAYLAND_DISPLAY") ?? "").trim()
+        GameLiveWindowHost._open_with(config, display != "" or wayland != "", None)
+
+    static fn open_window(config: GameLiveWindowConfig, script: GameScriptedWindow?) -> Result<GameLiveWindowHost, GameError>:
+        """Open a window or fail; never composes offscreen instead. The window
+        provider decides whether a display exists (Windows and macOS set no
+        display variable). A script replaces the OS window in tests."""
+        var host = GameLiveWindowHost._open_with(config, true, script)
+        if not host._has_window():
+            val reason = host.last_diagnostic
+            host.close()
+            return Err(GameError.setup("GAME-WINDOW-001", "cannot open the game window: {reason}"))
+        Ok(host)
+
+    static fn _open_with(config: GameLiveWindowConfig, has_display: bool, script: GameScriptedWindow?) -> GameLiveWindowHost:
         val w = _clamp_dim(config.width, 320)
         val h = _clamp_dim(config.height, 240)
         val normalized = GameLiveWindowConfig(
@@ -255,9 +316,12 @@ class GameLiveWindowHost:
         var win_backend = "offscreen_compositor"
         var diag = outcome.diagnostic
         if normalized.interactive:
-            val display = (env_get("DISPLAY") ?? "").trim()
-            val wayland = (env_get("WAYLAND_DISPLAY") ?? "").trim()
-            if display != "" or wayland != "":
+            if script.is_some():
+                if script.unwrap().opens:
+                    win_backend = "scripted_window"
+                else:
+                    diag = diag + "; scripted window refused to open"
+            elif has_display:
                 val gui_opt = GuiRenderer.create("winit", w.to_i32(), h.to_i32(), normalized.title)
                 match gui_opt:
                     case Some(renderer):
@@ -292,8 +356,50 @@ class GameLiveWindowHost:
             held_keys: [], pending_jump_edge: false,
             pending_interact_edge: false, pending_pause_edge: false,
             last_diagnostic: diag, last_receipt: init_receipt,
-            active_lease_id: 0, retired_lease_count: 0, is_closed: false
+            active_lease_id: 0, retired_lease_count: 0, is_closed: false,
+            script: script, script_index: 0, script_clock_us: 0,
+            last_clock_us: 0, tick_debt_us: 0, dropped_ticks: 0, window_lost: false
         )
+
+    fn _has_window() -> bool:
+        self.has_gui_window or self.window_backend == "scripted_window"
+
+    fn _clock_us() -> i64:
+        if self.script.is_some():
+            return self.script_clock_us
+        time_now_micros()
+
+    me start_clock():
+        self.last_clock_us = self._clock_us()
+        self.tick_debt_us = 0
+
+    me ticks_due(fixed_dt_sec: f64) -> i64:
+        """Fixed ticks to run for the time since the last call."""
+        val step_us = (fixed_dt_sec * 1000000.0) as i64
+        if step_us <= 0:
+            return 1
+        val now = self._clock_us()
+        self.tick_debt_us = self.tick_debt_us + (now - self.last_clock_us)
+        self.last_clock_us = now
+        val due = self.tick_debt_us / step_us
+        self.tick_debt_us = self.tick_debt_us - due * step_us
+        if due > MAX_TICKS_PER_FRAME:
+            self.dropped_ticks = self.dropped_ticks + (due - MAX_TICKS_PER_FRAME)
+            return MAX_TICKS_PER_FRAME
+        due
+
+    fn wait_for_tick(fixed_dt_sec: f64):
+        """Sleep until the next fixed tick is due. A scripted window has its own
+        clock and never sleeps."""
+        if self.script.is_some():
+            return
+        val spent_us = self.tick_debt_us + (self._clock_us() - self.last_clock_us)
+        val left_ms = ((fixed_dt_sec * 1000000.0) as i64 - spent_us) / 1000
+        if left_ms > 0:
+            sleep_ms(left_ms)
+
+    fn exit_requested() -> bool:
+        self.close_requested or self.window_lost or self.shell.view_model.quit_requested
 
     fn _is_key_held(key_code: text) -> bool:
         var i: i64 = 0
@@ -395,6 +501,43 @@ class GameLiveWindowHost:
             device: DeviceKind.Keyboard
         )
 
+    me _apply_window_event(ev: GuiWindowEvent):
+        if ev.kind == GUI_EVT_CLOSE:
+            self.router.release_pointer_lock()
+            self.router.release_pointer_capture()
+            self.close_requested = true
+        elif ev.kind == GUI_EVT_RESIZED and ev.x > 0.0 and ev.y > 0.0:
+            self.router.bump_coord_gen()
+            val _ = self.resize(ev.x as i64, ev.y as i64)
+
+    me _pump_window_events() -> i64:
+        if not self._has_window():
+            return 0
+        if self.script.is_some():
+            val steps = self.script.unwrap().steps
+            if self.script_index >= steps.len():
+                self.window_lost = true
+                return 0
+            val step = steps[self.script_index]
+            self.script_index = self.script_index + 1
+            self.script_clock_us = self.script_clock_us + step.elapsed_us
+            for ev in step.events:
+                self._apply_window_event(ev)
+            if step.command.is_some():
+                val _ = self.shell.dispatch_command(step.command.unwrap())
+            return step.events.len()
+        if not self.gui.is_open():
+            self.window_lost = true
+            return 0
+        var pumped: i64 = 0
+        while pumped < 64:
+            val ev: GuiWindowEvent = self.gui.poll_event()
+            if ev.kind == GUI_EVT_NONE:
+                return pumped
+            pumped = pumped + 1
+            self._apply_window_event(ev)
+        pumped
+
     me _compose_and_present(
         game_pixels: [u32], src_w: i64, src_h: i64,
         title: text, score: i64, tick: i64, status: text
@@ -446,23 +589,9 @@ class GameLiveWindowHost:
             case Err(err):
                 self.last_diagnostic = self.last_diagnostic + "; lease_acquire_err=" + err
 
-        var pumped: i64 = 0
         if self.has_gui_window and self.gui.is_open():
             val _ = self.gui.present_argb_u32(w, h, rb.pixels)
-            var keep_polling = true
-            while keep_polling and pumped < 64:
-                val ev: GuiWindowEvent = self.gui.poll_event()
-                if ev.kind == GUI_EVT_NONE:
-                    keep_polling = false
-                else:
-                    pumped = pumped + 1
-                    if ev.kind == GUI_EVT_CLOSE:
-                        self.router.release_pointer_lock()
-                        self.router.release_pointer_capture()
-                        self.close_requested = true
-                    elif ev.kind == GUI_EVT_RESIZED and ev.x > 0.0 and ev.y > 0.0:
-                        self.router.bump_coord_gen()
-                        val _ = self.resize(ev.x as i64, ev.y as i64)
+        val pumped = self._pump_window_events()
 
         self.presented_frames = next_frame
         val receipt = GameLivePresentReceipt(
@@ -599,4 +728,5 @@ class GameLiveWindowHost:
                 self.has_gui_window = false
             self.is_closed = true
 
+export GameWindowStep, GameScriptedWindow
 export GameLiveWindowConfig, GameLivePresentReceipt, GameLiveParityReport, GameLiveWindowHost
