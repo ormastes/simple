@@ -372,3 +372,24 @@ Traps hit while doing it:
   error is therefore a real failure.
 - `host_agent_workspace_extraction_v2_spec.spl` pins two lines of the transfer
   `close_v2` and exactly one `close_native_v2()` in it; add lines around them.
+
+## Two containers on one private network (2026-12-29)
+
+- `private_network_v1.spl` plans the network (RFC 1918 range, one fixed address
+  for each listed pod); `LinuxOciRuntimeProviderV1.open_private_network_v1` /
+  `close_private_network_v1` create and remove it (`--internal --disable-dns`,
+  rootless Podman only) and `private:<id>:<address>` is the request's
+  `network_policy`. A pod not on the list, an address of another pod, or a
+  network that is not open is refused before the engine is asked. A new provider
+  with the same boot id and generation adopts the network by its labels.
+- `sh scripts/check/check-two-container-session.shs` runs
+  `two_container_session_live_spec.spl` on Linux; CI job
+  `two-container-session.yml` (label `ci:full`, or by hand). Off Linux it is
+  `ERROR`, exit 2, never a pass.
+- Both containers share one host, kernel and clock. This is not evidence for two
+  physical computers. The descriptor-based endpoint broker
+  (`endpoint_broker_v1.spl`) is a different path and still fails closed.
+- `--read-only` does not protect a socket: a client can use one through a
+  read-only mount, so a build input root under `/run`, `/proc`, `/sys` or `/dev`
+  is refused. `--memory` alone lets Podman add the same amount of swap;
+  `--memory-swap` equal to it gives none.

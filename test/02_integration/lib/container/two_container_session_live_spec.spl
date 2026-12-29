@@ -1,0 +1,276 @@
+# Two Simple containers on one private network play one Signal Relay session,
+# started, watched and removed only through LinuxOciRuntimeProviderV1.
+#
+# Live only: rootless Podman on Linux. Run it with
+#   sh scripts/check/check-two-container-session.shs
+# which builds the image and sets SIMPLE_PAIR_*. Without them each example is
+# pending("BLOCKED: ..."), which is counted and is never a pass.
+#
+# What it shows: two network identities on one private bridge of ONE host. The
+# containers share the kernel, the clock and the memory of that host. It is not
+# a test of two physical computers, of a cable, or of a switch.
+use std.spec.*
+use std.io_runtime.{env_get, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout, process_spawn_piped_result,
+    process_read_stdout_timeout_result, process_close_piped, PipedReadV1}
+use std.common.contracts.container.runtime_v1.*
+use std.nogc_async_mut.container.providers.linux.oci_runtime_v1.*
+use std.nogc_async_mut.container.providers.linux.private_network_v1.*
+
+val IMAGE: text = env_get("SIMPLE_PAIR_IMAGE") ?? ""
+val HOST_SIMPLE: text = env_get("SIMPLE_PAIR_SIMPLE") ?? ""
+# A non-loopback address of this host. The containers must not reach it.
+val HOST_ADDRESS: text = env_get("SIMPLE_PAIR_HOST_ADDRESS") ?? ""
+val USER_ID: i64 = (env_get("SIMPLE_PAIR_UID") ?? "0").to_i64()
+val GROUP_ID: i64 = (env_get("SIMPLE_PAIR_GID") ?? "0").to_i64()
+val RUN: text = (time_sample_unix_micros_or_failure() / 1000).to_text()
+val OWNER: text = "pair-" + RUN
+val MEMORY: i64 = 1073741824
+val PEER_MAIN: text = "/simple/src/app/game_suite/signal_relay_peer.spl"
+val PROBE_MAIN: text = "/simple/test/fixtures/container/peer_network_probe.spl"
+val HOST_PROBE_MAIN: text = "test/fixtures/container/peer_network_probe.spl"
+val GAME_PORT: text = ":4100"
+val ECHO_PORT: text = ":45999"
+
+fn blocker() -> text:
+    if IMAGE == "" or HOST_SIMPLE == "" or HOST_ADDRESS == "" or USER_ID < 1 or GROUP_ID < 1:
+        return "SIMPLE_PAIR_* is not set; run scripts/check/check-two-container-session.shs on Linux"
+    ""
+
+fn new_provider(state_dir: text) -> LinuxOciRuntimeProviderV1:
+    LinuxOciRuntimeProviderV1.new("linux", OCI_ENGINE_PODMAN, state_dir, OWNER, 1, true, 90000)
+
+fn request(pod: text, attempt: i64, policy: text, program: text, args: [text]) -> LinuxOciRequestV1:
+    LinuxOciRequestV1(pod_uid: pod, attempt: attempt, operation_id: "", image: IMAGE, bundle_path: "",
+        command: ["/simple/bin/simple", "run", program] + args, args: [], timeout_ms: 90000,
+        cpu_limit_millis: 1000, memory_limit_bytes: MEMORY, pid_limit: 64, network_policy: policy,
+        filesystem_policy: "read-only", replace_entrypoint: true, working_directory: "/simple",
+        user_uid: USER_ID, user_gid: GROUP_ID, user_namespace_mode: "keep-id")
+
+fn policy(network: LinuxPrivateNetworkV1, pod: text) -> text:
+    linux_private_network_policy_v1(network, pod).unwrap()
+
+fn address(network: LinuxPrivateNetworkV1, pod: text) -> text:
+    linux_private_network_address_v1(network, pod).unwrap()
+
+# "" or the reason the container did not start.
+fn launch(provider: LinuxOciRuntimeProviderV1, r: LinuxOciRequestV1) -> text:
+    val created = provider.create(r)
+    if created.status != RUNTIME_STATUS_OK: return "create: " + created.reason + " " + created.stderr
+    val started = provider.start(r)
+    if started.status != RUNTIME_STATUS_OK: return "start: " + started.reason + " " + started.stderr
+    ""
+
+fn wait_for_line(provider: LinuxOciRuntimeProviderV1, r: LinuxOciRequestV1, marker: text) -> text:
+    var output = ""
+    val end = time_sample_unix_micros_or_failure() + 60000000
+    while time_sample_unix_micros_or_failure() < end:
+        output = provider.logs(r).stdout
+        if output.contains(marker): return output
+        val _pause = process_run_timeout("sleep", ["0.3"], 5000)
+    output
+
+# Runs a container to its end; its output, or the failure.
+fn run_to_end(provider: LinuxOciRuntimeProviderV1, r: LinuxOciRequestV1) -> (i64, text):
+    val failed = launch(provider, r)
+    if failed != "": return (-1, failed)
+    val waited = provider.wait(r, true)
+    val output = provider.logs(r).stdout
+    print "LIVE {r.pod_uid}/{r.attempt} exit={waited.state.exit_code}\n{output}"
+    (waited.state.exit_code, output)
+
+fn field(output: text, line_start: text, name: text) -> text:
+    for line in output.split("\n"):
+        if line.starts_with(line_start):
+            for part in line.trim().split(" "):
+                if part.starts_with(name + "="): return part.substring(name.len() + 1)
+    ""
+
+fn count_lines(output: text, line_start: text) -> i64:
+    var n = 0
+    for line in output.split("\n"):
+        if line.starts_with(line_start): n = n + 1
+    n
+
+fn reached(output: text, target: text) -> text:
+    field(output, "probe-reach target=" + target + " ", "answered")
+
+fn fact(output: text, name: text) -> text:
+    for line in output.split("\n"):
+        if line.starts_with("probe-fact " + name + "="):
+            return line.substring(("probe-fact " + name + "=").len()).trim()
+    "missing"
+
+fn engine_list(args: [text]) -> text:
+    val r = process_run_timeout("podman", args, 30000)
+    if r.2.to_i64() != 0: return "error " + r.1
+    r.0.trim()
+
+fn owned_containers() -> text:
+    engine_list(["ps", "-a", "-q", "--filter", "label=io.simpleorch.node_boot_id=" + OWNER])
+
+fn owned_networks() -> text:
+    engine_list(["network", "ls", "-q", "--filter", "label=io.simpleorch.node_boot_id=" + OWNER])
+
+fn state_directory() -> text:
+    secure_temp_dir("/tmp", "simple-pair-").unwrap()
+
+fn result_text(result: Result<(), text>) -> text:
+    match result:
+        case Ok(_): "ok"
+        case Err(reason): reason
+
+describe "Two Simple containers on one private network":
+    it "play one session: join, a lost peer, a rejoin, one completion with one state hash":
+        if blocker() != "":
+            pending("BLOCKED: " + blocker())
+            return
+        val state_dir = state_directory()
+        val provider = new_provider(state_dir)
+        val lan = linux_private_network_plan_v1("game-" + RUN, "10.89.201.0", 24, ["p0", "p1"]).unwrap()
+        expect(result_text(provider.open_private_network_v1(lan))).to_equal("ok")
+        val a0 = address(lan, "p0")
+        val a1 = address(lan, "p1")
+        expect(a0 != a1).to_equal(true)
+
+        step("Player p0 hosts in the first container")
+        val host = request("p0", 1, policy(lan, "p0"), PEER_MAIN,
+            ["host", a0 + GAME_PORT, a1 + GAME_PORT, "p0", "p1", "240000"])
+        expect(launch(provider, host)).to_equal("")
+        expect(wait_for_line(provider, host, "listening role=host")).to_contain("addr=" + a0 + GAME_PORT)
+        expect(provider.private_network_address_v1(host).unwrap()).to_equal(a0)
+
+        step("Player p1 joins from the second container and its process dies")
+        val first = request("p1", 1, policy(lan, "p1"), PEER_MAIN,
+            ["client", a1 + GAME_PORT, a0 + GAME_PORT, "p1", "60000", "8"])
+        val dropped = run_to_end(provider, first)
+        expect(dropped.0).to_equal(9)
+        # The bind is refused unless the kernel gave this container that address.
+        expect(field(dropped.1, "peer-event started", "addr")).to_equal(a1 + GAME_PORT)
+        expect(field(dropped.1, "peer-event joined", "resume")).to_equal("0")
+
+        step("The host notices it before a new container exists")
+        expect(count_lines(wait_for_line(provider, host, "peer-event peer-lost"), "peer-event peer-lost")).to_equal(1)
+        expect(provider.destroy(first).status).to_equal(RUNTIME_STATUS_OK)
+
+        step("A new container continues the same session to its one completion")
+        val second = request("p1", 2, policy(lan, "p1"), PEER_MAIN,
+            ["client", a1 + GAME_PORT, a0 + GAME_PORT, "p1", "60000"])
+        val finished = run_to_end(provider, second)
+        expect(finished.0).to_equal(0)
+        expect(field(finished.1, "peer-event joined", "resume").to_i64()).to_be_greater_than(0)
+        expect(provider.wait(host, true).state.exit_code).to_equal(0)
+        val host_output = provider.logs(host).stdout
+        print "LIVE p0\n{host_output}"
+        expect(count_lines(host_output, "peer-event peer-rejoined")).to_equal(1)
+        expect(count_lines(host_output, "peer-event completed")).to_equal(1)
+        expect(field(host_output, "peer-event completed", "completions")).to_equal("1")
+        expect(field(host_output, "peer-event completed", "hash").len()).to_equal(64)
+        expect(field(finished.1, "peer-event completed", "hash"))
+            .to_equal(field(host_output, "peer-event completed", "hash"))
+
+        step("Everything is removed")
+        expect(provider.destroy(second).status).to_equal(RUNTIME_STATUS_OK)
+        expect(provider.destroy(host).status).to_equal(RUNTIME_STATUS_OK)
+        expect(result_text(provider.close_private_network_v1(lan))).to_equal("ok")
+        expect(owned_containers()).to_equal("")
+        expect(owned_networks()).to_equal("")
+        expect(dir_remove_all(state_dir)).to_equal(true)
+
+    it "reach neither the host nor a container of another network, and are removed after a crash":
+        if blocker() != "":
+            pending("BLOCKED: " + blocker())
+            return
+        val state_dir = state_directory()
+        val provider = new_provider(state_dir)
+        val lan = linux_private_network_plan_v1("in-" + RUN, "10.89.202.0", 24, ["ask"]).unwrap()
+        val other = linux_private_network_plan_v1("out-" + RUN, "10.89.203.0", 24, ["echo", "near", "late"]).unwrap()
+        expect(result_text(provider.open_private_network_v1(lan))).to_equal("ok")
+        expect(result_text(provider.open_private_network_v1(other))).to_equal("ok")
+
+        step("An echo service runs on the host and in a container of the other network")
+        val host_echo = process_spawn_piped_result(HOST_SIMPLE,
+            ["run", HOST_PROBE_MAIN, "echo", "0.0.0.0" + ECHO_PORT, "300"]).unwrap()
+        var ready = ""
+        var rounds = 60
+        while rounds > 0 and not ready.contains("probe-echo ready"):
+            rounds = rounds - 1
+            match process_read_stdout_timeout_result(host_echo, 1000):
+                case Ok(PipedReadV1.Data(chunk)): ready = ready + chunk
+                case _: pass
+        expect(ready).to_contain("probe-echo ready")
+        val echo = request("echo", 1, policy(other, "echo"), PROBE_MAIN,
+            ["echo", address(other, "echo") + ECHO_PORT, "300"])
+        expect(launch(provider, echo)).to_equal("")
+        expect(wait_for_line(provider, echo, "probe-echo ready")).to_contain("probe-echo ready")
+        val echo_target = address(other, "echo") + ECHO_PORT
+        val host_target = HOST_ADDRESS + ECHO_PORT
+
+        step("Controls: both services answer someone who may reach them")
+        val near = run_to_end(provider, request("near", 1, policy(other, "near"), PROBE_MAIN,
+            ["ask", "0.0.0.0:4100", echo_target]))
+        expect(reached(near.1, echo_target)).to_equal("true")
+        val open = run_to_end(provider, request("open", 1, "bridge", PROBE_MAIN, ["ask", "0.0.0.0:4100", host_target]))
+        expect(reached(open.1, host_target)).to_equal("true")
+
+        step("A container of the private network reaches neither, nor the host through the bridge address")
+        val bridge_target = "10.89.202.1" + ECHO_PORT
+        val asked = run_to_end(provider, request("ask", 1, policy(lan, "ask"), PROBE_MAIN,
+            ["ask", "0.0.0.0:4100", echo_target, host_target, bridge_target]))
+        expect(asked.0).to_equal(0)
+        expect(reached(asked.1, echo_target)).to_equal("false")
+        expect(reached(asked.1, host_target)).to_equal("false")
+        expect(reached(asked.1, bridge_target)).to_equal("false")
+
+        step("A pod that is not listed is refused before the engine is asked")
+        val calls = provider.executor_call_count()
+        val stranger = request("p9", 1, policy(lan, "ask"), PROBE_MAIN, ["facts"])
+        expect(provider.create(stranger).reason).to_equal("private-network-peer-not-listed")
+        expect(provider.executor_call_count()).to_equal(calls)
+
+        step("The kernel reports the default launch profile")
+        val facts = run_to_end(provider, request("ask", 2, policy(lan, "ask"), PROBE_MAIN, ["facts"])).1
+        for name in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]:
+            expect(name + "=" + fact(facts, name)).to_equal(name + "=0000000000000000")
+        expect(fact(facts, "NoNewPrivs")).to_equal("1")
+        expect(fact(facts, "Seccomp")).to_equal("2")
+        expect(fact(facts, "Uid").split(" ")[0]).to_equal(USER_ID.to_text())
+        # The initial user namespace has the one line "0 0 4294967295".
+        expect(fact(facts, "uid_map").contains("4294967295")).to_equal(false)
+        expect(fact(facts, "uid_map")).to_not_equal("missing")
+        expect(fact(facts, "memory.max")).to_equal(MEMORY.to_text())
+        expect(fact(facts, "memory.swap.max")).to_equal("0")
+        expect(fact(facts, "pids.max")).to_equal("64")
+        expect(fact(facts, "cpu.max")).to_equal("100000 100000")
+        expect(fact(facts, "root_mount")).to_equal("ro")
+        expect(fact(facts, "tmp_write")).to_equal("allowed")
+        expect(fact(facts, "host_sockets")).to_equal("0")
+        expect(fact(facts, "default_routes")).to_equal("0")
+        expect(fact(facts, "routes")).to_equal("1")
+
+        step("The first provider is gone; a new one finds and removes what it left")
+        val restarted = new_provider(state_dir)
+        expect(result_text(restarted.open_private_network_v1(other))).to_equal("ok")
+        expect(result_text(restarted.close_private_network_v1(other))).to_contain("private-network-remove-failed")
+        expect(restarted.recover(echo).state.phase).to_equal(RUNTIME_PHASE_RUNNING)
+        expect(restarted.stop(echo).status).to_equal(RUNTIME_STATUS_OK)
+        val late = run_to_end(restarted, request("late", 1, policy(other, "late"), PROBE_MAIN,
+            ["ask", "0.0.0.0:4100", echo_target]))
+        expect(reached(late.1, echo_target)).to_equal("false")
+        expect(result_text(restarted.open_private_network_v1(lan))).to_equal("ok")
+        for r in [echo, request("late", 1, policy(other, "late"), PROBE_MAIN, ["ask", "0.0.0.0:4100", echo_target]),
+                request("near", 1, policy(other, "near"), PROBE_MAIN, ["ask", "0.0.0.0:4100", echo_target]),
+                request("open", 1, "bridge", PROBE_MAIN, ["ask", "0.0.0.0:4100", host_target]),
+                request("ask", 1, policy(lan, "ask"), PROBE_MAIN,
+                    ["ask", "0.0.0.0:4100", echo_target, host_target, bridge_target]),
+                request("ask", 2, policy(lan, "ask"), PROBE_MAIN, ["facts"])]:
+            val gone = restarted.destroy(r)
+            expect(r.pod_uid + " " + gone.reason).to_equal(r.pod_uid + " destroyed")
+        expect(result_text(restarted.close_private_network_v1(other))).to_equal("ok")
+        expect(result_text(restarted.close_private_network_v1(lan))).to_equal("ok")
+        val _closed = process_close_piped(host_echo)
+        expect(owned_containers()).to_equal("")
+        expect(owned_networks()).to_equal("")
+        expect(dir_remove_all(state_dir)).to_equal(true)

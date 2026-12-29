@@ -1,0 +1,128 @@
+#!/bin/sh
+# Two Simple containers on one private network play one game session over real
+# UDP, and the default launch profile of the Linux provider is read back from
+# the kernel. Everything about the containers and networks goes through
+# LinuxOciRuntimeProviderV1; this script only builds the image, names it, runs
+# test/02_integration/lib/container/two_container_session_live_spec.spl, and
+# checks for leftovers.
+#
+# Both containers run on ONE host. A PASS says nothing about two physical
+# computers, a cable or a switch.
+#
+# Needs: Linux, rootless Podman with cgroup v2 delegation (cpu, memory, pids),
+# and a Simple executable. It installs nothing and downloads nothing: the image
+# is built from scratch out of the executable, its shared libraries and the
+# sources. It removes only what it made.
+#
+# Usage: sh scripts/check/check-two-container-session.shs [--simple <path>]
+#        sh scripts/check/check-two-container-session.shs --selftest
+#
+# Verdict (last line of stdout):
+#   PASS — <n> example(s) passed, 0 failed, 0 blocked, 0 leftovers     exit 0
+#   FAIL — ...                                                         exit 1
+#   ERROR — nothing was checked (<reason>)                             exit 2
+set -u
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P) || exit 2
+SPEC=test/02_integration/lib/container/two_container_session_live_spec.spl
+EXPECTED=2
+IMAGE_NAME=localhost/simple-two-container-session
+simple=${SIMPLE_BIN:-"$ROOT/bin/simple"}
+
+error() { printf 'ERROR — nothing was checked (%s)\n' "$1"; exit 2; }
+
+# verdict <runner exit> <log>: judges the runner's own per-file line. A blocked,
+# skipped or missing example is a failure here, never a pass.
+verdict() {
+  v_line=$(grep "^SPEC FILE VERDICT: $SPEC " "$2" | tail -n 1)
+  [ -n "$v_line" ] || { printf 'FAIL — the runner reported no verdict for %s (exit %s)\n' "$SPEC" "$1"; return 1; }
+  v_want="outcome=OK declared>=$EXPECTED executed=$EXPECTED passed=$EXPECTED failed=0 skipped=0 blocked=0 dropped=0"
+  case "$v_line" in
+    *" $v_want"*) ;;
+    *) printf 'FAIL — %s\n' "${v_line#SPEC FILE VERDICT: }"; return 1 ;;
+  esac
+  [ "$1" -eq 0 ] || { printf 'FAIL — examples passed but the runner exited %s\n' "$1"; return 1; }
+}
+
+selftest() {
+  s_log=$(mktemp) || error "no temporary file"
+  s_n=0
+  while IFS='|' read -r s_want s_rc s_text; do
+    printf '%s\n' "$s_text" >"$s_log"
+    if verdict "$s_rc" "$s_log" >/dev/null; then s_got=pass; else s_got=fail; fi
+    [ "$s_got" = "$s_want" ] || { rm -f "$s_log"; printf 'FAIL — selftest: wanted %s for: %s %s\n' "$s_want" "$s_rc" "$s_text"; exit 1; }
+    s_n=$((s_n + 1))
+  done <<CASES
+pass|0|SPEC FILE VERDICT: $SPEC outcome=OK declared>=2 executed=2 passed=2 failed=0 skipped=0 blocked=0 dropped=0
+fail|1|SPEC FILE VERDICT: $SPEC outcome=OK declared>=2 executed=2 passed=2 failed=0 skipped=0 blocked=0 dropped=0
+fail|0|SPEC FILE VERDICT: $SPEC outcome=OK declared>=2 executed=2 passed=0 failed=0 skipped=0 blocked=2 dropped=0
+fail|0|SPEC FILE VERDICT: $SPEC outcome=OK declared>=2 executed=1 passed=1 failed=0 skipped=0 blocked=0 dropped=0
+fail|1|SPEC FILE VERDICT: $SPEC outcome=ERROR declared>=2 executed=2 passed=1 failed=1 skipped=0 blocked=0 dropped=0
+fail|0|SPEC FILE VERDICT: test/other_spec.spl outcome=OK declared>=2 executed=2 passed=2 failed=0 skipped=0 blocked=0 dropped=0
+fail|0|
+CASES
+  rm -f "$s_log"
+  printf 'selftest: %s fixture(s)\n' "$s_n"
+}
+
+only_selftest=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --simple) [ $# -ge 2 ] || error "--simple needs a path"; simple=$2; shift 2 ;;
+    --selftest) only_selftest=1; shift ;;
+    *) error "unknown argument $1" ;;
+  esac
+done
+selftest
+if [ "$only_selftest" -eq 1 ]; then printf 'PASS — selftest only, no container was started\n'; exit 0; fi
+
+[ "$(uname -s)" = Linux ] || error "Linux is required"
+[ "$(id -u)" -ne 0 ] || error "run it as an ordinary user: the provider's Podman mode is rootless"
+for tool in podman ldd ip; do command -v "$tool" >/dev/null 2>&1 || error "$tool is missing"; done
+simple=$(readlink -f -- "$simple" 2>/dev/null) || error "no Simple executable"
+[ -x "$simple" ] || error "no Simple executable"
+[ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ] || error "rootless Podman does not answer"
+host_address=$(ip -4 -o addr show scope global | awk 'NR == 1 { split($4, a, "/"); print a[1] }')
+[ -n "$host_address" ] || error "this host has no non-loopback IPv4 address"
+
+work=$(mktemp -d) || error "no temporary directory"
+tag="$IMAGE_NAME:$$"
+owned() { podman ps -aq --filter label=io.simpleorch.pod_uid --filter "ancestor=$tag"; podman network ls -q --filter name=simplenet-; }
+before=$(owned | sort)
+cleanup() {
+  for c in $(podman ps -aq --filter "ancestor=$tag" 2>/dev/null); do podman rm -f "$c" >/dev/null 2>&1; done
+  podman image rm -f "$tag" >/dev/null 2>&1
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+# The image: executable, loader and libraries at their own paths, and sources.
+mkdir -p "$work/ctx/simple/bin" "$work/ctx/simple/src/app/game_suite" "$work/ctx/simple/test/fixtures/container" || exit 1
+cp "$simple" "$work/ctx/simple/bin/simple" &&
+  cp -R "$ROOT/src/lib" "$work/ctx/simple/src/lib" &&
+  cp "$ROOT/src/app/game_suite/signal_relay_peer.spl" "$work/ctx/simple/src/app/game_suite/" &&
+  cp "$ROOT/test/fixtures/container/peer_network_probe.spl" "$work/ctx/simple/test/fixtures/container/" ||
+  error "cannot stage the image"
+ldd "$simple" >"$work/ldd" 2>&1 || error "ldd cannot read $simple"
+! grep -q 'not found' "$work/ldd" || error "a shared library of $simple is missing"
+for library in $(grep -oE '/[^ ]+' "$work/ldd" | sort -u); do
+  mkdir -p "$work/ctx$(dirname "$library")" && cp -L "$library" "$work/ctx$library" || error "cannot stage $library"
+done
+chmod -R a+rX "$work/ctx"
+printf 'FROM scratch\nCOPY . /\n' >"$work/Containerfile"
+podman build --quiet --network none -t "$tag" -f "$work/Containerfile" "$work/ctx" >"$work/build.log" 2>&1 || {
+  tail -n 20 "$work/build.log"; error "the image does not build"; }
+digest=$(podman image inspect --format '{{.Digest}}' "$tag") || error "the image has no digest"
+printf 'image %s@%s simple %s host %s podman %s\n' "$IMAGE_NAME" "$digest" "$simple" "$host_address" "$(podman --version)"
+
+cd "$ROOT" || exit 1
+SIMPLE_PAIR_IMAGE="$IMAGE_NAME@$digest" SIMPLE_PAIR_SIMPLE="$simple" SIMPLE_PAIR_HOST_ADDRESS="$host_address" \
+  SIMPLE_PAIR_UID=$(id -u) SIMPLE_PAIR_GID=$(id -g) \
+  timeout 900 "$simple" test "$SPEC" --timeout 840 >"$work/run.log" 2>&1
+rc=$?
+grep -v 'W-STR-BRACE\|visibility-warning\|gc-warning' "$work/run.log" | tail -n 400
+verdict "$rc" "$work/run.log" || exit 1
+after=$(owned | sort)
+[ "$before" = "$after" ] || { printf 'FAIL — left behind: %s\n' "$(printf '%s' "$after" | tr '\n' ' ')"; exit 1; }
+printf 'PASS — %s example(s) passed, 0 failed, 0 blocked, 0 leftovers\n' "$EXPECTED"
