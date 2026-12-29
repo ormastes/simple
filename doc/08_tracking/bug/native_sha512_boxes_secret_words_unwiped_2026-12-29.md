@@ -47,7 +47,8 @@ Evidence, same compiler and host as above:
 Still open:
 
 - SimpleOS, bare-metal and wasm builds do not pack `[u64]` arrays at all (`packed_f64_lane_target_v1`), so wide words
-  are probably still boxed there. Found by source review, not run.
+  are probably still boxed there. Found by source review, not run. Measured since for the SimpleOS lowering:
+  [freestanding_u64_literal_arrays_box_wide_words_2026-12-29.md](freestanding_u64_literal_arrays_box_wide_words_2026-12-29.md).
 - `src/os/crypto/ed25519.spl` is a separate signer, used by the SimpleOS `sshd` and others. It wipes nothing: the seed
   hash, clamped key and nonce all stay in memory. `src/os` is frozen here, so the fix belongs in `simple-os`.
 - The Ed25519 curve workspaces are created with `[0u64; n]`, which rc.87 does not pack. They are safe there only because
