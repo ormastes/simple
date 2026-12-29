@@ -12,10 +12,48 @@ use lib.nogc_async_mut.package.installer.types (InstallerConfig, InstallerResult
 use lib.nogc_async_mut.package.installer.staging (create_staging_dir, clean_staging_dir, staging_dir)
 
 
+fn _strip_control_chars(s: text) -> text:
+    var parts: [text] = []
+    for ch in s:
+        if ch == "\0" or ch == "\r" or ch == "\n":
+            parts.push(" ")
+        else:
+            parts.push(ch)
+    parts.join("")
+
+fn _is_safe_pkg_token(s: text) -> bool:
+    if s == "" or s.starts_with("-") or s.contains("/") or s.contains("\\") or s.contains(".."):
+        return false
+    for ch in s:
+        if ch == "\0" or ch == "\r" or ch == "\n" or ch == " " or ch == "\t":
+            return false
+    true
+
+fn _is_safe_shell_version(s: text) -> bool:
+    if s == "":
+        return false
+    for ch in s:
+        val ok = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or
+            (ch >= "0" and ch <= "9") or ch == "." or ch == "-" or ch == "+" or ch == "_" or ch == "~" or ch == ":"
+        if not ok:
+            return false
+    true
+
 fn build_with_dpkg(config: InstallerConfig) -> InstallerResult:
     """Build a .deb package using dpkg-deb directly."""
 
     val platform = InstallerPlatform.Deb
+
+    if (not _is_safe_pkg_token(config.package_name) or
+            not _is_safe_pkg_token(config.version) or
+            not _is_safe_pkg_token(config.architecture) or
+            not _is_safe_shell_version(config.version)):
+        return InstallerResult(
+            platform: platform,
+            success: false,
+            output_path: "",
+            message: "Invalid package metadata token in installer config"
+        )
 
     # Create staging directory with unix layout
     val staging_result = create_staging_dir(config, platform)
@@ -73,14 +111,14 @@ fn create_control_file(config: InstallerConfig, staging_path: text):
     val (size_out, _, _) = process_run("du", ["-sk", "{staging_path}/usr"])
     val size = size_out.split("\t")[0].trim()
 
-    var control = "Package: {config.package_name}\n"
-    control = control + "Version: {config.version}\n"
+    var control = "Package: {_strip_control_chars(config.package_name)}\n"
+    control = control + "Version: {_strip_control_chars(config.version)}\n"
     control = control + "Section: devel\n"
     control = control + "Priority: optional\n"
-    control = control + "Architecture: {config.architecture}\n"
-    control = control + "Maintainer: {config.maintainer}\n"
-    control = control + "Homepage: {config.homepage}\n"
-    control = control + "Description: {config.description}\n"
+    control = control + "Architecture: {_strip_control_chars(config.architecture)}\n"
+    control = control + "Maintainer: {_strip_control_chars(config.maintainer)}\n"
+    control = control + "Homepage: {_strip_control_chars(config.homepage)}\n"
+    control = control + "Description: {_strip_control_chars(config.description)}\n"
     control = control + " The Simple programming language - a modern, fast, and expressive language\n"
     control = control + " designed for clarity and productivity.\n"
     control = control + "Depends: libc6 (>= 2.31)\n"
@@ -91,6 +129,7 @@ fn create_control_file(config: InstallerConfig, staging_path: text):
 
 fn create_postinst(config: InstallerConfig, staging_path: text):
     """Create post-installation script."""
+    val safe_ver = if _is_safe_shell_version(config.version): config.version else: "unknown"
     var script = "#!/bin/bash\n"
     script = script + "set -e\n\n"
     script = script + "mkdir -p /var/cache/simple\n"
@@ -98,7 +137,7 @@ fn create_postinst(config: InstallerConfig, staging_path: text):
     script = script + "if [ -x \"$(command -v ldconfig)\" ]; then\n"
     script = script + "    ldconfig\n"
     script = script + "fi\n\n"
-    script = script + "echo \"Simple Language {config.version} installed successfully!\"\n"
+    script = script + "echo \"Simple Language {safe_ver} installed successfully!\"\n"
 
     file_write("{staging_path}/DEBIAN/postinst", script)
     val (_, _, _) = process_run("chmod", ["755", "{staging_path}/DEBIAN/postinst"])
