@@ -238,8 +238,6 @@ fn _parse_mobile_package_args(args: [text], spm_plan: bool) -> Result<(MobileBui
     if spm_plan:
         if not gui_explicit:
             return Err("Missing required --renderer=tauri")
-        if not dry_run:
-            return Err("SPM app packaging currently requires --dry-run; native artifact production is unavailable")
         if format != "":
             if target == MobilePlatformTarget.Android and not ["aab", "apk"].contains(format):
                 return Err("Android packaging format must be 'aab' or 'apk'")
@@ -383,6 +381,15 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
         ios_spec.device_family = ov.device_family_override
         manifest.ios = ios_spec
 
+    val project = manifest.gui.project
+    if spm_plan and project == "" and not req.dry_run:
+        return _err_result(false, ["SPM app packaging requires --dry-run for an app without gui.project; there is no shell project to build"])
+    if project != "":
+        val problem = _shell_project_problem(req, project)
+        if problem != "":
+            return _err_result(req.dry_run, [problem])
+        manifest = _with_environment_signing(req, manifest)
+
     if format != "":
         if req.target == MobilePlatformTarget.Android:
             var android = manifest.android
@@ -399,9 +406,15 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
             Ok(_): "package plan failed"
             Err(e): e
         return _err_result(req.dry_run, [err_msg])
-    val plan = match plan_res:
+    var plan = match plan_res:
         Ok(v): v
         Err(e): return _err_result(req.dry_run, [e])
+    if project != "":
+        # The project's own compiler resolves imports. The app may live outside
+        # the repository that holds the standard library.
+        var closure = plan.closure
+        closure.unresolved = []
+        plan.closure = closure
 
     if spm_plan and not plan.closure.entry_exists_on_disk:
         return _err_result(req.dry_run, ["Application entry not found: {manifest.application.entry}"])
@@ -427,6 +440,9 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
             warnings: validation.warnings,
             summary: "Mobile package validation failed: " + validation.errors.join("; ")
         )
+
+    if project != "":
+        return _package_shell_project(req, manifest, plan, validation.warnings, plat_lbl, backend_lbl, exec_lbl)
 
     var planned_files: [text] = []
     var staged_sources: [text] = []
@@ -568,6 +584,78 @@ pub fn run_mobile_package_cli(args: [text], spm_plan: bool = false) -> MobileCli
         warnings: validation.warnings,
         summary: summary
     )
+
+# An app with its own shell project is built by that project, so the artifact is
+# the one its tests and checks cover. SPM only fixes the inputs and the output.
+fn _shell_project_problem(req: MobileBuildRequest, project: text) -> text:
+    if req.gui != MobileGuiChoice.Tauri:
+        return "gui.project is a Tauri shell; pass --gui tauri (or --renderer=tauri)"
+    if not req.release:
+        return "An app with gui.project is packaged only with --release"
+    if not file_exists("{project}/scripts/package.shs"):
+        return "gui.project has no scripts/package.shs: {project}"
+    ""
+
+# Signing secrets stay outside the repository: the manifest may leave them out
+# and the environment names them. The validator still refuses when both are missing.
+fn _with_environment_signing(req: MobileBuildRequest, manifest: MobilePackageManifest) -> MobilePackageManifest:
+    var out = manifest
+    if req.target == MobilePlatformTarget.Android:
+        val key_file = env_get("SIMPLE_ANDROID_KEYSTORE_PROPERTIES")
+        if key_file != "" and file_exists(key_file):
+            var android = out.android
+            android.keystore_path = "SIMPLE_ANDROID_KEYSTORE_PROPERTIES"
+            android.keystore_alias = "SIMPLE_ANDROID_KEYSTORE_PROPERTIES"
+            out.android = android
+    elif env_get("APPLE_DEVELOPMENT_TEAM") != "":
+        var ios = out.ios
+        ios.development_team = "APPLE_DEVELOPMENT_TEAM"
+        out.ios = ios
+    out
+
+fn _package_shell_project(
+    req: MobileBuildRequest,
+    manifest: MobilePackageManifest,
+    plan: MobilePackagePlan,
+    warnings: [text],
+    plat_lbl: text,
+    backend_lbl: text,
+    exec_lbl: text
+) -> MobileCliResult:
+    val is_android = req.target == MobilePlatformTarget.Android
+    val format = if is_android then manifest.android.package_format else manifest.ios.package_format
+    var argv = ["{manifest.gui.project}/scripts/package.shs", "--target", plat_lbl, "--format", format,
+        "--id", manifest.application.id, "--version", manifest.application.version, "--out", plan.output_artifact]
+    if req.allow_unsigned_dev:
+        argv.push("--unsigned")
+    val command = "sh " + argv.join(" ")
+    var problem = ""
+    if not req.dry_run:
+        val (stdout, stderr, code) = process_run("sh", argv)
+        if code != 0:
+            problem = "Mobile build failed (exit={code}): {_last_lines(stdout + stderr, 8)}"
+        elif not file_exists(plan.output_artifact):
+            problem = "Mobile build reported success but left no artifact: {plan.output_artifact}"
+    MobileCliResult(
+        exit_code: if problem == "" then 0 else 1,
+        ok: problem == "",
+        dry_run: req.dry_run,
+        platform_label: plat_lbl,
+        backend_label: backend_lbl,
+        execution_label: exec_lbl,
+        output_artifact: plan.output_artifact,
+        generated_files: [],
+        staged_source_files: [],
+        commands: [command],
+        errors: if problem == "" then [] else [problem],
+        warnings: warnings,
+        summary: if problem == "" then _format_summary(plan, [], [command]) else problem
+    )
+
+fn _last_lines(body: text, count: i64) -> text:
+    val lines = body.trim().split("\n")
+    val from = if lines.len() > count then lines.len() - count else 0
+    lines[from:].join("\n")
 
 fn _load_manifest_for_request(req: MobileBuildRequest, spm_plan: bool) -> Result<MobilePackageManifest, text>:
     if file_exists(req.manifest_path):
