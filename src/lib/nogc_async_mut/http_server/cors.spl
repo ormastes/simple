@@ -95,6 +95,10 @@ pub fn cors_handler(request: HttpRequestData,
     if origin == "":
         return PhaseResult.Continue
 
+    # Reject control characters in Origin to prevent header injection
+    if _cors_has_ctrl(origin):
+        return PhaseResult.Error(403, "Origin not allowed")
+
     # Validate origin against allowlist
     if not is_origin_allowed(origin, config.allowed_origins):
         return PhaseResult.Error(403, "Origin not allowed")
@@ -129,23 +133,25 @@ pub fn handle_preflight(origin: text, request: HttpRequestData,
 
     Returns a 204 No Content response with full CORS headers in the headers slot.
     """
-    val methods = join_list(config.allowed_methods, ", ")
-    val hdr_names = join_list(config.allowed_headers, ", ")
-    val max_age = "{config.max_age_seconds}"
+    val safe_origin = _cors_sanitize_header_value(origin)
+    val methods = _cors_sanitize_header_value(join_list(config.allowed_methods, ", "))
+    val hdr_names = _cors_sanitize_header_value(join_list(config.allowed_headers, ", "))
+    val safe_max_age = if config.max_age_seconds < 0: 0 else: config.max_age_seconds
+    val max_age = "{safe_max_age}"
 
     var hdrs: [(text, text)] = []
-    hdrs.push(("Access-Control-Allow-Origin", origin))
-    if origin != "*":
+    hdrs.push(("Access-Control-Allow-Origin", safe_origin))
+    if safe_origin != "*":
         hdrs.push(("Vary", "Origin"))
     hdrs.push(("Access-Control-Allow-Methods", methods))
     hdrs.push(("Access-Control-Allow-Headers", hdr_names))
     hdrs.push(("Access-Control-Max-Age", max_age))
 
-    if config.allow_credentials:
+    if config.allow_credentials and safe_origin != "*":
         hdrs.push(("Access-Control-Allow-Credentials", "true"))
 
     if config.expose_headers.len() > 0:
-        val exposed = join_list(config.expose_headers, ", ")
+        val exposed = _cors_sanitize_header_value(join_list(config.expose_headers, ", "))
         hdrs.push(("Access-Control-Expose-Headers", exposed))
 
     PhaseResult.Respond(204, "No Content", hdrs, "")
@@ -159,16 +165,17 @@ pub fn build_cors_headers(origin: text, config: CorsConfig) -> [(text, text)]:
 
     Returns headers as a list of (name, value) pairs for the PhaseResult.Respond slot.
     """
+    val safe_origin = _cors_sanitize_header_value(origin)
     var parts: [(text, text)] = []
-    parts.push(("Access-Control-Allow-Origin", origin))
-    if origin != "*":
+    parts.push(("Access-Control-Allow-Origin", safe_origin))
+    if safe_origin != "*":
         parts.push(("Vary", "Origin"))
 
-    if config.allow_credentials:
+    if config.allow_credentials and safe_origin != "*":
         parts.push(("Access-Control-Allow-Credentials", "true"))
 
     if config.expose_headers.len() > 0:
-        val exposed = join_list(config.expose_headers, ", ")
+        val exposed = _cors_sanitize_header_value(join_list(config.expose_headers, ", "))
         parts.push(("Access-Control-Expose-Headers", exposed))
 
     parts
@@ -194,7 +201,9 @@ pub fn is_origin_allowed(origin: text, allowed: [text]) -> bool:
     Rejects the "null" origin regardless of allowlist to prevent
     sandboxed-iframe CSRF.
     """
-    if origin == "null":
+    if _cors_has_ctrl(origin):
+        return false
+    if origin.trim().lower() == "null":
         return false
     for entry in allowed:
         if entry == "*":
@@ -206,6 +215,34 @@ pub fn is_origin_allowed(origin: text, allowed: [text]) -> bool:
 # ============================================================================
 # Helpers
 # ============================================================================
+
+fn _cors_has_ctrl(value: text) -> bool:
+    val n = value.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i).to_i64()
+        if (b < 32 and b != 9) or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _cors_sanitize_header_value(value: text) -> text:
+    if not _cors_has_ctrl(value):
+        return value
+    val n = value.byte_len()
+    var parts: [text] = []
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val b = value.byte_at(i).to_i64()
+        if (b < 32 and b != 9) or b == 127:
+            if i > start:
+                parts.push(value.slice(start, i))
+            start = i + 1
+        i = i + 1
+    if start < n:
+        parts.push(value.slice(start, n))
+    parts.join("")
 
 fn join_list(items: [text], separator: text) -> text:
     """Join a list of strings with a separator."""

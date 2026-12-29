@@ -24,7 +24,47 @@ The bulk download handler recognizes:
 """
 
 use std.http_server.types.{HttpRequestData, HttpResponseData}
+use std.http_server.static_file.{static_file_real_path}
 use std.nogc_async_mut.io.file_ops.{file_read_text, file_read_bytes, file_exists, file_size}
+
+val _MAX_ARCHIVE_FILES: i64 = 128
+val _MAX_ARCHIVE_FILE_BYTES: i64 = 67108864
+val _MAX_ARCHIVE_TOTAL_BYTES: i64 = 134217728
+
+fn _is_safe_archive_entry(name: text) -> bool:
+    """Reject traversal, absolute paths, drive letters, backslashes, NUL, controls, and encoded escapes."""
+    val n = name.byte_len()
+    if n == 0 or n > 1024:
+        return false
+    val b0 = name.byte_at(0).to_i64()
+    if b0 == 47 or b0 == 92:
+        return false
+    # Reject drive letters like "C:foo"
+    if n >= 2 and name.byte_at(1).to_i64() == 58:
+        val lower0 = if b0 >= 65 and b0 <= 90: b0 + 32 else: b0
+        if lower0 >= 97 and lower0 <= 122:
+            return false
+    var i: i64 = 0
+    while i < n:
+        val b = name.byte_at(i).to_i64()
+        if b < 32 or b == 127 or b == 92:
+            return false
+        i = i + 1
+    val lower = name.lower()
+    if lower.contains("%00") or lower.contains("%2e") or lower.contains("%2f") or lower.contains("%5c"):
+        return false
+    val parts = name.split("/")
+    for seg in parts:
+        if seg == "" or seg == "." or seg == "..":
+            return false
+    true
+
+fn _resolve_safe_archive_path(root: text, name: text) -> text:
+    """Return canonical path inside `root` for a safe relative archive entry, or \"\"."""
+    if root == "" or not _is_safe_archive_entry(name):
+        return ""
+    val candidate = if root.ends_with("/"): root + name else: root + "/" + name
+    static_file_real_path(root, candidate)
 
 # ============================================================================
 # Multi-File Download Response Builder
@@ -71,12 +111,23 @@ class MultipartResponse:
         val file_names = split_comma(files_param)
         if file_names.len() == 0:
             return error_response(400, "Bad Request", "No files specified")
+        if file_names.len() > _MAX_ARCHIVE_FILES:
+            return error_response(400, "Bad Request", "Too many files requested")
 
-        # Validate all files exist
+        # Validate all entries stay inside root, exist, and respect archive size caps
+        var total_bytes: i64 = 0
         for name in file_names:
-            val full_path = self.root + "/" + name
-            if not file_exists(full_path):
+            if not _is_safe_archive_entry(name):
+                return error_response(400, "Bad Request", "Invalid file path")
+            val resolved = _resolve_safe_archive_path(self.root, name)
+            if resolved == "" or not file_exists(resolved):
                 return error_response(404, "Not Found", "File not found: {name}")
+            val fsize = file_size(resolved)
+            if fsize < 0:
+                return error_response(404, "Not Found", "File not found: {name}")
+            if fsize > _MAX_ARCHIVE_FILE_BYTES or fsize > _MAX_ARCHIVE_TOTAL_BYTES - total_bytes:
+                return error_response(413, "Payload Too Large", "Archive size limit exceeded")
+            total_bytes = total_bytes + fsize
 
         if format == "tar":
             return self.build_tar_response(file_names)
@@ -98,13 +149,25 @@ class MultipartResponse:
         Returns:
             HttpResponseData with body_bytes containing the ZIP archive
         """
+        if file_names.len() > _MAX_ARCHIVE_FILES:
+            return error_response(400, "Bad Request", "Too many files requested")
         var archive: [u8] = []
         var central_dir: [u8] = []
         var offset: i64 = 0
+        var total_bytes: i64 = 0
 
         for name in file_names:
-            val full_path = self.root + "/" + name
+            if not _is_safe_archive_entry(name):
+                return error_response(400, "Bad Request", "Invalid file path")
+            val full_path = _resolve_safe_archive_path(self.root, name)
+            if full_path == "":
+                return error_response(404, "Not Found", "File not found: {name}")
             val fsize = file_size(full_path)
+            if fsize < 0:
+                return error_response(404, "Not Found", "File not found: {name}")
+            if fsize > _MAX_ARCHIVE_FILE_BYTES or fsize > _MAX_ARCHIVE_TOTAL_BYTES - total_bytes:
+                return error_response(413, "Payload Too Large", "Archive size limit exceeded")
+            total_bytes = total_bytes + fsize
             val data = file_read_bytes(full_path)
 
             # Local file header (30 + name_len bytes)
@@ -244,11 +307,23 @@ class MultipartResponse:
         Returns:
             HttpResponseData with body_bytes containing the TAR archive
         """
+        if file_names.len() > _MAX_ARCHIVE_FILES:
+            return error_response(400, "Bad Request", "Too many files requested")
         var archive: [u8] = []
+        var total_bytes: i64 = 0
 
         for name in file_names:
-            val full_path = self.root + "/" + name
+            if not _is_safe_archive_entry(name):
+                return error_response(400, "Bad Request", "Invalid file path")
+            val full_path = _resolve_safe_archive_path(self.root, name)
+            if full_path == "":
+                return error_response(404, "Not Found", "File not found: {name}")
             val fsize = file_size(full_path)
+            if fsize < 0:
+                return error_response(404, "Not Found", "File not found: {name}")
+            if fsize > _MAX_ARCHIVE_FILE_BYTES or fsize > _MAX_ARCHIVE_TOTAL_BYTES - total_bytes:
+                return error_response(413, "Payload Too Large", "Archive size limit exceeded")
+            total_bytes = total_bytes + fsize
             val data = file_read_bytes(full_path)
 
             # 512-byte USTAR header
@@ -474,15 +549,20 @@ fn to_octal(n: i64) -> text:
     Note: returns variable-width octal. For TAR USTAR fields, callers
     use tar_write_field which null-pads to the required width.
     """
-    if n == 0:
+    if n <= 0:
         return "0"
-    var result = ""
+    var rev: [text] = []
     var v = n
     while v > 0:
         val digit = v % 8
-        result = "{digit}" + result
+        rev.push("{digit}")
         v = v / 8
-    result
+    var parts: [text] = []
+    var i = rev.len() - 1
+    while i >= 0:
+        parts.push(rev[i])
+        i = i - 1
+    parts.join("")
 
 fn to_octal_padded(n: i64, width: i64) -> text:
     """Convert an integer to a zero-padded octal string of the given width.
@@ -490,7 +570,14 @@ fn to_octal_padded(n: i64, width: i64) -> text:
     USTAR convention: octal fields are right-justified, zero-padded on the left.
     For example, to_octal_padded(420, 7) returns "0000644".
     """
-    var raw = to_octal(n)
-    while raw.len() < width:
-        raw = "0" + raw
-    raw
+    val raw = to_octal(n)
+    val pad_count = width - raw.len()
+    if pad_count <= 0:
+        return raw
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < pad_count:
+        parts.push("0")
+        i = i + 1
+    parts.push(raw)
+    parts.join("")
