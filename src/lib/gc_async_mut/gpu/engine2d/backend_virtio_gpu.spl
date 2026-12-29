@@ -21,7 +21,7 @@
 #   backend.present()
 
 use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend, Engine2DExtended, Engine2DReadback, engine2d_readback, engine2d_readback_with_handle}
-use std.gpu.engine2d.color.{rgba, rgb, color_r, color_g, color_b, color_a, blend}
+use std.gpu.engine2d.color.{rgba, rgb, color_r, color_g, color_b, color_a, blend, blend_solid}
 use std.gpu.engine2d.glyph.{glyph_data, glyph_height, glyph_advance, render_text_to_buffer}
 use std.common.string_core.{char_from_code}
 use std.gpu.engine2d.virtio_gpu_surface.{VirtioGpu2DSurface}
@@ -33,7 +33,7 @@ use std.gpu.engine2d.backend_emu.{
     emu_draw_polygon_filled, emu_draw_polyline,
     emu_draw_rect_thick, emu_draw_circle_thick, emu_draw_rounded_rect_outline,
     emu_draw_gradient_rect_h, emu_draw_radial_gradient,
-    emu_draw_rect_blend, emu_draw_image_blend,
+    emu_draw_image_blend,
     emu_draw_image_scaled,
     emu_draw_triangle_outline,
     emu_draw_blur_rect, emu_draw_shadow_rect,
@@ -196,7 +196,7 @@ impl RenderBackend for VirtioGpuBackend:
 
     me draw_rect_filled(x: i32, y: i32, w: i32, h: i32, color: u32):
         if color < 0xFF000000u32:
-            emu_draw_rect_blend(self, x, y, w, h, color)
+            _vg_blend_rect(self, x, y, w, h, color)
             return
         var row = y
         while row < y + h:
@@ -369,7 +369,7 @@ impl RenderBackend for VirtioGpuBackend:
         emu_draw_radial_gradient(self, cx, cy, r, center_color, edge_color)
 
     me draw_rect_blend(x: i32, y: i32, w: i32, h: i32, color: u32):
-        emu_draw_rect_blend(self, x, y, w, h, color)
+        _vg_blend_rect(self, x, y, w, h, color)
 
     me draw_image_blend(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
         emu_draw_image_blend(self, x, y, w, h, pixels)
@@ -494,6 +494,23 @@ fn total_pixels_to_bytes(width: i32, height: i32) -> u64:
 # ============================================================================
 # Line Drawing
 # ============================================================================
+
+fn _vg_blend_rect(mut backend: VirtioGpuBackend, x: i32, y: i32, w: i32, h: i32, color: u32):
+    """Blend in place: a smooth corner is many fills of one pixel, and each would
+    copy the whole frame through the default region read."""
+    if w <= 0 or h <= 0 or color_a(color) == 0:
+        return
+    val x0 = if x > 0: x else: 0
+    val y0 = if y > 0: y else: 0
+    val x1 = if x.to_i64() + w.to_i64() < backend.w.to_i64(): x + w else: backend.w
+    val y1 = if y.to_i64() + h.to_i64() < backend.h.to_i64(): y + h else: backend.h
+    var py = y0
+    while py < y1:  # cpu-lane-loop-ok: this backend has no other way to its pixels
+        var px = x0
+        while px < x1:  # cpu-lane-loop-ok: as above
+            _vg_set_pixel(backend, px, py, blend_solid(color, _vg_get_pixel(backend, px, py)))
+            px = px + 1
+        py = py + 1
 
 fn _vg_hline(backend: VirtioGpuBackend, x: i32, y: i32, length: i32, color: u32):
     """Draw a horizontal line from (x, y) for `length` pixels."""
