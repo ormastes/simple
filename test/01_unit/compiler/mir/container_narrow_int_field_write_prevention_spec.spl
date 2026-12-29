@@ -1,0 +1,221 @@
+# @cover src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Writes to narrow-integer container fields keep declared element width
+
+Prevention spec for `llvm_nested_array_literal_keeps_wide_elements_2026-12-23`
+(`blk_code_field_write`). Verifies that `int_stored_value_v1` resolves
+declared field, index, tuple-index, and unwrap chains (`h.xs.push(b)`,
+`h.xs.insert(0, b)`, `h.xs[0] = b`, nested `h.grid[0].push(b)`,
+`h.grid[0][0] = b`, chained `outer.inner.xs.push(b)`, `arr[0].xs.push(b)`,
+`oh!.xs.push(b)`, `oh!.grid[0].push(b)`, `h.opt_xs!.push(b)`, `self.xs.push(b)`,
+cross-module imported structs, and dict/tuple container chains) across signed
+and unsigned narrow integer widths (`i8`, `u8`, `i16`, `u16`, `i32`, `u32`),
+while leaving `i64` fields and untyped `list` fields untouched.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val FIELD_FIXTURE_EXPECTED = "push [1, 1]\ninsert [1, 1]\nstore [1]\nbytes [1, 44]\n"
+
+val ANN_KEPT_EXPECTED = "repeat [1, 1]\nlocals [1, 1, 1]\nif [1, 1]\nnested [[1, 44], [2], [44, 44]]\nbytes [1, 44]\nstore [1, 1]\ncopy [1, 2, 1]\nfield [1, 1]\nloop [1, 1]\n"
+
+val NARROW_FIELD_MATRIX_SRC = """
+struct NarrowWidths:
+    s8: [i8]
+    u8s: [u8]
+    s16: [i16]
+    u16s: [u16]
+    s32: [i32]
+    u32s: [u32]
+
+struct Grids:
+    i32_grid: [[i32]]
+    u8_grid: [[u8]]
+
+struct Inner:
+    xs: [i32]
+    grid: [[i32]]
+    opt_xs: [i32]?
+    items: list
+
+impl Inner:
+    me add_narrow(b: i64):
+        self.xs.push(b)
+        self.xs[0] = b
+
+struct Outer:
+    inner: Inner
+
+struct Maps:
+    d: Dict<text, i32>
+    da: Dict<text, [i32]>
+
+struct Controls:
+    wide: [i64]
+    dyn_list: list
+
+fn id(n: i64) -> i64: n
+
+fn main() -> i64:
+    val b = id(4294967297)
+    val b_hi = id(6442450945)
+    val n200 = id(200)
+    val n300 = id(300)
+    val n40k = id(40000)
+    val n70k = id(70000)
+
+    var w = NarrowWidths(s8: [1], u8s: [1], s16: [1], u16s: [1], s32: [1], u32s: [1])
+    w.s8.push(n200)
+    w.s8.insert(0, n300)
+    w.s8[1] = n200
+    w.u8s.push(n300)
+    w.u8s.insert(0, n200)
+    w.u8s[1] = n300
+    w.s16.push(n40k)
+    w.s16.insert(0, n70k)
+    w.s16[1] = n40k
+    w.u16s.push(n70k)
+    w.u16s.insert(0, n40k)
+    w.u16s[1] = n70k
+    w.s32.push(b)
+    w.s32.insert(0, b_hi)
+    w.s32[1] = b
+    w.u32s.push(b)
+    w.u32s.insert(0, b_hi)
+    w.u32s[1] = b
+    print "s8 {w.s8}"
+    print "u8 {w.u8s}"
+    print "s16 {w.s16}"
+    print "u16 {w.u16s}"
+    print "s32 {w.s32}"
+    print "u32 {w.u32s}"
+
+    var g = Grids(i32_grid: [[5]], u8_grid: [[5]])
+    g.i32_grid[0].push(b)
+    g.i32_grid[0][0] = b
+    g.i32_grid.push([b])
+    g.u8_grid[0].push(n300)
+    g.u8_grid[0][0] = n300
+    g.u8_grid.push([n300])
+    print "i32_grid {g.i32_grid}"
+    print "u8_grid {g.u8_grid}"
+
+    var o = Outer(inner: Inner(xs: [5], grid: [[5]], opt_xs: Some([5]), items: [1]))
+    o.inner.xs.push(b)
+    o.inner.xs[0] = b
+    o.inner.items.push(b)
+    print "chained {o.inner.xs} {o.inner.items}"
+
+    var arr: [Inner] = [Inner(xs: [5], grid: [[5]], opt_xs: Some([5]), items: [1])]
+    arr[0].xs.push(b)
+    arr[0].xs[0] = b
+    arr[0].items.push(b)
+    print "arr_field {arr[0].xs} {arr[0].items}"
+
+    var m = Maps(d: {"a": 1}, da: {"k": [5]})
+    m.d["b"] = b
+    m.d.set("c", b)
+    m.da["k"].push(b)
+    m.da["k"][0] = b
+    print "maps {m.d["b"]} {m.d["c"]} {m.da["k"]}"
+
+    var dm: Dict<text, Inner> = {"k": Inner(xs: [5], grid: [[5]], opt_xs: Some([5]), items: [1])}
+    dm["k"].xs.push(b)
+    dm["k"].xs[0] = b
+    print "dict_struct {dm["k"].xs}"
+
+    var dlocal: Dict<text, [i32]> = {"k": [5]}
+    dlocal["k"].push(b)
+    dlocal["k"][0] = b
+    print "dict_local {dlocal["k"]}"
+
+    var oh: Inner? = Some(Inner(xs: [5], grid: [[5]], opt_xs: Some([5]), items: [1]))
+    oh!.xs.push(b)
+    oh!.xs.insert(0, b)
+    oh!.xs[1] = b
+    oh!.grid[0].push(b)
+    oh!.grid[0][0] = b
+    oh!.opt_xs!.push(b)
+    oh!.items.push(b)
+    print "opt_struct {oh!.xs} {oh!.grid} {oh!.opt_xs!} {oh!.items}"
+
+    var meth = Inner(xs: [5], grid: [[5]], opt_xs: Some([5]), items: [1])
+    meth.add_narrow(b)
+    print "method_self {meth.xs}"
+
+    var tup: (Inner, i64) = (Inner(xs: [5], grid: [[5]], opt_xs: Some([5]), items: [1]), 0)
+    tup.0.xs.push(b)
+    tup.0.xs[0] = b
+    print "tup_struct {tup.0.xs}"
+
+    var c = Controls(wide: [1], dyn_list: [1])
+    c.wide.push(b)
+    c.wide[0] = b
+    c.dyn_list.push(b)
+    c.dyn_list[0] = b
+    print "controls {c.wide} {c.dyn_list}"
+    0
+"""
+
+val NARROW_FIELD_MATRIX_EXPECTED = "s8 [44, -56, -56]\nu8 [200, 44, 44]\ns16 [4464, -25536, -25536]\nu16 [40000, 4464, 4464]\ns32 [-2147483647, 1, 1]\nu32 [2147483649, 1, 1]\ni32_grid [[1, 1], [1]]\nu8_grid [[44, 44], [44]]\nchained [1, 1] [1, 4294967297]\narr_field [1, 1] [1, 4294967297]\nmaps 1 1 [1, 1]\ndict_struct [1, 1]\ndict_local [1, 1]\nopt_struct [1, 1, 1] [[1, 1]] [5, 1] [1, 4294967297]\nmethod_self [1, 1]\ntup_struct [1, 1]\ncontrols [4294967297, 4294967297] [4294967297, 4294967297]\n"
+
+val IMPORTED_MOD_SRC = """
+pub struct HeldMod:
+    xs: [i32]
+    grid: [[i32]]
+    wide: [i64]
+    items: list
+
+pub struct OuterMod:
+    inner: HeldMod
+"""
+
+val IMPORTED_MAIN_SRC = """
+use nf_held_mod.{HeldMod, OuterMod}
+
+fn id(n: i64) -> i64: n
+
+fn main() -> i64:
+    val b = id(4294967297)
+    var h = HeldMod(xs: [1], grid: [[5]], wide: [1], items: [1])
+    h.xs.push(b)
+    h.xs.insert(0, b)
+    h.xs[1] = b
+    h.grid[0].push(b)
+    h.grid[0][0] = b
+    h.wide.push(b)
+    h.items.push(b)
+    print "imp_held {h.xs} {h.grid} {h.wide} {h.items}"
+    var o = OuterMod(inner: HeldMod(xs: [5], grid: [[5]], wide: [1], items: [1]))
+    o.inner.xs.push(b)
+    o.inner.xs[0] = b
+    print "imp_outer {o.inner.xs}"
+    0
+"""
+
+val IMPORTED_EXPECTED = "imp_held [1, 1, 1] [[1, 1]] [1, 4294967297] [1, 4294967297]\nimp_outer [1, 1]\n"
+
+describe "Narrow-integer container field writes, native":
+    if host_os() != "linux":
+        skip("wraps wide integers on narrow-int field push, insert, and index store", "the link line uses Linux linker flags")
+    else:
+        it "passes the vpclean_r2d narrow_field_push fixture":
+            step("Compile and run test/fixtures/repro/vpclean_r2d/narrow_field_push.spl")
+            expect(native_program_output(file_read("test/fixtures/repro/vpclean_r2d/narrow_field_push.spl"), "narrow_field_push_repro")).to_equal(FIELD_FIXTURE_EXPECTED)
+
+        it "passes the vpclean_r2d narrow_annotation_kept fixture":
+            step("Compile and run test/fixtures/repro/vpclean_r2d/narrow_annotation_kept.spl")
+            expect(native_program_output(file_read("test/fixtures/repro/vpclean_r2d/narrow_annotation_kept.spl"), "narrow_annotation_kept_repro")).to_equal(ANN_KEPT_EXPECTED)
+
+        it "wraps wide integers across signed/unsigned widths, nested grids, chained fields, indexed structs, dicts, optionals, methods, and tuples while leaving i64 and list untouched":
+            step("Compile and run the narrow-int container field matrix")
+            expect(native_program_output(NARROW_FIELD_MATRIX_SRC, "narrow_field_matrix_prev")).to_equal(NARROW_FIELD_MATRIX_EXPECTED)
+
+        it "wraps wide integers on imported cross-module struct narrow-int fields":
+            step("Compile and run cross-module imported struct field writes")
+            expect(native_modules_output(["nf_held_mod", "nf_main_mod"], [IMPORTED_MOD_SRC, IMPORTED_MAIN_SRC], "narrow_field_imported_prev")).to_equal(IMPORTED_EXPECTED)
