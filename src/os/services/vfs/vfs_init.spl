@@ -81,6 +81,9 @@ use os.services.vfs.c_nvme_block_adapter.{
 
 # Largest pinned font is 25,125,512 bytes; keep pure-Simple reads bounded.
 val C_FAT32_PATH_READ_BUFFER_MAX: u64 = 33554432
+# SharedFat32Driver.read_bytes caps reads at 16 MiB; reject larger files
+# before open/read so baremetal bump heaps do not burn ~1.5 GiB on truncated blobs.
+val G_VFS_ROOT_FAT32_READ_MAX_BYTES: u64 = 16777216
 # Keep the hosted NVFS root fast path aligned with vfs_dispatch's whole-file
 # ceiling.  This path runs before mount-table dispatch, so corrupt metadata
 # must not be able to request an unbounded kernel allocation here.
@@ -330,7 +333,11 @@ fn _g_vfs_root_read_file_bytes_once(driver: Fat32Core, path: text) -> [u8]:
     if stat_r.is_err():
         log_raw_println("[vfs-root] stat_failed path={path}")
     else:
-        log_raw_println("[vfs-root] stat_ok path={path} size={stat_r.unwrap().size}")
+        val file_size = stat_r.unwrap().size
+        log_raw_println("[vfs-root] stat_ok path={path} size={file_size}")
+        if file_size > G_VFS_ROOT_FAT32_READ_MAX_BYTES:
+            log_raw_println("[vfs-root] read_oversize path={path} size={file_size} max={G_VFS_ROOT_FAT32_READ_MAX_BYTES}")
+            return []
     val open_r = driver.open(path, flags)
     if open_r.is_err():
         log_raw_println("[vfs-root] open_failed path={path}")
@@ -600,18 +607,18 @@ pub fn g_vfs_read_file_bytes(name: text) -> [u8]:
     if g_root_fat32 != nil:
         val root_bytes = g_vfs_root_read_file_bytes(g_root_fat32.unwrap(), g_vfs_root_path(name))
         if root_bytes.len() > 0:
-            return _clone_bytes(root_bytes)
+            return root_bytes
         val root_alias_name = _vfs_exec_disk_alias(name)
         if root_alias_name != name:
             val root_alias_bytes = g_vfs_root_read_file_bytes(g_root_fat32.unwrap(), g_vfs_root_path(root_alias_name))
             if root_alias_bytes.len() > 0:
-                return _clone_bytes(root_alias_bytes)
+                return root_alias_bytes
         val root_name_first = g_vfs_root_path(name)
         val root_alias_first = _vfs_exec_disk_alias(root_name_first)
         if root_alias_first != root_name_first:
             val root_alias_path_bytes = g_vfs_root_read_file_bytes(g_root_fat32.unwrap(), root_alias_first)
             if root_alias_path_bytes.len() > 0:
-                return _clone_bytes(root_alias_path_bytes)
+                return root_alias_path_bytes
     if g_root_nvfs_hosted != nil:
         return _g_vfs_root_nvfs_hosted_read_file_bytes(g_vfs_root_path(name))
     val abs_first = g_vfs_abs_path(name)

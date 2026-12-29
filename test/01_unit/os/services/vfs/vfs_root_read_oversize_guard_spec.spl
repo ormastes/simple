@@ -1,0 +1,31 @@
+# Regression contract for VFS FAT32 root oversize guard, zero-clone read,
+# and ARM64 _heap separation above VirtIO queue / BLK DMA windows.
+
+use std.spec.*
+use std.spec.step
+
+extern fn rt_file_read_text(path: text) -> text?
+
+describe "VFS root oversize guard and ARM64 heap/VirtIO-DMA separation":
+    it "rejects oversize FAT32 root reads before open/read and avoids cloning fresh buffers":
+        step("Inspect src/os/services/vfs/vfs_init.spl")
+        val src = rt_file_read_text("src/os/services/vfs/vfs_init.spl") ?? ""
+        expect(src).to_contain("val G_VFS_ROOT_FAT32_READ_MAX_BYTES: u64 = 16777216")
+        expect(src).to_contain("if file_size > G_VFS_ROOT_FAT32_READ_MAX_BYTES:")
+        expect(src).to_contain("[vfs-root] read_oversize")
+        expect(src).to_contain("max=")
+        expect(src.contains("_clone_bytes(root_bytes)")).to_equal(false)
+        expect(src.contains("_clone_bytes(root_alias_bytes)")).to_equal(false)
+        expect(src.contains("_clone_bytes(root_alias_path_bytes)")).to_equal(false)
+
+    it "places ARM64 _heap in .bss.arm64_heap at 0x52000000 above VirtIO queue and BLK DMA":
+        step("Inspect baremetal_stubs.c and linker.ld")
+        val c_src = rt_file_read_text("examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c") ?? ""
+        val ld_src = rt_file_read_text("examples/09_embedded/simple_os/arch/arm64/linker.ld") ?? ""
+        expect(c_src).to_contain("#define SIMPLEOS_ARM64_HEAP_MIB 640UL")
+        expect(c_src).to_contain("section(\".bss.arm64_heap\")")
+        expect(ld_src).to_contain(".arm64_heap 0x52000000 (NOLOAD)")
+        expect(ld_src).to_contain("*(.bss.arm64_heap*)")
+        expect(ld_src).to_contain(".bss _bss_vma (NOLOAD)")
+        expect(ld_src).to_contain(".stack ALIGN(_ebss, 16) (NOLOAD)")
+        expect(ld_src).to_contain(".heap ALIGN(ADDR(.arm64_heap) + SIZEOF(.arm64_heap), 4K) (NOLOAD)")

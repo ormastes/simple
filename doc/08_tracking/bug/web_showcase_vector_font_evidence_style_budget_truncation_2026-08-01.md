@@ -257,3 +257,10 @@ Not claimed: the compiled-lane showcase cell #3 itself (`examples/06_io/ui/web_r
 - Final `ld.lld` link failed (`WEB_BUILD_EXIT=1`) on two undefined rust-only symbols referenced by `os.hosted.hosted_web_content_session.HostedWebContentSession.cancel_network`: `rt_browser_http_job_cancel` and `rt_browser_http_job_free`.
 - Owner policy decision on the dropped `vector-font-evidence` marker check remains open.
 - Evidence: `doc/08_tracking/evidence/rel100_web_showcase_probe_2026-12-29.md`.
+
+## 2026-12-29: core-C `rt_browser_http_job_*` provider implemented
+
+- Implemented all 7 `rt_browser_http_job_*` symbols in `src/runtime/runtime_core_host_services.c` (+ `src/runtime/runtime.h`) so pure-Simple `core-c-bootstrap` native builds resolve `HostedWebContentSession.cancel_network` without Rust archives.
+- Removed those symbols from `scripts/check/rt_dual_implementation_baseline.txt` and `scripts/check/runtime_link_completeness_allow.sdn`.
+- Verified `web_showcase_vector_font_evidence_style_budget_spec.spl` (2/2 PASS; also documents intentional `REQ-WEB4K-006`/`REQ-WEB4K-007` drop of DOM marker injection), `font_measure_style_budget_spec.spl` (1/1 PASS), and `web_engine_budget_hardening_spec.spl` (4/4 PASS).
+- Remains `verification_pending` until `examples/06_io/ui/web_render_file_gui.spl` is re-built and executed end-to-end with `SIMPLE_WEB_PHASE_TRACE=1`.
