@@ -15,7 +15,13 @@ interpreter of the self-hosted compiler, and its output is compared line by line
 """
 use std.spec.{describe, it, expect, step}
 use std.nogc_sync_mut.io.process_ops.{env_mode_pin_save, env_mode_pin_restore}
-use std.io_runtime.{process_run, env_get, env_set}
+use std.io_runtime.{process_run, env_get, env_set, read_file_text}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
 
 val PROGRAM = "test/fixtures/language/result_member_chain/main.spl"
 
@@ -82,6 +88,24 @@ fn lines_of(output: text) -> [text]:
         if clean != "": kept.push(clean)
     kept
 
+# The program under the HIR interpreter of the self-hosted compiler; its `main`
+# gives the report back instead of printing it.
+fn run_in_hir_interpreter() -> text:
+    val program = read_file_text(PROGRAM).split("fn main() -> i64:")[0]
+    hir_result(program + "fn main() -> text:\n    report()\n")
+
+fn hir_result(source: text) -> text:
+    val module = parse_full_frontend(source, "result_member_chain.spl", "result_member_chain", Logger(level: 0))
+    var lowering = HirLowering.with_filename("result_member_chain.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir error: " + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "not a text"
+        case Err(e): "error: " + e.message
+
 describe "`?.` on a Result, an optional and an unknown receiver":
     it "propagates Err and navigates optionals in the interpreter":
         val outcome = run_in_mode("interpret")
@@ -92,3 +116,50 @@ describe "`?.` on a Result, an optional and an unknown receiver":
         val outcome = run_in_mode("jit")
         expect(lines_of(outcome.0)).to_equal(EXPECTED)
         expect(outcome.2).to_equal(0)
+
+    it "propagates Err and navigates optionals in the self-hosted HIR interpreter":
+        expect(lines_of(run_in_hir_interpreter())).to_equal(EXPECTED)
+
+    it "runs the pending defers before an Err leaves through `?.`, and only then":
+        val source = """
+var T = 0
+fn mark(d: i64):
+    T = T * 10 + d
+class Leaf:
+    size: i64
+fn load(ok: bool) -> Result<Leaf, text>:
+    if ok: Ok(Leaf(size: 4)) else: Err("q")
+fn find(there: bool) -> Leaf?:
+    if there: Some(Leaf(size: 4)) else: None
+fn on_result(ok: bool) -> Result<i64, text>:
+    defer:
+        mark(1)
+    val n = load(ok)?.size
+    mark(2)
+    Ok(n)
+fn on_optional(there: bool) -> Result<i64, text>:
+    defer:
+        mark(1)
+    val n = find(there)?.size ?? 0
+    mark(2)
+    Ok(n)
+fn on_any(x: Any) -> Result<i64, text>:
+    defer:
+        mark(1)
+    val n = x?.size
+    mark(2)
+    Ok(0)
+fn trace(k: i64) -> i64:
+    T = 0
+    if k == 0: val r = on_result(true)
+    if k == 1: val r = on_result(false)
+    if k == 2: val r = on_optional(true)
+    if k == 3: val r = on_optional(false)
+    if k == 4: val r = on_any(load(true))
+    if k == 5: val r = on_any(load(false))
+    if k == 6: val r = on_any(nil)
+    T
+fn main() -> text:
+    "{trace(0)} {trace(1)} {trace(2)} {trace(3)} {trace(4)} {trace(5)} {trace(6)}"
+"""
+        expect(hir_result(source)).to_equal("21 1 21 21 21 1 21")

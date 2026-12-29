@@ -1,6 +1,6 @@
 # Explicit payload owners survive import-surface projection.
 use compiler.frontend.core._AstExpr.nodes.{asm_arm_owner_abi, asm_arm_owner_archs, asm_arm_owner_asm_text, asm_arm_owner_backend, asm_arm_owner_error_msg, asm_arm_owner_is_compile_error, asm_arm_owner_is_wildcard, asm_arm_owner_os, asm_arm_owner_ver_ops, asm_arm_owner_ver_vals}
-use compiler.frontend.parser_types_expr.{Expr, ExprKind, Interpolation, BinOp, TRY_EXITS_METHOD, DEFER_CLEANUP_BEGIN_METHOD, DEFER_CLEANUP_END_METHOD}
+use compiler.frontend.parser_types_expr.{Expr, ExprKind, Interpolation, BinOp, TRY_EXITS_METHOD, CHAIN_DEFER_METHOD, DEFER_CLEANUP_BEGIN_METHOD, DEFER_CLEANUP_END_METHOD}
 use compiler.frontend.parser_types_utils.{parse_float_literal}
 use compiler.frontend.core.ast_expr.{expr_get_call_type_args}
 use compiler.common.suffix_registry.{SuffixRegistry, CheckedSuffixLookupResult, validate_checked_text_literal}
@@ -1457,7 +1457,9 @@ pub fn convert_flat_expr(idx: i64) -> Expr:
         val rhs = convert_flat_expr(expr_get_right(idx))
         return Expr(kind: ExprKind.NullCoalesce(lhs, rhs), span: span)
     if tag == EXPR_OPTIONAL_CHAIN:
-        val obj = convert_flat_expr(expr_get_left(idx))
+        var obj = convert_flat_expr(expr_get_left(idx))
+        if g_pending_defers.len() > g_pending_defer_base:
+            obj = chain_defer_operand(obj, span)
         return Expr(kind: ExprKind.OptionalChain(obj, expr_get_str(idx)), span: span)
     if tag == EXPR_STRUCT_LIT:
         val struct_name = expr_get_str(idx)
@@ -2188,6 +2190,14 @@ fn defer_try_replay(operand: Expr, expr_id: i64, span: Span) -> Expr:
         Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.Try(saved), span: span)), span: span)
     ]
     Expr(kind: ExprKind.Block(Block(stmts: stmts, span: span)), span: span)
+
+# The receiver of `operand?.member` with pending defers. Whether the link can
+# leave the function depends on the type of the operand, which is not known
+# here, so the defers travel with the operand (CHAIN_DEFER_METHOD).
+fn chain_defer_operand(operand: Expr, span: Span) -> Expr:
+    val replay = Expr(kind: ExprKind.Block(Block(stmts: defer_replay_stmts(span), span: span)), span: span)
+    val carried = CallArg(has_name: false, name: "", value: replay, span: span)
+    Expr(kind: ExprKind.MethodCall(operand, CHAIN_DEFER_METHOD, [carried]), span: span)
 
 # Convert one raw statement for inclusion in a statement LIST (function body,
 # if/while/for/match body, ...). Unlike `convert_flat_stmt` (one raw stmt ->

@@ -5921,9 +5921,11 @@ impl Lowerer {
     /// Contract (syntax_quick_reference.md § Safe Navigation; self-hosted
     /// `optional_chain_desugar` in
     /// src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl):
-    /// evaluate `recv` once; when present (non-nil, not `None`, not `Err`)
-    /// yield the member read on its payload (`Some`/`Ok` unwrapped, any other
-    /// value is itself) AS-IS, otherwise nil. Never re-wrapped in `Some`.
+    /// evaluate `recv` once. A `Result` receiver is `(recv?).member`: an `Err`
+    /// returns from the enclosing function. Otherwise, when present (non-nil,
+    /// not `None`) yield the member read on its payload (`Some`/`Ok` unwrapped,
+    /// any other value is itself) AS-IS, else nil. Never re-wrapped in `Some`.
+    /// A receiver of unknown type is decided by its value at run time.
     /// Before this arm existed the lenient catch-all lowered every `?.` to a
     /// bare nil under the JIT.
     pub(super) fn lower_optional_chain(
@@ -5935,6 +5937,30 @@ impl Lowerer {
     ) -> LowerResult<HirExpr> {
         let subject_hir = self.lower_optional_subject(receiver, ctx)?;
         let subject_ty = subject_hir.ty;
+        let is_result = matches!(
+            self.module.types.get(subject_ty),
+            Some(HirType::Enum { name, .. }) if name == "Result"
+        );
+        // A `Result` that cannot be nil is `?` followed by the member, with the
+        // member's own type. The value of a link that navigated (`opt?.m()`, or
+        // a local bound to one) is typed `Result` too but can be nil: it takes
+        // the by-value path below.
+        let never_nil = match receiver {
+            Expr::Call { .. } | Expr::MethodCall { .. } => true,
+            Expr::OptionalChain { .. } | Expr::OptionalMethodCall { .. } => !Self::is_navigating_link(&subject_hir),
+            _ => false,
+        };
+        if is_result && never_nil {
+            let payload = self.lower_try_value(subject_hir, ctx, true)?;
+            let (bind_payload, access) = self.lower_chain_member(payload, member, call_args, ctx)?;
+            let result_ty = access.ty;
+            return Ok(HirExpr {
+                kind: HirExprKind::Block(vec![bind_payload, HirStmt::Expr(access)]),
+                ty: result_ty,
+            });
+        }
+        // Only a `Result` or a type the lowerer does not know can hold an `Err`.
+        let may_hold_err = is_result || self.type_may_hide_result(subject_ty);
         let subject_idx = ctx.locals.len();
         ctx.add_local(format!("$optchain_subject_{}", subject_idx), subject_ty, Mutability::Immutable);
         let subject_ref = HirExpr {
@@ -5957,15 +5983,8 @@ impl Lowerer {
                 | TypeId::F64
                 | TypeId::CHAR
         );
-        let result_like = matches!(
-            self.module.types.get(subject_ty),
-            Some(HirType::Enum { name, .. }) if name == "Result" || name == "Option"
-        );
-
-        // Presence: never the nil sentinel / canonical None (`rt_is_some`),
-        // and for a static Result never `Err` -- `Err(e)?.f` is nil, matching
-        // the interpreter's `try_unwrap_option_or_result`.
-        let not_none = if is_raw_scalar {
+        // Presence: never the nil sentinel nor the canonical None.
+        let condition = if is_raw_scalar {
             HirExpr {
                 kind: HirExprKind::Binary {
                     op: BinOp::NotEq,
@@ -5986,73 +6005,43 @@ impl Lowerer {
                 ty: TypeId::BOOL,
             }
         };
-        let condition = if result_like {
-            let err_disc: i64 = self.owner_variant_discriminant(subject_ty, None, "Err", "hir result-like presence");
-            let is_err = HirExpr {
-                kind: HirExprKind::BuiltinCall {
-                    name: "rt_enum_check_variant".to_string(),
-                    args: vec![
-                        subject_ref.clone(),
-                        HirExpr {
-                            kind: HirExprKind::Integer(self.enum_runtime_id_for_type(subject_ty)),
-                            ty: TypeId::I64,
-                        },
-                        HirExpr {
-                            kind: HirExprKind::Integer(err_disc),
-                            ty: TypeId::I64,
-                        },
-                    ],
-                },
-                ty: TypeId::BOOL,
-            };
-            HirExpr {
-                kind: HirExprKind::Binary {
-                    op: BinOp::And,
-                    left: Box::new(not_none),
-                    right: Box::new(HirExpr {
-                        kind: HirExprKind::Unary {
-                            op: UnaryOp::Not,
-                            operand: Box::new(is_err),
-                        },
-                        ty: TypeId::BOOL,
-                    }),
-                },
-                ty: TypeId::BOOL,
-            }
-        } else {
-            not_none
-        };
 
         // Payload the member is read on.
-        let (payload_ty, unwrap_fn) = if result_like {
-            (
-                self.result_like_payload_type(subject_ty).unwrap_or(TypeId::ANY),
-                "rt_enum_payload",
-            )
+        let is_option = matches!(
+            self.module.types.get(subject_ty),
+            Some(HirType::Enum { name, .. }) if name == "Option"
+        );
+        let payload_ty = if is_result || is_option {
+            self.result_like_payload_type(subject_ty).unwrap_or(TypeId::ANY)
         } else {
             match self.module.types.get(subject_ty) {
-                Some(HirType::Pointer { inner, .. }) => (*inner, "rt_unwrap_or_self"),
-                _ => (subject_ty, "rt_unwrap_or_self"),
+                Some(HirType::Pointer { inner, .. }) => *inner,
+                _ => subject_ty,
             }
         };
-        let payload_name = format!("$optchain_payload_{}", ctx.locals.len());
-        let payload_idx = ctx.add_local(payload_name.clone(), payload_ty, Mutability::Immutable);
-        let bind_payload = HirStmt::Let {
-            local_index: payload_idx,
+        // `rt_unwrap_or_self` opens an Option only; a value that may be a
+        // `Result` needs the reader that opens `Ok` too (nil and `Err` have
+        // left by then) and gives any other value back as it is.
+        let unwrap_fn = if may_hold_err {
+            "rt_unwrap_or_trap"
+        } else if is_option {
+            "rt_enum_payload"
+        } else {
+            "rt_unwrap_or_self"
+        };
+        let payload = HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: unwrap_fn.to_string(),
+                args: vec![subject_ref.clone()],
+            },
             ty: payload_ty,
-            value: Some(HirExpr {
-                kind: HirExprKind::BuiltinCall {
-                    name: unwrap_fn.to_string(),
-                    args: vec![subject_ref],
-                },
-                ty: payload_ty,
-            }),
         };
-        let payload_expr = Expr::Identifier(payload_name);
-        let access = match call_args {
-            Some(args) => self.lower_method_call(&payload_expr, member, args, ctx)?,
-            None => self.lower_field_access(&payload_expr, member, ctx)?,
+        let payload = if may_hold_err {
+            self.return_err_or(subject_ref, is_result, payload)
+        } else {
+            payload
         };
+        let (bind_payload, access) = self.lower_chain_member(payload, member, call_args, ctx)?;
 
         // Raw scalars must leave through a tagged slot so the nil edge and the
         // value edge agree (same hazard as `lower_coalesce`'s default).
@@ -6095,6 +6084,111 @@ impl Lowerer {
             kind: HirExprKind::Block(vec![store_subject, HirStmt::Expr(selected)]),
             ty: result_ty,
         })
+    }
+
+    /// Bind the opened receiver of a `?.` link to a local and lower the member
+    /// access on it. Returns the binding and the access.
+    fn lower_chain_member(
+        &mut self,
+        payload: HirExpr,
+        member: &str,
+        call_args: Option<&[ast::Argument]>,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<(HirStmt, HirExpr)> {
+        let ty = payload.ty;
+        let name = format!("$optchain_payload_{}", ctx.locals.len());
+        let local_index = ctx.add_local(name.clone(), ty, Mutability::Immutable);
+        let bind = HirStmt::Let {
+            local_index,
+            ty,
+            value: Some(payload),
+        };
+        let receiver = Expr::Identifier(name);
+        let access = match call_args {
+            Some(args) => self.lower_method_call(&receiver, member, args, ctx)?,
+            None => self.lower_field_access(&receiver, member, ctx)?,
+        };
+        Ok((bind, access))
+    }
+
+    /// `if subject is Err: return subject else: payload`, for a subject that is
+    /// not nil. The test is the one `?` uses on a subject of unknown type: only
+    /// the builtin `Result` counts, never a user enum with an `Err` variant.
+    fn return_err_or(&mut self, subject: HirExpr, is_result: bool, payload: HirExpr) -> HirExpr {
+        let enum_id = if is_result { self.enum_runtime_id_for_type(subject.ty) } else { 0 };
+        let err_disc = self.owner_variant_discriminant(subject.ty, Some("Result"), "Err", "hir ?. on a Result");
+        let integer = |value| HirExpr {
+            kind: HirExprKind::Integer(value),
+            ty: TypeId::I64,
+        };
+        let ty = payload.ty;
+        let returned = HirExpr {
+            ty: self.result_err_only_type(subject.ty).unwrap_or(subject.ty),
+            ..subject.clone()
+        };
+        HirExpr {
+            kind: HirExprKind::If {
+                condition: Box::new(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_try_is_absent".to_string(),
+                        args: vec![subject, integer(enum_id), integer(err_disc)],
+                    },
+                    ty: TypeId::BOOL,
+                }),
+                then_branch: Box::new(HirExpr {
+                    kind: HirExprKind::Block(vec![HirStmt::Return(Some(returned))]),
+                    ty,
+                }),
+                else_branch: Some(Box::new(payload)),
+            },
+            ty,
+        }
+    }
+
+    /// Is `expr` a lowered `?.` link that yields nil for an absent receiver?
+    fn is_navigating_link(expr: &HirExpr) -> bool {
+        let HirExprKind::Block(stmts) = &expr.kind else {
+            return false;
+        };
+        matches!(
+            stmts.last(),
+            Some(HirStmt::Expr(HirExpr { kind: HirExprKind::If { else_branch: Some(absent), .. }, .. }))
+                if matches!(absent.kind, HirExprKind::Nil)
+        )
+    }
+
+    /// Can a value of static type `ty` be a `Result` the lowerer does not see?
+    /// True for `Any`, a union, an unresolved type, and an optional of one of these. An
+    /// optional declared as `Result<T, E>?` is not hidden: its payload is the
+    /// `Result` itself, and `?.` navigates to it.
+    fn type_may_hide_result(&self, ty: TypeId) -> bool {
+        if matches!(
+            ty,
+            TypeId::BOOL
+                | TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+                | TypeId::F32
+                | TypeId::F64
+                | TypeId::CHAR
+                | TypeId::STRING
+                | TypeId::NIL
+        ) {
+            return false;
+        }
+        match self.module.types.get(ty) {
+            Some(HirType::Any | HirType::Unknown | HirType::Union { .. }) | None => true,
+            Some(HirType::Pointer { inner, .. }) => self.type_may_hide_result(*inner),
+            Some(HirType::Enum { name, .. }) if name == "Option" => self
+                .result_like_payload_type(ty)
+                .is_none_or(|payload| self.type_may_hide_result(payload)),
+            Some(_) => false,
+        }
     }
 
     /// Box a raw-scalar expression when it must flow out through a slot whose
@@ -6868,6 +6962,16 @@ impl Lowerer {
     ) -> LowerResult<HirExpr> {
         // Lower the inner expression once and bind it to a temp.
         let inner_hir = self.lower_expr(inner, ctx)?;
+        self.lower_try_value(inner_hir, ctx, propagate_absence)
+    }
+
+    /// `lower_try` on an operand that is already lowered.
+    fn lower_try_value(
+        &mut self,
+        inner_hir: HirExpr,
+        ctx: &mut FunctionContext,
+        propagate_absence: bool,
+    ) -> LowerResult<HirExpr> {
         let subject_ty = inner_hir.ty;
 
         // A NON-nullable raw scalar subject (`"20672".to_i64()` is typed bare

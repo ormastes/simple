@@ -56,6 +56,13 @@ pub(super) fn try_unwrap_option_or_result(val: &Value) -> Option<Value> {
     }
 }
 
+/// Is `val` the `Err` of the builtin `Result`?
+fn is_result_err(val: &Value) -> bool {
+    matches!(val, Value::Enum { enum_name, variant, .. }
+        if SpecialEnumType::from_name(enum_name) == Some(SpecialEnumType::Result)
+            && ResultVariant::from_name(variant) == Some(ResultVariant::Err))
+}
+
 /// Helper to call a closure/lambda value with no arguments
 fn call_closure_no_args(
     closure: Value,
@@ -641,13 +648,19 @@ pub(crate) fn evaluate_expr(
         // Contract (syntax_quick_reference.md § Safe Navigation, and the
         // self-hosted `optional_chain_desugar` in
         // src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl):
-        // the result is the member's value AS-IS when the receiver is present
-        // (Some/Ok payload unwrapped; any other value is itself), else nil.
+        // a `Result` receiver is `(expr?).member`, so an `Err` returns from the
+        // enclosing function. Otherwise the result is the member's value AS-IS
+        // when the receiver is present (Some/Ok payload unwrapped; any other
+        // value is itself), else nil. The interpreter decides by the value, so
+        // a receiver of unknown type never drops an `Err`.
         // It is never re-wrapped, so `x?.maybe(0) ?? d` sees the method's own
         // None and `a?.next?.next?.v` sees a plain nil field. Wrapping here
         // produced Some(None)/Some(nil) and diverged from JIT + native.
         Expr::OptionalChain { expr: inner, field } => {
             let val = evaluate_expr(inner, env, functions, classes, enums, impl_methods)?;
+            if is_result_err(&val) {
+                return Err(CompileError::TryError(Box::new(val)));
+            }
             match try_unwrap_option_or_result(&val) {
                 // Read the member through the ordinary `.field` evaluator so
                 // every receiver kind (ClassInstance, Object, Dict, properties)
@@ -664,6 +677,9 @@ pub(crate) fn evaluate_expr(
         }
         Expr::OptionalMethodCall { receiver, method, args } => {
             let val = evaluate_expr(receiver, env, functions, classes, enums, impl_methods)?;
+            if is_result_err(&val) {
+                return Err(CompileError::TryError(Box::new(val)));
+            }
             match try_unwrap_option_or_result(&val) {
                 Some(unwrapped) => with_optional_chain_temp(env, unwrapped, |env, recv| {
                     evaluate_method_call(&recv, method, args, env, functions, classes, enums, impl_methods)

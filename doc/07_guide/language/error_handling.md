@@ -96,6 +96,9 @@ fn load_and_validate() -> Result<Data, Error>:
     Ok(data)
 ```
 
+A member can follow directly: `file_read(path)?.trim()` is `(file_read(path)?).trim()`
+when `file_read` returns a `Result`.
+
 The `?` operator only works inside functions that return `Result` or `Option`.
 
 ---
@@ -118,7 +121,9 @@ match find_user(42):
 
 ## Optional Chaining
 
-Use `?.` for safe navigation through potentially nil values, and `??` for providing defaults:
+Use `?.` for safe navigation through potentially nil values, and `??` for providing defaults.
+On a `Result`, `?.` is `?` followed by the member and returns the `Err`; see
+[`?.` on a `Result`](../quick_reference/syntax_quick_reference.md#-on-a-result).
 
 ```simple:skip
 val name = user?.profile?.name        # Option<text>

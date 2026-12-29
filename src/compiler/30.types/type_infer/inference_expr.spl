@@ -17,7 +17,7 @@
 
 use compiler.types.type_infer.inference_control.*
 use compiler.hir.hir.*
-use compiler.hir.hir_definitions.{HirExpr, HirInterpolation, HirParam, HirStruct, HirClass, HirEnum, HirVariant, HirVariantKind, HirField, HirConst, HirFunction, HirCompClause}
+use compiler.hir.hir_definitions.{HirExpr, HirInterpolation, HirParam, HirStruct, HirClass, HirEnum, HirVariant, HirVariantKind, HirField, HirConst, HirFunction, HirCompClause, hir_is_chain_temp}
 use compiler.hir.hir_types.{HirModule}
 use compiler.hir.hir_exists_places_v1.*
 use compiler.frontend.core.lexer.*
@@ -1588,6 +1588,13 @@ impl HmInferContext:
         val is_plain = plain.contains(self.return_type_tag_v1(self.resolve(given))) and plain.contains(self.return_type_tag_v1(self.resolve(written)))
         self.report_return_type_v1(if is_plain: "plain" else: "other", value.span, given, written)
 
+    fn chain_temp_is_result_v1(opened: HirType) -> bool:
+        """Does `?` on the opened receiver of a `?.` link act on a Result?"""
+        match opened.kind:
+            case Result(_, _): true
+            case Named(sym, _): self.symbol_names.contains_key(sym.id) and self.symbol_names[sym.id] == "Result"
+            case _: false
+
     me note_try_error_v1(operand: HirType, at: Span):
         """The same for the value that `?` returns early: the error of a
         Result, or the whole operand where the function declares neither."""
@@ -2550,6 +2557,8 @@ impl HmInferContext:
                 match self.synthesize_expr(inner):
                     case Ok(inner_ty):
                         val resolved_inner = self.resolve(inner_ty)
+                        if hir_is_chain_temp(inner.kind) and not self.chain_temp_is_result_v1(resolved_inner):
+                            return Ok(resolved_inner)
                         self.note_try_error_v1(resolved_inner, span)
                         match resolved_inner.kind:
                             case Result(ok, _): Ok(self.resolve(ok))
