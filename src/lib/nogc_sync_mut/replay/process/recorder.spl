@@ -10,7 +10,14 @@
 #                   for incremental event collection from a live traced process.
 
 use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.replay.binary_io.{replay_ensure_dir, replay_read_text}
 use std.nogc_sync_mut.replay.process.event_types.{ProcessEventKind, ProcessReplayEvent}
+
+fn _rec_sh_quote(s: text) -> text:
+    "'" + s.replace("'", "'\\''") + "'"
+
+fn _rec_path_safe(path: text) -> bool:
+    path != "" and not path.contains("\0")
 
 # ============================================================================
 # Recording Mode
@@ -55,14 +62,14 @@ impl ProcessRecorder:
     # Run the target command under strace and collect raw trace
     me fn record() -> Result<[ProcessReplayEvent], text>:
         # Create output directory
-        val mkdir_res = shell("mkdir -p '{self.trace_dir}'")
-        if mkdir_res.exit_code != 0:
+        if not _rec_path_safe(self.trace_dir) or not replay_ensure_dir(self.trace_dir):
             return Err("failed to create trace dir: {self.trace_dir}")
 
         # Run strace
         val strace_out = "{self.trace_dir}/strace_raw.log"
         self.strace_path = strace_out
-        val strace_cmd = "strace -f -tt -T -e trace=all -o '{strace_out}' {self.command} 2>&1"
+        val quoted_out = _rec_sh_quote(strace_out)
+        val strace_cmd = "strace -f -tt -T -e trace=all -o {quoted_out} {self.command} 2>&1"
         print "[sreplay] Recording: {self.command}"
         val run_res = shell(strace_cmd)
 
@@ -86,24 +93,29 @@ impl ProcessRecorder:
     # from the strace event loop, then stop() to finalize.
     me fn start_recording(command: text, args: [text]) -> Result<i64, text>:
         # Create output directory
-        val mkdir_res = shell("mkdir -p '{self.trace_dir}'")
-        if mkdir_res.exit_code != 0:
+        if not _rec_path_safe(self.trace_dir) or not replay_ensure_dir(self.trace_dir):
             return Err("failed to create trace dir: {self.trace_dir}")
+        if command == "" or command.contains("\0"):
+            return Err("invalid command")
 
         self.command = command
         self.events = []
         self.next_seq = 0
         self.pending_syscall_id = -1
 
-        # Build args string
-        var full_cmd = command
+        # Build properly quoted command + args string
+        var cmd_parts: [text] = [_rec_sh_quote(command)]
         for a in args:
-            full_cmd = full_cmd + " " + a
+            if a.contains("\0"):
+                return Err("invalid argument containing NUL byte")
+            cmd_parts.push(_rec_sh_quote(a))
+        val full_cmd = cmd_parts.join(" ")
 
         # Launch under strace in background, writing raw log
         val strace_out = "{self.trace_dir}/strace_raw.log"
         self.strace_path = strace_out
-        val strace_cmd = "strace -f -tt -T -e trace=all -o '{strace_out}' {full_cmd} &"
+        val quoted_out = _rec_sh_quote(strace_out)
+        val strace_cmd = "strace -f -tt -T -e trace=all -o {quoted_out} {full_cmd} &"
         val launch = shell(strace_cmd + " echo $!")
         if launch.exit_code != 0:
             return Err("failed to launch strace: {launch.stderr}")
@@ -158,9 +170,10 @@ impl ProcessRecorder:
     # ("+++ exited") instead of using wait(2).
     # Returns the trace directory path on success.
     me fn stop() -> Result<text, text>:
-        if self.pid > 0 and self.strace_path.len() > 0:
+        if self.pid > 0 and self.strace_path.len() > 0 and _rec_path_safe(self.strace_path):
             # Poll until strace log contains the exit sentinel (max 30s)
-            shell("for i in $(seq 1 30); do grep -q '+++' '{self.strace_path}' 2>/dev/null && break; sleep 1; done")
+            val quoted_path = _rec_sh_quote(self.strace_path)
+            shell("for i in $(seq 1 30); do grep -q '+++' {quoted_path} 2>/dev/null && break; sleep 1; done")
 
             # Re-parse strace output to capture the full event stream
             val parse_result = self.parse_strace_output(self.strace_path)
@@ -182,13 +195,15 @@ impl ProcessRecorder:
 
     # Parse raw strace output into ProcessReplayEvent list
     me fn parse_strace_output(path: text) -> Result<[ProcessReplayEvent], text>:
-        val cat_res = shell("cat '{path}' 2>/dev/null")
-        if cat_res.exit_code != 0:
-            return Err("cannot read strace output: {path}")
+        if not _rec_path_safe(path):
+            return Err("invalid strace output path")
+        val content = match replay_read_text(path):
+            case Ok(t): t
+            case Err(_): return Err("cannot read strace output: {path}")
 
         var events: [ProcessReplayEvent] = []
         var seq: i64 = 0
-        val lines = cat_res.stdout.split("\n")
+        val lines = content.split("\n")
         for line in lines:
             val trimmed = line.trim()
             if trimmed.len() == 0:
@@ -239,14 +254,14 @@ fn parse_strace_line(line: text, seq: i64) -> Option<ProcessReplayEvent>:
 
 fn extract_pid(line: text) -> i64:
     # First token before space is the PID
-    var num_str = ""
+    var parts: [text] = []
     for ch in line:
         if ch == " " or ch == "\t":
             break
         if ch >= "0" and ch <= "9":
-            num_str = num_str + ch
-    if num_str.len() > 0:
-        num_str.to_i64()
+            parts.push(ch)
+    if parts.len() > 0:
+        parts.join("").to_i64()
     else:
         0
 
@@ -257,14 +272,14 @@ fn extract_exit_code(line: text) -> i64:
     if idx < 0:
         return 0
     val after = line.slice(idx + marker.byte_len(), line.byte_len())
-    var num_str = ""
+    var parts: [text] = []
     for ch in after:
         if ch >= "0" and ch <= "9":
-            num_str = num_str + ch
+            parts.push(ch)
         else:
             break
-    if num_str.len() > 0:
-        num_str.to_i64()
+    if parts.len() > 0:
+        parts.join("").to_i64()
     else:
         0
 
@@ -279,19 +294,22 @@ fn extract_retval(line: text) -> i64:
         return 0
     val after = line.slice(eq_idx + 2, line.byte_len())
     val trimmed = after.trim()
-    # Handle negative return values and hex
-    var num_str = ""
+    # Handle negative return values (leading '-' only)
+    var parts: [text] = []
     var is_neg = false
+    var first = true
     for ch in trimmed:
-        if ch == "-":
+        if first and ch == "-":
             is_neg = true
+            first = false
         elif ch >= "0" and ch <= "9":
-            num_str = num_str + ch
+            parts.push(ch)
+            first = false
         else:
             break
-    if num_str.len() == 0:
+    if parts.len() == 0:
         return 0
-    var result = num_str.to_i64()
+    var result = parts.join("").to_i64()
     if is_neg:
         result = 0 - result
     result
