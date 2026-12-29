@@ -17,7 +17,7 @@ Each path came with the PR named.
 | 3D contacts, inertia, broadphase, breakage | `src/lib/nogc_async_mut/engine/physics/` | #21888, #22000 |
 | Reference PBR renderer | `src/lib/nogc_async_mut/engine/render/reference_renderer3d.spl` | #21889 |
 | Live Windows ConPTY spec | `test/03_system/app/llm_caret/feature/caret_windows_conpty_pane_spec.spl` | #21885 |
-| 3D tool: meshes, fitted views, section, pick, window | `src/app/model3d/{main,view3d}.spl`, guide `doc/07_guide/app/model3d/usage.md` | #22287 |
+| 3D tool: meshes, fitted views, section, pick, window | `src/app/model3d/main.spl`, `src/lib/gc_async_mut/gpu/scene_view/`, guide `doc/07_guide/app/model3d/usage.md` | #22287 |
 | CAD/CAM application | repository `ormastes/simple-engineering` | its #2 |
 | Diagram documents in the IDE | repository `ormastes/simple-ide` | its #42 |
 
