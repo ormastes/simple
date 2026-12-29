@@ -1512,24 +1512,49 @@ fn _msri_surface_can_name_all_deps(registry: ModuleSurfacesByName, surface: Modu
 fn _msri_resolve_const_export_route(registry: ModuleSurfacesByName, surface_idx: i64, name: text, depth: i64) -> (i64, text):
     if depth > 8 or surface_idx < 0 or surface_idx >= registry.surfaces.len():
         return (-1, "")
-    val surf = registry.surfaces[surface_idx]
-    if module_surface_name_position(surf.constant_names, name) >= 0:
-        return (surface_idx, name)
-    var r_idx = 0
-    while r_idx < surf.export_route_locals.len():
-        if not surf.export_route_is_glob[r_idx] and surf.export_route_locals[r_idx] == name:
-            val tgt_idx = if r_idx < surf.export_route_target_indices.len(): surf.export_route_target_indices[r_idx] else: -1
-            if tgt_idx >= 0 and tgt_idx != surface_idx:
-                val resolved = _msri_resolve_const_export_route(registry, tgt_idx, surf.export_route_sources[r_idx], depth + 1)
-                if resolved.0 >= 0:
-                    return resolved
-        elif surf.export_route_is_glob[r_idx]:
-            val tgt_idx = if r_idx < surf.export_route_target_indices.len(): surf.export_route_target_indices[r_idx] else: -1
-            if tgt_idx >= 0 and tgt_idx != surface_idx:
-                val resolved = _msri_resolve_const_export_route(registry, tgt_idx, name, depth + 1)
-                if resolved.0 >= 0:
-                    return resolved
-        r_idx = r_idx + 1
+    var queue_surf: [i64] = [surface_idx]
+    var queue_name: [text] = [name]
+    var queue_depth: [i64] = [depth]
+    var visited_surf: [i64] = [surface_idx]
+    var visited_name: [text] = [name]
+    var head = 0
+    while head < queue_surf.len():
+        val cur_idx = queue_surf[head]
+        val cur_name = queue_name[head]
+        val cur_depth = queue_depth[head]
+        head = head + 1
+        if cur_depth > 8 or cur_idx < 0 or cur_idx >= registry.surfaces.len():
+            continue
+        val surf = registry.surfaces[cur_idx]
+        if module_surface_name_position(surf.constant_names, cur_name) >= 0:
+            return (cur_idx, cur_name)
+        if cur_depth >= 8:
+            continue
+        var r_idx = 0
+        while r_idx < surf.export_route_locals.len():
+            var tgt_idx = -1
+            var next_name = ""
+            if not surf.export_route_is_glob[r_idx] and surf.export_route_locals[r_idx] == cur_name:
+                tgt_idx = if r_idx < surf.export_route_target_indices.len(): surf.export_route_target_indices[r_idx] else: -1
+                next_name = surf.export_route_sources[r_idx]
+            elif surf.export_route_is_glob[r_idx]:
+                tgt_idx = if r_idx < surf.export_route_target_indices.len(): surf.export_route_target_indices[r_idx] else: -1
+                next_name = cur_name
+            if tgt_idx >= 0 and tgt_idx < registry.surfaces.len() and tgt_idx != cur_idx:
+                var seen = false
+                var vi = 0
+                while vi < visited_surf.len():
+                    if visited_surf[vi] == tgt_idx and visited_name[vi] == next_name:
+                        seen = true
+                        break
+                    vi = vi + 1
+                if not seen:
+                    visited_surf.push(tgt_idx)
+                    visited_name.push(next_name)
+                    queue_surf.push(tgt_idx)
+                    queue_name.push(next_name)
+                    queue_depth.push(cur_depth + 1)
+            r_idx = r_idx + 1
     (-1, "")
 
 fn _msri_resolve_imported_const_owner(registry: ModuleSurfacesByName, surface: ModuleSurface, local_name: text) -> (i64, text):
