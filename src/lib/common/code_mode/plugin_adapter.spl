@@ -1,0 +1,367 @@
+#![allow(primitive_api)]
+# reason: Plugin contribution bridge maps ExtensionPermissions booleans and CLI capability bitmasks (u64) to ToolDescriptorV1.
+# Common Code Mode Plugin Contribution Adapter
+#
+# Projects versioned tool contributions from every Simple plugin surface into
+# the shared ToolDescriptorV1 / ToolCatalogSnapshotV1 model without eagerly
+# activating dormant extensions or loading native plugin libraries:
+#   - Editor / IDE ExtensionHost (`extension.sdn` commands & `contributes.tools`)
+#   - SFFI dynamic plugin manifest (`src/app/plugin/registry.spl`)
+#   - CLI composition provider registry (`src/lib/nogc_sync_mut/composition/cli_registry.spl`)
+#   - Plugin MCP manifests (`plugins/llm_caret_messaging/mcp/manifest.sdn`)
+#   - Skill/SPipe plugin manifests (`plugins/spipe/plugin.json`)
+
+use std.common.code_mode.contracts.{
+    CODE_MODE_PLUGIN_TOOL_SCHEMA_V1,
+    CODE_MODE_DEFAULT_TIMEOUT_MS,
+    CODE_MODE_DEFAULT_MAX_RESULT_BYTES,
+    ToolEffectClass, ToolApprovalClass, ToolPlacement, ToolBindingKind,
+    ToolDescriptorV1, ToolCatalogSnapshotV1,
+    cm_effect_parse, cm_approval_parse, cm_placement_parse,
+    cm_effect_is_read_only, cm_sanitize_ident
+}
+use std.common.code_mode.catalog.{cm_catalog_build}
+
+pub struct CodeModePluginToolContributionV1:
+    schema: text
+    id: text
+    name: text
+    namespace: text
+    summary: text
+    input_schema_json: text
+    output_schema_json: text
+    effect: text
+    approval: text
+    placement: text
+    required_grants: [text]
+    command_ref: text
+    symbol_ref: text
+    dormant_activation_event: text
+
+pub fn cm_plugin_tool_contribution_new(
+    id: text,
+    name: text,
+    namespace: text,
+    summary: text,
+    effect: text,
+    command_ref: text
+) -> CodeModePluginToolContributionV1:
+    CodeModePluginToolContributionV1(
+        schema: CODE_MODE_PLUGIN_TOOL_SCHEMA_V1,
+        id: id,
+        name: name,
+        namespace: namespace,
+        summary: summary,
+        input_schema_json: "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+        output_schema_json: "",
+        effect: effect,
+        approval: if cm_effect_is_read_only(cm_effect_parse(effect)): "auto_read_only" else: "explicit_approval",
+        placement: "plugin_host",
+        required_grants: [],
+        command_ref: command_ref,
+        symbol_ref: "",
+        dormant_activation_event: "onTool:" + id
+    )
+
+pub fn cm_descriptor_from_plugin_contribution(
+    provider_id: text,
+    contrib: CodeModePluginToolContributionV1
+) -> ToolDescriptorV1:
+    val effect = cm_effect_parse(contrib.effect)
+    val is_ro = cm_effect_is_read_only(effect)
+    val is_destr = match effect:
+        case ToolEffectClass.Destructive: true
+        case _: false
+    val approval = if contrib.approval != "":
+        cm_approval_parse(contrib.approval)
+    elif is_ro:
+        ToolApprovalClass.AutoReadOnly
+    elif is_destr:
+        ToolApprovalClass.SingleUseGrant
+    else:
+        ToolApprovalClass.ExplicitApproval
+    val placement = cm_placement_parse(contrib.placement)
+    val ns = cm_sanitize_ident(if contrib.namespace != "": contrib.namespace else: provider_id)
+    val fn_name = cm_sanitize_ident(if contrib.name != "": contrib.name else: contrib.id)
+    val bind_ref = if contrib.command_ref != "":
+        contrib.command_ref
+    elif contrib.symbol_ref != "":
+        contrib.symbol_ref
+    else:
+        contrib.id
+    val schema = if contrib.input_schema_json != "":
+        contrib.input_schema_json
+    else:
+        "{\"type\":\"object\",\"properties\":{},\"required\":[]}"
+    var tags: [text] = []
+    tags.push("plugin")
+    tags.push(provider_id)
+    if contrib.dormant_activation_event != "":
+        tags.push("dormant")
+    ToolDescriptorV1(
+        provider_instance_id: provider_id,
+        operation_id: provider_id + ":" + contrib.id,
+        tool_name: contrib.id,
+        namespace_alias: ns,
+        simple_fn_name: fn_name,
+        summary: contrib.summary,
+        tags: tags,
+        params: [],
+        input_schema_json: schema,
+        output_schema_json: contrib.output_schema_json,
+        effect: effect,
+        approval: approval,
+        placement: placement,
+        required_grants: contrib.required_grants,
+        timeout_ms: CODE_MODE_DEFAULT_TIMEOUT_MS,
+        max_result_bytes: CODE_MODE_DEFAULT_MAX_RESULT_BYTES,
+        binding_kind: ToolBindingKind.PluginTool,
+        binding_ref: bind_ref,
+        read_only: is_ro,
+        destructive: is_destr,
+        idempotent: is_ro,
+        open_world: false
+    )
+
+# --- Editor extension command projection (dormant until invoked) ---
+
+pub fn cm_descriptor_from_extension_command(
+    ext_name: text,
+    host_placement: text,
+    command_id: text,
+    title: text,
+    category: text,
+    allows_write: bool
+) -> ToolDescriptorV1:
+    val ns = cm_sanitize_ident(ext_name)
+    val fn_name = cm_sanitize_ident(command_id)
+    val placement = if host_placement != "": cm_placement_parse(host_placement) else: ToolPlacement.EditorHost
+    val effect = if allows_write: ToolEffectClass.Mutating else: ToolEffectClass.ReadOnly
+    val approval = if allows_write: ToolApprovalClass.ExplicitApproval else: ToolApprovalClass.AutoReadOnly
+    var grants: [text] = []
+    if allows_write:
+        grants.push("workspace_write")
+    else:
+        grants.push("workspace_read")
+    var tags: [text] = []
+    tags.push("extension")
+    tags.push("dormant")
+    if category != "":
+        tags.push(category)
+    ToolDescriptorV1(
+        provider_instance_id: "ext:" + ext_name,
+        operation_id: "ext:" + ext_name + ":" + command_id,
+        tool_name: command_id,
+        namespace_alias: ns,
+        simple_fn_name: fn_name,
+        summary: if title != "": title else: command_id,
+        tags: tags,
+        params: [],
+        input_schema_json: "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+        output_schema_json: "",
+        effect: effect,
+        approval: approval,
+        placement: placement,
+        required_grants: grants,
+        timeout_ms: CODE_MODE_DEFAULT_TIMEOUT_MS,
+        max_result_bytes: CODE_MODE_DEFAULT_MAX_RESULT_BYTES,
+        binding_kind: ToolBindingKind.EditorCommand,
+        binding_ref: command_id,
+        read_only: not allows_write,
+        destructive: false,
+        idempotent: not allows_write,
+        open_world: false
+    )
+
+# --- SFFI dynamic plugin projection (dormant: no dlopen on discovery) ---
+
+pub fn cm_descriptors_from_sffi_plugin(
+    plugin_name: text,
+    library_path: text,
+    version: text,
+    functions: [text],
+    method_symbols: [text]
+) -> [ToolDescriptorV1]:
+    var out: [ToolDescriptorV1] = []
+    val provider_id = "sffi:" + plugin_name + "@" + (if version != "": version else: "0.0.0")
+    val ns = cm_sanitize_ident(plugin_name)
+    for fn_sym in functions:
+        if fn_sym == "":
+            continue
+        var tags: [text] = ["sffi_plugin", plugin_name, "native_ffi"]
+        out.push(ToolDescriptorV1(
+            provider_instance_id: provider_id,
+            operation_id: provider_id + ":" + fn_sym,
+            tool_name: fn_sym,
+            namespace_alias: ns,
+            simple_fn_name: cm_sanitize_ident(fn_sym),
+            summary: "SFFI plugin function " + fn_sym + " (" + library_path + ")",
+            tags: tags,
+            params: [],
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\"}" + "},\"required\":[]}",
+            output_schema_json: "",
+            effect: ToolEffectClass.Mutating,
+            approval: ToolApprovalClass.ExplicitApproval,
+            placement: ToolPlacement.PluginHost,
+            required_grants: ["native_ffi"],
+            timeout_ms: CODE_MODE_DEFAULT_TIMEOUT_MS,
+            max_result_bytes: CODE_MODE_DEFAULT_MAX_RESULT_BYTES,
+            binding_kind: ToolBindingKind.PluginTool,
+            binding_ref: plugin_name + "::" + fn_sym,
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: false
+        ))
+    for m_sym in method_symbols:
+        if m_sym == "":
+            continue
+        var tags: [text] = ["sffi_plugin", "class_method", plugin_name, "native_ffi"]
+        out.push(ToolDescriptorV1(
+            provider_instance_id: provider_id,
+            operation_id: provider_id + ":" + m_sym,
+            tool_name: m_sym,
+            namespace_alias: ns,
+            simple_fn_name: cm_sanitize_ident(m_sym),
+            summary: "SFFI plugin class method " + m_sym + " (" + library_path + ")",
+            tags: tags,
+            params: [],
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\"}" + "},\"required\":[]}",
+            output_schema_json: "",
+            effect: ToolEffectClass.Mutating,
+            approval: ToolApprovalClass.ExplicitApproval,
+            placement: ToolPlacement.PluginHost,
+            required_grants: ["native_ffi"],
+            timeout_ms: CODE_MODE_DEFAULT_TIMEOUT_MS,
+            max_result_bytes: CODE_MODE_DEFAULT_MAX_RESULT_BYTES,
+            binding_kind: ToolBindingKind.PluginTool,
+            binding_ref: plugin_name + "::" + m_sym,
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: false
+        ))
+    out
+
+# --- CLI composition provider projection ---
+
+pub fn cm_descriptor_from_cli_provider(
+    command_name: text,
+    summary: text,
+    abi_digest: text,
+    required_capability_bits: u64
+) -> ToolDescriptorV1:
+    val provider_id = "cli_provider:" + command_name
+    val is_ro = required_capability_bits == 0
+    var grants: [text] = []
+    if not is_ro:
+        grants.push("cli_cap:" + "{required_capability_bits}")
+    var tags: [text] = ["cli_provider", "in_process"]
+    if abi_digest != "":
+        tags.push("abi:" + abi_digest)
+    ToolDescriptorV1(
+        provider_instance_id: provider_id,
+        operation_id: provider_id + ":" + command_name,
+        tool_name: command_name,
+        namespace_alias: "cli",
+        simple_fn_name: cm_sanitize_ident(command_name),
+        summary: if summary != "": summary else: "CLI provider " + command_name,
+        tags: tags,
+        params: [],
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}" + "}" + "},\"required\":[]}",
+        output_schema_json: "",
+        effect: if is_ro: ToolEffectClass.ReadOnly else: ToolEffectClass.Mutating,
+        approval: if is_ro: ToolApprovalClass.AutoReadOnly else: ToolApprovalClass.ExplicitApproval,
+        placement: ToolPlacement.InProcess,
+        required_grants: grants,
+        timeout_ms: CODE_MODE_DEFAULT_TIMEOUT_MS,
+        max_result_bytes: CODE_MODE_DEFAULT_MAX_RESULT_BYTES,
+        binding_kind: ToolBindingKind.CliSubcommand,
+        binding_ref: command_name,
+        read_only: is_ro,
+        destructive: false,
+        idempotent: is_ro,
+        open_world: false
+    )
+
+# --- Plugin MCP manifest SDN projection (e.g. plugins/llm_caret_messaging/mcp/manifest.sdn) ---
+
+fn _cm_extract_inline_kv(entry: text, key: text) -> text:
+    val needle = key + ":"
+    if not entry.contains(needle):
+        return ""
+    val parts = entry.split(needle)
+    if parts.len() < 2:
+        return ""
+    val rest = parts[1].trim()
+    var end = rest.byte_len()
+    var i = 0
+    while i < rest.byte_len():
+        val b = rest.byte_at(i)
+        if b == 44 or b == 125:
+            end = i
+            break
+        i = i + 1
+    rest.substring(0, end).trim()
+
+pub fn cm_descriptors_from_mcp_manifest_sdn(sdn_text: text) -> [ToolDescriptorV1]:
+    var out: [ToolDescriptorV1] = []
+    var server_name = "plugin_mcp"
+    for raw_line in sdn_text.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with("name:") and not line.contains("{"):
+            val v = line.substring(5).trim()
+            if v != "":
+                server_name = v
+        elif line.starts_with("- {") and line.contains("name:"):
+            val t_name = _cm_extract_inline_kv(line, "name")
+            if t_name == "":
+                continue
+            val mut_str = _cm_extract_inline_kv(line, "mutation")
+            val is_mut = mut_str == "true"
+            val perm = _cm_extract_inline_kv(line, "permission")
+            val idem = _cm_extract_inline_kv(line, "idempotency")
+            var grants: [text] = []
+            if perm != "":
+                grants.push(perm)
+            var tags: [text] = ["plugin_mcp", server_name]
+            if idem != "":
+                tags.push("idempotency:" + idem)
+            out.push(ToolDescriptorV1(
+                provider_instance_id: "plugin_mcp:" + server_name,
+                operation_id: "plugin_mcp:" + server_name + ":" + t_name,
+                tool_name: t_name,
+                namespace_alias: cm_sanitize_ident(server_name),
+                simple_fn_name: cm_sanitize_ident(t_name),
+                summary: server_name + " tool " + t_name,
+                tags: tags,
+                params: [],
+                input_schema_json: "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+                output_schema_json: "",
+                effect: if is_mut: ToolEffectClass.Mutating else: ToolEffectClass.ReadOnly,
+                approval: if is_mut: ToolApprovalClass.ExplicitApproval else: ToolApprovalClass.AutoReadOnly,
+                placement: ToolPlacement.ExternalMcp,
+                required_grants: grants,
+                timeout_ms: CODE_MODE_DEFAULT_TIMEOUT_MS,
+                max_result_bytes: CODE_MODE_DEFAULT_MAX_RESULT_BYTES,
+                binding_kind: ToolBindingKind.ExternalMcp,
+                binding_ref: t_name,
+                read_only: not is_mut,
+                destructive: false,
+                idempotent: not is_mut or idem != "",
+                open_world: false
+            ))
+    out
+
+pub fn cm_catalog_from_plugin_descriptors(
+    provider_generation: text,
+    workspace_handle: text,
+    descriptors: [ToolDescriptorV1]
+) -> ToolCatalogSnapshotV1:
+    cm_catalog_build(provider_generation, "policy-v1", workspace_handle, descriptors)
+
+export CodeModePluginToolContributionV1
+export cm_plugin_tool_contribution_new, cm_descriptor_from_plugin_contribution
+export cm_descriptor_from_extension_command, cm_descriptors_from_sffi_plugin
+export cm_descriptor_from_cli_provider, cm_descriptors_from_mcp_manifest_sdn
+export cm_catalog_from_plugin_descriptors

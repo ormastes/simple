@@ -1162,6 +1162,7 @@ impl MirLowering:
                     # precedence over the global map below.
                     var scrutinee_payload_struct = ""
                     var scrutinee_payload_is_enum = false
+                    var scrutinee_payload_is_trait = false
                     # An owner of "" is a join/invalidation of unknown
                     # provenance, not a provider record. When the subject's
                     # declared Result already names the Err payload type, bind
@@ -1182,7 +1183,11 @@ impl MirLowering:
                         # An optional call stored in a local retains its exact
                         # provider layout; the bare Some payload registry is
                         # shared by unrelated optional record instantiations.
-                        scrutinee_payload_struct = self.struct_value_syms[scrut_local.id]
+                        val opt_inner_for_sym = self.option_inner_hir_type_for_local(scrutinee, scrut_local) ?? HirType(kind: HirTypeKind.Error, span: scrutinee.span)
+                        if self.native_trait_owner_for_type(opt_inner_for_sym) != "":
+                            scrutinee_payload_is_trait = true
+                        else:
+                            scrutinee_payload_struct = self.struct_value_syms[scrut_local.id]
                     elif val safe_payload_name = self.result_variant_payload_struct_name(scrutinee, enum_variants[ci]):
                         # Cross-module-safe: resolved by NAME
                         # (bootstrap_fn_ret_ok_shape_*), never by dereferencing
@@ -1208,7 +1213,11 @@ impl MirLowering:
                                             scrutinee_payload_struct = self.struct_value_provenance_key(rpt_declaration)
                                         case SymbolKind.Enum:
                                             scrutinee_payload_is_enum = true
+                                        case SymbolKind.Trait:
+                                            scrutinee_payload_is_trait = true
                                         case _: ()
+                            case HirTypeKind.DynTrait(_):
+                                scrutinee_payload_is_trait = true
                             case _: ()
                     val payload_hir_type: HirType? = match result_payload_type:
                         case Some(known_payload_type): known_payload_type
@@ -1246,6 +1255,16 @@ impl MirLowering:
                     if effective_payload_type == None:
                         if val option_inner = self.option_inner_hir_type_for_local(scrutinee, scrut_local):
                             effective_payload_type = Some(option_inner)
+                    if val eff_pt = effective_payload_type:
+                        if self.native_trait_owner_for_type(eff_pt) != "":
+                            scrutinee_payload_is_trait = true
+                        else:
+                            match eff_pt.kind:
+                                case HirTypeKind.Named(eff_sym, _):
+                                    if val eff_info = self.symbols.get_symbol_raw(eff_sym.id):
+                                        if eff_info.kind == SymbolKind.Enum:
+                                            scrutinee_payload_is_enum = true
+                                case _: ()
                     var bound_payload = if exact_optional_record:
                         match optional_record_type.kind:
                             case HirTypeKind.Error: pl
@@ -1394,13 +1413,15 @@ impl MirLowering:
                         # Scrutinee-instantiation-derived name: immune to the
                         # global-map collision above.
                         self.struct_value_syms[bound_payload.id] = scrutinee_payload_struct
-                    elif (payload_struct ?? "") != "" and not scrutinee_payload_is_enum and not hir_payload_type_is_structural(result_payload_type) and not resolved_structural_payload:
+                    elif (payload_struct ?? "") != "" and not scrutinee_payload_is_enum and not scrutinee_payload_is_trait and not hir_payload_type_is_structural(result_payload_type) and not resolved_structural_payload:
                         # The closure-global slot is only a guess for an
                         # unknown payload. A known structural payload (`T?`,
-                        # array, tuple, primitive) or declared enum is never a record value
-                        # (simple_ring_result_payload_provenance_2026-11-06).
+                        # array, tuple, primitive), declared enum, or trait
+                        # object is never a record value
+                        # (simple_ring_result_payload_provenance_2026-11-06,
+                        # puresql_native_mir_failures_2026_10_25).
                         self.struct_value_syms[bound_payload.id] = payload_struct ?? ""
-                    else:
+                    elif not scrutinee_payload_is_trait:
                         # Declared nominal payload (`case X86(caps)` with
                         # `X86(X86Caps)`): give the bound local the same record
                         # owner a typed parameter gets in function_lowering, so
@@ -1409,7 +1430,7 @@ impl MirLowering:
                             match declared_owner_type.kind:
                                 case HirTypeKind.Named(declared_owner_sym, _):
                                     if val declared_owner = self.symbols.get_symbol_raw(declared_owner_sym.id):
-                                        var declared_owner_name = declared_owner.name
+                                        var declared_owner_name = ""
                                         match declared_owner.kind:
                                             case SymbolKind.Class: declared_owner_name = mir_class_identity_raw(self.symbols, declared_owner_sym.id)
                                             case SymbolKind.Struct:

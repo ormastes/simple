@@ -1,0 +1,95 @@
+# T32 Full MCP Server — Code Mode Adapter (std.common.code_mode)
+#
+# Projects the TRACE32 MCP tool set into ToolCatalogSnapshotV1 and handles
+# code_search / code_describe / code_run in-process without starting child
+# interpreters per tool call.
+
+use std.common.code_mode.contracts.{ToolDescriptorV1, ToolCatalogSnapshotV1, cm_tool_descriptor_from_mcp}
+use std.common.code_mode.catalog.{cm_catalog_build}
+use std.common.code_mode.mcp_adapter.{
+    cm_code_mode_instructions, cm_code_mode_tools_list_result_json,
+    cm_handle_mcp_tool_call, cm_json_str
+}
+
+fn _t32_cm_tool(name: text, summary: text, read_only: bool, group: text) -> ToolDescriptorV1:
+    cm_tool_descriptor_from_mcp(
+        "mcp-t32",
+        group,
+        name,
+        summary,
+        "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+        read_only,
+        false,
+        read_only,
+        false,
+        ["t32", group]
+    )
+
+pub fn mcp_t32_code_mode_snapshot() -> ToolCatalogSnapshotV1:
+    var descs: [ToolDescriptorV1] = []
+    # Read-only session, window, inspection, job, and CMM query tools
+    descs.push(_t32_cm_tool("t32_sessions_list", "List active TRACE32 sessions.", true, "session"))
+    descs.push(_t32_cm_tool("t32_session_info", "Inspect metadata and status of a TRACE32 session.", true, "session"))
+    descs.push(_t32_cm_tool("t32_core_list", "List cores in the active TRACE32 session.", true, "session"))
+    descs.push(_t32_cm_tool("t32_status_snapshot", "Read current TRACE32 target status snapshot.", true, "session"))
+    descs.push(_t32_cm_tool("t32_window_list", "List available TRACE32 windows.", true, "window"))
+    descs.push(_t32_cm_tool("t32_window_open", "Open a TRACE32 window.", false, "window"))
+    descs.push(_t32_cm_tool("t32_window_capture", "Capture text from a TRACE32 window.", true, "window"))
+    descs.push(_t32_cm_tool("t32_window_describe", "Describe structure and fields of a TRACE32 window.", true, "window"))
+    descs.push(_t32_cm_tool("t32_screenshot", "Capture a TRACE32 window screenshot.", true, "window"))
+    descs.push(_t32_cm_tool("t32_eval", "Evaluate a TRACE32 PRACTICE expression.", true, "eval"))
+    descs.push(_t32_cm_tool("t32_field_get", "Read a TRACE32 window field value.", true, "field"))
+    descs.push(_t32_cm_tool("t32_action_list", "List available TRACE32 window actions.", true, "action"))
+    descs.push(_t32_cm_tool("t32_history_tail", "Read recent TRACE32 command history.", true, "history"))
+    descs.push(_t32_cm_tool("t32_area_read", "Read the TRACE32 AREA output buffer.", true, "area"))
+    descs.push(_t32_cm_tool("t32_cmm_commands", "Query the PRACTICE CMM command database.", true, "cmm"))
+    descs.push(_t32_cm_tool("t32_cmm_validate", "Validate a PRACTICE CMM script without target mutation.", true, "cmm"))
+    descs.push(_t32_cm_tool("t32_dialog_parse", "Parse a TRACE32 dialog definition.", true, "dialog"))
+    descs.push(_t32_cm_tool("t32_dialog_get", "Read a TRACE32 dialog item value.", true, "dialog"))
+    descs.push(_t32_cm_tool("t32_error_check", "Inspect TRACE32 error state.", true, "diag"))
+    descs.push(_t32_cm_tool("t32_job_list", "List TRACE32 async jobs.", true, "job"))
+    descs.push(_t32_cm_tool("t32_job_get", "Get status of a TRACE32 async job.", true, "job"))
+    descs.push(_t32_cm_tool("t32_job_result", "Read completed result of a TRACE32 async job.", true, "job"))
+    # Mutating / target-control tools (gated by read-only policy default)
+    descs.push(_t32_cm_tool("t32_session_open", "Open a new TRACE32 session.", false, "session"))
+    descs.push(_t32_cm_tool("t32_session_resume", "Select or resume a TRACE32 session.", false, "session"))
+    descs.push(_t32_cm_tool("t32_session_close", "Close a TRACE32 session.", false, "session"))
+    descs.push(_t32_cm_tool("t32_core_select", "Select an active target core.", false, "session"))
+    descs.push(_t32_cm_tool("t32_cmd_run", "Run a PRACTICE command on the target.", false, "cmd"))
+    descs.push(_t32_cm_tool("t32_cmm_run", "Execute a PRACTICE CMM script on the target.", false, "cmm"))
+    descs.push(_t32_cm_tool("t32_action_invoke", "Invoke a TRACE32 window action.", false, "action"))
+    descs.push(_t32_cm_tool("t32_field_set", "Write a TRACE32 window field value.", false, "field"))
+    descs.push(_t32_cm_tool("t32_dialog_set", "Set a TRACE32 dialog item value.", false, "dialog"))
+    descs.push(_t32_cm_tool("t32_dialog_click", "Click a TRACE32 dialog button.", false, "dialog"))
+    descs.push(_t32_cm_tool("t32_setup_headless", "Configure TRACE32 headless setup.", false, "setup"))
+    descs.push(_t32_cm_tool("t32_job_cancel", "Cancel a TRACE32 async job.", false, "job"))
+    cm_catalog_build("mcp-t32-v1", "policy-v1", "ws:default", descs)
+
+pub fn mcp_t32_code_mode_init_response(id: text, server_name: text, server_version: text) -> text:
+    val caps = "{\"tools\":{\"listChanged\":false}" + "}"
+    val info = "{\"name\":" + cm_json_str(server_name) + ",\"version\":" + cm_json_str(server_version) + "}"
+    val instr = cm_json_str(cm_code_mode_instructions(server_name))
+    val result = "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":" + caps + ",\"instructions\":" + instr + ",\"serverInfo\":" + info + "}"
+    "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}"
+
+pub fn mcp_t32_code_mode_tools_list_response(id: text) -> text:
+    "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + cm_code_mode_tools_list_result_json() + "}"
+
+pub fn mcp_t32_code_mode_dispatch(
+    id: text,
+    tool_name: text,
+    args_raw: text,
+    inner_dispatch: fn(text, text) -> Result<text, text>
+) -> text:
+    val snap = mcp_t32_code_mode_snapshot()
+    match cm_handle_mcp_tool_call(snap, tool_name, args_raw, inner_dispatch, false):
+        case Ok(payload):
+            val content = "[{\"type\":\"text\",\"text\":" + cm_json_str(payload) + "}]"
+            "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"content\":" + content + ",\"isError\":false}" + "}"
+        case Err(reason):
+            "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":-32000,\"message\":" + cm_json_str(reason) + "}" + "}"
+
+export mcp_t32_code_mode_snapshot
+export mcp_t32_code_mode_init_response
+export mcp_t32_code_mode_tools_list_response
+export mcp_t32_code_mode_dispatch

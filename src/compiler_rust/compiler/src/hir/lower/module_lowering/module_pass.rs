@@ -2476,7 +2476,8 @@ impl Lowerer {
                     } else {
                         self.module.types.register(HirType::Array { element, size: None })
                     }),
-                    "slice" | "filter" | "take" | "skip" | "drop" | "insert" | "reversed" | "sorted" | "sort_desc" => {
+                    "slice" | "filter" | "take" | "skip" | "drop" | "insert" | "reverse" | "rev" | "reversed" | "sort"
+                    | "sorted" | "sort_desc" => {
                         Some(if size.is_none() {
                             recv_ty
                         } else {

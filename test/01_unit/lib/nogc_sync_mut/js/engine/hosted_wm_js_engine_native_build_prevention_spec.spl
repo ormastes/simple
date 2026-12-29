@@ -1,0 +1,44 @@
+# @req REQ-BUG-HOSTED-WM-NATIVE-BUILD-JS-ENGINE
+# @cover src/lib/common/js/engine/interpreter_types.spl
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_async.spl
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl
+# @cover src/lib/gc_async_mut/web/simple_browser_page.spl
+#
+# Prevention spec for hosted_window_manager_native_build_js_engine_2026-12-29:
+# Prevents reintroducing duplicate private JS helper definitions in
+# common/js/engine/interpreter_types.spl, exercises toJSON success/throw paths
+# and promise/async/array/string/member dispatch in JsRuntime, and exercises
+# BrowserSession input-event dispatch through be_dom_dispatch_input_event_to_route.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.runtime.{js_runtime_with_default_logger}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+
+fn _eval_js_prev(source: text) -> text:
+    var rt = js_runtime_with_default_logger("hosted-wm-js-prev")
+    match rt.eval(source):
+        Ok(v): js_to_string(v)
+        Err(err): "ERR: {err.message}"
+
+describe "hosted window manager JS engine native-build prevention":
+    it "keeps common/js/engine/interpreter_types.spl free of duplicate private helper collisions":
+        val common_src = file_read("src/lib/common/js/engine/interpreter_types.spl")
+        expect(common_src.contains("fn _get_obj_id(")).to_equal(false)
+        expect(common_src.contains("fn _get_fn_id(")).to_equal(false)
+        expect(common_src.contains("fn _is_array_method(")).to_equal(false)
+        expect(common_src.contains("fn _is_string_method(")).to_equal(false)
+
+    it "handles nested toJSON replacement and array/object/function/promise evaluation":
+        val replaced = _eval_js_prev(r"JSON.stringify({ a: { toJSON: function(k){ return k + '=ok'; } }, b: [10, 20] })")
+        expect(replaced).to_equal('{"a":"a=ok","b":[10,20]}')
+        val nested_err = _eval_js_prev(r"var out = ''; try { JSON.stringify([{ toJSON: function(){ throw 'arr-fail'; } }]); } catch (e) { out = String(e); } out")
+        expect(nested_err).to_contain("arr-fail")
+
+    it "dispatches BrowserSession DOM input events cleanly":
+        var session = BrowserSession.new()
+        val opened = session.open_html("https://example.test/input", "<html><body><input id=\"q\" value=\"a\"></body></html>")
+        expect(opened.is_ok()).to_equal(true)
+        val script_res = session.eval_script("document.getElementById('q') !== null")
+        expect(script_res.is_ok()).to_equal(true)

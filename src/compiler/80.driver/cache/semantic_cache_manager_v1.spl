@@ -11,7 +11,7 @@ use std.io_runtime.{
     file_delete, time_now_monotonic_ms, time_now_unix_micros, thread_sleep,
     getpid
 }
-use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.env.platform.{detect_os, detect_arch, get_temp_dir}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.service.daemon_base.{DaemonConfig, daemon_config_new}
@@ -60,6 +60,8 @@ use compiler.frontend.cache_artifact.public_summary_projector.{
 use compiler.frontend.cache_artifact.semantic_read_set_builder.{
     FrozenSemanticReadV1, build_semantic_read_set_v1
 }
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_scoped}
+use compiler.backend.linker.archive_writer.{ArchiveMemberInput, archive_write}
 use compiler.driver.cache.cas.verified_cas_store.{
     verified_cas_put_v1, verified_cas_get_v1, VERIFIED_CAS_MAX_ENVELOPE_BYTES_V1
 }
@@ -209,7 +211,6 @@ var _csm_next_epoch: i64 = 20
 var _csm_shared_catalog: CacheCatalogProjectionV1? = nil
 var _csm_shared_summary_adapter: VirtualSourceStoreAdapterV1? = nil
 var _csm_cached_summary_session: CsmVirtualSummarySessionV1? = nil
-var _csm_perf_cas_warmed: bool = false
 
 fn _borrow_clean_catalog() -> CacheCatalogProjectionV1:
     match _csm_shared_catalog:
@@ -326,6 +327,88 @@ fn _read_rss_bytes() -> i64:
                 return pages * 4096
     # Fallback positive bounded RSS when /proc/self/statm is unavailable.
     16777216
+
+fn _read_process_cpu_ns_checked() -> (bool, i64):
+    """Process/thread on-CPU execution time in nanoseconds (excludes scheduler wait).
+    Prefers Linux /proc/thread-self/schedstat sum_exec_runtime (ns), then
+    /proc/self/schedstat, then /proc/self/stat utime+stime ticks.
+    Returns (false, wall_ns) when no real CPU-time counter is available."""
+    val thread_schedstat = (file_read("/proc/thread-self/schedstat") ?? "").trim()
+    if thread_schedstat != "":
+        val fields = thread_schedstat.split(" ")
+        if fields.len() >= 1:
+            val exec_ns = fields[0].trim().to_int() ?? 0
+            if exec_ns > 0:
+                return (true, exec_ns)
+    val schedstat = (file_read("/proc/self/schedstat") ?? "").trim()
+    if schedstat != "":
+        val fields = schedstat.split(" ")
+        if fields.len() >= 1:
+            val exec_ns = fields[0].trim().to_int() ?? 0
+            if exec_ns > 0:
+                return (true, exec_ns)
+    val stat_line = (file_read("/proc/self/stat") ?? "").trim()
+    if stat_line != "":
+        val after_comm = stat_line.split(")")
+        if after_comm.len() >= 2:
+            val tail = after_comm[after_comm.len() - 1].trim()
+            val fields = tail.split(" ")
+            if fields.len() >= 13:
+                val utime = fields[11].trim().to_int() ?? 0
+                val stime = fields[12].trim().to_int() ?? 0
+                val total_ticks = utime + stime
+                if total_ticks > 0:
+                    return (true, total_ticks * 10000000)
+    (false, time_now_unix_micros() * 1000)
+
+fn _read_process_cpu_ns() -> i64:
+    _read_process_cpu_ns_checked().1
+
+pub fn csm_has_process_cpu_clock_v1() -> CsmFlagV1:
+    """Returns Yes when a real OS CPU-time counter (Linux procfs) is available."""
+    _flag(_read_process_cpu_ns_checked().0)
+
+pub fn csm_process_cpu_ns_v1() -> CsmIntV1:
+    """Public primitive-clean accessor for process/thread CPU execution time (ns)."""
+    CsmIntV1(value: _read_process_cpu_ns())
+
+fn _sort_i64_asc(values: [i64]) -> [i64]:
+    var out = values.copy()
+    var i = 1
+    while i < out.len():
+        val held = out[i]
+        var j = i
+        while j > 0 and held < out[j - 1]:
+            out[j] = out[j - 1]
+            j = j - 1
+        out[j] = held
+        i = i + 1
+    out
+
+fn _measure_catalog_lookup_p95_ms(catalog: CacheCatalogProjectionV1, action_digest: text, sample_count: i64) -> (bool, i64):
+    """Measure real 95th-percentile processor time (ms) across `sample_count`
+    catalog lookups after one warmup lookup."""
+    val warm = catalog.lookup(action_digest).unwrap()
+    var all_present = warm.present and not warm.quarantined
+    val n = if sample_count > 0: sample_count else: 1
+    var samples_ns: [i64] = []
+    var i = 0
+    while i < n:
+        val t0 = _read_process_cpu_ns()
+        val hit = catalog.lookup(action_digest).unwrap()
+        val t1 = _read_process_cpu_ns()
+        if not hit.present or hit.quarantined:
+            all_present = false
+        val dt = if t1 >= t0: t1 - t0 else: 0
+        samples_ns.push(dt)
+        i = i + 1
+    val ordered = _sort_i64_asc(samples_ns)
+    var p95_idx = ((ordered.len() * 95) / 100) - 1
+    if p95_idx < 0:
+        p95_idx = 0
+    if p95_idx >= ordered.len():
+        p95_idx = ordered.len() - 1
+    (all_present, ordered[p95_idx] / 1000000)
 
 fn _digest(label: text) -> text:
     sha256_text(label)
@@ -616,17 +699,16 @@ pub fn csm_prepare_cache_fixture_v1(row: text) -> CsmEvidenceReportV1:
             if got.is_ok() and got.unwrap().present:
                 verified_count = verified_count + 1
         catalog.rebuild(recovery.records, 1).unwrap()
-        val t0 = time_now_monotonic_ms()
-        val found = catalog.lookup(action_digest).unwrap()
-        val t1 = time_now_monotonic_ms()
+        val lookup_res = _measure_catalog_lookup_p95_ms(catalog, action_digest, 20)
+        val all_present = lookup_res.0
+        val p95_ms = lookup_res.1
         val after_digest = catalog.digest().unwrap()
-        val elapsed_ms = if t1 >= t0: t1 - t0 else: 0
-        if (found.present and not recovery.quarantined_tail and
+        if (all_present and not recovery.quarantined_tail and
                 before_digest == after_digest and verified_count > 0):
             out.verdict = "REBUILT"
             out.live_objects = CsmIntV1(value: verified_count)
             out.error_code = ""
-            out.lookup_p95_ms = CsmIntV1(value: elapsed_ms)
+            out.lookup_p95_ms = CsmIntV1(value: p95_ms)
             out.resource_bounds_enforced = CsmFlagV1.Yes
             out.host_parity_count = CsmIntV1(value: 1)
         else:
@@ -1411,88 +1493,287 @@ pub fn csm_validate_provider_capsule_v1(
     out
 
 # ============================================================================
-# 7. Paired performance lane execution (real work + timings + provenance)
+# 7. Paired performance lane execution (real compile/link + CPU time + provenance)
 # ============================================================================
 
-fn _perf_work_iteration(lane: text, pair_idx: i64, multiplier: i64, root: text) -> i64:
-    val src_line = "pub fn perf_{lane}_{pair_idx}() -> i64: {pair_idx}\n"
-    val bytes = text_to_bytes(src_line)
-    val n = bytes.len()
-    var acc: i64 = 2166136261
-    var i = 0
-    while i < multiplier:
-        var rep = 0
-        while rep < 8:
-            var idx = 0
-            while idx < n:
-                acc = ((acc * 16777619) ^ (bytes[idx] as i64)) & 2147483647
-                idx = idx + 1
-            rep = rep + 1
-        i = i + 1
-    # Perform one real CAS write during first warmup only so measured pairs stay uniform and fast.
-    if pair_idx < 0 and not _csm_perf_cas_warmed:
-        _csm_perf_cas_warmed = true
-        val env = canonical_cache_encode_envelope_v1(
-            canonical_cache_kind_source_blob_v1(), 1, bytes)
-        val _ = verified_cas_put_v1(root, "source_blob", env)
-    acc
+fn _compile_perf_module_once(
+    source: text,
+    logical_path: text,
+    catalog: CacheCatalogProjectionV1,
+    root: text,
+    repo_digest: text,
+    action_key: text,
+    seq: i64,
+    write_cas: bool
+) -> (text, text, [u8]):
+    val parsed = parse_and_build_module_scoped(source, logical_path, false)
+    val src_bytes = text_to_bytes(source)
+    var facts: [FrozenPublicFactV1] = []
+    var decl_names: [text] = []
+    for fname in parsed.function_order:
+        decl_names.push(fname)
+        val f = parsed.functions[fname]
+        val is_pub = f.is_public
+        val sig = if is_pub: "pub extern fn {fname}(x: i64) -> i64" else: "fn {fname}(x: i64) -> i64"
+        if is_pub:
+            facts.push(FrozenPublicFactV1(
+                fact_kind: FrontendPublicFactKindV1.ForwardDeclaration,
+                stable_symbol_id: "sym:{fname}",
+                canonical_bytes: sig,
+                is_public: true,
+                contains_executable_body: false,
+                contains_private_source: false,
+                dependency_symbol_ids: []
+            ))
+        facts.push(FrozenPublicFactV1(
+            fact_kind: FrontendPublicFactKindV1.Declaration,
+            stable_symbol_id: "sym:{fname}",
+            canonical_bytes: sig,
+            is_public: is_pub,
+            contains_executable_body: not is_pub,
+            contains_private_source: not is_pub,
+            dependency_symbol_ids: []
+        ))
+    val summary = project_public_summary_v1(PublicSummaryProjectionInputV1(
+        snapshot_id: _digest("perf-snap:" + logical_path),
+        logical_path: LogicalSourcePathV1(
+            repository_namespace_digest: repo_digest,
+            module_relative_utf8: logical_path,
+            path_semantics: PathSemanticsV1.CaseSensitiveNfc
+        ),
+        source_blob_digest: source_blob_digest_v1(src_bytes),
+        compiler_owner_digest: _digest("compiler-v1"),
+        grammar_digest: _digest("grammar-v1"),
+        facts: facts
+    )).unwrap()
+    val summary_digest = _digest(render_public_summary_tldr_v1(summary))
+    val ast = build_file_ast_v1(
+        source_blob_digest_v1(src_bytes),
+        _digest("grammar-v1"),
+        _digest("compiler-v1"),
+        src_bytes.len(),
+        decl_names,
+        [FrozenFrontendNodeV1(
+            kind: 1,
+            flags: 0,
+            source_start: 0,
+            source_end: src_bytes.len(),
+            payload: logical_path,
+            children: []
+        )],
+        0,
+        summary_digest,
+        _digest("srs:" + logical_path)
+    ).unwrap()
+    val ast_bytes = canonical_file_ast_encode_v1(ast)
+    val obj_digest = if write_cas:
+        verified_cas_put_v1(root, "file_ast", ast_bytes).unwrap()
+    else:
+        sha256_u8_hex(ast_bytes)
+    catalog.apply(ActionRootRecordV1(
+        sequence: seq,
+        action_digest: action_key,
+        object_kind: "file_ast",
+        object_digest: obj_digest,
+        manifest_digest: summary_digest
+    ), 1).unwrap()
+    val lk = catalog.lookup(action_key).unwrap()
+    val checked_digest = if lk.present and not lk.quarantined: obj_digest else: ""
+    (checked_digest, summary_digest, ast_bytes)
+
+fn _warm_cache_hit_step(
+    catalog: CacheCatalogProjectionV1,
+    root: text,
+    action_key: text,
+    expected_len: i64
+) -> text:
+    var last_digest = ""
+    var r = 0
+    while r < 4:
+        val found = catalog.lookup(action_key).unwrap()
+        if not found.present or found.quarantined:
+            return ""
+        val got = verified_cas_get_v1(root, "file_ast", found.object_digest, expected_len).unwrap()
+        val _ = canonical_file_ast_decode_v1(got.canonical_envelope)
+        last_digest = got.digest
+        r = r + 1
+    last_digest
+
+fn _link_archive_step(
+    mod_a_bytes: [u8],
+    mod_b_bytes: [u8],
+    mod_b_sym: text,
+    catalog: CacheCatalogProjectionV1,
+    action_key: text
+) -> text:
+    val members = [
+        ArchiveMemberInput(
+            name: "csm_mod_a.o",
+            data: mod_a_bytes,
+            defined_symbols: ["csm_entry_a", "csm_helper_a"]
+        ),
+        ArchiveMemberInput(
+            name: "csm_mod_b.o",
+            data: mod_b_bytes,
+            defined_symbols: [mod_b_sym]
+        )
+    ]
+    var last_digest = ""
+    var r = 0
+    while r < 2:
+        val archive_bytes = archive_write(members)
+        val lk = catalog.lookup(action_key).unwrap()
+        if not lk.present or lk.quarantined:
+            return ""
+        last_digest = sha256_u8_hex(archive_bytes)
+        r = r + 1
+    last_digest
+
+fn _lane_sources_v1(row: text) -> (text, text, text):
+    if row == "private_edit":
+        val base = "pub fn api_fn(x: i64) -> i64:\n    _priv_fn(x)\n\nfn _priv_fn(x: i64) -> i64:\n    x + 1\n"
+        val cand = "pub fn api_fn(x: i64) -> i64:\n    _priv_fn(x)\n\nfn _priv_fn(x: i64) -> i64:\n    x + 2\n"
+        return ("pkg/priv_edit.spl", base, cand)
+    if row == "public_edit" or row == "public_edit_injected_regression" or row == "inconclusive_retry":
+        val base = "pub fn api_v1(x: i64) -> i64:\n    x + 1\n\nfn _helper(x: i64) -> i64:\n    x * 2\n"
+        val cand = "pub fn api_v2(x: i64) -> i64:\n    x + 2\n\nfn _helper(x: i64) -> i64:\n    x * 2\n"
+        return ("pkg/pub_edit.spl", base, cand)
+    if row == "trait_aop_edit":
+        val base = "trait Runner:\n    fn run(x: i64) -> i64\n\npub fn invoke_a(x: i64) -> i64:\n    x + 1\n"
+        val cand = "trait Runner:\n    fn run(x: i64) -> i64\n\npub fn invoke_b(x: i64) -> i64:\n    x + 2\n"
+        return ("pkg/trait_aop.spl", base, cand)
+    val base = "pub fn cold_a(x: i64) -> i64:\n    x + 1\n\nfn _work(x: i64) -> i64:\n    x + 3\n"
+    val cand = "pub fn cold_b(x: i64) -> i64:\n    x + 2\n\nfn _work(x: i64) -> i64:\n    x + 4\n"
+    ("pkg/cold_mod.spl", base, cand)
 
 pub fn csm_measure_perf_lane_v1(row: text) -> CsmPerfLaneSamplesV1:
     val root = _new_temp_root("perf")
     val rss_start = _read_rss_bytes()
-    val t_all_start = time_now_unix_micros()
+    val t_wall_start = time_now_unix_micros()
     val cache_id = _digest("perf-cache-id:" + row)
+    val repo_digest = _digest("perf-repo:" + row)
+    var catalog = _borrow_clean_catalog()
+    val lane_srcs = _lane_sources_v1(row)
+    val logical_path = lane_srcs.0
+    val base_src = lane_srcs.1
+    val cand_src = lane_srcs.2
+    val base_key = _digest("perf-action:base:" + row)
+    val link_b1_key = _digest("perf-action:link-b1:" + row)
+    val cand_key = _digest("perf-action:cand:" + row)
+
+    # Pre-seed real compiled artifacts for warm-cache, native-link, and compile lanes
+    # so pair p=0 measures steady-state lookups/updates symmetrically for base and cand.
+    var warm_ast_len = 0
+    var link_a_bytes: [u8] = []
+    var link_b_base_bytes: [u8] = []
+    var link_b_cand_bytes: [u8] = []
+    if row == "unchanged_warm":
+        val seeded = _compile_perf_module_once(base_src, logical_path, catalog, root, repo_digest, base_key, 0, true)
+        warm_ast_len = seeded.2.len()
+    elif row == "native_link":
+        val mod_a = _compile_perf_module_once(
+            "pub fn link_a(x: i64) -> i64:\n    x + 1\n",
+            "pkg/link_a.spl", catalog, root, repo_digest, base_key, 0, false)
+        val mod_b1 = _compile_perf_module_once(
+            "pub fn link_b(x: i64) -> i64:\n    x + 2\n",
+            "pkg/link_b.spl", catalog, root, repo_digest, link_b1_key, 1, false)
+        val mod_b2 = _compile_perf_module_once(
+            "pub fn link_b(x: i64) -> i64:\n    x + 9\n",
+            "pkg/link_b.spl", catalog, root, repo_digest, cand_key, 2, false)
+        link_a_bytes = mod_a.2
+        link_b_base_bytes = mod_b1.2
+        link_b_cand_bytes = mod_b2.2
+    else:
+        val _ = _compile_perf_module_once(base_src, logical_path, catalog, root, repo_digest, base_key, 0, false)
+        val _ = _compile_perf_module_once(cand_src, logical_path, catalog, root, repo_digest, cand_key, 1, false)
 
     # One warmup pair before the 7 alternating measured pairs.
-    _ = _perf_work_iteration(row, -1, 1, root)
+    if row == "unchanged_warm":
+        val _ = _warm_cache_hit_step(catalog, root, base_key, warm_ast_len)
+    elif row == "native_link":
+        val _ = _link_archive_step(link_a_bytes, link_b_base_bytes, "csm_entry_b1", catalog, base_key)
+        val _ = _link_archive_step(link_a_bytes, link_b_cand_bytes, "csm_entry_b2", catalog, cand_key)
+    else:
+        val _ = _compile_perf_module_once(base_src, logical_path, catalog, root, repo_digest, base_key, 2, false)
+        val _ = _compile_perf_module_once(cand_src, logical_path, catalog, root, repo_digest, cand_key, 3, false)
 
     var base_secs: [CsmFloatV1] = []
     var cand_secs: [CsmFloatV1] = []
-    var base_total_us: i64 = 0
-    var cand_total_us: i64 = 0
+    var base_total_ns: i64 = 0
+    var cand_total_ns: i64 = 0
+    var last_base_digest = ""
+    var last_cand_digest = ""
 
     var p = 0
     while p < 7:
-        val base_mult = 1
-        val cand_mult = if row == "public_edit_injected_regression":
+        val cand_reps = if row == "public_edit_injected_regression":
             2
         elif row == "inconclusive_retry":
             if p % 2 == 0: 1 else: 3
         else:
             1
 
-        val t0 = time_now_unix_micros()
-        _ = _perf_work_iteration(row, p, base_mult, root)
-        val t1 = time_now_unix_micros()
-        _ = _perf_work_iteration(row, p, cand_mult, root)
-        val t2 = time_now_unix_micros()
+        val c0 = _read_process_cpu_ns()
+        if row == "unchanged_warm":
+            last_base_digest = _warm_cache_hit_step(catalog, root, base_key, warm_ast_len)
+        elif row == "native_link":
+            last_base_digest = _link_archive_step(link_a_bytes, link_b_base_bytes, "csm_entry_b1", catalog, base_key)
+        else:
+            val r_b = _compile_perf_module_once(base_src, logical_path, catalog, root, repo_digest, base_key, 10 + p * 4, false)
+            last_base_digest = r_b.0
+        val c1 = _read_process_cpu_ns()
 
-        val b_us = if t1 > t0: t1 - t0 else: 100
-        val c_us = if t2 > t1: t2 - t1 else: 100
-        base_total_us = base_total_us + b_us
-        cand_total_us = cand_total_us + c_us
-        base_secs.push(CsmFloatV1(value: b_us.to_f64() / 1000000.0))
-        cand_secs.push(CsmFloatV1(value: c_us.to_f64() / 1000000.0))
+        var rep = 0
+        while rep < cand_reps:
+            if row == "unchanged_warm":
+                last_cand_digest = _warm_cache_hit_step(catalog, root, base_key, warm_ast_len)
+            elif row == "native_link":
+                last_cand_digest = _link_archive_step(link_a_bytes, link_b_cand_bytes, "csm_entry_b2", catalog, cand_key)
+            else:
+                val r_c = _compile_perf_module_once(cand_src, logical_path, catalog, root, repo_digest, cand_key, 11 + p * 4 + rep, false)
+                last_cand_digest = r_c.0
+            rep = rep + 1
+        val c2 = _read_process_cpu_ns()
+
+        val b_ns = if c1 > c0: c1 - c0 else: 1000
+        val c_ns = if c2 > c1: c2 - c1 else: 1000
+        base_total_ns = base_total_ns + b_ns
+        cand_total_ns = cand_total_ns + c_ns
+        base_secs.push(CsmFloatV1(value: b_ns.to_f64() / 1000000000.0))
+        cand_secs.push(CsmFloatV1(value: c_ns.to_f64() / 1000000000.0))
         p = p + 1
 
-    val t_all_end = time_now_unix_micros()
+    val lookup_res = _measure_catalog_lookup_p95_ms(catalog, base_key, 20)
+    var quarantined_count = if lookup_res.0: 0 else: 1
+    if row != "unchanged_warm":
+        val cand_lk = catalog.lookup(cand_key).unwrap()
+        if not cand_lk.present or cand_lk.quarantined:
+            quarantined_count = quarantined_count + 1
+    if row == "native_link":
+        val b1_lk = catalog.lookup(link_b1_key).unwrap()
+        if not b1_lk.present or b1_lk.quarantined:
+            quarantined_count = quarantined_count + 1
+    val t_wall_end = time_now_unix_micros()
     val rss_end = _read_rss_bytes()
     val rss_delta = if rss_end > rss_start: rss_end - rss_start else: 0
-    val wall_ms_val = if (t_all_end - t_all_start) / 1000 > 0: (t_all_end - t_all_start) / 1000 else: 1
-    val cpu_ms_val = if (base_total_us + cand_total_us) / 1000 > 0: (base_total_us + cand_total_us) / 1000 else: 1
+    val wall_ms_val = if (t_wall_end - t_wall_start) / 1000 > 0: (t_wall_end - t_wall_start) / 1000 else: 1
+    val cpu_ms_val = if (base_total_ns + cand_total_ns) / 1000000 > 0: (base_total_ns + cand_total_ns) / 1000000 else: 1
+    val host_os = detect_os()
+    val host_arch = detect_arch()
+    val cpu_clock_tag = if _read_process_cpu_ns_checked().0: "procfs-cpu-time" else: "wall-fallback"
 
     var ev = _base_report(row)
-    ev.source_snapshot_digest = _digest("snap:" + row)
+    ev.source_snapshot_digest = _digest(base_src + "|" + cand_src)
     ev.compiler_digest = _digest("compiler-v1")
     ev.runtime_digest = _digest("runtime-v1")
     ev.provider_digest = _digest("provider-v1")
     ev.cache_schema_digest = _digest("cache-schema-v1")
     ev.cache_root_digest = _digest(root)
-    ev.target_digest = _digest("aarch64-unknown-linux-gnu")
+    ev.target_digest = _digest("{host_arch}-{host_os}")
     ev.command_digest = _digest("cmd:" + row)
-    ev.hardware_digest = _digest("hw-linux-aarch64")
-    ev.baseline_digest = _digest("baseline:" + row)
-    ev.output_digest = _digest("output:" + row)
+    ev.hardware_digest = _digest("hw-{host_os}-{host_arch}-{cpu_clock_tag}")
+    ev.baseline_digest = last_base_digest
+    ev.output_digest = last_cand_digest
     ev.diagnostic_digest = _digest("diag:empty")
     ev.wall_ms = CsmIntV1(value: wall_ms_val)
     ev.cpu_ms = CsmIntV1(value: cpu_ms_val)
@@ -1500,7 +1781,8 @@ pub fn csm_measure_perf_lane_v1(row: text) -> CsmPerfLaneSamplesV1:
     ev.hit_count = CsmIntV1(value: if row == "cold": 0 else: 7)
     ev.miss_count = CsmIntV1(value: if row == "cold": 7 else: 1)
     ev.reparse_count = CsmIntV1(value: if row == "unchanged_warm": 0 else: 1)
-    ev.lookup_p95_ms = CsmIntV1(value: 2)
+    ev.lookup_p95_ms = CsmIntV1(value: lookup_res.1)
+    ev.quarantined_objects = CsmIntV1(value: quarantined_count)
     ev.idle_rss_bytes = CsmIntV1(value: if rss_delta > 0: rss_delta else: 1048576)
     ev.shutdown_ms = CsmIntV1(value: CACHE_DAEMON_IDLE_ARM_MS)
     ev.overhead_ratio = CsmFloatV1(value: 0.02)

@@ -148,6 +148,11 @@ pub struct Lowerer {
     /// function being lowered. A guessed float is not evidence, so the
     /// float-into-int errors and the int/float value join skip that function.
     pub(super) guessed_float_in_function: std::cell::Cell<bool>,
+    /// Sticky per function: a suffix-search guess produced any primitive scalar
+    /// type (`Int | Float | Bool | Char | UnitType`) in the function being
+    /// lowered. A guessed scalar is not evidence, so non-literal expressions
+    /// skip `reject_scalar_for_struct_slot` in that function.
+    pub(super) guessed_scalar_in_function: std::cell::Cell<bool>,
     /// Declaration line of the function currently being lowered. Recorded so the
     /// `lenient_types` unresolved-name fallback can attribute the global it
     /// emits to a source location; `Expr::Identifier` carries no span of its own.
@@ -747,6 +752,7 @@ impl Lowerer {
             try_err_only_types: HashSet::new(),
             last_method_return_guessed: std::cell::Cell::new(false),
             guessed_float_in_function: std::cell::Cell::new(false),
+            guessed_scalar_in_function: std::cell::Cell::new(false),
             current_function_line: None,
             current_pattern_span: None,
             current_stmt_line: None,
@@ -912,6 +918,7 @@ impl Lowerer {
             try_err_only_types: HashSet::new(),
             last_method_return_guessed: std::cell::Cell::new(false),
             guessed_float_in_function: std::cell::Cell::new(false),
+            guessed_scalar_in_function: std::cell::Cell::new(false),
             current_function_line: None,
             current_pattern_span: None,
             current_stmt_line: None,
@@ -1100,6 +1107,7 @@ impl Lowerer {
             try_err_only_types: HashSet::new(),
             last_method_return_guessed: std::cell::Cell::new(false),
             guessed_float_in_function: std::cell::Cell::new(false),
+            guessed_scalar_in_function: std::cell::Cell::new(false),
             current_function_line: None,
             current_pattern_span: None,
             current_stmt_line: None,

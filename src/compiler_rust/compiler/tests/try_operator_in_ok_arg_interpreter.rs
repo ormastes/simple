@@ -1,14 +1,11 @@
 //! `?` nested inside an `Ok(...)` argument must propagate the `Err` out of the
 //! enclosing function (seed_interp_try_inside_ok_arg_no_early_return_2026-11-06).
 //!
-//! The record's repro `Ok(self.row(node)?.op)` is NOT a `?` followed by `.op`:
-//! the lexer reads `?.` as ONE safe-navigation token (both the seed and the
-//! pure-Simple lexer, `src/compiler/10.frontend/core/lexer_types.spl`), so it
-//! is `Ok(self.row(node) ?. op)` and an `Err` receiver yields `nil`, giving
-//! `Ok(nil)`. That is the documented `?.` grammar (syntax_quick_reference.md
-//! "Safe Navigation"), not a dropped early return. The try-then-field form is
-//! `(expr?).field`. These tests pin both readings so a future change to either
-//! is a visible decision.
+//! The record's repro `Ok(self.row(node)?.op)` reads `?.` as ONE token (both the
+//! seed and the pure-Simple lexer). Its meaning follows the receiver (owner
+//! decision 2026-12-29): on a `Result` it is `(self.row(node)?).op`, on an
+//! optional it is safe navigation. These tests pin both, so a future change to
+//! either is a visible decision.
 use simple_compiler::interpreter;
 use std::collections::HashSet;
 use std::fs;
@@ -42,7 +39,7 @@ class Pool:
         Ok((self.row(node)?).op)
     fn op_whole(node: i64) -> Result<Row, text>:
         Ok(self.row(node)?)
-    fn op_safe_nav(node: i64) -> Result<i64, text>:
+    fn op_member(node: i64) -> Result<i64, text>:
         Ok(self.row(node)?.op)
 fn plain(x: i64) -> Result<i64, text>:
     if x < 0:
@@ -75,9 +72,15 @@ fn parenthesized_try_then_field_reads_the_ok_payload() {
 }
 
 #[test]
-fn question_dot_is_safe_navigation_not_try() {
-    // `?.` on an Err receiver is nil, so the method returns Ok(nil): documented
-    // safe-navigation semantics, shared with the pure-Simple lexer.
-    let src = "    val p = Pool(rows: {})\n    if p.op_safe_nav(9).is_ok():\n        return 1\n    0\n";
-    assert_eq!(check(src), Ok(1));
+fn question_dot_on_a_result_is_try_then_member() {
+    let err = "    val p = Pool(rows: {})\n    if p.op_member(9).is_err():\n        return 1\n    0\n";
+    assert_eq!(check(err), Ok(1));
+    let ok = "    val p = Pool(rows: {3: Row(op: 42)})\n    p.op_member(3).unwrap()\n";
+    assert_eq!(check(ok), Ok(42));
+}
+
+#[test]
+fn question_dot_on_an_optional_is_safe_navigation() {
+    let src = "    val none: Row? = nil\n    val some: Row? = Some(Row(op: 40))\n    (none?.op ?? 2) + (some?.op ?? 0)\n";
+    assert_eq!(check(src), Ok(42));
 }

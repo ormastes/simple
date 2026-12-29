@@ -6421,6 +6421,7 @@ extern char __arm64_ram_end[];
 #define ARM64_PTE_VALID (1ULL << 0)
 #define ARM64_PTE_TABLE (1ULL << 1)
 #define ARM64_PTE_AF (1ULL << 10)
+#define ARM64_PTE_NG (1ULL << 11)
 #define ARM64_PTE_SH_INNER (3ULL << 8)
 #define ARM64_PTE_AP_RW_ALL (1ULL << 6)
 #define ARM64_PTE_AP_RO_EL1 (2ULL << 6)
@@ -6439,7 +6440,16 @@ extern char __arm64_ram_end[];
 #define ARM64_TCR_SH0_INNER (3ULL << 12)
 #define ARM64_TCR_ORGN0_WBWA (1ULL << 10)
 #define ARM64_TCR_IRGN0_WBWA (1ULL << 8)
-#define ARM64_TCR_VALUE (ARM64_TCR_T0SZ | ARM64_TCR_TG0_4KB | ARM64_TCR_SH0_INNER | ARM64_TCR_ORGN0_WBWA | ARM64_TCR_IRGN0_WBWA)
+static inline uint64_t arm64_tcr_el1_value(void)
+{
+    uint64_t mmfr0 = 0;
+    __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
+    uint64_t ips = mmfr0 & 0xFULL;
+    if (ips > 5ULL) ips = 5ULL;
+    return 0x00803510ULL | (ips << 32);
+}
+
+#define ARM64_TCR_VALUE (arm64_tcr_el1_value())
 #define ARM64_SCTLR_M 1ULL
 
 typedef struct {
@@ -6637,7 +6647,7 @@ static uint64_t arm64_user_as_ensure_table(Arm64UserAsArena *arena, uint64_t tab
 
 static uint64_t arm64_user_as_pte_bits(uint32_t flags)
 {
-    uint64_t bits = ARM64_PTE_VALID | ARM64_PTE_TABLE | ARM64_PTE_AF | ARM64_PTE_SH_INNER;
+    uint64_t bits = ARM64_PTE_VALID | ARM64_PTE_TABLE | ARM64_PTE_AF | ARM64_PTE_NG | ARM64_PTE_SH_INNER;
     if (flags & ARM64_VM_USER) {
         bits |= (flags & ARM64_VM_WRITABLE) ? ARM64_PTE_AP_RW_ALL : ARM64_PTE_AP_RO_ALL;
         if (!(flags & ARM64_VM_NO_EXECUTE)) bits |= ARM64_PTE_PXN;
@@ -7177,6 +7187,9 @@ static int svc_fd_alloc(void)
         if (!g_svc_fds[i].used) return i;
     return -1;
 }
+
+extern uint64_t rt_arm64_svc_caller_ttbr0(void);
+extern uint64_t rt_arm64_set_svc_caller_ttbr0(uint64_t root);
 
 #include "arm64_fat32_preopen.inc.h"
 

@@ -372,3 +372,34 @@ Traps hit while doing it:
   error is therefore a real failure.
 - `host_agent_workspace_extraction_v2_spec.spl` pins two lines of the transfer
   `close_v2` and exactly one `close_native_v2()` in it; add lines around them.
+
+## Two containers on one private network (2026-12-29)
+
+- `private_network_v1.spl` plans the network (RFC 1918 range, one fixed address
+  for each listed pod); `LinuxOciRuntimeProviderV1.open_private_network_v1` /
+  `close_private_network_v1` create and remove it (`--internal --disable-dns`,
+  rootless Podman only) and `private:<id>:<address>` is the request's
+  `network_policy`. A pod not on the list, an address of another pod, or a
+  network that is not open is refused at create, before the engine is asked; stop
+  and destroy need no open network. A new provider with the same boot id and
+  generation adopts the network by its labels. The live spec shows removal by a
+  second provider object in the same process, not after a killed process.
+- `sh scripts/check/check-two-container-session.shs` runs
+  `two_container_session_live_spec.spl` on Linux; CI job
+  `two-container-session.yml` (label `ci:full`, or by hand). Off Linux it is
+  `ERROR`, exit 2, never a pass.
+- The game peers talk UDP through `std.nogc_async_mut.net_service.udp_peer`
+  (`UdpTransport`): low-level sockets are imported only in `net_service/` and `io/`.
+- Both containers share one host, kernel and clock. This is not evidence for two
+  physical computers. The descriptor-based endpoint broker
+  (`endpoint_broker_v1.spl`) is a different path and still fails closed.
+- `--read-only` does not protect a socket: a client can use one through a
+  read-only mount, so a build input root under `/run`, `/proc`, `/sys` or `/dev`
+  is refused, also through a link, as far as it resolves at create. A link
+  changed later is not seen. `--memory` alone lets Podman add the same amount of swap;
+  `--memory-swap` equal to it gives none.
+- Host precondition: Podman must be allowed to end its own network helper. Podman
+  5.7 with pasta under `apparmor_restrict_unprivileged_userns=1` fails `stop` with
+  exit 125 (`rootless netns: kill network process: permission denied`), also for a
+  plain container. The provider answers `native-stop-failed` and keeps the
+  container as running; `inspect` it, then `destroy`.

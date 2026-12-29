@@ -7,6 +7,11 @@
 #       [--width N] [--height N]     Default 256x192, range 8..1024.
 #       [--backend NAME]             cpu | directx | d3d11 | vulkan | auto
 #       [--eye X,Y,Z] [--target X,Y,Z] [--fov DEG]  Override scene camera.
+#       [--view NAME] [--yaw DEG] [--pitch DEG] [--zoom N]  Fit the scene.
+#       [--section x=N] [--only NODE] [--hide NODE] [--shade on|off]
+#   view <scene.sdn>                 The same options in a live window; with
+#       [--do "WORDS"] [--out <ppm>] the steps run without one (view3d.spl).
+#   pick <scene.sdn> --at X,Y        Name the node under a pixel.
 #   gen heightmap --seed N --w W --d D --out <scene.sdn>
 #       Sample seeded fbm2 per column, emit one box node per column
 #       (height -> size.y, center.y = h/2). Loadable by `inspect`/`render`
@@ -27,6 +32,10 @@
 #     background: "203040"              # RRGGBB hex, optional "#" prefix
 #     camera: { eye: [0.0, 0.0, 6.0], target: [0.0, 0.0, 0.0], fov_deg: 60.0 }
 #     nodes: [{ name: "cube", shape: "box", center: [0.0, 0.0, 0.0], size: [2.0, 2.0, 2.0], color: "CC3020" }]
+#     unit: "mm"                        # optional, printed by inspect
+#   A mesh node has no center and size but points and vertex numbers:
+#     { name: "lever/arm.top", shape: "mesh", color: "8FA9C4", vertices: [[0, 0, 0], ...], triangles: [[0, 1, 2], ...] }
+#   `lever` names that node and every other node below `lever/`.
 #
 # Exit codes: 0 success, 1 failure (missing/malformed/invalid scene, write
 # failure), 2 usage error. Scene files are a trust boundary: every field is
@@ -35,6 +44,9 @@
 # NOTE: value extraction is written with `if val Some(..)`/`if val Ok(..)`
 # instead of match-arm early returns — see
 # doc/08_tracking/bug/interp_match_or_pattern_early_return_swallowed_2026-06-13.md
+
+# reason: coordinates, angles, pixels and key codes of this app; pub only for its own specs and main.
+#![allow(primitive_api)]
 
 use std.cli.cli_util.{get_cli_args}
 use std.io_runtime.{file_exists, file_read, write_file}
@@ -45,18 +57,28 @@ use std.common.cave_ca.{CaveGrid, ca_generate}
 use std.common.wfc.{TileSet, demo_tileset, tileset_from_sdn, wfc_generate}
 use std.gpu.engine3d.engine.{Engine3D}
 use std.gpu.engine3d.types3d.{
-    vertex3d_pos_normal, material_unlit,
+    Vertex3D, vertex3d_pos_normal, material_unlit,
     mat4_identity, mat4_perspective, mat4_look_at,
     CULL_NONE, color3d_r, color3d_g, color3d_b
 }
 
+use std.nogc_sync_mut.ui.gui_renderer.{
+    GuiRenderer, GuiWindowEvent, GUI_EVT_NONE, GUI_EVT_CLOSE, GUI_EVT_RESIZED,
+    GUI_EVT_KEYBOARD, GUI_EVT_MOUSE_MOVED, GUI_EVT_MOUSE_BUTTON, GUI_EVT_MOUSE_WHEEL
+}
+use std.nogc_sync_mut.io.time_ops.{sleep_ms}
+use app.model3d.view3d.{
+    Vec3, Part3, Bounds3, Camera3, Orbit3, Cut3, Pick3, ViewState, vec3,
+    bounds_of, named_orbit, orbit_camera, depth_range, shaded_color, pick_part,
+    part_matches, shown_parts, drag_view, zoom_view, apply_view_action, view_key_action
+}
+
 val MIN_DIM: i64 = 8
 val MAX_DIM: i64 = 1024
-
-class Vec3:
-    x: f64
-    y: f64
-    z: f64
+# Limits of one scene file: it may come from another program.
+val MAX_MESH_VERTICES: i64 = 200000
+val MAX_TRIANGLES: i64 = 500000
+val MAX_COORDINATE: f64 = 1000000000.0
 
 class Node3:
     name: text
@@ -64,6 +86,9 @@ class Node3:
     center: Vec3
     size: Vec3
     color: u32
+    # Three corners for each triangle, for boxes and meshes alike.
+    corners: [Vec3]
+    vertex_count: i64
 
 class Scene3:
     name: text
@@ -71,6 +96,8 @@ class Scene3:
     eye: Vec3
     target: Vec3
     fov_deg: f64
+    # Name of the length unit, or "" when the file states none.
+    unit: text
     nodes: [Node3]
 
 # ============================================================================
@@ -120,6 +147,76 @@ fn _color_of(v: SdnValue, what: text) -> Result<u32, text>:
         return Ok((n + 0xFF000000) as u32)
     Err("{what}: expected a hex color string (got {v.type_name()})")
 
+# The 12 triangles of a box.
+fn _box_corners(center: Vec3, size: Vec3) -> [Vec3]:
+    val x0 = center.x - size.x / 2.0
+    val x1 = center.x + size.x / 2.0
+    val y0 = center.y - size.y / 2.0
+    val y1 = center.y + size.y / 2.0
+    val z0 = center.z - size.z / 2.0
+    val z1 = center.z + size.z / 2.0
+    [
+        # front (+z)
+        vec3(x0, y0, z1), vec3(x1, y0, z1), vec3(x1, y1, z1),
+        vec3(x0, y0, z1), vec3(x1, y1, z1), vec3(x0, y1, z1),
+        # back (-z)
+        vec3(x0, y0, z0), vec3(x1, y1, z0), vec3(x1, y0, z0),
+        vec3(x0, y0, z0), vec3(x0, y1, z0), vec3(x1, y1, z0),
+        # top (+y)
+        vec3(x0, y1, z0), vec3(x0, y1, z1), vec3(x1, y1, z1),
+        vec3(x0, y1, z0), vec3(x1, y1, z1), vec3(x1, y1, z0),
+        # bottom (-y)
+        vec3(x0, y0, z0), vec3(x1, y0, z1), vec3(x0, y0, z1),
+        vec3(x0, y0, z0), vec3(x1, y0, z0), vec3(x1, y0, z1),
+        # left (-x)
+        vec3(x0, y0, z0), vec3(x0, y0, z1), vec3(x0, y1, z1),
+        vec3(x0, y0, z0), vec3(x0, y1, z1), vec3(x0, y1, z0),
+        # right (+x)
+        vec3(x1, y0, z0), vec3(x1, y1, z1), vec3(x1, y0, z1),
+        vec3(x1, y0, z0), vec3(x1, y1, z0), vec3(x1, y1, z1)
+    ]
+
+# Out of range covers infinities and NaN too: neither compares as inside.
+fn _in_range(v: Vec3) -> bool:
+    (v.x > 0.0 - MAX_COORDINATE and v.x < MAX_COORDINATE and v.y > 0.0 - MAX_COORDINATE and
+        v.y < MAX_COORDINATE and v.z > 0.0 - MAX_COORDINATE and v.z < MAX_COORDINATE)
+
+fn _mesh_node(v: SdnValue, name: text, at: text, color: u32) -> Result<Node3, text>:
+    var points: [SdnValue] = []
+    if val Some(pv) = v.get("vertices"):
+        points = pv.as_array() ?? []
+    var triples: [SdnValue] = []
+    if val Some(tv) = v.get("triangles"):
+        triples = tv.as_array() ?? []
+    if points.len() < 3:
+        return Err("{at}.vertices: a mesh needs an array of at least 3 points")
+    if triples.len() == 0:
+        return Err("{at}.triangles: a mesh needs an array of at least 1 triangle")
+    if points.len() > MAX_MESH_VERTICES:
+        return Err("{at}.vertices: {points.len()} points (at most {MAX_MESH_VERTICES})")
+    if triples.len() > MAX_TRIANGLES:
+        return Err("{at}.triangles: {triples.len()} triangles (at most {MAX_TRIANGLES})")
+    var vertices: [Vec3] = []
+    for i in 0..points.len():
+        val r = _vec3_of(points[i], "{at}.vertices[{i}]")
+        if val Err(e) = r:
+            return Err(e)
+        if val Ok(p) = r:
+            if not _in_range(p):
+                return Err("{at}.vertices[{i}]: a coordinate is out of range")
+            vertices.push(p)
+    var corners: [Vec3] = []
+    for i in 0..triples.len():
+        val t = triples[i].as_array() ?? []
+        if t.len() != 3:
+            return Err("{at}.triangles[{i}]: expected 3 vertex numbers")
+        for k in 0..3:
+            val n = t[k].as_i64() ?? -1
+            if n < 0 or n >= vertices.len():
+                return Err("{at}.triangles[{i}]: element {k} is not a vertex number in 0..{vertices.len() - 1}")
+            corners.push(vertices[n])
+    Ok(Node3(name: name, shape: "mesh", center: vec3(0.0, 0.0, 0.0), size: vec3(0.0, 0.0, 0.0), color: color, corners: corners, vertex_count: vertices.len()))
+
 fn _node_of(v: SdnValue, idx: i64) -> Result<Node3, text>:
     if not v.is_dict():
         return Err("nodes[{idx}]: expected a node dict (got {v.type_name()})")
@@ -139,8 +236,14 @@ fn _node_of(v: SdnValue, idx: i64) -> Result<Node3, text>:
             return Err("nodes[{idx}] \"{name}\".shape: expected a string")
     else:
         return Err("nodes[{idx}] \"{name}\": missing required field `shape`")
-    if shape != "box":
-        return Err("nodes[{idx}] \"{name}\": unsupported shape \"{shape}\" (supported: box)")
+    if shape != "box" and shape != "mesh":
+        return Err("nodes[{idx}] \"{name}\": unsupported shape \"{shape}\" (supported: box, mesh)")
+    if shape == "mesh":
+        val colv = v.get("color") ?? SdnValue.null()
+        val r = _color_of(colv, "nodes[{idx}] \"{name}\".color")
+        if val Err(e) = r:
+            return Err(e)
+        return _mesh_node(v, name, "nodes[{idx}] \"{name}\"", r.unwrap())
     var center = Vec3(x: 0.0, y: 0.0, z: 0.0)
     if val Some(cv) = v.get("center"):
         val r = _vec3_of(cv, "nodes[{idx}] \"{name}\".center")
@@ -170,9 +273,11 @@ fn _node_of(v: SdnValue, idx: i64) -> Result<Node3, text>:
             color = c
     else:
         return Err("nodes[{idx}] \"{name}\": missing required field `color`")
-    Ok(Node3(name: name, shape: shape, center: center, size: size, color: color))
+    if not _in_range(center) or not _in_range(size):
+        return Err("nodes[{idx}] \"{name}\": a coordinate is out of range")
+    Ok(Node3(name: name, shape: shape, center: center, size: size, color: color, corners: _box_corners(center, size), vertex_count: 36))
 
-fn load_scene(path: text) -> Result<Scene3, text>:
+pub fn load_scene(path: text) -> Result<Scene3, text>:
     if not file_exists(path):
         return Err("scene file not found: {path}")
     val src = file_read(path)
@@ -235,7 +340,11 @@ fn load_scene(path: text) -> Result<Scene3, text>:
         return Err("{path}: missing `scene.nodes`")
     if items.len() == 0:
         return Err("{path}: scene.nodes is empty — nothing to inspect or render")
+    var unit = ""
+    if val Some(uv) = sc.get("unit"):
+        unit = uv.as_str() ?? ""
     var nodes: [Node3] = []
+    var triangles: i64 = 0
     var i: i64 = 0
     while i < items.len():
         val r = _node_of(items[i], i)
@@ -243,8 +352,14 @@ fn load_scene(path: text) -> Result<Scene3, text>:
             return Err("{path}: {e}")
         if val Ok(n) = r:
             nodes.push(n)
+            triangles = triangles + n.corners.len() / 3
+        if triangles > MAX_TRIANGLES:
+            return Err("{path}: the scene has more than {MAX_TRIANGLES} triangles")
         i = i + 1
-    Ok(Scene3(name: name, background: background, eye: eye, target: target, fov_deg: fov_deg, nodes: nodes))
+    Ok(Scene3(name: name, background: background, eye: eye, target: target, fov_deg: fov_deg, unit: unit, nodes: nodes))
+
+pub fn scene_parts(scene: Scene3) -> [Part3]:
+    scene.nodes.map(\n: Part3(name: n.name, color: n.color, corners: n.corners))
 
 # ============================================================================
 # inspect
@@ -268,32 +383,22 @@ fn inspect_report(scene: Scene3) -> [text]:
     lines.push("camera: eye={_fmt_vec(scene.eye)} target={_fmt_vec(scene.target)} fov={scene.fov_deg}")
     lines.push("background: {_color_hex(scene.background)}")
     lines.push("nodes: {scene.nodes.len()}")
+    if scene.unit != "":
+        lines.push("unit: {scene.unit}")
     var total_tris: i64 = 0
     var total_verts: i64 = 0
-    var min_x = scene.nodes[0].center.x
-    var min_y = scene.nodes[0].center.y
-    var min_z = scene.nodes[0].center.z
-    var max_x = min_x
-    var max_y = min_y
-    var max_z = min_z
     for n in scene.nodes:
-        # box mesh = 12 triangles, 36 submitted vertices
-        val tris: i64 = 12
-        val verts: i64 = 36
+        val tris = n.corners.len() / 3
         total_tris = total_tris + tris
-        total_verts = total_verts + verts
-        lines.push("+- {n.name}  {n.shape}  center={_fmt_vec(n.center)} size={_fmt_vec(n.size)}  material=unlit({_color_hex(n.color)})  tris={tris} verts={verts}")
-        val hx = n.size.x / 2.0
-        val hy = n.size.y / 2.0
-        val hz = n.size.z / 2.0
-        if n.center.x - hx < min_x: min_x = n.center.x - hx
-        if n.center.y - hy < min_y: min_y = n.center.y - hy
-        if n.center.z - hz < min_z: min_z = n.center.z - hz
-        if n.center.x + hx > max_x: max_x = n.center.x + hx
-        if n.center.y + hy > max_y: max_y = n.center.y + hy
-        if n.center.z + hz > max_z: max_z = n.center.z + hz
+        total_verts = total_verts + n.vertex_count
+        var place = "center={_fmt_vec(n.center)} size={_fmt_vec(n.size)}"
+        if n.shape == "mesh":
+            val own = bounds_of([Part3(name: n.name, color: n.color, corners: n.corners)]).unwrap()
+            place = "min={_fmt_vec(own.low)} max={_fmt_vec(own.high)}"
+        lines.push("+- {n.name}  {n.shape}  {place}  material=unlit({_color_hex(n.color)})  tris={tris} verts={n.vertex_count}")
+    val all = bounds_of(scene_parts(scene)).unwrap()
     lines.push("totals: tris={total_tris} verts={total_verts}")
-    lines.push("bounds: min=({min_x}, {min_y}, {min_z}) max=({max_x}, {max_y}, {max_z})")
+    lines.push("bounds: min={_fmt_vec(all.low)} max={_fmt_vec(all.high)}")
     lines
 
 fn cmd_inspect(path: text) -> i64:
@@ -310,59 +415,55 @@ fn cmd_inspect(path: text) -> i64:
 # render
 # ============================================================================
 
-fn _submit_box(mut e: Engine3D, n: Node3):
-    val m = mat4_identity()
-    val mat = material_unlit(n.color)
-    val x0 = (n.center.x - n.size.x / 2.0) as f32
-    val x1 = (n.center.x + n.size.x / 2.0) as f32
-    val y0 = (n.center.y - n.size.y / 2.0) as f32
-    val y1 = (n.center.y + n.size.y / 2.0) as f32
-    val z0 = (n.center.z - n.size.z / 2.0) as f32
-    val z1 = (n.center.z + n.size.z / 2.0) as f32
-    # front (+z)
-    e.submit_triangle(vertex3d_pos_normal(x0,y0,z1,0.0,0.0,1.0), vertex3d_pos_normal(x1,y0,z1,0.0,0.0,1.0), vertex3d_pos_normal(x1,y1,z1,0.0,0.0,1.0), mat, m)
-    e.submit_triangle(vertex3d_pos_normal(x0,y0,z1,0.0,0.0,1.0), vertex3d_pos_normal(x1,y1,z1,0.0,0.0,1.0), vertex3d_pos_normal(x0,y1,z1,0.0,0.0,1.0), mat, m)
-    # back (-z)
-    e.submit_triangle(vertex3d_pos_normal(x0,y0,z0,0.0,0.0,-1.0), vertex3d_pos_normal(x1,y1,z0,0.0,0.0,-1.0), vertex3d_pos_normal(x1,y0,z0,0.0,0.0,-1.0), mat, m)
-    e.submit_triangle(vertex3d_pos_normal(x0,y0,z0,0.0,0.0,-1.0), vertex3d_pos_normal(x0,y1,z0,0.0,0.0,-1.0), vertex3d_pos_normal(x1,y1,z0,0.0,0.0,-1.0), mat, m)
-    # top (+y)
-    e.submit_triangle(vertex3d_pos_normal(x0,y1,z0,0.0,1.0,0.0), vertex3d_pos_normal(x0,y1,z1,0.0,1.0,0.0), vertex3d_pos_normal(x1,y1,z1,0.0,1.0,0.0), mat, m)
-    e.submit_triangle(vertex3d_pos_normal(x0,y1,z0,0.0,1.0,0.0), vertex3d_pos_normal(x1,y1,z1,0.0,1.0,0.0), vertex3d_pos_normal(x1,y1,z0,0.0,1.0,0.0), mat, m)
-    # bottom (-y)
-    e.submit_triangle(vertex3d_pos_normal(x0,y0,z0,0.0,-1.0,0.0), vertex3d_pos_normal(x1,y0,z1,0.0,-1.0,0.0), vertex3d_pos_normal(x0,y0,z1,0.0,-1.0,0.0), mat, m)
-    e.submit_triangle(vertex3d_pos_normal(x0,y0,z0,0.0,-1.0,0.0), vertex3d_pos_normal(x1,y0,z0,0.0,-1.0,0.0), vertex3d_pos_normal(x1,y0,z1,0.0,-1.0,0.0), mat, m)
-    # left (-x)
-    e.submit_triangle(vertex3d_pos_normal(x0,y0,z0,-1.0,0.0,0.0), vertex3d_pos_normal(x0,y0,z1,-1.0,0.0,0.0), vertex3d_pos_normal(x0,y1,z1,-1.0,0.0,0.0), mat, m)
-    e.submit_triangle(vertex3d_pos_normal(x0,y0,z0,-1.0,0.0,0.0), vertex3d_pos_normal(x0,y1,z1,-1.0,0.0,0.0), vertex3d_pos_normal(x0,y1,z0,-1.0,0.0,0.0), mat, m)
-    # right (+x)
-    e.submit_triangle(vertex3d_pos_normal(x1,y0,z0,1.0,0.0,0.0), vertex3d_pos_normal(x1,y1,z1,1.0,0.0,0.0), vertex3d_pos_normal(x1,y0,z1,1.0,0.0,0.0), mat, m)
-    e.submit_triangle(vertex3d_pos_normal(x1,y0,z0,1.0,0.0,0.0), vertex3d_pos_normal(x1,y1,z0,1.0,0.0,0.0), vertex3d_pos_normal(x1,y1,z1,1.0,0.0,0.0), mat, m)
+fn scene_camera(scene: Scene3) -> Camera3:
+    # Straight up or down there is no height to keep upright.
+    val steep = scene.eye.x == scene.target.x and scene.eye.z == scene.target.z
+    Camera3(eye: scene.eye, target: scene.target, up: if steep: vec3(0.0, 0.0, -1.0) else: vec3(0.0, 1.0, 0.0), fov_deg: scene.fov_deg)
 
-fn render_scene_with_backend(scene: Scene3, w: i64, h: i64, backend_name: text) -> ([u32], text, text):
+# Draws `parts` as given. A selected part is drawn in its complement colour.
+fn draw_parts(parts: [Part3], cam: Camera3, background: u32, shaded: bool, selected: text, w: i64, h: i64, backend_name: text) -> ([u32], text, text):
     val requested = backend_name.trim().lower()
     var e = Engine3D.create_with_backend(w as i32, h as i32, requested)
     if (requested == "directx" or requested == "d3d11" or requested == "dx11" or requested == "dx") and e.backend_name() != "directx3d":
         val reason = e.directx_install_reason()
         e.shutdown()
         return ([], "", if reason != "": reason else: "directx3d backend unavailable")
-    val fov_rad = scene.fov_deg * 3.141592653589793 / 180.0
-    val proj = mat4_perspective(fov_rad as f32, (w as f32) / (h as f32), 0.1, 100.0)
+    val whole = bounds_of(parts) ?? Bounds3(low: cam.target, high: cam.target)
+    val depth = depth_range(cam, whole)
+    val fov_rad = cam.fov_deg * 3.141592653589793 / 180.0
+    val proj = mat4_perspective(fov_rad as f32, (w as f32) / (h as f32), depth[0] as f32, depth[1] as f32)
     val view = mat4_look_at(
-        scene.eye.x as f32, scene.eye.y as f32, scene.eye.z as f32,
-        scene.target.x as f32, scene.target.y as f32, scene.target.z as f32,
-        0.0, 1.0, 0.0)
+        cam.eye.x as f32, cam.eye.y as f32, cam.eye.z as f32,
+        cam.target.x as f32, cam.target.y as f32, cam.target.z as f32,
+        cam.up.x as f32, cam.up.y as f32, cam.up.z as f32)
     e.set_camera(view, proj)
     e.set_cull_mode(CULL_NONE)
     e.begin_frame()
-    e.clear(scene.background)
+    e.clear(background)
     e.clear_depth()
-    for n in scene.nodes:
-        _submit_box(e, n)
+    val m = mat4_identity()
+    for p in parts:
+        val color: u32 = if selected != "" and part_matches(p.name, selected): (4294967295 - (p.color.to_i64() % 16777216)) as u32 else: p.color
+        var i: i64 = 0
+        while i + 2 < p.corners.len():
+            val a = p.corners[i]
+            val b = p.corners[i + 1]
+            val c = p.corners[i + 2]
+            val mat = material_unlit(if shaded: shaded_color(color, a, b, c, cam) else: color)
+            e.submit_triangle(_vertex(a), _vertex(b), _vertex(c), mat, m)
+            i = i + 3
     e.end_frame()
     val px = e.read_pixels()
     val used = e.backend_name()
     e.shutdown()
     (px, used, "")
+
+# The materials are unlit, so the normal is not read.
+fn _vertex(p: Vec3) -> Vertex3D:
+    vertex3d_pos_normal(p.x as f32, p.y as f32, p.z as f32, 0.0, 0.0, 1.0)
+
+fn render_scene_with_backend(scene: Scene3, w: i64, h: i64, backend_name: text) -> ([u32], text, text):
+    draw_parts(scene_parts(scene), scene_camera(scene), scene.background, false, "", w, h, backend_name)
 
 fn render_scene(scene: Scene3, w: i64, h: i64) -> [u32]:
     val res = render_scene_with_backend(scene, w, h, "cpu")
@@ -728,110 +829,379 @@ fn print_usage():
     print "      [--width N] [--height N]     Default 256x192, range {MIN_DIM}..{MAX_DIM}"
     print "      [--backend NAME]             cpu | directx | d3d11 | vulkan | auto (default: cpu)"
     print "      [--eye X,Y,Z] [--target X,Y,Z] [--fov DEG]  Override scene camera"
+    print "      [--view NAME] [--yaw DEG] [--pitch DEG] [--zoom N]  Fit the scene instead; NAME is iso, front,"
+    print "                                   back, right-side, left-side, top or bottom"
+    print "      [--section x=N] [--only NODE] [--hide NODE] [--shade on|off]  -x=N keeps the high side"
+    print "  view <scene.sdn> [render options]        Turn, cut and select in a window (macOS: SIMPLE_GUI=1)"
+    print "      [--do 'WORDS'] [--out <ppm>]  Same steps without a window: iso left up in cut-x pick:X,Y wider hide"
+    print "  pick <scene.sdn> --at X,Y [render options]  Name the node under a pixel"
     print "  gen heightmap --seed N --w W --d D --out <scene.sdn>   Seeded fbm2 heightmap -> box-node scene SDN"
     print "  gen tilemap --seed N --w W --h H --out <map.sdn>       Seeded CA cave (4-5 rule) -> [[i32]] tilemap SDN"
     print "  gen wfc --seed N --w W --h H [--tileset f.sdn] --out <map.sdn>  Seeded WFC -> [[i32]] tilemap SDN"
     print ""
     print "Exit codes: 0 ok, 1 failure, 2 usage error"
 
-fn cmd_render(args: [text]) -> i64:
-    var scene_path = ""
-    var out_path = ""
-    var backend_name = "cpu"
-    var w: i64 = 256
-    var h: i64 = 192
-    var eye_override: Vec3? = None
-    var target_override: Vec3? = None
-    var fov_override: f64? = None
+# Options shared by render, view and pick.
+class ViewArgs:
+    scene_path: text
+    out_path: text
+    backend_name: text
+    w: i64
+    h: i64
+    eye: Vec3?
+    target: Vec3?
+    fov: f64?
+    state: ViewState
+    # Unset: shaded when the scene holds a mesh.
+    shade: text
+    at: [i64]
+    actions: [text]
+
+val VIEW_OPTIONS = ["--out", "--backend", "--width", "--height", "--eye", "--target", "--fov",
+    "--view", "--yaw", "--pitch", "--zoom", "--section", "--only", "--hide", "--shade", "--at", "--do"]
+
+fn _parse_section(v: text) -> Cut3?:
+    val keep_high = v.starts_with("-")
+    val body = if keep_high: v[1:v.len()] else: v
+    val sides = body.split("=")
+    if sides.len() != 2 or not ["x", "y", "z"].contains(sides[0]):
+        return None
+    if val Some(at) = _parse_num(sides[1]):
+        return Some(Cut3(axis: sides[0], at: at, keep_high: keep_high))
+    None
+
+# Err is a usage error.
+fn _parse_view_args(args: [text], usage: text) -> Result<ViewArgs, text>:
+    var o = ViewArgs(scene_path: "", out_path: "", backend_name: "cpu", w: 256, h: 192, eye: None, target: None, fov: None,
+        state: ViewState(orbit: named_orbit("iso").unwrap(), orbiting: false, shaded: false, cuts: [], hidden: [], only: [], selected: ""),
+        shade: "", at: [], actions: [])
     var i: i64 = 0
     while i < args.len():
         val a = args[i]
-        if (a == "--out" or a == "--backend" or a == "--width" or a == "--height" or a == "--eye" or a == "--target" or a == "--fov"):
-            if i + 1 >= args.len():
-                print "error: {a} requires a value"
-                return 2
-            val v = args[i + 1]
-            if a == "--out":
-                out_path = v
-            elif a == "--backend":
-                backend_name = v.trim().lower()
-            elif (a == "--width" or a == "--height"):
-                if val Some(n) = _parse_int(v):
-                    if a == "--width":
-                        w = n
-                    else:
-                        h = n
-                else:
-                    print "error: {a} expects a positive integer, got \"{v}\""
-                    return 2
-            elif (a == "--eye" or a == "--target"):
-                if val Some(v3) = _parse_vec3_arg(v):
-                    if a == "--eye":
-                        eye_override = Some(v3)
-                    else:
-                        target_override = Some(v3)
-                else:
-                    print "error: {a} expects X,Y,Z numbers, got \"{v}\""
-                    return 2
-            else:
-                if val Some(f) = _parse_num(v):
-                    fov_override = Some(f)
-                else:
-                    print "error: --fov expects a number, got \"{v}\""
-                    return 2
-            i = i + 2
-        elif a.starts_with("--"):
-            print "error: unknown option {a}"
-            return 2
-        else:
-            if scene_path != "":
-                print "error: unexpected extra argument \"{a}\""
-                return 2
-            scene_path = a
+        if not a.starts_with("--"):
+            if o.scene_path != "":
+                return Err("unexpected extra argument \"{a}\"")
+            o.scene_path = a
             i = i + 1
-    if scene_path == "":
-        print "error: simple model3d render <scene.sdn> --out <file.ppm> — missing scene file"
-        return 2
-    if out_path == "":
-        print "error: simple model3d render <scene.sdn> --out <file.ppm> — missing --out"
-        return 2
-    if not _is_valid_backend_name(backend_name):
-        print "error: unknown backend \"{backend_name}\" (supported: cpu, directx, d3d11, vulkan, auto)"
-        return 2
-    if (w < MIN_DIM or w > MAX_DIM or h < MIN_DIM or h > MAX_DIM):
-        print "error: --width/--height must be in {MIN_DIM}..{MAX_DIM} (got {w}x{h})"
-        return 2
-    val loaded = load_scene(scene_path)
+            continue
+        if not VIEW_OPTIONS.contains(a):
+            return Err("unknown option {a}")
+        if i + 1 >= args.len():
+            return Err("{a} requires a value")
+        val v = args[i + 1]
+        i = i + 2
+        if a == "--out":
+            o.out_path = v
+        elif a == "--backend":
+            o.backend_name = v.trim().lower()
+        elif a == "--width" or a == "--height":
+            val n = _parse_int(v)
+            if n.is_none():
+                return Err("{a} expects a positive integer, got \"{v}\"")
+            if a == "--width":
+                o.w = n.unwrap()
+            else:
+                o.h = n.unwrap()
+        elif a == "--eye" or a == "--target":
+            val p = _parse_vec3_arg(v)
+            if p.is_none():
+                return Err("{a} expects X,Y,Z numbers, got \"{v}\"")
+            if a == "--eye":
+                o.eye = p
+            else:
+                o.target = p
+        elif a == "--fov" or a == "--yaw" or a == "--pitch" or a == "--zoom":
+            val n = _parse_num(v)
+            if n.is_none():
+                return Err("{a} expects a number, got \"{v}\"")
+            val f = n.unwrap()
+            val old = o.state.orbit
+            if a == "--fov":
+                if f < 10.0 or f > 170.0:
+                    return Err("--fov must be in 10..170 (got {f})")
+                o.fov = Some(f)
+            elif a == "--yaw":
+                o.state.orbit = Orbit3(yaw_deg: f, pitch_deg: old.pitch_deg, zoom: old.zoom)
+            elif a == "--pitch":
+                if f < -90.0 or f > 90.0:
+                    return Err("--pitch must be in -90..90 (got {f})")
+                o.state.orbit = Orbit3(yaw_deg: old.yaw_deg, pitch_deg: f, zoom: old.zoom)
+            else:
+                if f < 0.05 or f > 100.0:
+                    return Err("--zoom must be in 0.05..100 (got {f})")
+                o.state.orbit = Orbit3(yaw_deg: old.yaw_deg, pitch_deg: old.pitch_deg, zoom: f)
+            if a != "--fov":
+                o.state.orbiting = true
+        elif a == "--view":
+            val named = named_orbit(v)
+            if named.is_none():
+                return Err("--view expects iso, front, back, right-side, left-side, top or bottom, got \"{v}\"")
+            o.state.orbit = Orbit3(yaw_deg: named.unwrap().yaw_deg, pitch_deg: named.unwrap().pitch_deg, zoom: o.state.orbit.zoom)
+            o.state.orbiting = true
+        elif a == "--section":
+            val cut = _parse_section(v)
+            if cut.is_none():
+                return Err("--section expects x=N, y=N or z=N, or -x=N to keep the high side, got \"{v}\"")
+            o.state.cuts.push(cut.unwrap())
+        elif a == "--only":
+            o.state.only.push(v)
+        elif a == "--hide":
+            o.state.hidden.push(v)
+        elif a == "--shade":
+            if v != "on" and v != "off":
+                return Err("--shade expects on or off, got \"{v}\"")
+            o.shade = v
+        elif a == "--at":
+            val sides = v.split(",")
+            val x = if sides.len() == 2: _parse_int(sides[0]) else: None
+            val y = if sides.len() == 2: _parse_int(sides[1]) else: None
+            if x.is_none() or y.is_none():
+                return Err("--at expects X,Y pixels, got \"{v}\"")
+            o.at = [x.unwrap(), y.unwrap()]
+        else:
+            o.actions = v.split(" ").filter(\w: w != "")
+    if o.scene_path == "":
+        return Err("{usage} — missing scene file")
+    if not _is_valid_backend_name(o.backend_name):
+        return Err("unknown backend \"{o.backend_name}\" (supported: cpu, directx, d3d11, vulkan, auto)")
+    if o.w < MIN_DIM or o.w > MAX_DIM or o.h < MIN_DIM or o.h > MAX_DIM:
+        return Err("--width/--height must be in {MIN_DIM}..{MAX_DIM} (got {o.w}x{o.h})")
+    if (o.eye.is_some() or o.target.is_some()) and o.state.orbiting:
+        return Err("--eye/--target and --view/--yaw/--pitch/--zoom exclude each other")
+    Ok(o)
+
+# The scene with the options applied to its camera and its parts.
+pub class Shown3:
+    scene: Scene3
+    parts: [Part3]
+    whole: Bounds3
+    state: ViewState
+
+fn _open_view(o: ViewArgs) -> Result<Shown3, text>:
+    val loaded = load_scene(o.scene_path)
     if val Err(e) = loaded:
-        print "error: {e}"
-        return 1
-    var scene = Scene3(name: "", background: 0, eye: Vec3(x: 0.0, y: 0.0, z: 0.0), target: Vec3(x: 0.0, y: 0.0, z: 0.0), fov_deg: 60.0, nodes: [])
-    if val Ok(s) = loaded:
-        scene = s
-    if val Some(v3) = eye_override:
-        scene.eye = v3
-    if val Some(v3) = target_override:
-        scene.target = v3
-    if val Some(f) = fov_override:
-        if (f < 10.0 or f > 170.0):
-            print "error: --fov must be in 10..170 (got {f})"
-            return 2
-        scene.fov_deg = f
-    val rendered = render_scene_with_backend(scene, w, h, backend_name)
+        return Err(e)
+    var scene = loaded.unwrap()
+    if o.eye.is_some():
+        scene.eye = o.eye.unwrap()
+    if o.target.is_some():
+        scene.target = o.target.unwrap()
+    if o.fov.is_some():
+        scene.fov_deg = o.fov.unwrap()
+    val parts = scene_parts(scene)
+    for wanted in o.state.only + o.state.hidden:
+        var found = false
+        for p in parts:
+            if part_matches(p.name, wanted):
+                found = true
+        if not found:
+            return Err("{o.scene_path}: no node is named \"{wanted}\"")
+    var state = o.state
+    state.shaded = o.shade == "on"
+    if o.shade == "":
+        for n in scene.nodes:
+            if n.shape == "mesh":
+                state.shaded = true
+    Ok(Shown3(scene: scene, parts: parts, whole: bounds_of(parts).unwrap(), state: state))
+
+fn _view_camera(s: Shown3, w: i64, h: i64) -> Camera3:
+    if not s.state.orbiting:
+        return scene_camera(s.scene)
+    # Fits what is shown, before the cut, so that a moving cut keeps the view.
+    val uncut = ViewState(orbit: s.state.orbit, orbiting: true, shaded: false, cuts: [], hidden: s.state.hidden, only: s.state.only, selected: "")
+    orbit_camera(bounds_of(shown_parts(uncut, s.parts)) ?? s.whole, s.state.orbit, s.scene.fov_deg, (w as f64) / (h as f64))
+
+fn _draw_view(s: Shown3, w: i64, h: i64, backend_name: text) -> ([u32], text, text):
+    draw_parts(shown_parts(s.state, s.parts), _view_camera(s, w, h), s.scene.background, s.state.shaded, s.state.selected, w, h, backend_name)
+
+fn _pick_view(s: Shown3, w: i64, h: i64, x: i64, y: i64) -> (text, text):
+    val parts = shown_parts(s.state, s.parts)
+    val hit = pick_part(parts, _view_camera(s, w, h), w, h, x, y)
+    if hit.is_none():
+        return ("", "nothing at {x},{y}")
+    val p = hit.unwrap()
+    val name = parts[p.part].name
+    (name, "{name} at {_fmt_vec(p.point)} distance {p.distance}")
+
+fn _write_view(s: Shown3, o: ViewArgs) -> i64:
+    val rendered = _draw_view(s, o.w, o.h, o.backend_name)
     if rendered.2 != "":
         print "error: {rendered.2}"
         return 1
     val pixels = rendered.0
-    val used_backend = rendered.1
-    val ppm = ppm_text(pixels, w, h)
+    val ppm = ppm_text(pixels, o.w, o.h)
     if ppm == "":
-        print "error: backend={used_backend} returned insufficient pixels ({pixels.len()} < {w * h})"
+        print "error: backend={rendered.1} returned insufficient pixels ({pixels.len()} < {o.w * o.h})"
         return 1
-    if not write_file(out_path, ppm):
-        print "error: failed to write {out_path}"
+    if not write_file(o.out_path, ppm):
+        print "error: failed to write {o.out_path}"
         return 1
-    print "wrote {out_path} ({w}x{h}, {scene.nodes.len()} nodes, backend={used_backend})"
+    print "wrote {o.out_path} ({o.w}x{o.h}, {s.scene.nodes.len()} nodes, backend={rendered.1})"
     0
+
+fn cmd_render(args: [text]) -> i64:
+    val usage = "simple model3d render <scene.sdn> --out <file.ppm>"
+    val parsed = _parse_view_args(args, usage)
+    if val Err(e) = parsed:
+        print "error: {e}"
+        return 2
+    val o = parsed.unwrap()
+    if o.out_path == "":
+        print "error: {usage} — missing --out"
+        return 2
+    val opened = _open_view(o)
+    if val Err(e) = opened:
+        print "error: {e}"
+        return 1
+    _write_view(opened.unwrap(), o)
+
+fn cmd_pick(args: [text]) -> i64:
+    val usage = "simple model3d pick <scene.sdn> --at X,Y"
+    val parsed = _parse_view_args(args, usage)
+    if val Err(e) = parsed:
+        print "error: {e}"
+        return 2
+    val o = parsed.unwrap()
+    if o.at.len() != 2 or o.at[0] >= o.w or o.at[1] >= o.h:
+        print "error: {usage} — --at must name a pixel of the {o.w}x{o.h} image"
+        return 2
+    val opened = _open_view(o)
+    if val Err(e) = opened:
+        print "error: {e}"
+        return 1
+    val hit = _pick_view(opened.unwrap(), o.w, o.h, o.at[0], o.at[1])
+    print hit.1
+    0
+
+# One step of a view: a word of apply_view_action, or pick:X,Y.
+fn _step_view(s: Shown3, action: text, w: i64, h: i64) -> text:
+    if action.starts_with("pick:"):
+        val sides = action.replace("pick:", "").split(",")
+        val x = if sides.len() == 2: _parse_int(sides[0]) else: None
+        val y = if sides.len() == 2: _parse_int(sides[1]) else: None
+        if x.is_none() or y.is_none():
+            return "pick needs X,Y pixels, got \"{action}\""
+        val hit = _pick_view(s, w, h, x.unwrap(), y.unwrap())
+        s.state.selected = hit.0
+        print hit.1
+        return ""
+    val done = apply_view_action(s.state, action, s.whole)
+    if val Err(e) = done:
+        return e
+    s.state = done.unwrap()
+    ""
+
+fn cmd_view(args: [text]) -> i64:
+    val usage = "simple model3d view <scene.sdn>"
+    val parsed = _parse_view_args(args, usage)
+    if val Err(e) = parsed:
+        print "error: {e}"
+        return 2
+    val o = parsed.unwrap()
+    val opened = _open_view(o)
+    if val Err(e) = opened:
+        print "error: {e}"
+        return 1
+    val s = opened.unwrap()
+    # A scene file may be framed for another window, so the viewer fits it.
+    if o.eye.is_none() and o.target.is_none():
+        s.state.orbiting = true
+    for action in o.actions:
+        val why = _step_view(s, action, o.w, o.h)
+        if why != "":
+            print "error: {why}"
+            return 2
+    if o.out_path != "":
+        return _write_view(s, o)
+    _view_window(s, o)
+
+fn _view_window(s: Shown3, o: ViewArgs) -> i64:
+    val opened = GuiRenderer.create("winit", o.w as i32, o.h as i32, "{s.scene.name} - model3d")
+    if opened.is_none():
+        print "error: no window could be opened; use --out <file.ppm> to draw into a file"
+        return 1
+    val gui = opened.unwrap()
+    print "drag: turn, wheel or +/-: zoom, click: select, W: wider selection, H: hide, I: isolate, A: show all"
+    print "1-7: standard views, F: fit, S: shading, X/Y/Z: section, [ ]: move it, C: no section, Esc: close"
+    val hand = ViewHand(pressed: false, moved: false, last_x: 0.0, last_y: 0.0)
+    var dirty = true
+    var open = true
+    var code: i64 = 0
+    while open:
+        var polled: i64 = 0
+        while open and polled < 256:
+            val ev: GuiWindowEvent = gui.poll_event()
+            polled = polled + 1
+            if ev.kind == GUI_EVT_NONE:
+                break
+            val at = if ev.kind == GUI_EVT_MOUSE_BUTTON: gui.scale_pointer_to_surface(ev.x, ev.y, o.w, o.h) else: [0, 0]
+            val change = handle_view_event(s, hand, ev, at, o.w, o.h)
+            if change == "close":
+                open = false
+            elif change == "draw":
+                dirty = true
+        if open and dirty:
+            val drawn = _draw_view(s, o.w, o.h, o.backend_name)
+            if drawn.2 != "" or not gui.present_argb_u32(o.w, o.h, drawn.0):
+                print "error: the window took no picture {drawn.2}"
+                code = 1
+                open = false
+            dirty = false
+        elif open:
+            # Asking for events is most of the idle cost.
+            sleep_ms(if hand.pressed: 8 else: 33)
+    gui.close()
+    code
+
+# What the mouse did since the button went down.
+pub class ViewHand:
+    pressed: bool
+    moved: bool
+    last_x: f64
+    last_y: f64
+
+# "close", "draw" when the picture changed, or "". `at` is the pixel of the
+# picture under the pointer. A redraw request is not answered: presenting
+# causes the next one.
+pub fn handle_view_event(s: Shown3, hand: ViewHand, ev: GuiWindowEvent, at: [i64], w: i64, h: i64) -> text:
+    if ev.kind == GUI_EVT_CLOSE:
+        return "close"
+    if ev.kind == GUI_EVT_RESIZED:
+        return "draw"
+    if ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
+        if ev.keycode == 27:
+            return "close"
+        val action = view_key_action(ev.keycode)
+        if action == "":
+            return ""
+        val _ = _step_view(s, action, w, h)
+        return "draw"
+    if ev.kind == GUI_EVT_MOUSE_WHEEL:
+        s.state = zoom_view(s.state, ev.y)
+        return "draw"
+    if ev.kind == GUI_EVT_MOUSE_BUTTON and ev.btn == 0:
+        val clicked = hand.pressed and not ev.pressed and not hand.moved and ev.x >= 0.0
+        if ev.pressed:
+            hand.moved = false
+        hand.pressed = ev.pressed
+        hand.last_x = ev.x
+        hand.last_y = ev.y
+        if not clicked:
+            return ""
+        val _ = _step_view(s, "pick:{at[0]},{at[1]}", w, h)
+        return "draw"
+    if ev.kind == GUI_EVT_MOUSE_MOVED and hand.pressed:
+        val dx = ev.x - hand.last_x
+        val dy = ev.y - hand.last_y
+        # A click may shake by a pixel or two.
+        if not hand.moved and dx * dx + dy * dy <= 9.0:
+            return ""
+        hand.moved = true
+        s.state = drag_view(s.state, dx, dy)
+        hand.last_x = ev.x
+        hand.last_y = ev.y
+        return "draw"
+    ""
 
 fn main() -> i64:
     val args = get_cli_args()
@@ -851,12 +1221,11 @@ fn main() -> i64:
             return 2
         return cmd_inspect(args[1])
     if sub == "render":
-        var rest: [text] = []
-        var i: i64 = 1
-        while i < args.len():
-            rest.push(args[i])
-            i = i + 1
-        return cmd_render(rest)
+        return cmd_render(args.slice(1, args.len()))
+    if sub == "view":
+        return cmd_view(args.slice(1, args.len()))
+    if sub == "pick":
+        return cmd_pick(args.slice(1, args.len()))
     if sub == "gen":
         var rest: [text] = []
         var i: i64 = 1

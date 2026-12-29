@@ -76,6 +76,11 @@ pub fn value_named_type_arg<'a>(args: &'a [simple_parser::ast::Type], is_value: 
 /// `reject_option_vs_bare_eq_in_interpreted_code`).
 pub const OPTION_VS_BARE_EQ_MARKER: &str = "cannot compare an optional `";
 
+/// Marker on the E1003 diagnostic when a primitive scalar value is bound to a
+/// class or struct slot. Shared with `driver/src/exec_core.rs` so the
+/// interpreter pre-check rejects the exact same calls and bindings as the JIT.
+pub const SCALAR_FOR_STRUCT_SLOT_MARKER: &str = "E-SCALAR-FOR-CLASS-ARG";
+
 /// Render the declared-field hint for `CannotInferFieldType`.
 ///
 /// Returns the empty string when nothing is known, so the field-ACCESS path

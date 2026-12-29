@@ -28,6 +28,7 @@ use compiler.mir._MirLoweringExpr.leaving_lambda_v1.{lambda_body_leaves_v1}
 use compiler.mir._MirLoweringExpr.lambda_match_scope.{lambda_match_pattern_scope_v1, lambda_match_bound_union_v1}
 use compiler.mir.nominal_owner_diagnostics.{mir_nominal_profile_take_receipt}
 use compiler.mir._MirLoweringExpr.function_signature_owner.*
+use compiler.mir._MirLoweringExpr.tuple_dict_key_v1.*
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 use compiler.hir.hir_exists_places_v1.*
 use compiler.hir.hir_types.{SymbolKind}
@@ -1301,6 +1302,73 @@ impl MirLowering:
             direct_arg_index = direct_arg_index + 1
             val arg_value: HirExpr = arg.value
             val arg_kind: HirExprKind = arg_value.kind
+            if current_arg_index < call_param_types.len() and (not arg.has_name or named_slots.len() > 0):
+                val expected_mod_lam_param = mir_hir_type_at_v1(call_param_types, current_arg_index)
+                val mod_lam_sym_id = match arg_kind:
+                    case HirExprKind.Var(mod_sym) | HirExprKind.NamedVar(mod_sym, _): mod_sym.id
+                    case _: -1
+                if mod_lam_sym_id >= 0 and not self.lambda_bindings.has(mod_lam_sym_id) and self.hir_type_mentions_type_param(expected_mod_lam_param, self.symbols):
+                    if val mod_lam = self.untyped_use_lambda_v1(mod_lam_sym_id):
+                        if self.resolve_lambda_binding_hir_type_v1(mod_lam, self.lambda_variable_type_v1(mod_lam_sym_id, None)) == None:
+                            var mod_lam_arity_ok = false
+                            var mod_lam_ep: [HirType] = []
+                            var mod_lam_ret = expected_mod_lam_param
+                            match expected_mod_lam_param.kind:
+                                case HirTypeKind.Function(ep, er, ee):
+                                    if ee.len() == 0:
+                                        match mod_lam.kind:
+                                            case HirExprKind.Lambda(lp, _, _):
+                                                if lp.len() == ep.len():
+                                                    mod_lam_arity_ok = true
+                                                    mod_lam_ep = ep
+                                                    mod_lam_ret = er
+                                            case _: ()
+                                case _: ()
+                            if mod_lam_arity_ok:
+                                val mod_hir_bindings = self.erased_callback_hir_bindings_for_call_v1(source_call_args, source_call_types, arg_operands, arg_source_locals)
+                                var mod_sig_slots: [HirType] = []
+                                for ep_ty in mod_lam_ep:
+                                    mod_sig_slots = mod_sig_slots.push(ep_ty)
+                                mod_sig_slots = mod_sig_slots.push(mod_lam_ret)
+                                var sig_slots_ok = true
+                                for slot_ty in mod_sig_slots:
+                                    val bare_tp = self.erased_type_param_name_v1(slot_ty)
+                                    if bare_tp != "":
+                                        if not mod_hir_bindings.contains(bare_tp):
+                                            sig_slots_ok = false
+                                            break
+                                        val bound_tp_ty: HirType = mod_hir_bindings[bare_tp]
+                                        match bound_tp_ty.kind:
+                                            case HirTypeKind.Any | HirTypeKind.Infer(_, _) | HirTypeKind.Error:
+                                                sig_slots_ok = false
+                                                break
+                                            case _: ()
+                                    elif self.hir_type_mentions_type_param(slot_ty, self.symbols):
+                                        sig_slots_ok = false
+                                        break
+                                    else:
+                                        match slot_ty.kind:
+                                            case HirTypeKind.Any | HirTypeKind.Infer(_, _) | HirTypeKind.Error:
+                                                sig_slots_ok = false
+                                                break
+                                            case _: ()
+                                if sig_slots_ok:
+                                    val saved_mod_rec_bindings = self.erased_callback_record_bindings
+                                    self.erased_callback_record_bindings = self.erased_callback_record_bindings_for_call(source_call_args, source_call_types, arg_operands)
+                                    val prev_mod_hir_bindings = if mod_hir_bindings.len() > 0:
+                                        erased_callback_hir_bindings_swap_v1(mod_hir_bindings)
+                                    else:
+                                        {}
+                                    val saved_mod_outside = self.outside_function_body
+                                    self.outside_function_body = true
+                                    val lifted_mod_op = self.lower_lambda_value_for_type(mod_lam, Some(expected_mod_lam_param))
+                                    self.outside_function_body = saved_mod_outside
+                                    if mod_hir_bindings.len() > 0:
+                                        val _restored_mod_hir_bindings = erased_callback_hir_bindings_swap_v1(prev_mod_hir_bindings)
+                                    self.erased_callback_record_bindings = saved_mod_rec_bindings
+                                    if val lifted_op = lifted_mod_op:
+                                        arg_operands = arg_operands.push(lifted_op)
+                                        continue
             if current_arg_index < call_param_types.len(): self.refuse_open_module_lambda_v1(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index))
             if current_arg_index < call_param_types.len() and self.callable_has_any_word_abi(mir_hir_type_at_v1(call_param_types, current_arg_index)):
                 if val adapted = self.lower_any_callable_argument(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index)):
@@ -1551,6 +1619,7 @@ impl MirLowering:
                             if declared_param_type.kind == HirTypeKind.Any:
                                 arg_local = self.scalar_option_word_v1(arg_local, false)
                                 arg_local = self.box_unit_for_any_v1(arg_local)
+                                arg_local = self.box_tuple_for_any_expr_v1(arg_local, arg_value)
                             elif self.scalar_option_handle_type_v1(arg_local).is_some():
                                 arg_local = self.scalar_option_word_v1(arg_local, false)
                             elif self.hir_type_is_bare_type_param(declared_param_type) and not (is_direct and self.is_class_erased_container_fn_v1(false, direct_symbol)):

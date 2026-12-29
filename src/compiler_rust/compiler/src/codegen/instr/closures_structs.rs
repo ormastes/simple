@@ -3346,7 +3346,7 @@ fn builtin_method_result_type(method: &str, receiver_ty: Option<TypeId>) -> Opti
         // `slice`/`substring`/`concat` are shared with array receivers, where
         // the result is an array, not text — so they stay receiver-gated. A
         // wrong entry here could make a previously-correct call worse.
-        "substring" | "slice" | "concat" => {
+        "substring" | "slice" | "concat" | "reverse" | "rev" | "reversed" => {
             if receiver_ty == Some(TypeId::STRING) {
                 Some(TypeId::STRING)
             } else {

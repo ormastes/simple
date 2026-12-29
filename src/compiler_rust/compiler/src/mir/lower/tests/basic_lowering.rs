@@ -301,3 +301,44 @@ fn test_for_loop_var_binds_newest_shadowed_local() {
         stored_locals
     );
 }
+
+/// Bug: seed_narrow_return_value_not_wrapped_when_used_directly_2026-12-23
+/// Both explicit `return` and implicit tail returns for narrow integer return
+/// types (`u8`, `i32`, etc.) must emit `MirInst::Cast` to the declared return
+/// type before `Terminator::Return`.
+#[test]
+fn narrow_int_return_emits_cast_for_explicit_and_implicit_returns() {
+    let source = "\
+fn r8(a: i64) -> u8:
+    val wide = a + 1
+    return wide
+
+fn r32(a: i64) -> i32:
+    a * 2
+";
+    let mir = compile_to_mir(source).unwrap();
+
+    for (fname, expected_ty) in [("r8", crate::hir::TypeId::U8), ("r32", crate::hir::TypeId::I32)] {
+        let func = mir
+            .functions
+            .iter()
+            .find(|f| f.name == fname)
+            .unwrap_or_else(|| panic!("missing {fname}"));
+        let has_narrow_return_cast = func.blocks.iter().any(|block| {
+            let Terminator::Return(Some(ret_reg)) = block.terminator else {
+                return false;
+            };
+            block.instructions.iter().any(|inst| {
+                matches!(
+                    inst,
+                    MirInst::Cast { dest, to_ty, .. } if *dest == ret_reg && *to_ty == expected_ty
+                )
+            })
+        });
+        assert!(
+            has_narrow_return_cast,
+            "{fname} must emit MirInst::Cast to {expected_ty:?} feeding Terminator::Return: {:?}",
+            func.blocks
+        );
+    }
+}

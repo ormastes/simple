@@ -424,8 +424,10 @@ impl Lowerer {
 
         // Named calls have just been rebound to declared slots when the
         // owner has a name row. Avoid interpreting source order as slot order.
+        let has_rebound_range_arg = args_hir.iter().any(|a| Self::value_int_literals(a).is_some());
+        let has_rebound_scalar_arg = args_hir.iter().any(|a| self.is_primitive_scalar_type(a.ty));
         if !args.iter().any(|a| matches!(a.value, ast::Expr::Spread(_)))
-            && args_hir.iter().any(|a| Self::value_int_literals(a).is_some())
+            && (has_rebound_range_arg || has_rebound_scalar_arg)
         {
             let owner = class_name.rsplit('.').next().unwrap_or(class_name);
             let key = format!("{owner}.{method}");
@@ -435,7 +437,13 @@ impl Lowerer {
                 if let Some(types) = self.method_param_type_names.get(&key) {
                     for (i, (arg, name)) in args_hir.iter().zip(types).enumerate() {
                         if let Some(ty) = name.as_deref().and_then(|n| self.module.types.lookup(n)) {
-                            self.reject_out_of_range_literal(ty, arg, &format!("argument {} of `{key}`", i + 1))?;
+                            let slot = format!("argument {} of `{key}`", i + 1);
+                            if has_rebound_range_arg {
+                                self.reject_out_of_range_literal(ty, arg, &slot)?;
+                            }
+                            if has_rebound_scalar_arg {
+                                self.reject_scalar_for_struct_slot(ty, arg, &slot)?;
+                            }
                         }
                     }
                 }

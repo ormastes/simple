@@ -1,0 +1,298 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_enum_match_flat_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_try_construct_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Native Option/Result trait-object rewrap preserves full fat pointer (no struct-copy truncation)
+
+Regression and prevention spec for `puresql_native_mir_failures_2026_10_25`
+(`test/fixtures/repro/rel100_c21f_b/puresql_shapes.spl`, `fn rewrap`):
+
+Matching `if val Some(s) = r:` (or `match r: case Some(s):` / `case Ok(s):` /
+`case Err(s):`) on a trait-object payload (`Named` with `SymbolKind.Trait` or
+`DynTrait`) previously fell through to the closure-global
+`enum_payload_struct_names["Option::Some"]` / `"Result::Ok"` / `"Result::Err"`
+slot, poisoning `struct_value_syms[s]` with an unrelated struct (e.g. 1-field
+8-byte `Heavy`). Under AOT LLVM M6 ownership, re-wrapping `Some(s)` then called
+`copy_struct_value_recursive` via `rt_struct_alloc_typed(8, ...)`, truncating
+the 16-byte `(data_ptr, vtable_ptr)` fat pointer and crashing with `SIGSEGV` at
+`0x10` on subsequent trait dispatch.
+
+Also verifies `Some(s)` retains `Optional(Trait)` HIR type metadata (eliminating
+`W-JOIN-UNTYPED-WORD` in `if val Some(s) = r: Some(s) else: None`) and copies
+live trait-object places via `copy_native_trait_object` (preserving value
+semantics for structs and reference semantics for classes).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+
+struct LoweredAot:
+    mir: MirModule
+    errors: [text]
+    llvm_ir: text
+
+fn lower_aot_llvm(source: text, name: text) -> LoweredAot:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hl = HirLowering.with_filename(name + ".spl")
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers[name] = hir
+    val ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, name)
+    val mir = ml.lower_module(hir)
+    var errs: [text] = []
+    for e in ml.errors:
+        errs.push(e.message)
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    LoweredAot(mir: mir, errors: errs, llvm_ir: ir)
+
+fn lower_aot_cranelift_mir(source: text, name: text) -> LoweredAot:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    var hl = HirLowering.with_filename(name + ".spl")
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers[name] = hir
+    val ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "cranelift", 0)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    var cl_opts = native_program_options()
+    cl_opts.backend = "cranelift"
+    ml.use_release_passes(driver_mir_release_passes(cl_opts))
+    ml.prescan_module_struct_names(providers, name)
+    val mir = ml.lower_module(hir)
+    var errs: [text] = []
+    for e in ml.errors:
+        errs.push(e.message)
+    LoweredAot(mir: mir, errors: errs, llvm_ir: "")
+
+fn count_struct_aggregates(mir: MirModule, fn_suffix: text) -> i64:
+    for f in mir.functions.values():
+        if f.name == fn_suffix or f.name.ends_with(".{fn_suffix}") or f.name.ends_with("::{fn_suffix}"):
+            var n = 0
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Aggregate(_, AggregateKind.Struct(_), _):
+                            n = n + 1
+                        case _: ()
+            return n
+    -1
+
+fn has_warning(errors: [text], needle: text) -> bool:
+    for e in errors:
+        if e.contains(needle):
+            return true
+    false
+
+fn fn_ir_body(ir: text, fn_name: text) -> text:
+    var inside = false
+    var out = ""
+    for line in ir.split("\n"):
+        if line.starts_with("define ") and line.contains(fn_name + "("):
+            inside = true
+        if inside:
+            out = out + line + "\n"
+            if line == "}":
+                break
+    out
+
+val MIN_1FIELD_POISON_SRC = """
+trait Red:
+    fn weight() -> i64
+
+struct Heavy:
+    w: i64
+
+impl Red for Heavy:
+    fn weight() -> i64: self.w
+
+struct Holder:
+    reducer: Red?
+
+fn rewrap(r: Red?) -> Red?:
+    if val Some(s) = r: Some(s) else: None
+
+fn main() -> i64:
+    val h = Holder(reducer: Some(Heavy(w: 9)))
+    val w1 = if val Some(r) = rewrap(h.reducer): r.weight() else: -1
+    val w2 = if val Some(r) = rewrap(None): r.weight() else: -1
+    print "{w1} {w2}"
+    if w1 == 9 and w2 == -1: 0 else: 1
+"""
+
+val FULL_TRAIT_OPT_RESULT_SRC = """
+trait Counter:
+    fn weight() -> i64
+    me bump()
+
+struct ValCounter:
+    w: i64
+
+class RefCounter:
+    w: i64
+
+impl Counter for ValCounter:
+    fn weight() -> i64: self.w
+    me bump():
+        self.w = self.w + 1
+
+impl Counter for RefCounter:
+    fn weight() -> i64: self.w
+    me bump():
+        self.w = self.w + 1
+
+struct OneField:
+    v: i64
+
+struct Holder:
+    reducer: Counter?
+
+fn poison_global_slots() -> i64:
+    val a: OneField? = Some(OneField(v: 11))
+    val b: Result<OneField, OneField> = Ok(OneField(v: 22))
+    val c: Result<OneField, OneField> = Err(OneField(v: 33))
+    val x = if val Some(p) = a: p.v else: 0
+    val y = match b:
+        case Ok(p): p.v
+        case Err(_): 0
+    val z = match c:
+        case Ok(_): 0
+        case Err(p): p.v
+    x + y + z
+
+fn rewrap_if_val_some(r: Counter?) -> Counter?:
+    if val Some(s) = r: Some(s) else: None
+
+fn rewrap_match(r: Counter?) -> Counter?:
+    match r:
+        case Some(s): Some(s)
+        case None: None
+
+fn rewrap_if_val_plain(r: Counter?) -> Counter?:
+    if val s = r: Some(s) else: None
+
+fn rewrap_qualified(r: Counter?) -> Counter?:
+    if val Some(s) = r: Option.Some(s) else: None
+
+fn rewrap_ok(r: Result<Counter, text>) -> Result<Counter, text>:
+    match r:
+        case Ok(s): Ok(s)
+        case Err(e): Err(e)
+
+fn rewrap_err(r: Result<i64, Counter>) -> Result<i64, Counter>:
+    match r:
+        case Ok(n): Ok(n)
+        case Err(e): Err(e)
+
+fn val_mutation_isolation(r: Counter?) -> i64:
+    if val Some(s) = r:
+        val snap = Some(s)
+        s.bump()
+        val after_snap = if val Some(x) = snap: x.weight() else: -1
+        return s.weight() * 100 + after_snap
+    -1
+
+fn list_roundtrip() -> i64:
+    val items: [Counter?] = [Some(ValCounter(w: 4)), None, Some(RefCounter(w: 7))]
+    val r0 = rewrap_if_val_some(items[0])
+    val r1 = rewrap_match(items[1])
+    val r2 = rewrap_qualified(items[2])
+    val v0 = if val Some(c) = r0: c.weight() else: -1
+    val v1 = if val Some(c) = r1: c.weight() else: -1
+    val v2 = r2!.weight()
+    v0 * 100 + (v1 + 10) * 10 + v2
+
+fn main() -> i64:
+    val p = poison_global_slots()
+    val h1 = Holder(reducer: Some(ValCounter(w: 9)))
+    val rc = RefCounter(w: 5)
+    val h2 = Holder(reducer: Some(rc))
+    val a1 = if val Some(r) = rewrap_if_val_some(h1.reducer): r.weight() else: -1
+    val a2 = if val Some(r) = rewrap_match(h2.reducer): r.weight() else: -1
+    val a3 = if val Some(r) = rewrap_if_val_plain(h1.reducer): r.weight() else: -1
+    val a4 = if val Some(r) = rewrap_qualified(h1.reducer): r.weight() else: -1
+    val a5 = if val Some(r) = rewrap_if_val_some(None): r.weight() else: -1
+    val ok_in: Result<Counter, text> = Ok(ValCounter(w: 12))
+    val ok_out = rewrap_ok(ok_in)
+    val r_ok = match ok_out:
+        case Ok(c): c.weight()
+        case Err(_): -1
+    val err_in: Result<i64, Counter> = Err(ValCounter(w: 15))
+    val err_out = rewrap_err(err_in)
+    val r_err = match err_out:
+        case Ok(_): -1
+        case Err(c): c.weight()
+    val iso_val = val_mutation_isolation(h1.reducer)
+    val iso_ref = val_mutation_isolation(h2.reducer)
+    val rc_after = rc.weight()
+    val list_v = list_roundtrip()
+    print "{p} {a1} {a2} {a3} {a4} {a5} {r_ok} {r_err} {iso_val} {iso_ref} {rc_after} {list_v}"
+    if p == 66 and a1 == 9 and a2 == 5 and a3 == 9 and a4 == 9 and a5 == -1 and r_ok == 12 and r_err == 15 and iso_val == 1009 and iso_ref == 606 and rc_after == 6 and list_v == 497: 0 else: 1
+"""
+
+describe "native Option/Result trait-object rewrap prevention":
+    it "lowers puresql_shapes.spl rewrap with zero errors, zero W-JOIN-UNTYPED-WORD, and zero struct-copy aggregates":
+        step("Lower canonical puresql_shapes.spl under AOT LLVM release passes")
+        val src = file_read("test/fixtures/repro/rel100_c21f_b/puresql_shapes.spl")
+        val res = lower_aot_llvm(src, "puresql_shapes_aot")
+        expect(res.errors.len()).to_equal(0)
+        expect(has_warning(res.errors, "W-JOIN-UNTYPED-WORD")).to_equal(false)
+        expect(count_struct_aggregates(res.mir, "rewrap")).to_equal(0)
+        val rewrap_ir = fn_ir_body(res.llvm_ir, "rewrap")
+        expect(rewrap_ir.contains("rt_struct_alloc_typed")).to_equal(false)
+        expect(rewrap_ir).to_contain("call ptr @rt_alloc(i64 16)")
+
+    it "does not poison Option::Some, Result::Ok, or Result::Err trait payloads with 1-field struct layouts":
+        step("Lower minimal 1-field-struct poison reproducer")
+        val min_res = lower_aot_llvm(MIN_1FIELD_POISON_SRC, "min_trait_opt_poison")
+        expect(min_res.errors.len()).to_equal(0)
+        expect(count_struct_aggregates(min_res.mir, "rewrap")).to_equal(0)
+        expect(fn_ir_body(min_res.llvm_ir, "rewrap").contains("rt_struct_alloc_typed")).to_equal(false)
+
+        step("Lower full Option + Result<Trait, text> + Result<i64, Trait> fixture")
+        val full_res = lower_aot_llvm(FULL_TRAIT_OPT_RESULT_SRC, "full_trait_opt_result")
+        expect(full_res.errors.len()).to_equal(0)
+        expect(count_struct_aggregates(full_res.mir, "rewrap_if_val_some")).to_equal(0)
+        expect(count_struct_aggregates(full_res.mir, "rewrap_match")).to_equal(0)
+        expect(count_struct_aggregates(full_res.mir, "rewrap_if_val_plain")).to_equal(0)
+        expect(count_struct_aggregates(full_res.mir, "rewrap_qualified")).to_equal(0)
+        expect(count_struct_aggregates(full_res.mir, "rewrap_ok")).to_equal(0)
+        expect(count_struct_aggregates(full_res.mir, "rewrap_err")).to_equal(0)
+
+        step("Verify Cranelift MIR parity for puresql_shapes.spl and full Option/Result fixture")
+        val cl_shapes = lower_aot_cranelift_mir(file_read("test/fixtures/repro/rel100_c21f_b/puresql_shapes.spl"), "puresql_shapes_cl")
+        expect(cl_shapes.errors.len()).to_equal(0)
+        expect(has_warning(cl_shapes.errors, "W-JOIN-UNTYPED-WORD")).to_equal(false)
+        expect(count_struct_aggregates(cl_shapes.mir, "rewrap")).to_equal(0)
+        val cl_full = lower_aot_cranelift_mir(FULL_TRAIT_OPT_RESULT_SRC, "full_trait_opt_result_cl")
+        expect(cl_full.errors.len()).to_equal(0)
+        expect(count_struct_aggregates(cl_full.mir, "rewrap_ok")).to_equal(0)
+        expect(count_struct_aggregates(cl_full.mir, "rewrap_err")).to_equal(0)
+
+    if host_os() != "linux":
+        skip("executes puresql_shapes.spl and full Option/Result trait rewrap suite natively under M_PERTURB", "the link line uses Linux linker flags")
+    else:
+        it "executes puresql_shapes.spl natively under LLVM AOT + M_PERTURB without SIGSEGV":
+            val src = file_read("test/fixtures/repro/rel100_c21f_b/puresql_shapes.spl")
+            expect(native_program_output(src, "puresql_shapes_rewrap_prev")).to_equal("true false 9 9 xyz\n")
+
+        it "executes minimal 1-field-struct poison case and full Option/Result/struct/class mutation isolation suite natively":
+            expect(native_program_output(MIN_1FIELD_POISON_SRC, "min_trait_opt_poison_run")).to_equal("9 -1\n")
+            expect(native_program_output(FULL_TRAIT_OPT_RESULT_SRC, "full_trait_opt_result_run")).to_equal("66 9 5 9 9 -1 12 15 1009 606 6 497\n")

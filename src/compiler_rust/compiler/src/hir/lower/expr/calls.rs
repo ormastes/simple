@@ -2062,6 +2062,8 @@ impl Lowerer {
                     }
                 }
             }
+            let is_extern_callee = callee_symbol.is_some_and(|symbol| self.extern_fn_names.contains(symbol))
+                || matches!(callee, Expr::Identifier(name) if self.extern_fn_names.contains(name));
             for (i, (arg, pty)) in args_hir.iter().zip(slot_types.iter()).enumerate() {
                 if let Some(pty) = pty {
                     if !optional_slots.as_ref().and_then(|s| s.get(i)).copied().unwrap_or(false) {
@@ -2071,6 +2073,9 @@ impl Lowerer {
                     }
                     self.reject_callable_for_enum_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
+                    if !is_extern_callee {
+                        self.reject_scalar_for_struct_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
+                    }
                     self.reject_out_of_range_literal(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                 }
             }

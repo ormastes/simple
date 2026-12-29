@@ -1,0 +1,41 @@
+# Unit tests for `simple code-mode` CLI entrypoint and LSP DSL Code Mode seam
+
+use std.spec.{describe, it, expect}
+use app.cli.command_registry.{cli_command_registry_v1}
+use app.cli.code_mode_entry.{code_mode_cli_build_catalog, code_mode_cli_run}
+use app.lsp.nogc_sync_mut.lsp_dsl_service.{
+    lsp_dsl_code_mode_complete_v1,
+    lsp_dsl_code_mode_hover_v1,
+    lsp_dsl_code_mode_diagnostics_v1
+}
+
+describe "simple code-mode CLI and LSP DSL seam":
+    it "registers code-mode in root CLI command registry and supports search/describe/help":
+        var found_cmd = false
+        for spec in cli_command_registry_v1():
+            if spec.name == "code-mode":
+                found_cmd = true
+                expect(spec.app_path).to_equal("src/app/cli/code_mode_entry.spl")
+        expect(found_cmd).to_equal(true)
+
+        val snap = code_mode_cli_build_catalog("ws:cli-test")
+        expect(snap.descriptors.len()).to_be_greater_than(10)
+        expect(code_mode_cli_run(["--help"])).to_equal(0)
+        expect(code_mode_cli_run(["search", "info", "--json"])).to_equal(0)
+        expect(code_mode_cli_run(["describe", "cli_info", "--json"])).to_equal(0)
+        expect(code_mode_cli_run(["describe", "cli_info", "--revision", "rev:stale", "--json"])).to_equal(2)
+
+    it "serves Code Mode completions, hover, and diagnostics through LSP DSL service seam":
+        val snap = code_mode_cli_build_catalog("ws:lsp-test")
+        val comp_json = lsp_dsl_code_mode_complete_v1("use tools.", 0, 10, snap)
+        expect(comp_json).to_contain("\"label\":\"cli\"")
+
+        val hover_json = lsp_dsl_code_mode_hover_v1("val x = cli_info({})?", 0, 10, snap)
+        expect(hover_json).to_contain("\"found\":true")
+        expect(hover_json).to_contain("fn cli_info(")
+
+        val diag_ok = lsp_dsl_code_mode_diagnostics_v1('use tools.cli.{cli_info}' + "\nval x = cli_info({})?\nreturn x", snap)
+        expect(diag_ok).to_contain("\"ok\":true")
+
+        val diag_bad = lsp_dsl_code_mode_diagnostics_v1('use std.io_runtime.{exit}' + "\nval x = cli_info({})?", snap)
+        expect(diag_bad).to_contain("\"ok\":false")

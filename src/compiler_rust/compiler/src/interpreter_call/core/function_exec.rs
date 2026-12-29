@@ -1233,8 +1233,10 @@ pub(crate) fn execute_function_body(
 
     // Validate the full return contract (total, not unit-only).
     let result = validate_sffi_return_contract(&func.name, func.return_type.as_ref(), return_origin, Some(result))?;
-    // A declared unsigned scalar return (`-> u64`) must not hand the caller a
-    // plain Int: `0xFFFF_8000_0000_0000` would compare as negative there.
+    // A declared narrow/unsigned/float scalar return (`-> i32`, `-> u8`,
+    // `-> u64`, `-> f32`) must wrap/coerce at the return boundary so direct
+    // expression use matches binding to a `val`.
+    let result = crate::interpreter::coerce_to_declared_signed_type(result, func.return_type.as_ref());
     let result = crate::interpreter::coerce_to_declared_unsigned(result, func.return_type.as_ref());
     let result = crate::interpreter::coerce_to_declared_float(result, func.return_type.as_ref());
 
@@ -5560,5 +5562,35 @@ mod tests {
         assert_eq!(dict.get("a"), Some(&Value::Int(1)));
         assert_eq!(dict.get("b"), Some(&Value::Int(2)));
         assert_eq!(dict.get("c"), Some(&Value::Int(3)));
+    }
+
+    #[test]
+    fn narrow_signed_and_unsigned_return_coercion_wraps_direct_values() {
+        let i32_ty = Type::Simple("i32".to_string());
+        let i8_ty = Type::Simple("i8".to_string());
+        let u8_ty = Type::Simple("u8".to_string());
+        let opt_i32_ty = Type::Optional(Box::new(i32_ty.clone()));
+        let opt_u8_ty = Type::Optional(Box::new(u8_ty.clone()));
+
+        assert_eq!(
+            crate::interpreter::coerce_to_declared_signed_type(Value::Int(8_000_000_000), Some(&i32_ty)),
+            Value::Int(-589_934_592)
+        );
+        assert_eq!(
+            crate::interpreter::coerce_to_declared_signed_type(Value::Int(200), Some(&i8_ty)),
+            Value::Int(-56)
+        );
+        assert_eq!(
+            crate::interpreter::coerce_to_declared_unsigned(Value::Int(300), Some(&u8_ty)),
+            Value::UInt { value: 44, width: 8 }
+        );
+        assert_eq!(
+            crate::interpreter::coerce_to_declared_signed_type(Value::some(Value::Int(8_000_000_000)), Some(&opt_i32_ty)),
+            Value::some(Value::Int(-589_934_592))
+        );
+        assert_eq!(
+            crate::interpreter::coerce_to_declared_unsigned(Value::some(Value::Int(300)), Some(&opt_u8_ty)),
+            Value::some(Value::UInt { value: 44, width: 8 })
+        );
     }
 }

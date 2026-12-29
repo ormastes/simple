@@ -4,10 +4,27 @@
 use std.cli.cli_util (get_cli_args)
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
 use std.log.{error}
+use std.io_runtime.{env_get}
+use std.common.code_mode.contracts.{ToolDescriptorV1, ToolCatalogSnapshotV1, cm_tool_descriptor_from_mcp}
+use std.common.code_mode.catalog.{cm_catalog_build}
+use std.common.code_mode.mcp_adapter.{
+    cm_env_enables_code_mode, cm_args_enable_code_mode, cm_strip_code_mode_args,
+    cm_code_mode_tools_list_result_json
+}
 
 val SERVER_NAME = "TRACE32 MCP Server"
 val SERVER_VERSION = "0.1.0"
 val DEFAULT_FRONTEND = "full"
+
+pub fn t32_code_mode_snapshot() -> ToolCatalogSnapshotV1:
+    val rb = "}"
+    var descs: [ToolDescriptorV1] = []
+    descs.push(cm_tool_descriptor_from_mcp("t32-mcp", "t32", "t32_sessions_list", "List active TRACE32 sessions.", "{\"type\":\"object\",\"properties\":{},\"required\":[]}", true, false, true, false, ["t32", "debug"]))
+    descs.push(cm_tool_descriptor_from_mcp("t32-mcp", "t32", "t32_window_capture", "Capture a TRACE32 window text snapshot.", "{\"type\":\"object\",\"properties\":{\"window\":{\"type\":\"string\"}" + rb + ",\"required\":[\"window\"]}", true, false, true, false, ["t32", "debug"]))
+    descs.push(cm_tool_descriptor_from_mcp("t32-mcp", "t32", "t32_eval", "Evaluate a TRACE32 expression.", "{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}" + rb + ",\"required\":[\"expr\"]}", true, false, true, false, ["t32", "debug"]))
+    descs.push(cm_tool_descriptor_from_mcp("t32-mcp", "t32", "t32_cmm_validate", "Validate a PRACTICE CMM script without target mutation.", "{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\"}" + rb + ",\"required\":[\"script\"]}", true, false, true, false, ["t32", "cmm"]))
+    descs.push(cm_tool_descriptor_from_mcp("t32-mcp", "t32", "t32_cmd_run", "Execute a PRACTICE command on the attached TRACE32 target.", "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}" + rb + ",\"required\":[\"command\"]}", false, false, false, false, ["t32", "debug"]))
+    cm_catalog_build("t32-mcp-v1", "policy-v1", "ws:default", descs)
 
 fn main() -> i64:
     val raw_args = get_cli_args()
@@ -16,7 +33,12 @@ fn main() -> i64:
         error("t32-mcp-server", log_opts.error)
         return 1
 
-    val args = t32_clean_log_args(raw_args)
+    val code_mode_enabled = cm_env_enables_code_mode(
+        env_get("SIMPLE_MCP_CODE_MODE") ?? "",
+        env_get("SIMPLE_MCP_PROFILE") ?? "",
+        env_get("SIMPLE_MCP_TOOL_SET") ?? ""
+    ) or cm_args_enable_code_mode(raw_args)
+    val args = cm_strip_code_mode_args(t32_clean_log_args(raw_args))
     if args.len() > 0 and (args[0] == "--help" or args[0] == "-h"):
         print_help_with_progress(log_opts.progress)
         return 0
@@ -27,7 +49,8 @@ fn main() -> i64:
             print "{SERVER_NAME} v{SERVER_VERSION}"
         return 0
 
-    val frontend = t32_frontend_arg(args)
+    val base_frontend = t32_frontend_arg(args)
+    val frontend = if code_mode_enabled: "code-mode" else: base_frontend
     if t32_has_unknown_option(args):
         val message = "Unknown option: {t32_first_unknown_option(args)}"
         if log_opts.log_mode == "json":
@@ -37,7 +60,8 @@ fn main() -> i64:
         return 1
 
     if log_opts.log_mode == "json":
-        print "{\"command\":\"t32-mcp-server\",\"status\":\"ready\",\"server\":\"{SERVER_NAME}\",\"version\":\"{SERVER_VERSION}\",\"frontend\":\"{frontend}\"}"
+        val cm_flag = if frontend == "code-mode": "true" else: "false"
+        print "{\"command\":\"t32-mcp-server\",\"status\":\"ready\",\"server\":\"{SERVER_NAME}\",\"version\":\"{SERVER_VERSION}\",\"frontend\":\"{frontend}\",\"code_mode\":{cm_flag}}"
         return 0
 
     val progress = render_progress(log_opts.progress, 1, 1, "t32-mcp-server")

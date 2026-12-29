@@ -1,0 +1,75 @@
+# @req REQ-BUG-SMF-CACHED-RUN-EXEC
+# @cover src/compiler/80.driver/driver_pipeline_execution.spl
+#
+# Reproducer for smf_cached_run_always_falls_back_to_source_2026-12-25:
+# Invokes CompilerDriver in CompileMode.SmfExec on a real compiled SMF object
+# image (the exact route driver_api_interpret.try_load_smf_cached uses).
+# Before the fix, execute_smf() always failed through the K1 JIT lane and
+# smf_cached_result_falls_back_v1 returned true; after the fix, it executes
+# the image via moduleloader_execute_smf and returns main's exit code.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write_bytes, file_delete, getpid, host_arch, host_os}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.common.driver_core_types.{CompileMode, CompileResult, driver_core_compile_options_default}
+use compiler.driver.driver.{compiler_driver_create, compiler_driver_run_compile}
+use compiler.driver.driver_api_interpret.{smf_cached_result_falls_back_v1}
+use compiler.driver.smf_group_object_adapter.{smf_object_image_from_bytes_v1, SmfObjectImageNotesV1}
+use compiler.backend.linker.elf_writer.{
+    ElfWriterSection, ElfWriterSymbol, ElfWriterReloc,
+    elf_writer_config_x86_64, elf_writer_config_aarch64, elf_write_object
+}
+
+fn _to_u8(raw: [i64]) -> [u8]:
+    var bytes: [u8] = []
+    for byte in raw:
+        bytes.push(byte as u8)
+    bytes
+
+fn _build_return_42_smf() -> [u8]:
+    val arch = host_arch()
+    val code: [i64] = if arch == "aarch64":
+        # mov w0, #42; ret
+        [0x40, 0x05, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6]
+    else:
+        # mov eax, 42; ret
+        [0xB8, 42, 0, 0, 0, 0xC3]
+    val cfg = if arch == "aarch64": elf_writer_config_aarch64() else: elf_writer_config_x86_64()
+    val sections: [ElfWriterSection] = [ElfWriterSection(".text", 1, 6, code, 0, 0)]
+    val symbols: [ElfWriterSymbol] = [ElfWriterSymbol("__simple_main", 0x12, 0, 1, 0, code.len())]
+    val relocs: [ElfWriterReloc] = []
+    val obj = _to_u8(elf_write_object(cfg, sections, symbols, relocs))
+    val notes = SmfObjectImageNotesV1(
+        source_hash: 42,
+        deps_bytes: [],
+        meta_bytes: [],
+        driver_manifest_bytes: [],
+        launch_metadata_bytes: []
+    )
+    smf_object_image_from_bytes_v1("repro_main", obj, host_os(), arch, notes).unwrap()
+
+fn _smf_image_exec_supported() -> bool:
+    val os = host_os()
+    val arch = host_arch()
+    (os == "linux" or os == "freebsd") and (arch == "x86_64" or arch == "aarch64")
+
+describe "CompileMode.SmfExec cached SMF execution repro":
+    it "executes a real compiled SMF object image without falling back to source":
+        if _smf_image_exec_supported():
+            val smf_path = get_temp_dir() + "/simple_smf_exec_repro_{getpid()}.smf"
+            val smf_bytes = _build_return_42_smf()
+            expect(file_write_bytes(smf_path, smf_bytes)).to_equal(true)
+            var opts = driver_core_compile_options_default()
+            opts.input_files = [smf_path]
+            opts.mode = CompileMode.SmfExec
+            val driver = compiler_driver_create(opts)
+            val result = compiler_driver_run_compile(driver)
+            val _ = file_delete(smf_path)
+            expect(smf_cached_result_falls_back_v1(result)).to_equal(false)
+            val outcome = match result:
+                case CompileResult.Success(Some(v)): "ok:" + v
+                case CompileResult.Success(None): "ok:none"
+                case CompileResult.RuntimeError(m): "rt:" + m
+                case CompileResult.CodegenError(m): "cg:" + m
+                case _: "other"
+            expect(outcome).to_equal("ok:42")

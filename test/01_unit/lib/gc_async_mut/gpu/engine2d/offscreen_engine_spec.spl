@@ -1,0 +1,63 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# An offscreen layer paints as the screen does, and a Vulkan parent hands out a second
+# layer when the first one could not be kept.
+# @cover src/lib/gc_async_mut/gpu/engine2d/engine.spl 5%
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{engine2d_draw_ir_adv_batch_owner_with_images, Engine2dResolvedDrawIrImage}
+use common.ui.draw_ir.{draw_ir_rect_clipped, draw_ir_batch, draw_ir_embedding_config, DrawIrStyleProp, DrawIrRect}
+
+# A round button inside a clip, as the buttons of a window title bar.
+fn _painted(engine: Engine2D) -> [u32]:
+    var e = engine
+    e.clear(0xff203050u32)
+    var button = draw_ir_rect_clipped("button", 4, 4, 12, 12, 0xffff5f57u32,
+        DrawIrRect(present: true, x: 2, y: 2, width: 20, height: 20), "")
+    button.computed_style = [DrawIrStyleProp(key: "border-radius", value: "6")]
+    val batch = draw_ir_batch("b", "software", draw_ir_embedding_config("s", "s", 0, 0, 32, 32, 0, 1000, true), [button])
+    val none: [Engine2dResolvedDrawIrImage] = []
+    engine2d_draw_ir_adv_batch_owner_with_images(e, batch, false, none).engine.read_pixels()
+
+# Drawings of several methods, each followed by one that another method makes.
+fn _mixed(engine: Engine2D) -> [u32]:
+    var e = engine
+    e.clear(0xff203050u32)
+    e.draw_ellipse_filled(16, 16, 9, 6, 0xffff5f57u32)
+    e.draw_rect_blend(26, 26, 4, 4, 0x80ffffffu32)
+    e.draw_shadow_rect(8, 8, 12, 12, 2, 2, 3, 0xff000000u32)
+    e.draw_rect_filled(0, 0, 3, 3, 0xff00ff00u32)
+    e.draw_rounded_rect_outline(4, 4, 20, 20, 5, 0xff00ff00u32, 2)
+    e.draw_image_blend(1, 28, 2, 1, [0x80ff0000u32, 0xff00ff00u32])
+    e.read_pixels()
+
+describe "an offscreen engine":
+    it "keeps the drawings of every method":
+        val screen = _mixed(Engine2D.create_with_backend(32, 32, "software"))
+        val blank = 0xff203050u32
+        expect(screen[16 * 32 + 16]).to_not_equal(blank)
+        expect(screen[27 * 32 + 27]).to_not_equal(blank)
+        expect(_mixed(Engine2D.create_offscreen(32, 32))).to_equal(screen)
+
+    it "paints a clipped round button as the screen does":
+        val screen = _painted(Engine2D.create_with_backend(32, 32, "software"))
+        val offscreen = _painted(Engine2D.create_offscreen(32, 32))
+        expect(screen[10 * 32 + 10]).to_equal(0xffff5f57u32)
+        expect(offscreen).to_equal(screen)
+
+    it "hands out a second Vulkan layer after one that was not kept":
+        var parent = Engine2D.create_with_backend(64, 64, "vulkan")
+        # Only with a device: elsewhere the lane falls back to a CPU engine.
+        if parent.backend_name() == "vulkan":
+            var first = parent.acquire_shared_vulkan_offscreen_pooled(16, 16).unwrap()
+            var device = first.vulkan_backend.unwrap()
+            device.cpu_fallback_used = true
+            first.vulkan_backend = Some(device)
+            first.backend = device
+            parent.release_shared_vulkan_offscreen_pooled(first)
+            expect(parent.vulkan_backend.unwrap().embed_scratch_layer.len()).to_equal(0)
+            val second = parent.acquire_shared_vulkan_offscreen_pooled(16, 16)
+            expect(second.is_ok()).to_equal(true)
+            parent.release_shared_vulkan_offscreen_pooled(second.unwrap())
+            expect(parent.vulkan_backend.unwrap().embed_scratch_layer.len()).to_equal(1)
+        parent.shutdown()

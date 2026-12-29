@@ -1,0 +1,183 @@
+# `f()?.member` with a Result receiver is `(f()?).member`; with an optional
+# receiver it is safe navigation. One line per case, compared with main.expected
+# by test/01_unit/language/result_member_chain_spec.spl on every engine and by the
+# native fence in .github/workflows/aot-lane-fences.yml.
+var OUT = ""
+
+fn say(line: text):
+    OUT = OUT + line + "\n"
+
+class Leaf:
+    name: text
+    size: i64
+    fn doubled() -> i64: self.size * 2
+    fn parent(ok: bool) -> Result<Leaf, text>:
+        if ok: Ok(Leaf(name: self.name + "/p", size: self.size + 1)) else: Err("no parent")
+    fn near(there: bool) -> Leaf?:
+        if there: Some(Leaf(name: self.name + "/n", size: self.size + 10)) else: None
+
+class Counter:
+    hits: i64
+    me load(ok: bool) -> Result<Leaf, text>:
+        self.hits = self.hits + 1
+        if ok: Ok(Leaf(name: "c", size: self.hits)) else: Err("load {self.hits}")
+
+fn load(ok: bool) -> Result<Leaf, text>:
+    if ok: Ok(Leaf(name: "a", size: 4)) else: Err("no leaf")
+
+fn find(there: bool) -> Leaf?:
+    if there: Some(Leaf(name: "o", size: 7)) else: None
+
+fn ok_field(ok: bool) -> Result<i64, text>:
+    val n = load(ok)?.size
+    say("after field {n}")
+    Ok(n + 1)
+
+fn ok_method(ok: bool) -> Result<i64, text>:
+    val n = load(ok)?.doubled()
+    say("after method {n}")
+    Ok(n + 1)
+
+fn text_method(ok: bool) -> Result<text, text>:
+    Ok(load(ok)?.name.upper())
+
+fn gate(ok: bool) -> Result<text, text>:
+    if load(ok)?.size > 3: return Ok("big")
+    Ok("small")
+
+fn local_receiver(ok: bool) -> Result<i64, text>:
+    val r = load(ok)
+    Ok(r?.size)
+
+fn chain(first: bool, second: bool) -> Result<text, text>:
+    val name = load(first)?.parent(second)?.name
+    say("after chain {name}")
+    Ok(name)
+
+fn chain_optional(first: bool, there: bool) -> Result<i64, text>:
+    # The Result link propagates; the optional link after it navigates.
+    Ok(load(first)?.near(there)?.size ?? -5)
+
+fn optional_then_result(there: bool, ok: bool) -> Result<text, text>:
+    # find()?.parent() is nil or a Result: nil navigates, Err propagates.
+    Ok(find(there)?.parent(ok)?.name ?? "absent")
+
+fn fallback(ok: bool) -> Result<i64, text>:
+    # `??` does not catch an Err: `?` has already returned it.
+    Ok(load(ok)?.size ?? -1)
+
+fn once(ok: bool, mut c: Counter) -> Result<i64, text>:
+    val n = c.load(ok)?.doubled()
+    Ok(n)
+
+fn as_text(r: Result<text, text>) -> text:
+    match r:
+        case Ok(v): "Ok({v})"
+        case Err(e): "Err({e})"
+
+fn as_int(r: Result<i64, text>) -> text:
+    match r:
+        case Ok(v): "Ok({v})"
+        case Err(e): "Err({e})"
+
+# A declared `Result<T, E>?`: `?.` navigates to the Result and never leaves.
+class Slot:
+    held: Result<Leaf, text>?
+
+fn returned(there: bool) -> Result<Leaf, text>?:
+    if there: load(false) else: nil
+
+fn held_text(o: Result<Leaf, text>?) -> text:
+    "{o?.is_err()}"
+
+fn held_local() -> text:
+    var o: Result<Leaf, text>? = load(false)
+    val first = "{o?.is_err()}"
+    o = load(true)
+    val second = "{o?.is_err()}"
+    o = nil
+    "{first} {second} {o?.is_err() == nil}"
+
+fn held_element() -> text:
+    val xs: [Result<Leaf, text>?] = [load(false), nil, load(true)]
+    "{xs[0]?.is_err()} {xs[1]?.is_err() == nil} {xs[2]?.is_err()}"
+
+fn held_option() -> text:
+    val o: Option<Result<Leaf, text>> = load(false)
+    "{o?.is_err()}"
+
+type Loaded = Result<Leaf, text>
+
+fn aliased(ok: bool) -> Loaded: load(ok)
+
+fn alias_field(ok: bool) -> Result<i64, text>:
+    val n = aliased(ok)?.size
+    Ok(n + 1)
+
+fn alias_method(ok: bool) -> Result<i64, text>:
+    val r: Loaded = load(ok)
+    Ok(r?.doubled())
+
+fn link_field(there: bool, ok: bool) -> Result<i64, text>:
+    # An unannotated local holds the value of a link: nil, Ok or Err.
+    val r = find(there)?.parent(ok)
+    val copy = r
+    Ok(copy?.size ?? -3)
+
+fn link_method(there: bool, ok: bool) -> Result<i64, text>:
+    var r = find(there)?.parent(ok)
+    Ok(r?.doubled() ?? -3)
+
+fn dict_get(key: text) -> text:
+    # `get` gives a `Result<T, E>?`.
+    val d: Dict<text, Result<Leaf, text>> = {"ok": load(true), "bad": load(false)}
+    val r = d.get(key)
+    "{d.get(key)?.is_err()} {r?.is_err()}"
+
+fn report() -> text:
+    OUT = ""
+    say("field ok: {as_int(ok_field(true))}")
+    say("field err: {as_int(ok_field(false))}")
+    say("method ok: {as_int(ok_method(true))}")
+    say("method err: {as_int(ok_method(false))}")
+    say("text ok: {as_text(text_method(true))}")
+    say("text err: {as_text(text_method(false))}")
+    say("gate ok: {as_text(gate(true))}")
+    say("gate err: {as_text(gate(false))}")
+    say("local ok: {as_int(local_receiver(true))}")
+    say("local err: {as_int(local_receiver(false))}")
+    say("chain ok ok: {as_text(chain(true, true))}")
+    say("chain ok err: {as_text(chain(true, false))}")
+    say("chain err: {as_text(chain(false, true))}")
+    say("mixed present: {as_int(chain_optional(true, true))}")
+    say("mixed absent: {as_int(chain_optional(true, false))}")
+    say("mixed err: {as_int(chain_optional(false, true))}")
+    say("opt result ok: {as_text(optional_then_result(true, true))}")
+    say("opt result err: {as_text(optional_then_result(true, false))}")
+    say("opt result nil: {as_text(optional_then_result(false, true))}")
+    say("fallback ok: {as_int(fallback(true))}")
+    say("fallback err: {as_int(fallback(false))}")
+    var c = Counter(hits: 0)
+    say("once ok: {as_int(once(true, c))} hits {c.hits}")
+    say("once err: {as_int(once(false, c))} hits {c.hits}")
+    say("optional value: {find(true)?.size ?? -1}")
+    say("optional nil: {find(false)?.size ?? -1}")
+    say("optional method: {find(true)?.doubled() ?? -1}")
+    say("optional method nil: {find(false)?.doubled() ?? -1}")
+    say("optional is nil: {find(false)?.name == nil}")
+    say("result slot return: {returned(true)?.is_err()} {returned(false)?.is_err() == nil}")
+    say("result slot parameter: {held_text(load(false))} {held_text(load(true))}")
+    say("result slot local: {held_local()}")
+    say("result slot field: {Slot(held: load(false)).held?.is_err()}")
+    say("result slot element: {held_element()}")
+    say("result slot Option: {held_option()}")
+    say("alias field: {as_int(alias_field(true))} {as_int(alias_field(false))}")
+    say("alias method: {as_int(alias_method(true))} {as_int(alias_method(false))}")
+    say("link local field: {as_int(link_field(true, true))} {as_int(link_field(true, false))} {as_int(link_field(false, true))}")
+    say("link local method: {as_int(link_method(true, true))} {as_int(link_method(true, false))} {as_int(link_method(false, true))}")
+    say("dict get: {dict_get("ok")} {dict_get("bad")}")
+    OUT
+
+fn main() -> i64:
+    print report()
+    0

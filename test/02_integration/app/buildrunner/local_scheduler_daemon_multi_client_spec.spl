@@ -1,0 +1,243 @@
+use std.spec.{describe, it, expect, step}
+use std.daemon_sdk.types.{DaemonRequest, daemon_request_new}
+use std.daemon_sdk.daemon.{daemon_runner_start}
+use std.daemon_sdk.protocol.{write_daemon_request, read_daemon_response}
+use std.io_runtime.{file_exists, file_read_nullable, getpid}
+use app.io.file_ops.{secure_temp_dir_raw, file_atomic_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use app.buildrunner.local_scheduler_types_v1.{
+    SCHED_PROTOCOL_VERSION_V1,
+    SCHED_REQ_PING, SCHED_REQ_REGISTER_SESSION, SCHED_REQ_SUBMIT_ACTION,
+    SCHED_REQ_ACK_LAUNCH, SCHED_REQ_COMPLETE_ACTION, SCHED_REQ_CANCEL_SESSION,
+    SCHED_REQ_QUERY_STATUS,
+    ACTION_CLASS_CODEGEN, ACTION_CLASS_PARSE,
+    ADMIT_GRANTED, ADMIT_QUEUED, ADMIT_LOCK_CONFLICT,
+    SchedulerCapacitySnapshotV1, SchedulerActionSpecV1, SchedulerSessionV1,
+    scheduler_config_default_v1
+}
+use app.buildrunner.local_scheduler_core_v1.{
+    scheduler_update_capacity_v1, scheduler_register_session_v1,
+    scheduler_submit_action_v1, local_scheduler_new_v1
+}
+use app.buildrunner.local_scheduler_daemon_v1.{
+    local_scheduler_daemon_config_v1,
+    local_scheduler_daemon_state_new_v1, local_scheduler_handle_request_v1,
+    local_scheduler_journal_path_v1, scheduler_journal_encode_sdn_v1,
+    scheduler_daemon_reconcile_journal_v1
+}
+
+val GIB: i64 = 1048576
+
+fn _cap_16g(now_ms: i64) -> SchedulerCapacitySnapshotV1:
+    SchedulerCapacitySnapshotV1(
+        cpus: 8, cpu_quota_milli: -1, idle_cpu_milli: 8000,
+        external_cpu_contention_milli: 0,
+        mem_total_kib: 24 * GIB, mem_available_kib: 20 * GIB, host_reserve_kib: 4 * GIB,
+        cgroup_readable: true, cgroup_max_kib: 16 * GIB, cgroup_headroom_kib: 12 * GIB,
+        cgroup_high_events: 0, cgroup_max_events: 0,
+        cgroup_oom_events: 0, cgroup_oom_kill_events: 0,
+        managed_mem_limit_kib: 0, managed_mem_current_kib: 0,
+        psi_some_avg10_x100: -1, psi_full_avg10_x100: -1,
+        external_peer_reserved_kib: 0,
+        domain_id: "it|cgroup|v2", enforcement_kind: "cgroup",
+        sampled_at_ms: now_ms
+    )
+
+fn _reg_req(sid: text, pid: i64, weight_x100: i64) -> DaemonRequest:
+    var req = daemon_request_new(SCHED_REQ_REGISTER_SESSION)
+    req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+    req.set_field("session_id", sid)
+    req.set_field("client_pid", "{pid}")
+    req.set_field("worktree_root", "/wt/" + sid)
+    req.set_field("output_root", "/out/" + sid)
+    req.set_field("weight_x100", "{weight_x100}")
+    req
+
+fn _submit_req(sid: text, aid: text, cls: text, cpu: i64, est_kib: i64,
+        lock_key: text = "", idem: text = "") -> DaemonRequest:
+    var req = daemon_request_new(SCHED_REQ_SUBMIT_ACTION)
+    req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+    req.set_field("session_id", sid)
+    req.set_field("action_id", aid)
+    req.set_field("idempotency_key", if idem != "": idem else: sid + ":" + aid)
+    req.set_field("action_class", cls)
+    req.set_field("min_cpu_slots", "{cpu}")
+    req.set_field("max_cpu_slots", "{cpu}")
+    req.set_field("est_ram_kib", "{est_kib}")
+    req.set_field("has_estimate", "true")
+    req.set_field("output_lock_key", lock_key)
+    req
+
+describe "BuildRunner local scheduler daemon multi-client coordination":
+    it "shares one budget across two worktrees, enforces idempotency, lock exclusion, and isolated cancel":
+        val tmp_dir = secure_temp_dir_raw("/tmp", "bls-daemon-it-")
+        var ds = local_scheduler_daemon_state_new_v1(tmp_dir, scheduler_config_default_v1(), "it|cgroup|v2", false, 1000)
+        val now_ms = 1000
+        ds.core = scheduler_update_capacity_v1(ds.core, _cap_16g(9999999999999), 1000).0
+
+        step("Register two independent client sessions (worktree A and B)")
+        val r_a = local_scheduler_handle_request_v1(ds, _reg_req("wt-a", getpid(), 100))
+        ds = r_a.owner
+        expect(r_a.response.get_field("ok")).to_equal("true")
+        val r_b = local_scheduler_handle_request_v1(ds, _reg_req("wt-b", getpid(), 100))
+        ds = r_b.owner
+        expect(r_b.response.get_field("ok")).to_equal("true")
+
+        step("Versioned PING succeeds and rejects mismatched protocol version")
+        var ping_bad = daemon_request_new(SCHED_REQ_PING)
+        ping_bad.set_field("protocol_version", "99")
+        val bad_p = local_scheduler_handle_request_v1(ds, ping_bad)
+        ds = bad_p.owner
+        expect(bad_p.response.status).to_equal(1)
+
+        step("Client A takes 8 GiB; client B asking 6 GiB waits under 12 GiB cgroup headroom")
+        val sub_a = local_scheduler_handle_request_v1(ds, _submit_req("wt-a", "a1", ACTION_CLASS_CODEGEN, 2, 8 * GIB, "out-a", "idem-a1"))
+        ds = sub_a.owner
+        expect(sub_a.response.get_field("outcome")).to_equal(ADMIT_GRANTED)
+        val gid_a = sub_a.response.get_field("grant_id")
+        val gen_a = sub_a.response.get_field("daemon_generation")
+
+        step("Idempotent replay returns exact same grant without double-charging")
+        val sub_a_dup = local_scheduler_handle_request_v1(ds, _submit_req("wt-a", "a1", ACTION_CLASS_CODEGEN, 2, 8 * GIB, "out-a", "idem-a1"))
+        ds = sub_a_dup.owner
+        expect(sub_a_dup.response.get_field("grant_id")).to_equal(gid_a)
+        expect(sub_a_dup.owner.core.active_grants.len()).to_equal(1)
+
+        step("Conflicting output lock from client B returns lock_conflict")
+        val lock_b = local_scheduler_handle_request_v1(ds, _submit_req("wt-b", "b-lock", ACTION_CLASS_PARSE, 1, 1 * GIB, "out-a"))
+        ds = lock_b.owner
+        expect(lock_b.response.get_field("outcome")).to_equal(ADMIT_LOCK_CONFLICT)
+
+        step("Non-conflicting 6 GiB request from client B queues on RAM budget")
+        val sub_b = local_scheduler_handle_request_v1(ds, _submit_req("wt-b", "b1", ACTION_CLASS_CODEGEN, 2, 6 * GIB, "out-b"))
+        ds = sub_b.owner
+        expect(sub_b.response.get_field("outcome")).to_equal(ADMIT_QUEUED)
+        expect(sub_b.response.get_field("limiting_factor")).to_equal("ram_cgroup")
+
+        step("Cancelling client A preserves client B queued work; stale generation completion rejected")
+        var stale_comp = daemon_request_new(SCHED_REQ_COMPLETE_ACTION)
+        stale_comp.set_field("daemon_generation", "999")
+        stale_comp.set_field("grant_id", gid_a)
+        val stale_r = local_scheduler_handle_request_v1(ds, stale_comp)
+        ds = stale_r.owner
+        expect(stale_r.response.status).to_equal(1)
+
+        var canc_a = daemon_request_new(SCHED_REQ_CANCEL_SESSION)
+        canc_a.set_field("session_id", "wt-a")
+        val ca = local_scheduler_handle_request_v1(ds, canc_a)
+        ds = ca.owner
+        expect(ca.response.get_field("ok")).to_equal("true")
+
+        step("Completing client A's grant releases RAM and immediately admits client B")
+        var comp_a = daemon_request_new(SCHED_REQ_COMPLETE_ACTION)
+        comp_a.set_field("daemon_generation", gen_a)
+        comp_a.set_field("grant_id", gid_a)
+        comp_a.set_field("exit_code", "0")
+        comp_a.set_field("termination_cause", "exited")
+        comp_a.set_field("peak_ram_kib", "{7 * GIB}")
+        comp_a.set_field("duration_ms", "1200")
+        val ok_comp = local_scheduler_handle_request_v1(ds, comp_a)
+        ds = ok_comp.owner
+        expect(ok_comp.response.get_field("ok")).to_equal("true")
+        var b_active = false
+        for g in ds.core.active_grants:
+            if g.session_id == "wt-b" and g.action_id == "b1":
+                b_active = true
+        expect(b_active).to_equal(true)
+
+        step("Status query reports both unlocked client B grants active and journal exists on disk")
+        val st_r = local_scheduler_handle_request_v1(ds, daemon_request_new(SCHED_REQ_QUERY_STATUS))
+        ds = st_r.owner
+        # Both b-lock (1 GiB, out-a unlocked) and b1 (6 GiB, out-b) fit in 12 GiB after A completes
+        expect(st_r.response.get_field("active_grant_count")).to_equal("2")
+        expect(file_exists(local_scheduler_journal_path_v1(tmp_dir))).to_equal(true)
+        val _ = dir_remove_all(tmp_dir)
+
+    it "reconciles prior-generation leases.sdn: keeps live PID and reclaims dead PID":
+        val tmp_dir = secure_temp_dir_raw("/tmp", "bls-reconcile-it-")
+        var core = local_scheduler_new_v1(scheduler_config_default_v1(), 3, "it|host|v2")
+        core = scheduler_update_capacity_v1(core, _cap_16g(9999999999999), 1000).0
+        core = scheduler_register_session_v1(core, SchedulerSessionV1(
+            session_id: "alive", client_pid: getpid(), worktree_root: "/a", output_root: "/oa",
+            producer_id: "p2", weight_x100: 100, threads_cap: 0, registered_at_ms: 1000, closed: false), 1000)
+        core = scheduler_register_session_v1(core, SchedulerSessionV1(
+            session_id: "dead", client_pid: 9999999, worktree_root: "/d", output_root: "/od",
+            producer_id: "p2", weight_x100: 100, threads_cap: 0, registered_at_ms: 1000, closed: false), 1000)
+        val g_live = scheduler_submit_action_v1(core, SchedulerActionSpecV1(
+            action_id: "live-act", session_id: "alive", idempotency_key: "k1",
+            action_class: ACTION_CLASS_PARSE, min_cpu_slots: 1, max_cpu_slots: 1,
+            est_ram_kib: 1 * GIB, expected_duration_ms: 1000, has_duration_evidence: true,
+            link_slots: 0, priority: 0, output_lock_key: "", parent_grant_id: "",
+            replayable: true, has_estimate: true, producer_id: "p2", backend: "llvm",
+            target: "host", profile: "rel", size_bucket: "s", lower_memory_hint: "",
+            submitted_at_ms: 1000), 1000)
+        core = g_live.0
+        val g_dead = scheduler_submit_action_v1(core, SchedulerActionSpecV1(
+            action_id: "dead-act", session_id: "dead", idempotency_key: "k2",
+            action_class: ACTION_CLASS_PARSE, min_cpu_slots: 1, max_cpu_slots: 1,
+            est_ram_kib: 1 * GIB, expected_duration_ms: 1000, has_duration_evidence: true,
+            link_slots: 0, priority: 0, output_lock_key: "", parent_grant_id: "",
+            replayable: true, has_estimate: true, producer_id: "p2", backend: "llvm",
+            target: "host", profile: "rel", size_bucket: "s", lower_memory_hint: "",
+            submitted_at_ms: 1000), 1000)
+        core = g_dead.0
+        val _ = file_atomic_write(local_scheduler_journal_path_v1(tmp_dir), scheduler_journal_encode_sdn_v1(core))
+        val rec = scheduler_daemon_reconcile_journal_v1(tmp_dir, scheduler_config_default_v1(), "it|host|v2", true)
+        expect(rec.0.daemon_generation).to_equal(4)
+        expect(rec.1).to_equal(1)
+        expect(rec.2).to_equal(1)
+        expect(rec.0.active_grants.len()).to_equal(1)
+        expect(rec.0.active_grants[0].action_id).to_equal("live-act")
+        expect(rec.0.active_grants[0].daemon_generation).to_equal(4)
+        val _ = dir_remove_all(tmp_dir)
+
+    it "serves multiple clients over real std.daemon_sdk file-spool IPC and lock file":
+        val tmp_dir = secure_temp_dir_raw("/tmp", "bls-ipc-it-")
+        val dcfg = local_scheduler_daemon_config_v1(tmp_dir, 10)
+        var runner = daemon_runner_start(dcfg)
+        expect(runner.is_running()).to_equal(true)
+        var ds = local_scheduler_daemon_state_new_v1(tmp_dir, scheduler_config_default_v1(), "it|ipc|v2", false, 1000)
+        ds.core = scheduler_update_capacity_v1(ds.core, _cap_16g(9999999999999), 1000).0
+
+        step("Submit registration and work requests from wt-a and wt-b as real .req spool files")
+        val ra_path = write_daemon_request(_reg_req("wt-a", getpid(), 100), dcfg.request_dir)
+        val rb_path = write_daemon_request(_reg_req("wt-b", getpid(), 100), dcfg.request_dir)
+        expect(ra_path != "").to_equal(true)
+        expect(rb_path != "").to_equal(true)
+        ds = runner.run_poll_cycle_owned_v1(ds, local_scheduler_handle_request_v1)
+
+        val sa_req = _submit_req("wt-a", "a-ipc", ACTION_CLASS_CODEGEN, 2, 8 * GIB, "out-a", "ipc-a1")
+        val sb_req = _submit_req("wt-b", "b-ipc", ACTION_CLASS_CODEGEN, 2, 6 * GIB, "out-b", "ipc-b1")
+        expect(write_daemon_request(sa_req, dcfg.request_dir) != "").to_equal(true)
+        expect(write_daemon_request(sb_req, dcfg.request_dir) != "").to_equal(true)
+        ds = runner.run_poll_cycle_owned_v1(ds, local_scheduler_handle_request_v1)
+
+        step("Read back .resp files: one client granted, peer queued under shared 12 GiB cgroup headroom")
+        val resp_a = read_daemon_response(sa_req.id, dcfg.response_dir)
+        val resp_b = read_daemon_response(sb_req.id, dcfg.response_dir)
+        expect(resp_a.request_id).to_equal(sa_req.id)
+        expect(resp_b.request_id).to_equal(sb_req.id)
+        val oa = resp_a.get_field("outcome")
+        val ob = resp_b.get_field("outcome")
+        val one_granted_one_queued = (oa == ADMIT_GRANTED and ob == ADMIT_QUEUED) or (ob == ADMIT_GRANTED and oa == ADMIT_QUEUED)
+        expect(one_granted_one_queued).to_equal(true)
+        expect(ds.core.active_grants.len()).to_equal(1)
+
+        step("Complete the granted client over file spool and confirm queued peer is admitted")
+        val winner = if oa == ADMIT_GRANTED: resp_a else: resp_b
+        var comp_req = daemon_request_new(SCHED_REQ_COMPLETE_ACTION)
+        comp_req.set_field("protocol_version", SCHED_PROTOCOL_VERSION_V1)
+        comp_req.set_field("daemon_generation", winner.get_field("daemon_generation"))
+        comp_req.set_field("grant_id", winner.get_field("grant_id"))
+        comp_req.set_field("exit_code", "0")
+        comp_req.set_field("termination_cause", "exited")
+        comp_req.set_field("peak_ram_kib", "{6 * GIB}")
+        comp_req.set_field("duration_ms", "800")
+        expect(write_daemon_request(comp_req, dcfg.request_dir) != "").to_equal(true)
+        ds = runner.run_poll_cycle_owned_v1(ds, local_scheduler_handle_request_v1)
+        val comp_resp = read_daemon_response(comp_req.id, dcfg.response_dir)
+        expect(comp_resp.get_field("ok")).to_equal("true")
+        expect(ds.core.active_grants.len()).to_equal(1)
+        runner.shutdown()
+        expect(runner.is_running()).to_equal(false)
+        val _ = dir_remove_all(tmp_dir)

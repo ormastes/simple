@@ -1,0 +1,493 @@
+#![allow(primitive_api)]
+# reason: MCP Code Mode search/describe pagination and authorization APIs expose JSON integer page limits and bool flags.
+# Common Code Mode Catalog, Search, Describe & Simple Interface Projection
+#
+# Builds immutable authorized ToolCatalogSnapshotV1 instances with:
+#   - Deterministic ordering by operation_id
+#   - Deterministic revision digest (no external crypto dependency required)
+#   - Namespace + function alias collision detection
+#   - Bounded ranked search with revision/filter-bound cursors
+#   - Exact tool description with generated Simple signatures & usage examples
+#   - Virtual read-only Simple interface module generation (`tools.<ns>`)
+#
+# Zero provider activations and zero interpreter starts happen in this module.
+
+use std.common.code_mode.contracts.{
+    CODE_MODE_SCHEMA_VERSION_V1,
+    ToolEffectClass, ToolApprovalClass, ToolPlacement, ToolResultErrorClass,
+    ToolParamV1, ToolDescriptorV1, ToolAliasCollisionV1, ToolCatalogSnapshotV1,
+    cm_effect_name, cm_effect_is_read_only, cm_approval_name, cm_placement_name,
+    cm_binding_kind_name, cm_sanitize_ident
+}
+
+pub struct CodeModeSearchHitV1:
+    operation_id: text
+    tool_name: text
+    namespace_alias: text
+    simple_fn_name: text
+    summary: text
+    effect: text
+    approval: text
+    placement: text
+    score: i64
+
+pub struct CodeModeSearchResponseV1:
+    catalog_revision: text
+    workspace_handle: text
+    query: text
+    namespace_filter: text
+    total_matches: i64
+    next_cursor: text
+    hits: [CodeModeSearchHitV1]
+
+pub struct CodeModeDescribeEntryV1:
+    operation_id: text
+    tool_name: text
+    namespace_alias: text
+    simple_fn_name: text
+    summary: text
+    simple_signature: text
+    simple_example: text
+    input_schema_json: text
+    output_schema_json: text
+    effect: text
+    approval: text
+    placement: text
+    required_grants: [text]
+
+pub struct CodeModeDescribeResponseV1:
+    ok: bool
+    error_class: ToolResultErrorClass
+    error_message: text
+    catalog_revision: text
+    entries: [CodeModeDescribeEntryV1]
+    missing_ids: [text]
+
+# --- Deterministic FNV-like 64-bit hex digest (pure Simple, no rt_*) ---
+
+fn _cm_hash_mix(h: i64, s: text) -> i64:
+    var acc = h
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        acc = ((acc * 33) + b + 7) & 4611686018427387903
+        i = i + 1
+    ((acc * 33) + 10) & 4611686018427387903
+
+fn _cm_hex_i64(v: i64) -> text:
+    val digits = "0123456789abcdef"
+    if v == 0:
+        return "0"
+    var parts: [text] = []
+    var started = false
+    var shift = 60
+    while shift >= 0:
+        val nib = (v >> shift) & 15
+        if nib != 0 or started:
+            started = true
+            parts.push(digits.substring(nib, nib + 1))
+        shift = shift - 4
+    if parts.len() == 0:
+        return "0"
+    parts.join("")
+
+fn _cm_sort_descriptors(items: [ToolDescriptorV1]) -> [ToolDescriptorV1]:
+    # Deterministic insertion sort by operation_id (stable for equal keys).
+    var out: [ToolDescriptorV1] = []
+    for item in items:
+        out.push(item)
+    var i = 1
+    while i < out.len():
+        val cur = out[i]
+        var j = i - 1
+        while j >= 0 and out[j].operation_id > cur.operation_id:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = cur
+        i = i + 1
+    out
+
+fn _cm_detect_collisions(sorted: [ToolDescriptorV1]) -> [ToolAliasCollisionV1]:
+    var keys: [text] = []
+    var ns_list: [text] = []
+    var fn_list: [text] = []
+    var op_groups: [[text]] = []
+    for d in sorted:
+        val k = d.namespace_alias + "." + d.simple_fn_name
+        var found_idx = -1
+        var i = 0
+        while i < keys.len():
+            if keys[i] == k:
+                found_idx = i
+                break
+            i = i + 1
+        if found_idx < 0:
+            keys.push(k)
+            ns_list.push(d.namespace_alias)
+            fn_list.push(d.simple_fn_name)
+            var ops: [text] = []
+            ops.push(d.operation_id)
+            op_groups.push(ops)
+        else:
+            var existing = op_groups[found_idx]
+            existing.push(d.operation_id)
+            op_groups[found_idx] = existing
+    var collisions: [ToolAliasCollisionV1] = []
+    var idx = 0
+    while idx < keys.len():
+        if op_groups[idx].len() > 1:
+            collisions.push(ToolAliasCollisionV1(
+                namespace_alias: ns_list[idx],
+                simple_fn_name: fn_list[idx],
+                operation_ids: op_groups[idx]
+            ))
+        idx = idx + 1
+    collisions
+
+pub fn cm_catalog_build(
+    provider_generation: text,
+    policy_epoch: text,
+    workspace_handle: text,
+    descriptors: [ToolDescriptorV1]
+) -> ToolCatalogSnapshotV1:
+    val sorted = _cm_sort_descriptors(descriptors)
+    val collisions = _cm_detect_collisions(sorted)
+    var h: i64 = 5381
+    h = _cm_hash_mix(h, CODE_MODE_SCHEMA_VERSION_V1)
+    h = _cm_hash_mix(h, provider_generation)
+    h = _cm_hash_mix(h, policy_epoch)
+    h = _cm_hash_mix(h, workspace_handle)
+    for d in sorted:
+        h = _cm_hash_mix(h, d.operation_id)
+        h = _cm_hash_mix(h, d.namespace_alias)
+        h = _cm_hash_mix(h, d.simple_fn_name)
+        h = _cm_hash_mix(h, cm_effect_name(d.effect))
+        h = _cm_hash_mix(h, d.input_schema_json)
+    val rev = "rev:" + provider_generation + ":" + policy_epoch + ":" + "{sorted.len()}" + ":" + _cm_hex_i64(h)
+    ToolCatalogSnapshotV1(
+        schema_version: CODE_MODE_SCHEMA_VERSION_V1,
+        schema_generation: 1,
+        provider_generation: provider_generation,
+        policy_epoch: policy_epoch,
+        revision: rev,
+        workspace_handle: workspace_handle,
+        descriptors: sorted,
+        alias_collisions: collisions
+    )
+
+# --- Authorization filtering ---
+
+fn _cm_has_grant(granted: [text], required: text) -> bool:
+    for g in granted:
+        if g == required or g == "*":
+            return true
+    false
+
+pub fn cm_descriptor_is_authorized(
+    desc: ToolDescriptorV1,
+    granted_scopes: [text],
+    allow_mutating: bool
+) -> bool:
+    match desc.approval:
+        case ToolApprovalClass.Denied:
+            return false
+        case _:
+            pass_do_nothing
+    if not allow_mutating and not cm_effect_is_read_only(desc.effect):
+        return false
+    for req in desc.required_grants:
+        if req != "" and not _cm_has_grant(granted_scopes, req):
+            return false
+    true
+
+pub fn cm_catalog_filter_authorized(
+    snapshot: ToolCatalogSnapshotV1,
+    granted_scopes: [text],
+    allow_mutating: bool
+) -> ToolCatalogSnapshotV1:
+    var allowed: [ToolDescriptorV1] = []
+    for d in snapshot.descriptors:
+        if cm_descriptor_is_authorized(d, granted_scopes, allow_mutating):
+            allowed.push(d)
+    cm_catalog_build(
+        snapshot.provider_generation,
+        snapshot.policy_epoch,
+        snapshot.workspace_handle,
+        allowed
+    )
+
+# --- Lookup helpers ---
+
+pub fn cm_catalog_find(snapshot: ToolCatalogSnapshotV1, id_or_name: text) -> ToolDescriptorV1?:
+    val needle = id_or_name.trim()
+    if needle == "":
+        return None
+    # Exact operation_id first
+    for d in snapshot.descriptors:
+        if d.operation_id == needle:
+            return Some(d)
+    # Exact tool_name or namespace.fn_name second
+    for d in snapshot.descriptors:
+        if d.tool_name == needle or (d.namespace_alias + "." + d.simple_fn_name) == needle:
+            return Some(d)
+    # Exact simple_fn_name third
+    for d in snapshot.descriptors:
+        if d.simple_fn_name == needle:
+            return Some(d)
+    None
+
+# --- Bounded search ---
+
+fn _cm_score_descriptor(desc: ToolDescriptorV1, query_lower: text) -> i64:
+    if query_lower == "":
+        return 10
+    val op_l = desc.operation_id.to_lower()
+    val name_l = desc.tool_name.to_lower()
+    val fn_l = desc.simple_fn_name.to_lower()
+    val ns_l = desc.namespace_alias.to_lower()
+    val sum_l = desc.summary.to_lower()
+    if name_l == query_lower or fn_l == query_lower or op_l == query_lower:
+        return 100
+    var score: i64 = 0
+    if name_l.starts_with(query_lower) or fn_l.starts_with(query_lower):
+        score = score + 60
+    elif name_l.contains(query_lower) or fn_l.contains(query_lower) or op_l.contains(query_lower):
+        score = score + 40
+    if ns_l == query_lower:
+        score = score + 30
+    elif ns_l.contains(query_lower):
+        score = score + 15
+    if sum_l.contains(query_lower):
+        score = score + 20
+    for tag in desc.tags:
+        val tl = tag.to_lower()
+        if tl == query_lower:
+            score = score + 25
+        elif tl.contains(query_lower):
+            score = score + 10
+    # Tokenized multi-word query bonus
+    val words = query_lower.split(" ")
+    if words.len() > 1:
+        var matched_words: i64 = 0
+        for w in words:
+            val wt = w.trim()
+            if wt != "":
+                if name_l.contains(wt) or sum_l.contains(wt) or ns_l.contains(wt):
+                    matched_words = matched_words + 1
+        if matched_words > 0:
+            score = score + (matched_words * 12)
+    score
+
+fn _cm_parse_offset_cursor(cursor: text, expected_rev: text) -> i64:
+    if cursor == "":
+        return 0
+    # Format: "rev:<rev>|off:<N>" or plain "offset:<N>"
+    if cursor.contains("|off:"):
+        val parts = cursor.split("|off:")
+        if parts.len() == 2:
+            val rev_part = parts[0]
+            if rev_part != expected_rev:
+                return 0
+            return _cm_parse_nonneg_int(parts[1])
+    if cursor.starts_with("offset:"):
+        return _cm_parse_nonneg_int(cursor.substring(7))
+    0
+
+fn _cm_parse_nonneg_int(raw: text) -> i64:
+    val s = raw.trim()
+    if s == "":
+        return 0
+    var acc: i64 = 0
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return 0
+        acc = (acc * 10) + (b - 48)
+        i = i + 1
+    acc
+
+fn _cm_sort_hits(hits: [CodeModeSearchHitV1]) -> [CodeModeSearchHitV1]:
+    var out: [CodeModeSearchHitV1] = []
+    for h in hits:
+        out.push(h)
+    var i = 1
+    while i < out.len():
+        val cur = out[i]
+        var j = i - 1
+        while j >= 0 and (out[j].score < cur.score or (out[j].score == cur.score and out[j].operation_id > cur.operation_id)):
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = cur
+        i = i + 1
+    out
+
+pub fn cm_catalog_search(
+    snapshot: ToolCatalogSnapshotV1,
+    query: text,
+    namespace_filter: text,
+    cursor: text,
+    page_size: i64
+) -> CodeModeSearchResponseV1:
+    val q_lower = query.trim().to_lower()
+    val ns_lower = namespace_filter.trim().to_lower()
+    val limit = if page_size <= 0: 20 elif page_size > 100: 100 else: page_size
+    var matched: [CodeModeSearchHitV1] = []
+    for d in snapshot.descriptors:
+        if ns_lower != "" and d.namespace_alias.to_lower() != ns_lower:
+            continue
+        val sc = _cm_score_descriptor(d, q_lower)
+        if sc > 0:
+            matched.push(CodeModeSearchHitV1(
+                operation_id: d.operation_id,
+                tool_name: d.tool_name,
+                namespace_alias: d.namespace_alias,
+                simple_fn_name: d.simple_fn_name,
+                summary: d.summary,
+                effect: cm_effect_name(d.effect),
+                approval: cm_approval_name(d.approval),
+                placement: cm_placement_name(d.placement),
+                score: sc
+            ))
+    val ranked = _cm_sort_hits(matched)
+    val total = ranked.len()
+    val offset = _cm_parse_offset_cursor(cursor, snapshot.revision)
+    var page: [CodeModeSearchHitV1] = []
+    var i = offset
+    while i < total and page.len() < limit:
+        page.push(ranked[i])
+        i = i + 1
+    val next_cur = if i < total: snapshot.revision + "|off:" + "{i}" else: ""
+    CodeModeSearchResponseV1(
+        catalog_revision: snapshot.revision,
+        workspace_handle: snapshot.workspace_handle,
+        query: query,
+        namespace_filter: namespace_filter,
+        total_matches: total,
+        next_cursor: next_cur,
+        hits: page
+    )
+
+# --- Simple type & signature projection ---
+
+fn _cm_project_json_type_to_simple(json_type: text, items_type: text, nullable: bool, required: bool) -> text:
+    val t = json_type.trim().to_lower()
+    var base = "JsonValue"
+    if t == "string":
+        base = "text"
+    elif t == "integer":
+        base = "i64"
+    elif t == "number":
+        base = "f64"
+    elif t == "boolean":
+        base = "bool"
+    elif t == "array":
+        val elem = if items_type != "": _cm_project_json_type_to_simple(items_type, "", false, true) else: "JsonValue"
+        base = "[" + elem + "]"
+    elif t == "object":
+        base = "Dict<text, JsonValue>"
+    if nullable or not required:
+        return base + "?"
+    base
+
+pub fn cm_project_simple_signature(desc: ToolDescriptorV1) -> text:
+    var param_parts: [text] = []
+    if desc.params.len() > 0:
+        for p in desc.params:
+            val st = _cm_project_json_type_to_simple(p.json_type, p.items_type, p.nullable, p.required)
+            param_parts.push(cm_sanitize_ident(p.name) + ": " + st)
+    else:
+        param_parts.push("args: JsonValue")
+    val ret_ty = if desc.output_schema_json != "": "Result<JsonValue, ToolError>" else: "Result<text, ToolError>"
+    "fn " + desc.simple_fn_name + "(" + param_parts.join(", ") + ") -> " + ret_ty
+
+pub fn cm_project_simple_example(desc: ToolDescriptorV1) -> text:
+    var call_args = "{}"
+    if desc.params.len() > 0:
+        var parts: [text] = []
+        for p in desc.params:
+            if p.required:
+                if p.json_type == "integer":
+                    parts.push(cm_sanitize_ident(p.name) + ": 0")
+                elif p.json_type == "boolean":
+                    parts.push(cm_sanitize_ident(p.name) + ": false")
+                else:
+                    parts.push(cm_sanitize_ident(p.name) + ": \"...\"")
+        if parts.len() > 0:
+            call_args = parts.join(", ")
+    "use tools." + desc.namespace_alias + ".{" + desc.simple_fn_name + "}\nval out = " + desc.simple_fn_name + "(" + call_args + ")?"
+
+# --- Exact describe ---
+
+pub fn cm_catalog_describe(
+    snapshot: ToolCatalogSnapshotV1,
+    tool_ids: [text],
+    expected_revision: text
+) -> CodeModeDescribeResponseV1:
+    if expected_revision != "" and expected_revision != snapshot.revision:
+        return CodeModeDescribeResponseV1(
+            ok: false,
+            error_class: ToolResultErrorClass.StaleCatalog,
+            error_message: "stale catalog revision: expected " + expected_revision + ", current " + snapshot.revision + "; refresh with code_search",
+            catalog_revision: snapshot.revision,
+            entries: [],
+            missing_ids: []
+        )
+    var entries: [CodeModeDescribeEntryV1] = []
+    var missing: [text] = []
+    for req_id in tool_ids:
+        match cm_catalog_find(snapshot, req_id):
+            case Some(desc):
+                entries.push(CodeModeDescribeEntryV1(
+                    operation_id: desc.operation_id,
+                    tool_name: desc.tool_name,
+                    namespace_alias: desc.namespace_alias,
+                    simple_fn_name: desc.simple_fn_name,
+                    summary: desc.summary,
+                    simple_signature: cm_project_simple_signature(desc),
+                    simple_example: cm_project_simple_example(desc),
+                    input_schema_json: desc.input_schema_json,
+                    output_schema_json: desc.output_schema_json,
+                    effect: cm_effect_name(desc.effect),
+                    approval: cm_approval_name(desc.approval),
+                    placement: cm_placement_name(desc.placement),
+                    required_grants: desc.required_grants
+                ))
+            case None:
+                missing.push(req_id)
+    CodeModeDescribeResponseV1(
+        ok: true,
+        error_class: ToolResultErrorClass.Ok,
+        error_message: "",
+        catalog_revision: snapshot.revision,
+        entries: entries,
+        missing_ids: missing
+    )
+
+# --- Virtual read-only Simple interface module generator (for LSP/completion) ---
+
+pub fn cm_generate_simple_interface_module(
+    snapshot: ToolCatalogSnapshotV1,
+    namespace_alias: text
+) -> text:
+    val ns = cm_sanitize_ident(namespace_alias)
+    var lines: [text] = []
+    lines.push("# Generated Code Mode virtual interface: tools." + ns)
+    lines.push("# Catalog revision: " + snapshot.revision)
+    lines.push("use tools.core.{ToolError, JsonValue}")
+    lines.push("")
+    for d in snapshot.descriptors:
+        if d.namespace_alias == ns:
+            lines.push("# " + d.summary + " [" + cm_effect_name(d.effect) + ", " + cm_placement_name(d.placement) + ", " + cm_binding_kind_name(d.binding_kind) + "]")
+            lines.push("pub " + cm_project_simple_signature(d))
+            lines.push("")
+    lines.join("\n")
+
+export CodeModeSearchHitV1, CodeModeSearchResponseV1
+export CodeModeDescribeEntryV1, CodeModeDescribeResponseV1
+export cm_catalog_build, cm_descriptor_is_authorized, cm_catalog_filter_authorized
+export cm_catalog_find, cm_catalog_search, cm_catalog_describe
+export cm_project_simple_signature, cm_project_simple_example
+export cm_generate_simple_interface_module

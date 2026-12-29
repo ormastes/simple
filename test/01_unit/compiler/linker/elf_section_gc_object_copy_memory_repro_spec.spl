@@ -1,0 +1,130 @@
+# @cover src/compiler/70.backend/linker/elf/section_gc.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Section GC does not copy an object per live section, repro
+
+The mark loop of `elf_section_gc` bound `val obj = objects[oi]` once per live
+section. In native code that binding copies the object with all its arrays, and
+the copy is not freed: the link of a two-module arm64 SimpleOS kernel grew by
+8 MB per live section, past 8 GB
+(`doc/08_tracking/bug/native_array_copy_leaks_2026-10-20.md`).
+
+The program below is the real body of `section_gc.spl`, compiled natively with
+small stand-ins for the parser types it imports. One object of 256 KiB has 400
+live sections; before the fix the peak grew by 190 MB, now by less than 2 MB.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.native_program_run.{native_program_output}
+
+val GC_SOURCE = "src/compiler/70.backend/linker/elf/section_gc.spl"
+
+val GC_PRELUDE = r"""extern fn rt_process_hwm_kib() -> i64
+
+val SHN_UNDEF: i64 = 0
+val STB_LOCAL: i64 = 0
+val STB_GLOBAL: i64 = 1
+
+struct ElfHeader:
+    e_machine: i64
+
+struct ElfSectionHeader:
+    sh_type: i64
+    sh_flags: i64
+    sh_addr: i64
+    sh_size: i64
+
+struct ElfSymbol:
+    st_info: i64
+    st_shndx: i64
+    name: text
+
+struct ElfRelocation:
+    r_offset: i64
+    r_info: i64
+    target_section_idx: i64
+
+struct ElfObject:
+    header: ElfHeader
+    sections: [ElfSectionHeader]
+    symbols: [ElfSymbol]
+    relocations: [ElfRelocation]
+    raw: [u8]
+
+struct SymEntry:
+    obj_idx: i64
+    section_idx: i64
+
+struct SymResolution:
+    defined: {text: SymEntry}
+
+fn elf_section_name(obj: ElfObject, si: i64) -> text:
+    ".text"
+
+fn elf_section_link(obj: ElfObject, si: i64) -> i64:
+    if si < obj.sections.len(): 0 else: -1  # no linked sections here
+
+fn elf_reloc_sym(r: ElfRelocation) -> i64:
+    r.r_info >> 32
+
+fn elf_reloc_type(r: ElfRelocation) -> i64:
+    r.r_info & 0xffffffff
+
+fn elf_symbol_binding(s: ElfSymbol) -> i64:
+    s.st_info >> 4
+
+"""
+
+val GC_MAIN = r"""
+fn main() -> i64:
+    val count = 400
+    var raw: [u8] = []
+    while raw.len() < 262144:
+        raw.push(0u8)
+    var sections: [ElfSectionHeader] = [ElfSectionHeader(sh_type: 0, sh_flags: 0, sh_addr: 0, sh_size: 0)]
+    var symbols: [ElfSymbol] = [ElfSymbol(st_info: 0, st_shndx: 0, name: "")]
+    var relocations: [ElfRelocation] = []
+    var defined: {text: SymEntry} = {}
+    var i = 1
+    while i <= count + 1:
+        sections.push(ElfSectionHeader(sh_type: 1, sh_flags: 6, sh_addr: 0, sh_size: 8))
+        symbols.push(ElfSymbol(st_info: 0x12, st_shndx: i, name: "f{i}"))
+        defined["f{i}"] = SymEntry(obj_idx: 0, section_idx: i)
+        # f1 -> f2 -> ... -> f400; f401 is not reached
+        if i < count:
+            relocations.push(ElfRelocation(r_offset: 0, r_info: ((i + 1) << 32) | 1, target_section_idx: i))
+        i = i + 1
+    val objects: [ElfObject] = [ElfObject(header: ElfHeader(e_machine: 183), sections: sections,
+        symbols: symbols, relocations: relocations, raw: raw)]
+    val before = rt_process_hwm_kib()
+    val gc = elf_section_gc(objects, SymResolution(defined: defined), "f1", [], [])
+    val grown = rt_process_hwm_kib() - before
+    var live = 0
+    for alive in gc.live[0]:
+        if alive:
+            live = live + 1
+    val bounded = before > 0 and grown < 16384
+    print "live={live} bounded={bounded} grown={grown}"
+    0
+"""
+
+fn gc_body() -> text:
+    """section_gc.spl from its first constant up to the digest, which needs sha256."""
+    val source = file_read(GC_SOURCE)
+    val start = source.index_of("val SHN_COMMON_GC") ?? -1
+    val stop = source.index_of("fn elf_section_gc_graph_digest") ?? -1
+    if start < 0 or stop <= start: "" else: source.substring(start, stop)
+
+describe "Section GC memory, repro":
+    if host_os() != "linux":
+        skip("marks 400 live sections without copying their object", "the link line uses Linux linker flags")
+    else:
+        it "marks 400 live sections without copying their object":
+            step("Compile the section GC natively, mark a chain of 400 sections, check the peak memory")
+            val body = gc_body()
+            expect(body.contains("fn elf_section_gc(")).to_equal(true)
+            val out = native_program_output(GC_PRELUDE + body + GC_MAIN, "elf_section_gc_object_copy")
+            print out
+            expect(out.starts_with("live=400 bounded=true ")).to_equal(true)

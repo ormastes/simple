@@ -691,6 +691,23 @@ fn _compile_source_inventory_dir_selected_v1(
         dir_verdicts[passed] = selected
     selected
 
+fn _compile_source_inventory_line_identity_v1(line: text) -> text:
+    val bar = line.index_of("|")
+    if bar < 0: line else: line.substring(0, bar)
+
+fn _compile_source_inventory_lower_bound_v1(lines: [text], target: text) -> i64:
+    var lo: i64 = 3
+    var hi: i64 = lines.len()
+    while lo < hi:
+        val mid = lo + (hi - lo) / 2
+        _compile_source_inventory_prefix_probes_v1 = _compile_source_inventory_prefix_probes_v1 + 1
+        val mid_id = _compile_source_inventory_line_identity_v1(lines[mid])
+        if compile_source_inventory_identity_cmp_v1(mid_id, target) < 0:
+            lo = mid + 1
+        else:
+            hi = mid
+    lo
+
 # Selector/prefix-projected decoder: validates the immutable generation header
 # and SHA-256 digest once, then decodes ONLY rows matching the explicit
 # `--source` / manifest prefix(es) in O(selected rows) rather than decoding all
@@ -703,7 +720,6 @@ pub fn compile_source_inventory_decode_projected_v1(
     if match_all:
         return compile_source_inventory_decode_content_v1(content, verified_digest)
     scv_admission_telemetry_record_decode_v1(1)
-    var dir_verdicts: Dict<text, bool> = {}
     val lines = content.split("\n")
     if lines.len() < 3 or lines[0] != "simple-compile-source-inventory-v1" or
             not lines[1].starts_with("generation=") or
@@ -718,27 +734,91 @@ pub fn compile_source_inventory_decode_projected_v1(
     var entries: [CompileSourceInventoryEntryV1] = []
     var previous = ""
     var canonical = true
-    var index = 3
-    while index < lines.len():
-        val line = lines[index]
-        # A row without a separator keeps its place in the selection so a
-        # malformed row below a selected directory still fails the read.
-        val bar = line.index_of("|")
-        val identity = if bar < 0: line else: line.substring(0, bar)
-        if _compile_source_inventory_identity_selected_v1(identity, members, dir_verdicts):
-            val decoded = compile_source_inventory_decode_row_v1(line)
-            if val entry = decoded:
-                if not compile_source_inventory_entry_valid_unscoped_v1(entry):
-                    if line.split("|").len() != 7:
-                        return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", None)
-                    canonical = false
-                elif compile_source_inventory_identity_cmp_v1(previous, entry.source_identity) >= 0:
-                    canonical = false
-                previous = entry.source_identity
-                entries.push(entry)
-            else:
-                return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", None)
-        index = index + 1
+    # Fast O(k log N + selected) binary-search projection on verified canonical
+    # large inventories when projecting a narrow prefix set (<= 32 prefixes):
+    # avoids scanning & allocating identities for all ~58k unrelated repo rows.
+    if verified_digest != "" and normalized.len() > 0 and normalized.len() <= 32 and count >= 256:
+        var range_starts: [i64] = []
+        var range_ends: [i64] = []
+        for pref in normalized:
+            val exact_idx = _compile_source_inventory_lower_bound_v1(lines, pref)
+            if exact_idx < lines.len():
+                _compile_source_inventory_prefix_probes_v1 = _compile_source_inventory_prefix_probes_v1 + 1
+                if _compile_source_inventory_line_identity_v1(lines[exact_idx]) == pref:
+                    range_starts.push(exact_idx)
+                    range_ends.push(exact_idx + 1)
+            val dir_prefix = pref + "/"
+            val dir_lo = _compile_source_inventory_lower_bound_v1(lines, dir_prefix)
+            var dir_hi = dir_lo
+            while dir_hi < lines.len():
+                _compile_source_inventory_prefix_probes_v1 = _compile_source_inventory_prefix_probes_v1 + 1
+                if _compile_source_inventory_line_identity_v1(lines[dir_hi]).starts_with(dir_prefix):
+                    dir_hi = dir_hi + 1
+                else:
+                    break
+            if dir_hi > dir_lo:
+                range_starts.push(dir_lo)
+                range_ends.push(dir_hi)
+        # Insertion-sort the <= 64 matched ranges by start index so rows decode
+        # once in strictly ascending canonical order even for overlapping prefixes.
+        var ri = 1
+        while ri < range_starts.len():
+            val key_s = range_starts[ri]
+            val key_e = range_ends[ri]
+            var rj = ri - 1
+            while rj >= 0 and range_starts[rj] > key_s:
+                range_starts[rj + 1] = range_starts[rj]
+                range_ends[rj + 1] = range_ends[rj]
+                rj = rj - 1
+            range_starts[rj + 1] = key_s
+            range_ends[rj + 1] = key_e
+            ri = ri + 1
+        var cursor: i64 = 3
+        var r_idx = 0
+        while r_idx < range_starts.len():
+            val r_start = range_starts[r_idx]
+            val r_end = range_ends[r_idx]
+            var idx = if r_start > cursor: r_start else: cursor
+            while idx < r_end:
+                val line = lines[idx]
+                val decoded = compile_source_inventory_decode_row_v1(line)
+                if val entry = decoded:
+                    if not compile_source_inventory_entry_valid_unscoped_v1(entry):
+                        if line.split("|").len() != 7:
+                            return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", None)
+                        canonical = false
+                    elif compile_source_inventory_identity_cmp_v1(previous, entry.source_identity) >= 0:
+                        canonical = false
+                    previous = entry.source_identity
+                    entries.push(entry)
+                else:
+                    return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", None)
+                idx = idx + 1
+            if r_end > cursor:
+                cursor = r_end
+            r_idx = r_idx + 1
+    else:
+        var dir_verdicts: Dict<text, bool> = {}
+        var index = 3
+        while index < lines.len():
+            val line = lines[index]
+            # A row without a separator keeps its place in the selection so a
+            # malformed row below a selected directory still fails the read.
+            val identity = _compile_source_inventory_line_identity_v1(line)
+            if _compile_source_inventory_identity_selected_v1(identity, members, dir_verdicts):
+                val decoded = compile_source_inventory_decode_row_v1(line)
+                if val entry = decoded:
+                    if not compile_source_inventory_entry_valid_unscoped_v1(entry):
+                        if line.split("|").len() != 7:
+                            return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", None)
+                        canonical = false
+                    elif compile_source_inventory_identity_cmp_v1(previous, entry.source_identity) >= 0:
+                        canonical = false
+                    previous = entry.source_identity
+                    entries.push(entry)
+                else:
+                    return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", None)
+            index = index + 1
     if not canonical:
         return CompileSourceInventoryReadV1(false, "inventory-noncanonical", "", None)
     val digest = if verified_digest == "":

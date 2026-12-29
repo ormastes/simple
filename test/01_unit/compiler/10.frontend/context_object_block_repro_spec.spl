@@ -1,0 +1,41 @@
+# @req REQ-BUG-SELFHOST-CONTEXT-OBJECT-BLOCK
+# @cover src/compiler/10.frontend/core/parser_stmts.spl
+# @cover src/compiler/10.frontend/_FlatAstBridge/convert_nodes.spl
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+#
+# Reproducer for selfhost_context_object_block_unsupported_2026-12-23:
+# `context <obj>:` must parse as a context-object statement (not a colon-block
+# closure call to an unresolved function `context`), emit zero W-CAPTURED-WRITE
+# warnings on assignments to enclosing locals, dispatch unqualified method calls
+# to `<obj>`, and compile/run natively.
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use test.helpers.native_program_run.{native_program_output}
+
+val CONTEXT_CALC_SRC = r"""
+class Calc:
+    n: i64
+    fn double(x: i64) -> i64:
+        x * 2
+
+fn main():
+    val calc = Calc(n: 1)
+    var res = 0
+    context calc:
+        res = double(21)
+    print res
+"""
+
+describe "selfhost context <object>: block reproducer":
+    it "lowers context calc: in HIR with zero errors and runs natively to 42":
+        val parsed = parse_full_frontend(CONTEXT_CALC_SRC, "context_calc.spl", "context_calc", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("context_calc.spl")
+        val _hir = hir_lowering.lower_module(parsed)
+        expect(hir_lowering.errors.len()).to_equal(0)
+        val out = native_program_output(CONTEXT_CALC_SRC, "context_obj_repro")
+        expect(out.trim()).to_equal("42")

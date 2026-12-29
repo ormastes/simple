@@ -79,6 +79,8 @@ class LlvmIRBuilder:
     pending_baremetal_attrs: [text]
     current_mir_block_id: i64
     block_exit_labels: Dict<i64, text>
+    # !DILocation id put on every call of the function being emitted, -1 for none.
+    call_location_id: i64
 
     static fn create(name: text, target: LlvmTargetTriple) -> LlvmIRBuilder:
         LlvmIRBuilder.create_with_header_policy(name, target, true)
@@ -151,7 +153,8 @@ class LlvmIRBuilder:
             header_emitted: false,
             pending_baremetal_attrs: [],
             current_mir_block_id: -1,
-            block_exit_labels: {}
+            block_exit_labels: {},
+            call_location_id: -1
         )
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in emit", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -159,10 +162,11 @@ class LlvmIRBuilder:
         """Emit an IR line."""
         if line.starts_with("define "):
             self.reset_mir_block_tracking()
+        val located = llvm_ir_with_call_location(line, self.call_location_id)
         unsafe(capabilities: [ffi]):
             if rt_string_builder_len(self.sb) > 0:
                 rt_string_builder_push(self.sb, "\n")
-            rt_string_builder_push(self.sb, line)
+            rt_string_builder_push(self.sb, located)
 
     me emit_module_header():
         """Emit module header."""
@@ -254,7 +258,8 @@ class LlvmIRBuilder:
         self.reset_mir_block_tracking()
 
     me reset_mir_block_tracking():
-        """Clear per-function MIR block exit-label mappings."""
+        """Clear per-function state: MIR block exit labels and the call location."""
+        self.call_location_id = -1
         self.current_mir_block_id = -1
         self.block_exit_labels = {}
 
@@ -579,7 +584,7 @@ class LlvmIRBuilder:
 
         !4/!5 are a single shared `void()`-shaped DISubroutineType reused by
         every function's DISubprogram (see emit_di_subprogram) -- callers
-        only draw ONE fresh id per function from next_debug_id(), so
+        draw every id of a function (subprogram, call location) from next_debug_id(), so
         reserving distinct ids per subprogram here would collide with the
         next function's id.
         """
@@ -603,6 +608,16 @@ class LlvmIRBuilder:
         self.emit("!3 = !DIFile(filename: \"{filename}\", directory: \"{directory}\")")
         self.emit("!4 = !DISubroutineType(types: !5)")
         self.emit("!5 = !{{null}}")
+
+    me emit_di_call_location(subprogram_id: i64, line: i64) -> i64:
+        """Emit the one !DILocation that every call of a function carries and
+        return its id. LLVM wants a location on each call from a function with a
+        DISubprogram to another one; if a single call has none, llc and clang
+        drop the debug info of the whole module ("ignoring invalid debug info").
+        The line is the function's own until instructions carry spans (DS5)."""
+        val id = self.next_debug_id()
+        self.emit("!{id} = !DILocation(line: {line}, scope: !{subprogram_id})")
+        id
 
     me emit_di_subprogram(id: i64, name: text, line: i64):
         """Emit DISubprogram metadata for a function at `id` (a fresh id from
@@ -699,6 +714,22 @@ class LlvmIRBuilder:
 # ============================================================================
 # Helper Functions
 # ============================================================================
+
+@allow(primitive_api)  # reason: LLVM IR text and a metadata number
+pub fn llvm_ir_with_call_location(line: text, location_id: i64) -> text:
+    """`line` with `!dbg !location_id` when it is a call instruction; unchanged
+    for any other line and for location_id < 0."""
+    if location_id < 0:
+        return line
+    if not line.starts_with("  call ") and not (line.starts_with("  %") and line.contains(" = call ")):
+        return line
+    val suffix = ", !dbg !{location_id}"
+    # A trailing `  ; comment` would swallow the attachment. A quote behind the
+    # `;` means it stands inside an inline-asm string instead.
+    val comment_at = line.last_index_of("  ; ")
+    if comment_at > 0 and not line.substring(comment_at).contains("\""):
+        return line.substring(0, comment_at) + suffix + line.substring(comment_at)
+    line + suffix
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in llvm_ir_builder_push_line", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn llvm_ir_builder_push_line(line: text, handle: i64):

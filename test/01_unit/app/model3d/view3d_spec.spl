@@ -1,0 +1,133 @@
+# Purpose and audience: camera, section and picking of the 3D viewer, for its maintainers.
+# @cover src/app/model3d/view3d.spl 80%
+"""
+# model3d view
+
+**Feature IDs:** #model3d-view
+**Category:** App / 3D Viewer
+**Status:** Implemented
+
+The viewer fits any size of scene, cuts it open, and names what is under a
+pixel. The live window and the headless commands share this code.
+"""
+
+use std.spec.step
+use std.spec.*
+use app.model3d.view3d.{
+    Vec3, Part3, Bounds3, Camera3, Orbit3, Cut3, ViewState, vec3, bounds_of, named_orbit,
+    orbit_camera, depth_range, cut_corners, pick_part, part_matches, shown_parts, shaded_color,
+    drag_view, apply_view_action, view_key_action, wider_name
+}
+
+# A square in the plane y = height, `half` to each side.
+fn square(name: text, half: f64, height: f64) -> Part3:
+    Part3(name: name, color: 0xFF808080, corners: [
+        vec3(0.0 - half, height, half), vec3(half, height, half), vec3(half, height, 0.0 - half),
+        vec3(0.0 - half, height, half), vec3(half, height, 0.0 - half), vec3(0.0 - half, height, 0.0 - half)])
+
+fn state() -> ViewState:
+    ViewState(orbit: named_orbit("iso").unwrap(), orbiting: true, shaded: true, cuts: [], hidden: [], only: [], selected: "")
+
+fn near(a: f64, b: f64) -> bool:
+    a - b < 0.000001 and b - a < 0.000001
+
+fn after(s: ViewState, action: text, b: Bounds3) -> ViewState:
+    apply_view_action(s, action, b).unwrap()
+
+describe "a fitted camera":
+    it "holds small and large scenes inside the picture and the depth range":
+        step("fit three sizes from every named side")
+        for half in [0.01, 32.0, 50000.0]:
+            val part = square("a", half, half)
+            val b = bounds_of([part, square("b", half, 0.0 - half)]).unwrap()
+            for name in ["iso", "front", "back", "right-side", "left-side", "top", "bottom"]:
+                val cam = orbit_camera(b, named_orbit(name).unwrap(), 40.0, 1.5)
+                val depth = depth_range(cam, b)
+                expect(depth[0] > 0.0).to_equal(true)
+                expect(depth[1] > depth[0]).to_equal(true)
+                # the corner pixels stay empty
+                expect(pick_part([part], cam, 300, 200, 0, 0).is_none()).to_equal(true)
+                expect(pick_part([part], cam, 300, 200, 299, 199).is_none()).to_equal(true)
+
+    it "looks down with X to the right and the front below":
+        val b = bounds_of([square("a", 10.0, 0.0)]).unwrap()
+        val cam = orbit_camera(b, named_orbit("top").unwrap(), 40.0, 1.0)
+        val right = pick_part([square("a", 10.0, 0.0)], cam, 100, 100, 70, 50).unwrap()
+        val below = pick_part([square("a", 10.0, 0.0)], cam, 100, 100, 50, 70).unwrap()
+        expect(right.point.x > 1.0).to_equal(true)
+        expect(below.point.z > 1.0).to_equal(true)
+
+describe "picking":
+    it "names the nearer of two parts":
+        val parts = [square("low", 10.0, 0.0), square("high", 2.0, 5.0)]
+        val cam = orbit_camera(bounds_of(parts).unwrap(), named_orbit("top").unwrap(), 40.0, 1.0)
+        expect(pick_part(parts, cam, 101, 101, 50, 50).unwrap().part).to_equal(1)
+        expect(near(pick_part(parts, cam, 101, 101, 50, 50).unwrap().point.y, 5.0)).to_equal(true)
+        expect(pick_part(parts, cam, 101, 101, 70, 50).unwrap().part).to_equal(0)
+
+describe "a section":
+    it "keeps one side up to the plane":
+        val corners = square("a", 10.0, 0.0).corners
+        val low = bounds_of([Part3(name: "a", color: 0, corners: cut_corners(corners, Cut3(axis: "x", at: 4.0, keep_high: false)))]).unwrap()
+        expect(near(low.low.x, -10.0)).to_equal(true)
+        expect(near(low.high.x, 4.0)).to_equal(true)
+        val high = bounds_of([Part3(name: "a", color: 0, corners: cut_corners(corners, Cut3(axis: "z", at: 4.0, keep_high: true)))]).unwrap()
+        expect(near(high.low.z, 4.0)).to_equal(true)
+        expect(cut_corners(corners, Cut3(axis: "x", at: -11.0, keep_high: false)).len()).to_equal(0)
+        expect(cut_corners(corners, Cut3(axis: "x", at: 11.0, keep_high: false)).len()).to_equal(6)
+
+describe "names":
+    it "stand for everything below them":
+        expect(part_matches("lever/arm.top", "lever")).to_equal(true)
+        expect(part_matches("lever/arm.top", "lever/arm")).to_equal(true)
+        expect(part_matches("lever2/arm.top", "lever")).to_equal(false)
+        expect(wider_name("lever/arm.top")).to_equal("lever/arm")
+        expect(wider_name("lever/arm")).to_equal("lever")
+        expect(wider_name("lever")).to_equal("lever")
+
+describe "viewer steps":
+    it "turn, cut, hide and bring back":
+        val parts = [square("low.top", 10.0, 0.0), square("high.top", 2.0, 5.0)]
+        val b = bounds_of(parts).unwrap()
+        var s = after(state(), "left", b)
+        expect(near(s.orbit.yaw_deg, 30.0)).to_equal(true)
+        for _i in 0..20:
+            s = after(s, "up", b)
+        expect(near(s.orbit.pitch_deg, 90.0)).to_equal(true)
+        s = after(s, "cut-x", b)
+        expect(near(bounds_of(shown_parts(s, parts)).unwrap().high.x, 0.0)).to_equal(true)
+        s = after(s, "cut-more", b)
+        expect(near(bounds_of(shown_parts(s, parts)).unwrap().high.x, 1.0)).to_equal(true)
+        s = after(s, "cut-off", b)
+        s.selected = "high.top"
+        s = after(s, "wider", b)
+        expect(s.selected).to_equal("high")
+        s = after(s, "hide", b)
+        expect(shown_parts(s, parts).len()).to_equal(1)
+        s = after(s, "all", b)
+        expect(shown_parts(s, parts).len()).to_equal(2)
+        s.selected = "high"
+        expect(shown_parts(after(s, "isolate", b), parts)[0].name).to_equal("high.top")
+        expect(apply_view_action(s, "dance", b).is_err()).to_equal(true)
+
+    it "have an action behind every key":
+        val b = bounds_of([square("a", 1.0, 0.0)]).unwrap()
+        var bound = 0
+        for code in 0..256:
+            val action = view_key_action(code)
+            if action != "":
+                bound = bound + 1
+                expect(apply_view_action(state(), action, b).is_ok()).to_equal(true)
+        expect(bound).to_equal(25)
+
+    it "keep the colour of a face and only darken it":
+        val part = square("a", 1.0, 0.0)
+        val cam = orbit_camera(bounds_of([part]).unwrap(), named_orbit("top").unwrap(), 40.0, 1.0)
+        val c = part.corners
+        val lit = shaded_color(0xFFC08040, c[0], c[1], c[2], cam).to_i64()
+        val red = (lit / 65536) % 256
+        val blue = lit % 256
+        expect(red <= 192 and red > 96).to_equal(true)
+        expect(blue <= 64 and blue > 32).to_equal(true)
+        # both sides of a face look the same
+        expect(shaded_color(0xFFC08040, c[2], c[1], c[0], cam).to_i64()).to_equal(lit)

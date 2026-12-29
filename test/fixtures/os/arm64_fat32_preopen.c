@@ -30,11 +30,19 @@ __asm__(
     "patch: .ascii \"NEW\"\ndisk_name: .ascii \"/NOTE.TXT\"\n"
     "fs_user_end:\n.popsection\n");
 
-/* The kernel takes the calling program from TTBR0. The MMU is off here, so
- * setting it only names the caller. */
-static void call_as(uint64_t root)
+/* The kernel tracks the calling EL0 address space in .Larm64_svc_caller_ttbr0
+ * while keeping SCTLR_EL1.{M,C,I} continuously ON under .Lboot_l0. Save and
+ * restore that slot without toggling the MMU or clobbering TTBR0_EL1. */
+static uint64_t g_preopen_prev_caller_ttbr0;
+
+static void call_as_begin(uint64_t root)
 {
-    __asm__ volatile("msr ttbr0_el1, %0\nisb" : : "r"(root) : "memory");
+    g_preopen_prev_caller_ttbr0 = rt_arm64_set_svc_caller_ttbr0(root);
+}
+
+static void call_as_end(void)
+{
+    (void)rt_arm64_set_svc_caller_ttbr0(g_preopen_prev_caller_ttbr0);
 }
 
 static void probe(void)
@@ -72,13 +80,20 @@ static void probe(void)
     uint64_t other = rt_arm64_user_as_create();
     if (!other) return;
     rt_arm64_record_user_handoff(0x1000, 0x10ff0, other);
-    call_as(other);
-    if (arm64_svc_file_sync(fd) != -9 || arm64_svc_file_close(fd) != -9 ||
-        arm64_svc_file_write(fd, 0x1000, 3) != -9) return;
+    call_as_begin(other);
+    int64_t bad_sync = arm64_svc_file_sync(fd);
+    int64_t bad_close = arm64_svc_file_close(fd);
+    int64_t bad_write = arm64_svc_file_write(fd, 0x1000, 3);
+    call_as_end();
+    if (bad_sync != -9 || bad_close != -9 || bad_write != -9) return;
     rt_arm64_record_user_handoff(0x1000, 0x10ff0, root);
     *(uint64_t *)(uintptr_t)(code + 4096 + 0xff0) = fd;
-    __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
-        : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
+    uint64_t sctlr_cur;
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr_cur));
+    if (!(sctlr_cur & 1ULL)) {
+        __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
+            : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
+    }
     uint64_t failure = arm64_enter_user_virtual(root, 0x1000, 0x10ff0, ARM64_MAIR_VALUE, ARM64_TCR_VALUE);
     if (failure) {
         serial_puts("PREOPEN_FAILURE_STEP=");
@@ -87,14 +102,22 @@ static void probe(void)
     } else {
         if (arm64_preopen_fat32_sector(root, key, TEST_LBA, 17) != fd) return;
         rt_arm64_record_user_handoff(0, 0x10ff0, root);
+        uint64_t sctlr_before, ttbr0_before, sctlr_after, ttbr0_after;
+        __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr_before));
+        __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(ttbr0_before));
         if ((int64_t)rt_arm64_enter_recorded_user_live() >= 0) return;
         rt_arm64_record_user_handoff(0x1000, 0x10ff0, root);
-        uint64_t sctlr;
-        __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
-        if (sctlr & 1) { serial_puts("MMU_ON\n"); return; }
-        call_as(root);
-        if (arm64_preopen_fat32_sector(root, key, TEST_LBA, 17) != fd ||
-            arm64_svc_file_close(fd)) return;
+        __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr_after));
+        __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(ttbr0_after));
+        if (sctlr_after != sctlr_before || ttbr0_after != ttbr0_before) {
+            serial_puts("MMU_STATE_DRIFT\n");
+            return;
+        }
+        call_as_begin(root);
+        int64_t regrant = arm64_preopen_fat32_sector(root, key, TEST_LBA, 17);
+        int64_t closed = arm64_svc_file_close(fd);
+        call_as_end();
+        if (regrant != fd || closed) return;
         serial_puts("EL0_PREOPEN_FLUSH_RETRY_OK\n");
     }
 }

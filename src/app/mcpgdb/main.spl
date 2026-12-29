@@ -5,11 +5,12 @@ use app.mcpgdb.runner_outcome_v1.{mcpgdb_runner_outcome_v1}
 # Migrated to McpServer facade (Wave C3).
 # Apps own only tool handlers + wiring (design rule D5).
 
-use app.io.mod.{cwd, is_windows_platform}
+use app.io.mod.{cwd, is_windows_platform, env_get}
 use app.mcpgdb.platform_v1.{mcpgdb_request_file_v1, mcpgdb_request_cleanup_v1, mcpgdb_run_native_v1, mcpgdb_windows_persistent_v1}
 use app.mcpgdb.native_runners_v1.{mcpgdb_bundle_path_v1, mcpgdb_bundle_validate_v1}
-use std.mcp_sdk.server.app.{mcp_server_init, mcp_server_tool_result, mcp_serve}
+use std.mcp_sdk.server.app.{mcp_server_init, mcp_server_enable_code_mode, mcp_server_set_tool_read_only, mcp_server_tool_result, mcp_serve}
 use std.mcp_sdk.transport.transport.{StdioTransport}
+use std.common.code_mode.mcp_adapter.{cm_env_enables_code_mode, cm_args_enable_code_mode, cm_strip_code_mode_args}
 
 use std.cli.cli_util (get_cli_args)
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
@@ -340,7 +341,12 @@ fn main() -> i64:
         error("mcpgdb", log_opts.error)
         return 1
 
-    val args = mcpgdb_clean_log_args(raw_args)
+    val code_mode_enabled = cm_env_enables_code_mode(
+        env_get("SIMPLE_MCP_CODE_MODE") ?? "",
+        env_get("SIMPLE_MCP_PROFILE") ?? "",
+        env_get("SIMPLE_MCP_TOOL_SET") ?? ""
+    ) or cm_args_enable_code_mode(raw_args)
+    val args = cm_strip_code_mode_args(mcpgdb_clean_log_args(raw_args))
     if args.len() > 0 and (args[0] == "--help" or args[0] == "-h" or args[0] == "help"):
         print_help_with_progress(log_opts.progress)
         return 0
@@ -372,6 +378,7 @@ fn main() -> i64:
             error("mcpgdb", reason)
             return 1
     mcp_server_init("mcpgdb", TOOL_VERSION)
+    mcp_server_enable_code_mode(code_mode_enabled)
     mcp_server_tool_result("debug_backend_probe", "Run bounded real GDB MI2 version/configuration diagnostics without attaching or starting an inferior.",
         fn() -> text: make_schema("", "[]"), fn(a: text) -> Result<text, text>: run_runner_content("debug_backend_probe", a))
 
@@ -449,6 +456,17 @@ fn main() -> i64:
         fn() -> text: schema_file_only(), fn(a: text) -> Result<text, text>: run_runner_content("clangd_symbols", a))
     mcp_server_tool_result("clangd_diagnostics", "Run clangd --check diagnostics for a source file.",
         fn() -> text: schema_file_only(), fn(a: text) -> Result<text, text>: run_runner_content("clangd_diagnostics", a))
+
+    # Classify mutating debugger operations so Code Mode read-only policy gates writes.
+    for mut_tool in [
+        "workspace_open", "clangd_open", "debug_session_create", "debug_session_select",
+        "debug_session_close", "debug_launch", "debug_attach", "debug_connect_remote",
+        "debug_disconnect", "debug_restart", "debug_continue", "debug_pause",
+        "debug_step_in", "debug_step_over", "debug_step_out", "breakpoint_set",
+        "breakpoint_remove", "frame_select", "register_write", "memory_write",
+        "debug_command_run"
+    ]:
+        mcp_server_set_tool_read_only(mut_tool, false)
 
     val t = StdioTransport.json_lines()
     mcp_serve(t)
