@@ -86,9 +86,7 @@ fn _tail_span(src: i64, dst: i64, count: i64, sat: i64, table: i64, shift: i64):
 # nothing painted, when the slots cannot be used or a backdrop pixel is
 # translucent.
 # reason: raw ARGB pixel planes shared with the glass painter
-# @allow(primitive_api)
-# `blurred`, `out`, and `row_tints` are `mut` so compiled callers do not clone
-# the pixel planes or row tint array when they are released or mutated nearby.
+@allow(primitive_api)
 pub fn engine2d_glass_tail_slots(mut blurred: [u32], mut out: [u32], w: i64, h: i64, radius: i64, saturation_milli: i64, surface: u32, mut row_tints: [u32]) -> bool:
     if (w <= 0 or h <= 0 or blurred.len() != w * h or out.len() != w * h or
         row_tints.len() != h or radius < 0 or radius * 2 > w or radius * 2 > h or
@@ -97,6 +95,27 @@ pub fn engine2d_glass_tail_slots(mut blurred: [u32], mut out: [u32], w: i64, h: 
     val shift = engine2d_rect_slot_shift(blurred)
     if shift < 0 or engine2d_rect_slot_shift(out) != shift:
         return false
+    val src = framebuffer_pixels_address(blurred) as i64
+    val dst = framebuffer_pixels_address(out) as i64
+    _tail_run_slots(src, dst, w, h, radius, saturation_milli, surface, row_tints, shift)
+
+# In-place single-plane variant of `engine2d_glass_tail_slots`: passing one
+# plane twice as `(output, output)` triggers a value-semantics array copy under
+# the seed JIT even when both parameters are `mut`.
+# reason: raw ARGB pixel plane shared with the glass painter
+@allow(primitive_api)
+pub fn engine2d_glass_tail_slots_in_place(mut plane: [u32], w: i64, h: i64, radius: i64, saturation_milli: i64, surface: u32, mut row_tints: [u32]) -> bool:
+    if (w <= 0 or h <= 0 or plane.len() != w * h or
+        row_tints.len() != h or radius < 0 or radius * 2 > w or radius * 2 > h or
+        saturation_milli < 0 or saturation_milli > 3000):
+        return false
+    val shift = engine2d_rect_slot_shift(plane)
+    if shift < 0:
+        return false
+    val addr = framebuffer_pixels_address(plane) as i64
+    _tail_run_slots(addr, addr, w, h, radius, saturation_milli, surface, row_tints, shift)
+
+fn _tail_run_slots(src: i64, dst: i64, w: i64, h: i64, radius: i64, saturation_milli: i64, surface: u32, mut row_tints: [u32], shift: i64) -> bool:
     # saturation[ch][d + 255] = d * saturation / 1000, truncated toward zero.
     var saturation: [u32] = [0u32; 1533]
     var i: i64 = 0
@@ -106,8 +125,6 @@ pub fn engine2d_glass_tail_slots(mut blurred: [u32], mut out: [u32], w: i64, h: 
         saturation[i] = (product + (i / 511) * _TAIL_SPAN + _TAIL_ZERO) as u32
         i = i + 1
     var painted: [u32] = [0u32; 3 * _TAIL_SPAN]
-    val src = framebuffer_pixels_address(blurred) as i64
-    val dst = framebuffer_pixels_address(out) as i64
     val sat = framebuffer_pixels_address(saturation) as i64
     val table = framebuffer_pixels_address(painted) as i64
     var ok = (engine2d_rect_slot_shift(saturation) == shift and
