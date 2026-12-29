@@ -1,0 +1,131 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/module_lowering/module_pass.rs
+# @cover src/compiler_rust/compiler/src/codegen/instr/body.rs
+# @cover src/compiler_rust/compiler/src/codegen/instr/closures_structs.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_ops.rs
+# @cover src/compiler_rust/runtime/src/value/collections.rs
+# @req REQ-SSPEC-UNIT
+"""Prevention guard for `seed_jit_concat_of_reversed_class_list_crashes_2026-12-30`.
+
+Covers reverse/rev/reversed typing on arrays and strings, mutating vs copying
+reverse semantics, chained array concatenation, and defense-in-depth `rt_any_add`
+concatenation when either or both operands are `any`-typed arrays, under both
+verified Cranelift JIT and interpreter modes.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{env_get}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{dir_create_all}
+use test.helpers.backend_mode_probe.{run_backend_probe}
+
+fn seed_bin() -> text:
+    val env_bin = env_get("SIMPLE_BINARY") ?? ""
+    if env_bin != "":
+        return env_bin
+    simple_binary()
+
+fn work_dir() -> text:
+    val dir = get_temp_dir().replace("\\", "/") + "/wave5f19_class_list_rev_prev"
+    expect(dir_create_all(dir)).to_equal(true)
+    dir
+
+class Node:
+    id: i64
+    w: f64
+
+fn make_nodes(n: i64) -> [Node]:
+    var out: [Node] = []
+    for i in 0..n:
+        out.push(Node(id: i, w: (i as f64) * 0.5))
+    out
+
+fn erase_any(v) -> any:
+    v
+
+describe "seed JIT concat of reversed class list (prevention)":
+    it "concatenates .reverse(), .rev(), and .reversed() on returned class lists":
+        var acc: [Node] = [Node(id: 99, w: 9.5)]
+        acc = acc + make_nodes(2).reverse() + make_nodes(2).rev() + make_nodes(2).reversed()
+        expect(acc.len()).to_equal(7)
+        expect(acc[0].id).to_equal(99)
+        expect(acc[1].id).to_equal(1)
+        expect(acc[2].id).to_equal(0)
+        expect(acc[3].id).to_equal(1)
+        expect(acc[4].id).to_equal(0)
+        expect(acc[5].id).to_equal(1)
+        expect(acc[6].id).to_equal(0)
+
+    it "keeps mutating reverse() distinct from copying rev()/reversed()":
+        var a: [Node] = make_nodes(3)
+        val b = a.reversed()
+        expect(a[0].id).to_equal(0)
+        expect(b[0].id).to_equal(2)
+
+        val c = a.rev()
+        expect(a[0].id).to_equal(0)
+        expect(c[0].id).to_equal(2)
+
+        val d = a.reverse()
+        expect(a[0].id).to_equal(2)
+        expect(d[0].id).to_equal(2)
+
+    it "handles Array + any, any + Array, and any + any array concatenation via rt_any_add":
+        val lhs: [Node] = make_nodes(2)
+        val rhs_any: any = erase_any(make_nodes(2).reverse())
+        val mixed_r: [Node] = lhs + rhs_any
+        expect(mixed_r.len()).to_equal(4)
+        expect(mixed_r[0].id).to_equal(0)
+        expect(mixed_r[2].id).to_equal(1)
+        expect(mixed_r[3].id).to_equal(0)
+
+        val lhs_any: any = erase_any(make_nodes(2).reverse())
+        val mixed_l: [Node] = lhs_any + make_nodes(2)
+        expect(mixed_l.len()).to_equal(4)
+        expect(mixed_l[0].id).to_equal(1)
+        expect(mixed_l[2].id).to_equal(0)
+        expect(mixed_l[3].id).to_equal(1)
+
+        val both_any: any = erase_any(make_nodes(2)) + erase_any(make_nodes(2).reversed())
+        val both: [Node] = both_any
+        expect(both.len()).to_equal(4)
+        expect(both[0].id).to_equal(0)
+        expect(both[2].id).to_equal(1)
+
+    it "verifies reverse/rev/reversed concat, mutating semantics, any-array add, and text.reverse under verified JIT and interpreter":
+        val src = """class Node:
+    id: i64
+
+fn make_nodes(n: i64) -> [Node]:
+    var out: [Node] = []
+    for i in 0..n:
+        out.push(Node(id: i))
+    out
+
+fn erase_any(v) -> any:
+    v
+
+fn main() -> i64:
+    var acc: [Node] = [Node(id: 9)]
+    acc = acc + make_nodes(2).reverse() + make_nodes(2).rev() + make_nodes(2).reversed()
+    var orig: [Node] = make_nodes(3)
+    val c1 = orig.reversed()
+    val keep1 = orig[0].id
+    val c2 = orig.rev()
+    val keep2 = orig[0].id
+    val m = orig.reverse()
+    val mut0 = orig[0].id
+    val mixed_r: [Node] = make_nodes(2) + erase_any(make_nodes(2).reverse())
+    val mixed_l: [Node] = erase_any(make_nodes(2).reverse()) + make_nodes(2)
+    val both_any: any = erase_any(make_nodes(2)) + erase_any(make_nodes(2).reversed())
+    val both: [Node] = both_any
+    val txt = "123".reverse().to_i64()
+    print "PREV len={acc.len()} k1={keep1} k2={keep2} mut={mut0} c1={c1[0].id} c2={c2[0].id} m={m[0].id} mr={mixed_r.len()}:{mixed_r[2].id} ml={mixed_l.len()}:{mixed_l[0].id} b={both.len()}:{both[2].id} txt={txt}"
+    0
+"""
+        val expected = "PREV len=7 k1=0 k2=0 mut=2 c1=2 c2=2 m=2 mr=4:1 ml=4:1 b=4:1 txt=321"
+        for mode in ["jit", "interpreter"]:
+            val path = work_dir() + "/prev_" + mode + ".spl"
+            val (out, err, rc) = run_backend_probe(seed_bin(), path, src, mode)
+            expect(rc).to_equal(0)
+            expect(out.trim()).to_equal(expected)

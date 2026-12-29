@@ -3267,6 +3267,7 @@ impl Lowerer {
                             Self::extract_pattern_name(&let_stmt.pattern).unwrap_or_default()
                         );
                         self.reject_callable_for_enum_slot(ty, v, &slot)?;
+                        self.reject_scalar_for_struct_slot(ty, v, &slot)?;
                         self.reject_float_join_for_int_slot(ty, v, &slot, ctx)?;
                         self.reject_out_of_range_literal(ty, v, &slot)?;
                         self.reject_array_element_mismatch_at(ty, v, &slot, let_stmt.span.line)?;
@@ -3818,6 +3819,7 @@ impl Lowerer {
                 // value (`x -= 200` on an i8 holding 100 stores -100).
                 if compound_assign_binop(assign.op).is_none() {
                     self.reject_out_of_range_literal(target.ty, &value, "the assignment target")?;
+                    self.reject_scalar_for_struct_slot(target.ty, &value, "the assignment target")?;
                 }
                 let value = if compound_assign_binop(assign.op).is_none()
                     && matches!(target.kind, HirExprKind::Index { .. })

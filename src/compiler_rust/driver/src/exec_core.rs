@@ -2080,7 +2080,8 @@ fn reject_static_type_errors_in_interpreted_code(items: &[simple_parser::ast::No
                 || message.contains(simple_compiler::hir::OPTION_VS_BARE_EQ_MARKER)
                 || (message.contains(simple_compiler::hir::LOWERING_TYPE_ERROR_TAG)
                     && ((message.contains("literal") && message.contains("out of range for"))
-                        || message.contains("E-OPTION-UNGUARDED-ASSIGN")))
+                        || message.contains("E-OPTION-UNGUARDED-ASSIGN")
+                        || message.contains(simple_compiler::hir::SCALAR_FOR_STRUCT_SLOT_MARKER)))
             {
                 Err(format!("HIR lowering error: {message} [in {}]", path.display()))
             } else {
