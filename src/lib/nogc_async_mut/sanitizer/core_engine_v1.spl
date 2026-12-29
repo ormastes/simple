@@ -118,10 +118,17 @@ fn _find_entry_idx(dir: ObjectDirectoryV1, addr_space: u8, allocator_id: u32, sl
     -1
 
 const CORE_DIR_ENTRY_SHADOW_COST_V1: i64 = 128
+const CORE_U64_MAX_V1: u64 = 18446744073709551615
+const CORE_I64_MAX_U64_V1: u64 = 9223372036854775807
+
+fn _safe_gen_i64_v1(gen_id: u64) -> i64?:
+    if gen_id <= CORE_I64_MAX_U64_V1:
+        return Some(gen_id as i64)
+    None
 
 # Charges one live object's shadow; false (and an exhaustion record) when over budget.
 fn _charge_shadow_v1(dir: ObjectDirectoryV1, store: SanitizerFindingStoreV1) -> bool:
-    if dir.shadow_bytes_used + CORE_DIR_ENTRY_SHADOW_COST_V1 > dir.shadow_bytes_limit:
+    if dir.shadow_bytes_used >= dir.shadow_bytes_limit or dir.shadow_bytes_limit - dir.shadow_bytes_used < CORE_DIR_ENTRY_SHADOW_COST_V1:
         core_record_shadow_exhausted_v1(store, dir)
         return false
     dir.shadow_bytes_used = dir.shadow_bytes_used + CORE_DIR_ENTRY_SHADOW_COST_V1
@@ -131,7 +138,10 @@ fn _charge_shadow_v1(dir: ObjectDirectoryV1, store: SanitizerFindingStoreV1) -> 
 fn _refund_shadow_v1(dir: ObjectDirectoryV1, idx: i64):
     if dir.entries[idx].shadow_charged:
         dir.entries[idx].shadow_charged = false
-        dir.shadow_bytes_used = dir.shadow_bytes_used - CORE_DIR_ENTRY_SHADOW_COST_V1
+        if dir.shadow_bytes_used >= CORE_DIR_ENTRY_SHADOW_COST_V1:
+            dir.shadow_bytes_used = dir.shadow_bytes_used - CORE_DIR_ENTRY_SHADOW_COST_V1
+        else:
+            dir.shadow_bytes_used = 0
 
 pub fn core_dir_alloc_slot_v1(
     dir: ObjectDirectoryV1,
@@ -151,20 +161,26 @@ pub fn core_dir_alloc_slot_v1(
     val cap_gen: u64 = if max_generation > 0: max_generation else: 4294967295
     var target_slot = requested_slot
     if target_slot == 0:
+        if dir.next_slot_id == 0 or dir.next_slot_id == CORE_U64_MAX_V1:
+            return Err(CheckedOpErrorKindV1.SignedOverflow)
         target_slot = dir.next_slot_id
         dir.next_slot_id = dir.next_slot_id + 1
     elif target_slot >= dir.next_slot_id:
-        # Keep rollover rekeys (S25) from reusing a caller-chosen slot ID.
-        dir.next_slot_id = target_slot + 1
+        # Keep rollover rekeys (S25) from reusing a caller-chosen slot ID without wrapping u64.
+        if target_slot < CORE_U64_MAX_V1:
+            dir.next_slot_id = target_slot + 1
+        else:
+            dir.next_slot_id = CORE_U64_MAX_V1
 
     val idx = _find_entry_idx(dir, addr_space, allocator_id, target_slot)
     if idx >= 0:
         val old = dir.entries[idx]
-        val next_gen = old.generation + 1
-        # Rollover prevents ABA reuse by retiring the slot and allocating a fresh slot ID (S25).
-        if next_gen > old.max_generation:
+        # Rollover check before increment avoids u64 wraparound when max_generation == u64::MAX (S25).
+        if old.generation >= old.max_generation:
             _refund_shadow_v1(dir, idx)
             dir.entries[idx].state = ObjectLifecycleStateV1.SlotRetired
+            if dir.next_slot_id == 0 or dir.next_slot_id == CORE_U64_MAX_V1:
+                return Err(CheckedOpErrorKindV1.SignedOverflow)
             val fresh_charged = _charge_shadow_v1(dir, store)
             val fresh_slot = dir.next_slot_id
             dir.next_slot_id = dir.next_slot_id + 1
@@ -187,6 +203,8 @@ pub fn core_dir_alloc_slot_v1(
             )
             dir.entries.push(fresh_entry)
             return Ok(PoolHandleV1(addr_space: addr_space, allocator_id: allocator_id, slot: fresh_slot, generation: 1))
+
+        val next_gen = old.generation + 1
 
         dir.entries[idx].generation = next_gen
         dir.entries[idx].state = ObjectLifecycleStateV1.Live
@@ -269,7 +287,7 @@ pub fn core_dir_free_v1(
             actual_site: None,
             runtime_epoch: store.runtime_epoch,
             context_id: 1,
-            expected_generation: Some(h.generation as i64),
+            expected_generation: _safe_gen_i64_v1(h.generation),
             observed_generation: None,
             failing_offset: None,
             failing_width: None,
@@ -296,8 +314,8 @@ pub fn core_dir_free_v1(
             actual_site: None,
             runtime_epoch: store.runtime_epoch,
             context_id: 1,
-            expected_generation: Some(h.generation as i64),
-            observed_generation: Some(e.generation as i64),
+            expected_generation: _safe_gen_i64_v1(h.generation),
+            observed_generation: _safe_gen_i64_v1(e.generation),
             failing_offset: None,
             failing_width: None,
             failing_lane: None,
@@ -325,8 +343,8 @@ pub fn core_dir_free_v1(
             actual_site: None,
             runtime_epoch: store.runtime_epoch,
             context_id: 1,
-            expected_generation: Some(h.generation as i64),
-            observed_generation: Some(e.generation as i64),
+            expected_generation: _safe_gen_i64_v1(h.generation),
+            observed_generation: _safe_gen_i64_v1(e.generation),
             failing_offset: None,
             failing_width: None,
             failing_lane: None,
@@ -403,7 +421,7 @@ pub fn core_dir_check_access_v1(
             actual_site: None,
             runtime_epoch: store.runtime_epoch,
             context_id: 1,
-            expected_generation: Some(h.generation as i64),
+            expected_generation: _safe_gen_i64_v1(h.generation),
             observed_generation: None,
             failing_offset: Some(offset),
             failing_width: Some(width),
@@ -434,8 +452,8 @@ pub fn core_dir_check_access_v1(
             actual_site: None,
             runtime_epoch: store.runtime_epoch,
             context_id: 1,
-            expected_generation: Some(h.generation as i64),
-            observed_generation: Some(e.generation as i64),
+            expected_generation: _safe_gen_i64_v1(h.generation),
+            observed_generation: _safe_gen_i64_v1(e.generation),
             failing_offset: Some(offset),
             failing_width: Some(width),
             failing_lane: None,
@@ -461,8 +479,8 @@ pub fn core_dir_check_access_v1(
             actual_site: None,
             runtime_epoch: store.runtime_epoch,
             context_id: 1,
-            expected_generation: Some(h.generation as i64),
-            observed_generation: Some(e.generation as i64),
+            expected_generation: _safe_gen_i64_v1(h.generation),
+            observed_generation: _safe_gen_i64_v1(e.generation),
             failing_offset: Some(offset),
             failing_width: Some(width),
             failing_lane: None,
