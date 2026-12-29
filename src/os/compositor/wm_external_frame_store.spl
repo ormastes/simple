@@ -1,0 +1,622 @@
+# Pure OS-agnostic external top-level content-frame & nested child-frame store (Wave U2).
+#
+# Shared identically by HostCompositor, Unified Compositor, and DesktopShell.
+# Owns the 32-slot top-level and child-frame registries, 8K (33,554,432 px)
+# aggregate pixel budget, client-extent/origin/web-provenance/theme/checksum
+# admission, borrowed-copy isolation vs transfer-owned zero-copy packed
+# local-damage delta patching, cascading parent-close child eviction, and
+# two-phase atomic synchronous presentation ack capture/commit.
+#
+# Zero kernel, driver, toolkit, or extern imports; zero nil; zero bare
+# primitives in public APIs.
+
+use common.ui.native_scalar_text.{ui_native_i64_text}
+use common.ui.window_scene.{
+    WM_CONTENT_DAMAGE_FULL,
+    WM_CONTENT_DAMAGE_LOCAL,
+    WM_CONTENT_DAMAGE_NONE,
+    WM_CONTENT_ORIGIN_SIMPLE_WEB,
+    WmContentFrame,
+    wm_content_frame_checksum,
+    wm_content_frame_damage_plan_valid,
+    wm_content_frame_origin_valid,
+    wm_content_frame_web_provenance_valid
+}
+use os.compositor.wm_display_transition.{WmPxExtent}
+use os.compositor.wm_external_content_slot.{
+    WmContentRevision,
+    WmExternalWindowId,
+    WmThemeAdmissionVerdict,
+    wm_external_content_theme_admitted,
+    wm_external_content_theme_required_admitted
+}
+
+pub val WM_EXTERNAL_TOP_FRAME_MAX_COUNT: i64 = 32
+pub val WM_EXTERNAL_CHILD_FRAME_MAX_COUNT: i64 = 32
+pub val WM_EXTERNAL_FRAME_MAX_PIXELS: i64 = 33554432
+
+pub enum WmExternalOwnershipMode:
+    BorrowedCopy
+    TransferOwned
+
+pub enum WmExternalSlotVerdict:
+    Admitted
+    AlreadyPresent
+    RejectedInvalidWindow
+    RejectedCapacity
+
+pub enum WmExternalDamageVerdict:
+    FullScreen
+    LocalRects
+    NoDamage
+
+pub enum WmExternalSubmitVerdict:
+    Accepted
+    Rejected
+
+pub enum WmExternalAckVerdict:
+    Valid
+    Rejected
+
+pub struct WmExternalSlotIndex:
+    value: i32
+
+pub struct WmExternalSlotCount:
+    value: i64
+
+pub struct WmExternalSubmitOutcome:
+    verdict: WmExternalSubmitVerdict
+    damage: WmExternalDamageVerdict
+    damage_rects: [i64]
+
+pub struct WmExternalAckCapture:
+    verdict: WmExternalAckVerdict
+    window_ids: [i64]
+    content_revisions: [i64]
+
+pub fn wm_empty_external_content_frame() -> WmContentFrame:
+    WmContentFrame(
+        window_id: "",
+        scene_revision: 0,
+        content_revision: 0,
+        origin_kind: "",
+        width: 0,
+        height: 0,
+        pixels: [],
+        checksum: 0u64,
+        parent_window_id: "",
+        offset_x: 0,
+        offset_y: 0
+    )
+
+pub fn wm_external_frame_theme_admitted(frame: WmContentFrame, expected_theme_id: text) -> WmThemeAdmissionVerdict:
+    if frame.origin_kind == WM_CONTENT_ORIGIN_SIMPLE_WEB:
+        return wm_external_content_theme_required_admitted(frame.theme_id, expected_theme_id)
+    wm_external_content_theme_admitted(frame.theme_id, expected_theme_id)
+
+fn _wm_ext_checksum_raw(pixels: [u32]) -> u64:
+    var checksum = 0x9E3779B97F4A7C15u64
+    var i = 0
+    # cpu-lane-loop-ok: fallback raw rehash only when folded sentinel checksum == 1u64
+    while i < pixels.len():
+        checksum = checksum ^ (
+            pixels[i].to_u64() + (i + 1).to_u64() * 0x100000001B3u64)
+        i += 1
+    checksum
+
+fn _wm_ext_copy_pixels(pixels: [u32]) -> [u32]:
+    # Real contiguous backing-store copy so borrowed snapshots stay isolated
+    # from later in-place delta writes.
+    pixels.copy()
+
+fn _wm_ext_theme_valid(frame: WmContentFrame, expected_theme_id: text) -> bool:
+    match wm_external_frame_theme_admitted(frame, expected_theme_id):
+        WmThemeAdmissionVerdict.Valid: true
+        WmThemeAdmissionVerdict.Rejected: false
+
+fn _wm_ext_damage_incremental_valid(
+    previous: WmContentFrame,
+    current: WmContentFrame
+) -> bool:
+    if not wm_content_frame_damage_plan_valid(current):
+        return false
+    if current.damage_mode == WM_CONTENT_DAMAGE_FULL:
+        return false
+    if (previous.content_revision <= 0 or
+        previous.window_id != current.window_id or
+        previous.width != current.width or
+        previous.height != current.height or
+        previous.origin_kind != current.origin_kind or
+        previous.theme_id != current.theme_id or
+        previous.theme_source_manifest_sha256 !=
+            current.theme_source_manifest_sha256 or
+        previous.pixels.len() != current.pixels.len() or
+        previous.producer_revision < 0 or
+        current.producer_revision < 0 or
+        not current.damage_resources_accepted or
+        current.content_revision < previous.content_revision):
+        return false
+    if current.damage_mode == WM_CONTENT_DAMAGE_NONE:
+        val rev_ok = (
+            current.producer_revision == previous.producer_revision or
+            current.producer_revision == previous.producer_revision + 1)
+        return rev_ok and previous.checksum == current.checksum and previous.pixels == current.pixels
+    if current.damage_mode == WM_CONTENT_DAMAGE_LOCAL:
+        return current.producer_revision == previous.producer_revision + 1
+    false
+
+fn _wm_ext_rejected_outcome() -> WmExternalSubmitOutcome:
+    WmExternalSubmitOutcome(
+        verdict: WmExternalSubmitVerdict.Rejected,
+        damage: WmExternalDamageVerdict.NoDamage,
+        damage_rects: []
+    )
+
+pub class WmExternalFrameStore:
+    window_ids: [i64]
+    frames: [WmContentFrame]
+    owned_flags: [bool]
+    consumed_revisions: [i64]
+    in_place_delta_count: WmExternalSlotCount
+    child_frames: [WmContentFrame]
+
+    pub static fn empty() -> WmExternalFrameStore:
+        WmExternalFrameStore(
+            window_ids: [],
+            frames: [],
+            owned_flags: [],
+            consumed_revisions: [],
+            in_place_delta_count: WmExternalSlotCount(value: 0),
+            child_frames: []
+        )
+
+    pub fn top_count() -> WmExternalSlotCount:
+        WmExternalSlotCount(value: self.window_ids.len())
+
+    pub fn child_count() -> WmExternalSlotCount:
+        WmExternalSlotCount(value: self.child_frames.len())
+
+    pub fn index_of(window_id: WmExternalWindowId) -> WmExternalSlotIndex:
+        var i: i32 = 0
+        # cpu-lane-loop-ok: bounded by WM_EXTERNAL_TOP_FRAME_MAX_COUNT (32)
+        while i < self.window_ids.len():
+            if self.window_ids[i] == window_id.value:
+                return WmExternalSlotIndex(value: i)
+            i = i + 1
+        WmExternalSlotIndex(value: -1)
+
+    pub fn slot_owner(window_id: WmExternalWindowId) -> text:
+        val idx = self.index_of(window_id).value
+        if idx < 0 or idx >= self.frames.len():
+            return ""
+        self.frames[idx].origin_kind
+
+    pub fn slot_revision(window_id: WmExternalWindowId) -> WmContentRevision:
+        val idx = self.index_of(window_id).value
+        if idx < 0 or idx >= self.frames.len():
+            return WmContentRevision(value: 0)
+        WmContentRevision(value: self.frames[idx].content_revision)
+
+    pub fn aggregate_top_pixels_excluding(exclude_slot: WmExternalSlotIndex) -> WmExternalSlotCount:
+        var aggregate: i64 = 0
+        var i: i32 = 0
+        # cpu-lane-loop-ok: bounded by WM_EXTERNAL_TOP_FRAME_MAX_COUNT (32)
+        while i < self.frames.len():
+            if i != exclude_slot.value:
+                aggregate = aggregate + self.frames[i].pixels.len().to_i64()
+            i = i + 1
+        WmExternalSlotCount(value: aggregate)
+
+    pub me require_slot(window_id: WmExternalWindowId) -> WmExternalSlotVerdict:
+        if window_id.value <= 0:
+            return WmExternalSlotVerdict.RejectedInvalidWindow
+        if self.index_of(window_id).value >= 0:
+            return WmExternalSlotVerdict.AlreadyPresent
+        if self.window_ids.len() >= WM_EXTERNAL_TOP_FRAME_MAX_COUNT:
+            return WmExternalSlotVerdict.RejectedCapacity
+        self.window_ids.push(window_id.value)
+        self.frames.push(wm_empty_external_content_frame())
+        self.owned_flags.push(false)
+        self.consumed_revisions.push(0)
+        WmExternalSlotVerdict.Admitted
+
+    pub me invalidate_slot(window_id: WmExternalWindowId) -> WmExternalSubmitVerdict:
+        val idx = self.index_of(window_id).value
+        if idx < 0 or idx >= self.frames.len():
+            return WmExternalSubmitVerdict.Rejected
+        self.frames[idx] = wm_empty_external_content_frame()
+        self.owned_flags[idx] = false
+        self.consumed_revisions[idx] = 0
+        WmExternalSubmitVerdict.Accepted
+
+    pub me drop_slot(window_id: WmExternalWindowId) -> WmExternalSubmitVerdict:
+        val drop_idx = self.index_of(window_id).value
+        if drop_idx < 0:
+            return WmExternalSubmitVerdict.Rejected
+        var kept_ids: [i64] = []
+        var kept_frames: [WmContentFrame] = []
+        var kept_owned: [bool] = []
+        var kept_consumed: [i64] = []
+        var i: i32 = 0
+        # cpu-lane-loop-ok: bounded by WM_EXTERNAL_TOP_FRAME_MAX_COUNT (32)
+        while i < self.window_ids.len():
+            if i != drop_idx:
+                kept_ids.push(self.window_ids[i])
+                kept_frames.push(self.frames[i])
+                kept_owned.push(self.owned_flags[i])
+                kept_consumed.push(self.consumed_revisions[i])
+            i = i + 1
+        self.window_ids = kept_ids
+        self.frames = kept_frames
+        self.owned_flags = kept_owned
+        self.consumed_revisions = kept_consumed
+        WmExternalSubmitVerdict.Accepted
+
+    pub me drop_child_frames_for_parent(parent_window_id: text):
+        var removed_parent_ids: [text] = [parent_window_id]
+        var scan_parent = 0
+        # cpu-lane-loop-ok: BFS cascade bounded by WM_EXTERNAL_CHILD_FRAME_MAX_COUNT (32)
+        while scan_parent < removed_parent_ids.len():
+            val removed_parent = removed_parent_ids[scan_parent]
+            var kept: [WmContentFrame] = []
+            var i = 0
+            # cpu-lane-loop-ok: bounded by WM_EXTERNAL_CHILD_FRAME_MAX_COUNT (32)
+            while i < self.child_frames.len():
+                val child = self.child_frames[i]
+                if child.parent_window_id == removed_parent:
+                    removed_parent_ids.push(child.window_id)
+                else:
+                    kept.push(child)
+                i = i + 1
+            self.child_frames = kept
+            scan_parent = scan_parent + 1
+
+    pub me submit_top_frame(
+        window_id: WmExternalWindowId,
+        expected_width: WmPxExtent,
+        expected_height: WmPxExtent,
+        expected_theme_id: text,
+        frame: WmContentFrame,
+        ownership: WmExternalOwnershipMode
+    ) -> WmExternalSubmitOutcome:
+        val frame_index = self.index_of(window_id).value
+        if frame_index < 0:
+            return _wm_ext_rejected_outcome()
+        val transfer_owned = match ownership:
+            WmExternalOwnershipMode.TransferOwned: true
+            WmExternalOwnershipMode.BorrowedCopy: false
+        if frame.base_content_revision != 0 or frame.damage_pixels.len() != 0:
+            if frame.damage_rects.len() > 0:
+                return self._apply_top_damage(
+                    WmExternalSlotIndex(value: frame_index), window_id,
+                    expected_width, expected_height, frame, ownership
+                )
+            return _wm_ext_rejected_outcome()
+        val theme_mismatch = not _wm_ext_theme_valid(frame, expected_theme_id)
+        if (frame.width != expected_width.value or
+            frame.height != expected_height.value or
+            frame.window_id != ui_native_i64_text(window_id.value) or
+            not wm_content_frame_origin_valid(frame.origin_kind) or
+            frame.content_revision <= 0 or
+            frame.width <= 0 or frame.height <= 0 or
+            frame.width > 8192 or frame.height > 8192 or
+            frame.width.to_i64() > WM_EXTERNAL_FRAME_MAX_PIXELS /
+                frame.height.to_i64() or
+            frame.pixels.len().to_i64() !=
+                frame.width.to_i64() * frame.height.to_i64() or
+            frame.checksum == 0u64 or
+            frame.checksum != wm_content_frame_checksum(frame.pixels) or
+            frame.parent_window_id != "" or
+            frame.offset_x != 0 or frame.offset_y != 0 or
+            theme_mismatch or
+            not wm_content_frame_web_provenance_valid(frame)):
+            return _wm_ext_rejected_outcome()
+        val aggregate_pixels = frame.pixels.len().to_i64() +
+            self.aggregate_top_pixels_excluding(WmExternalSlotIndex(value: frame_index)).value
+        if aggregate_pixels > WM_EXTERNAL_FRAME_MAX_PIXELS:
+            return _wm_ext_rejected_outcome()
+        val previous = self.frames[frame_index]
+        var retained = frame
+        if not transfer_owned:
+            retained.pixels = _wm_ext_copy_pixels(frame.pixels)
+        self.frames[frame_index] = retained
+        self.owned_flags[frame_index] = transfer_owned
+        self.consumed_revisions[frame_index] = 0
+        if not _wm_ext_damage_incremental_valid(previous, frame):
+            return WmExternalSubmitOutcome(
+                verdict: WmExternalSubmitVerdict.Accepted,
+                damage: WmExternalDamageVerdict.FullScreen,
+                damage_rects: []
+            )
+        if frame.damage_mode == WM_CONTENT_DAMAGE_LOCAL:
+            return WmExternalSubmitOutcome(
+                verdict: WmExternalSubmitVerdict.Accepted,
+                damage: WmExternalDamageVerdict.LocalRects,
+                damage_rects: frame.damage_rects
+            )
+        WmExternalSubmitOutcome(
+            verdict: WmExternalSubmitVerdict.Accepted,
+            damage: WmExternalDamageVerdict.NoDamage,
+            damage_rects: []
+        )
+
+    me _apply_top_damage(slot: WmExternalSlotIndex, window_id: WmExternalWindowId, expected_width: WmPxExtent, expected_height: WmPxExtent, frame: WmContentFrame, ownership: WmExternalOwnershipMode) -> WmExternalSubmitOutcome:
+        val frame_index = slot.value
+        val transfer_owned = match ownership:
+            WmExternalOwnershipMode.TransferOwned: true
+            WmExternalOwnershipMode.BorrowedCopy: false
+        val base = self.frames[frame_index]
+        if (frame.pixels.len() != 0 or frame.checksum != 0u64 or
+            frame.base_content_revision <= 0 or
+            frame.base_content_revision != base.content_revision or
+            frame.content_revision <= base.content_revision or
+            frame.width != expected_width.value or frame.height != expected_height.value or
+            frame.window_id != ui_native_i64_text(window_id.value) or
+            frame.parent_window_id != "" or frame.offset_x != 0 or
+            frame.offset_y != 0 or frame.damage_rects.len() % 4 != 0 or
+            not wm_content_frame_origin_valid(frame.origin_kind) or
+            not wm_content_frame_web_provenance_valid(frame) or
+            base.content_revision <= 0 or base.window_id != frame.window_id or
+            base.width != frame.width or base.height != frame.height or
+            base.origin_kind != frame.origin_kind or
+            base.theme_id != frame.theme_id or
+            base.theme_source_manifest_sha256 !=
+                frame.theme_source_manifest_sha256 or
+            base.pixels.len().to_i64() != frame.width.to_i64() * frame.height.to_i64() or
+            base.checksum == 0u64):
+            return _wm_ext_rejected_outcome()
+        if frame.damage_rects.len() > 1024:
+            return _wm_ext_rejected_outcome()
+        var required: i64 = 0
+        var ri = 0
+        # cpu-lane-loop-ok: bounded by 1024 damage rect entries (256 rects)
+        while ri < frame.damage_rects.len():
+            val x = frame.damage_rects[ri]
+            val y = frame.damage_rects[ri + 1]
+            val w = frame.damage_rects[ri + 2]
+            val h = frame.damage_rects[ri + 3]
+            if (x < 0 or y < 0 or w <= 0 or h <= 0 or
+                w > frame.width.to_i64() or h > frame.height.to_i64() or
+                x > frame.width.to_i64() - w or
+                y > frame.height.to_i64() - h or
+                required > frame.width.to_i64() * frame.height.to_i64() - w * h):
+                return _wm_ext_rejected_outcome()
+            required = required + w * h
+            ri += 4
+        if required <= 0 or frame.damage_pixels.len().to_i64() != required:
+            return _wm_ext_rejected_outcome()
+        val can_reuse_owned_base = (
+            transfer_owned and
+            self.owned_flags[frame_index] and
+            self.consumed_revisions[frame_index] == base.content_revision)
+        var committed = base
+        if not can_reuse_owned_base:
+            committed.pixels = _wm_ext_copy_pixels(base.pixels)
+        var checksum = if base.checksum == 1u64:
+            _wm_ext_checksum_raw(base.pixels)
+        else:
+            base.checksum
+        var packed = 0
+        ri = 0
+        # cpu-lane-loop-ok: local-damage patch restricted strictly to validated damage rects
+        while ri < frame.damage_rects.len():
+            val x = frame.damage_rects[ri].to_i32()
+            val y = frame.damage_rects[ri + 1].to_i32()
+            val w = frame.damage_rects[ri + 2].to_i32()
+            val h = frame.damage_rects[ri + 3].to_i32()
+            var row = 0
+            # cpu-lane-loop-ok: local-damage patch row loop bounded by rect height
+            while row < h:
+                var col = 0
+                # cpu-lane-loop-ok: local-damage patch col loop bounded by rect width
+                while col < w:
+                    val index = (y + row) * frame.width + x + col
+                    val old = committed.pixels[index]
+                    val current = frame.damage_pixels[packed]
+                    val mix = (index + 1).to_u64() * 0x100000001B3u64
+                    checksum = checksum ^ (old.to_u64() + mix)
+                    checksum = checksum ^ (current.to_u64() + mix)
+                    committed.pixels[index] = current
+                    packed += 1
+                    col += 1
+                row += 1
+            ri += 4
+        committed.content_revision = frame.content_revision
+        committed.engine2d_status = frame.engine2d_status
+        committed.engine2d_backend = frame.engine2d_backend
+        committed.engine2d_reason = frame.engine2d_reason
+        committed.material_fallback_kind = frame.material_fallback_kind
+        committed.material_fallback_reason = frame.material_fallback_reason
+        committed.material_fallback_sha256 = frame.material_fallback_sha256
+        committed.theme_id = frame.theme_id
+        committed.theme_source_manifest_sha256 = frame.theme_source_manifest_sha256
+        checksum = checksum & 0x7FFFFFFFFFFFFFFFu64
+        committed.checksum = if checksum == 0u64: 1u64 else: checksum
+        self.frames[frame_index] = committed
+        self.owned_flags[frame_index] = can_reuse_owned_base
+        self.consumed_revisions[frame_index] = 0
+        if can_reuse_owned_base:
+            self.in_place_delta_count = WmExternalSlotCount(
+                value: self.in_place_delta_count.value + 1
+            )
+        WmExternalSubmitOutcome(
+            verdict: WmExternalSubmitVerdict.Accepted,
+            damage: WmExternalDamageVerdict.LocalRects,
+            damage_rects: frame.damage_rects
+        )
+
+    pub me frame_for_render(
+        window_id: WmExternalWindowId,
+        expected_width: WmPxExtent,
+        expected_height: WmPxExtent,
+        scene_revision: WmContentRevision
+    ) -> WmContentFrame?:
+        val idx = self.index_of(window_id).value
+        if idx < 0 or idx >= self.frames.len():
+            return None
+        var external = self.frames[idx]
+        external.scene_revision = scene_revision.value
+        if (external.width != expected_width.value or
+            external.height != expected_height.value or
+            external.pixels.len().to_i64() !=
+                expected_width.value.to_i64() * expected_height.value.to_i64()):
+            external.pixels = []
+            external.checksum = 0u64
+            self.frames[idx] = external
+        Some(external)
+
+    pub fn child_frames_for_scene(scene_revision: WmContentRevision) -> [WmContentFrame]:
+        var out: [WmContentFrame] = []
+        var i = 0
+        # cpu-lane-loop-ok: bounded by WM_EXTERNAL_CHILD_FRAME_MAX_COUNT (32)
+        while i < self.child_frames.len():
+            var child = self.child_frames[i]
+            child.scene_revision = scene_revision.value
+            out.push(child)
+            i = i + 1
+        out
+
+    pub me submit_child_frame(
+        frame: WmContentFrame,
+        live_top_window_ids: [text],
+        expected_theme_id: text
+    ) -> WmExternalSubmitVerdict:
+        if (frame.window_id == "" or frame.parent_window_id == "" or
+            not wm_content_frame_origin_valid(frame.origin_kind) or
+            frame.content_revision <= 0 or frame.width <= 0 or frame.height <= 0 or
+            frame.width > 8192 or frame.height > 8192 or
+            frame.width.to_i64() > WM_EXTERNAL_FRAME_MAX_PIXELS /
+                frame.height.to_i64() or
+            frame.pixels.len().to_i64() != frame.width.to_i64() * frame.height.to_i64() or
+            frame.checksum == 0u64 or
+            frame.checksum != wm_content_frame_checksum(frame.pixels) or
+            not _wm_ext_theme_valid(frame, expected_theme_id) or
+            not wm_content_frame_web_provenance_valid(frame)):
+            return WmExternalSubmitVerdict.Rejected
+        var parent_found = false
+        var i = 0
+        # cpu-lane-loop-ok: bounded by live window cap
+        while i < live_top_window_ids.len():
+            if live_top_window_ids[i] == frame.parent_window_id:
+                parent_found = true
+            i = i + 1
+        i = 0
+        # cpu-lane-loop-ok: bounded by WM_EXTERNAL_CHILD_FRAME_MAX_COUNT (32)
+        while i < self.child_frames.len():
+            if self.child_frames[i].window_id == frame.parent_window_id:
+                parent_found = true
+            i = i + 1
+        if not parent_found:
+            return WmExternalSubmitVerdict.Rejected
+        var replace_index: i32 = -1
+        var aggregate_pixels = frame.pixels.len().to_i64()
+        i = 0
+        # cpu-lane-loop-ok: bounded by WM_EXTERNAL_CHILD_FRAME_MAX_COUNT (32)
+        while i < self.child_frames.len():
+            val child = self.child_frames[i]
+            if child.window_id == frame.window_id:
+                replace_index = i
+            else:
+                aggregate_pixels = aggregate_pixels + child.pixels.len().to_i64()
+            i = i + 1
+        aggregate_pixels = aggregate_pixels +
+            self.aggregate_top_pixels_excluding(WmExternalSlotIndex(value: -1)).value
+        if aggregate_pixels > WM_EXTERNAL_FRAME_MAX_PIXELS:
+            return WmExternalSubmitVerdict.Rejected
+        if replace_index >= 0:
+            self.child_frames[replace_index] = frame
+        elif self.child_frames.len() < WM_EXTERNAL_CHILD_FRAME_MAX_COUNT:
+            self.child_frames.push(frame)
+        else:
+            return WmExternalSubmitVerdict.Rejected
+        WmExternalSubmitVerdict.Accepted
+
+    pub me release_child_frame(frame_id: text):
+        self.drop_child_frames_for_parent(frame_id)
+        var kept: [WmContentFrame] = []
+        # cpu-lane-loop-ok: bounded by WM_EXTERNAL_CHILD_FRAME_MAX_COUNT (32)
+        for frame in self.child_frames:
+            if frame.window_id != frame_id:
+                kept.push(frame)
+        self.child_frames = kept
+
+    pub fn capture_owned_ack(rendered_frames: [WmContentFrame]) -> WmExternalAckCapture:
+        var window_ids: [i64] = []
+        var revisions: [i64] = []
+        var slot = 0
+        # cpu-lane-loop-ok: bounded by WM_EXTERNAL_TOP_FRAME_MAX_COUNT (32)
+        while slot < self.window_ids.len():
+            if self.owned_flags[slot]:
+                val window_id = self.window_ids[slot]
+                val revision = self.frames[slot].content_revision
+                var matches = 0
+                var fi = 0
+                # cpu-lane-loop-ok: bounded by rendered frame count
+                while fi < rendered_frames.len():
+                    if ui_native_i64_text(window_id) == rendered_frames[fi].window_id:
+                        if rendered_frames[fi].content_revision != revision:
+                            return WmExternalAckCapture(
+                                verdict: WmExternalAckVerdict.Rejected,
+                                window_ids: [],
+                                content_revisions: []
+                            )
+                        matches += 1
+                    fi += 1
+                if matches > 1:
+                    return WmExternalAckCapture(
+                        verdict: WmExternalAckVerdict.Rejected,
+                        window_ids: [],
+                        content_revisions: []
+                    )
+                if matches == 1:
+                    window_ids.push(window_id)
+                    revisions.push(revision)
+            slot += 1
+        WmExternalAckCapture(
+            verdict: WmExternalAckVerdict.Valid,
+            window_ids: window_ids,
+            content_revisions: revisions
+        )
+
+    pub me commit_owned_ack(
+        capture: WmExternalAckCapture
+    ) -> WmExternalAckVerdict:
+        val cap_ok = match capture.verdict:
+            WmExternalAckVerdict.Valid: true
+            WmExternalAckVerdict.Rejected: false
+        if not cap_ok:
+            return WmExternalAckVerdict.Rejected
+        val window_ids = capture.window_ids
+        val revisions = capture.content_revisions
+        if window_ids.len() != revisions.len():
+            return WmExternalAckVerdict.Rejected
+        var i = 0
+        # cpu-lane-loop-ok: bounded by WM_EXTERNAL_TOP_FRAME_MAX_COUNT (32)
+        while i < window_ids.len():
+            var j = 0
+            # cpu-lane-loop-ok: duplicate check bounded by <= 32 slots
+            while j < i:
+                if window_ids[j] == window_ids[i]:
+                    return WmExternalAckVerdict.Rejected
+                j += 1
+            val slot = self.index_of(WmExternalWindowId(value: window_ids[i])).value
+            if (slot < 0 or not self.owned_flags[slot] or
+                self.frames[slot].content_revision != revisions[i] or
+                revisions[i] <= 0):
+                return WmExternalAckVerdict.Rejected
+            i += 1
+        i = 0
+        # cpu-lane-loop-ok: bounded by WM_EXTERNAL_TOP_FRAME_MAX_COUNT (32)
+        while i < window_ids.len():
+            val slot = self.index_of(WmExternalWindowId(value: window_ids[i])).value
+            self.consumed_revisions[slot] = revisions[i]
+            i += 1
+        WmExternalAckVerdict.Valid
+
+export WM_EXTERNAL_TOP_FRAME_MAX_COUNT, WM_EXTERNAL_CHILD_FRAME_MAX_COUNT, WM_EXTERNAL_FRAME_MAX_PIXELS
+export WmExternalOwnershipMode, WmExternalSlotVerdict, WmExternalDamageVerdict
+export WmExternalSubmitVerdict, WmExternalAckVerdict
+export WmExternalSlotIndex, WmExternalSlotCount
+export WmExternalSubmitOutcome, WmExternalAckCapture
+export WmExternalFrameStore
+export wm_empty_external_content_frame, wm_external_frame_theme_admitted

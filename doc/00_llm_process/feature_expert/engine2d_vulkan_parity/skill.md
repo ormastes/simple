@@ -356,3 +356,27 @@ of a comparison use the same font at the same size.
   (`gpu/engine2d/vulkan_presenter.spl` in both tiers,
   `runtime/src/vulkan_graphics_runtime_presenter.rs`,
   `interpreter_extern/vulkan_presenter.rs`).
+
+## Web pages on the Vulkan lane (2026-12-29)
+
+- A CSS opacity group is a pooled offscreen layer. It draws with the font
+  renderer of its parent, and its backend is parked on the parent between layers
+  (`embed_scratch_layer`), so the glyph atlas is uploaded once and not once per
+  group. A new kind of layer must do the same.
+- An unchanged frame is downloaded from the device again and compared with the
+  checksum of the frame that painted it (`simple_web_layout_engine2d_fast.spl`).
+- `cpu_simd` and `software` are equally fast on the seed: three blend-span
+  externs have no native symbol there and go through the interpreter.
+- Compare two trees by turns and on a quiet machine: a repaint of one tree
+  varied between 47 and 77 ms while other builds ran.
+
+## Software lane and theme pictures (2026-12-30)
+
+- Every constructor stores `software_backend: Some(sw)`, one object with
+  `backend`. A bare `sw` becomes a second rasterizer in the interpreter, and the
+  drawings of one of the two are lost. Test: `offscreen_engine_spec.spl`.
+- Glass over one opaque colour skips the blur and paints one pixel per row
+  (`engine2d_slots_flat`). Compiled code takes this path, the interpreter does not.
+- Take a picture out of a pool with `engine2d_draw_ir_image_shared`. A picture
+  that a method returns, or that is bound to a name, is copied by compiled code:
+  8 MB a frame for the glass of a 1280x800 screen.

@@ -956,6 +956,22 @@ pub fn engine2d_rect_slot_shift(mut rect: [u32]) -> i64:
             rt_ptr_read_i64(at, (n - 1) * 8) == ((rect[n - 1] as i64) << shift))
     if known: shift else: -1
 
+# Whether the `count` slots from address `at` all hold the same value. Stops at the
+# first that differs, so a real backdrop costs next to nothing.
+@allow(primitive_api)  # reason: raw pixel slots shared with the glass painter
+pub fn engine2d_slots_flat(at: i64, count: i64) -> bool:
+    var flat = true
+    unsafe(capabilities: [ffi]):
+        val first = rt_ptr_read_i64(at, 0)
+        val stop = count * 8
+        var off: i64 = 8
+        # cpu-lane-loop-ok: one compare per pixel of the rect; bound w*h
+        while flat and off < stop:
+            if rt_ptr_read_i64(at, off) != first:
+                flat = false
+            off = off + 8
+    flat
+
 fn _e2d_rect_opaque(mut rect: [u32], shift: i64) -> bool:
     val n = rect.len()
     var p: i64 = 0
@@ -1156,6 +1172,9 @@ fn _e2d_glass_blur_plane(mut plane: [u32], w: i64, h: i64, sigma_px: i32, slots:
     val d = glass_blur_box_px(sigma) as i64
     val m = if d == 0: 3 else: 3 * (d / 2) + 1
     val shift: i64 = if slots: engine2d_rect_slot_shift(plane) else: -1
+    # One opaque colour is a fixed point of the blur: the page of a window under glass.
+    if shift >= 0 and (plane[0] >> 24) == 255u32 and engine2d_slots_flat(framebuffer_pixels_address(plane) as i64, n):
+        return plane
     val opaque = _e2d_rect_opaque(plane, shift)
     if not opaque:
         var p: i64 = 0

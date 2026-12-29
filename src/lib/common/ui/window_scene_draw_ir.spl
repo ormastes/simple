@@ -70,6 +70,8 @@ use common.ui.chrome_layout.{
     compute_chrome_layout
 }
 use common.ui.wm_chrome_theme.{
+    wm_chrome_theme_revision,
+    wm_theme_glass_enabled,
     active_wm_theme_material_sha256,
     active_wm_theme_snapshot_present,
     active_wm_theme_snapshot_unchecked,
@@ -585,9 +587,14 @@ fn _wm_carbon_app_accent_color(app_id: text) -> u32:
     0xFFF59E0Bu32
 
 fn _wm_annotate_batch_commands(commands: [DrawIrCommand], default_parent_id: text) -> [DrawIrCommand]:
+    val n = commands.len()
+    var done = 0
+    while done < n and commands[done].parent_id.len() > 0 and commands[done].hit_rect.present:
+        done = done + 1
+    if done == n:
+        return commands
     var out: [DrawIrCommand] = []
     var i = 0
-    val n = commands.len()
     while i < n:
         var cmd = commands[i]
         if cmd.parent_id.len() <= 0:
@@ -1168,13 +1175,57 @@ pub fn shared_wm_scene_draw_ir_composition_with_content_and_metrics(scene: Share
     # same call with an identical scene_revision. base is built by a far larger
     # builder than the loop below, so both need to be distinguishable.
     if _WM_TRACE: print("[wm-comp] at=base-begin")
-    val windows = _wm_draw_ir_visible_windows_by_layer(scene)
-    val base = _shared_wm_scene_draw_ir_composition_ordered(scene, taskbar, backend_target, dpi_scale_milli, clock_label, right_icon_count, windows, resolve_fn)
+    val base = shared_wm_scene_draw_ir_composition_with_metrics(scene, taskbar, backend_target, dpi_scale_milli, clock_label, right_icon_count, resolve_fn)
+    shared_wm_scene_draw_ir_content_over_base(base, scene, content_frames, backend_target, dpi_scale_milli)
+
+# Every input of `shared_wm_scene_draw_ir_composition_with_metrics` but the
+# font resolver, as one text: two equal keys mean two equal compositions. The
+# content of a window is no part of it. Free texts carry their length, so no
+# title can be read as another field.
+@allow(primitive_api)  # reason: same scalar inputs as the projection it names
+pub fn shared_wm_scene_draw_ir_base_key(scene: SharedWmScene, taskbar: TaskbarModel, backend_target: text, dpi_scale_milli: i32, clock_label: text, right_icon_count: i32) -> text:
+    var parts: [text] = []
+    parts.push("{scene.width}x{scene.height}:{scene.background.color}:{dpi_scale_milli}:{right_icon_count}:{wm_chrome_theme_revision()}:{wm_theme_glass_enabled()}")
+    parts.push(_wm_key_text(scene.background.kind))
+    parts.push(_wm_key_text(scene.backend))
+    parts.push(_wm_key_text(backend_target))
+    parts.push(_wm_key_text(clock_label))
+    for window in scene.windows:
+        parts.push("w{window.x},{window.y},{window.width},{window.height},{window.z_index},{window.minimized},{window.focused},{window.maximized},{window.chrome_kind == WM_CHROME_KIND_BORDERLESS}")
+        parts.push(_wm_key_text(window.surface_id))
+        parts.push(_wm_key_text(window.window_id))
+        parts.push(_wm_key_text(window.app_id))
+        parts.push(_wm_key_text(window.title))
+        parts.push(_wm_key_text(window.language))
+    for app in taskbar.pinned:
+        parts.push("p")
+        parts.push(_wm_key_text(app.app_id))
+        parts.push(_wm_key_text(app.display_name))
+        parts.push(_wm_key_text(app.icon))
+    for ref in taskbar.running:
+        parts.push("r{ref.minimized}")
+        parts.push(_wm_key_text(ref.window_id))
+        parts.push(_wm_key_text(ref.app_id))
+        parts.push(_wm_key_text(ref.title))
+    for item in taskbar.tray:
+        parts.push("t")
+        parts.push(_wm_key_text(item.item_id))
+        parts.push(_wm_key_text(item.label))
+        parts.push(_wm_key_text(item.icon))
+    parts.join("|")
+
+fn _wm_key_text(value: text) -> text:
+    "{value.byte_len()}:{value}"
+
+# The content frames of `scene` laid over its own chrome composition.
+@allow(primitive_api)  # reason: second half of shared_wm_scene_draw_ir_composition_with_content_and_metrics
+pub fn shared_wm_scene_draw_ir_content_over_base(base: DrawIrComposition, scene: SharedWmScene, content_frames: [WmContentFrame], backend_target: text, dpi_scale_milli: i32) -> DrawIrComposition:
     val dbg_base_batches = base.batches.len()
     val dbg_frames = content_frames.len()
     if _WM_TRACE: print("[wm-comp] at=base-done base_batches={dbg_base_batches} frames={dbg_frames}")
     if content_frames.len() == 0:
         return base
+    val windows = _wm_draw_ir_visible_windows_by_layer(scene)
     var batches: [DrawIrBatch] = []
     var window_index = 0
     for batch in base.batches:

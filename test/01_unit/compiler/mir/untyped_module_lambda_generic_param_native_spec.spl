@@ -1,0 +1,108 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_direct_invoke_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_lambda_capture_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Untyped module lambda passed to a generic function parameter
+
+Fix and prevention for `native_untyped_module_lambda_for_generic_parameter_refused_2026-12-25`:
+when sibling call arguments bind every type parameter in the generic callback's
+parameter list, an immutable module `val` lambda is lifted with those concrete
+type bindings (both in function bodies and in module-level initializers), while
+unbound or conflicting type parameters remain strictly fail-closed.
+"""
+
+# @tag: unit, compiler, mir, lambda
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "untyped module lambda for generic fn(T) -> T parameter, native":
+    if host_os() != "linux":
+        skip("lifts untyped module lambda from sibling generic arguments", "the link line uses Linux linker flags")
+    else:
+        it "binds T from string, int, float, local var, and module-level initializer":
+            step("Compile and run generic module lambda calls with scalar and local-var sibling args")
+            val src = """
+fn ag<T>(f: fn(T) -> T, v: T) -> T: f(v)
+val UP = \s: s + "!"
+val INC = \n: n + 1
+val DBL = \x: x * 2.0
+val R: text = ag(UP, "x")
+fn main() -> i64:
+    val s = "hi"
+    print ag(UP, "x")
+    print R
+    print ag(UP, s)
+    print "{ag(INC, 4)}"
+    print "{ag(DBL, 1.5)}"
+    0
+"""
+            expect(native_program_output(src, "modlam_gen_scalars")).to_equal("x!\nx!\nhi!\n5\n3.0\n")
+
+        it "reuses a polymorphic module lambda across text, int, f64, and struct in one main":
+            step("Compile and run polymorphic SAME and record-field getter on Box")
+            val src = """
+struct Box:
+    n: i64
+class Holder:
+    n: i64
+fn ag<T>(f: fn(T) -> T, v: T) -> T: f(v)
+fn read_i64<T>(f: fn(T) -> i64, v: T) -> i64: f(v)
+val SAME = \x: x
+val GET_N = \b: b.n
+fn main() -> i64:
+    val a = ag(SAME, "ok")
+    val b = ag(SAME, 7)
+    val c = ag(SAME, 2.5)
+    val d = ag(SAME, Box(n: 7))
+    val e = read_i64(GET_N, Box(n: 7))
+    val h = Holder(n: 9)
+    val g = read_i64(GET_N, h)
+    print "{a} {b} {c} {d.n} {e} {g}"
+    0
+"""
+            expect(native_program_output(src, "modlam_gen_poly_struct")).to_equal("ok 7 2.5 7 7 9\n")
+
+        it "stays fail-closed when T is unbound or conflicted":
+            step("Verify unbound generic parameter solo(UP) is refused")
+            val unbound = """
+fn solo<T>(f: fn(T) -> T) -> i64: 0
+val UP = \s: s + "!"
+fn main() -> i64:
+    print "{solo(UP)}"
+    0
+"""
+            expect(native_program_output(unbound, "modlam_gen_solo_refused")).to_contain("the function type of the module lambda `UP` is not known where it is used")
+
+            step("Verify conflicting sibling arguments for T are refused")
+            val conflict = """
+fn both<T>(f: fn(T) -> T, a: T, b: T) -> T: f(a)
+val SAME = \x: x
+fn main() -> i64:
+    print "{both(SAME, \"x\", 4)}"
+    0
+"""
+            expect(native_program_output(conflict, "modlam_gen_conflict_refused")).to_contain("the function type of the module lambda `SAME` is not known where it is used")
+
+            step("Verify compound TypeParam return fn(T) -> T? stays fail-closed without segfault")
+            val opt_ret = """
+fn maybe<T>(f: fn(T) -> T?, v: T) -> T?: f(v)
+val F = \x: Some(x + 1.0)
+fn main() -> i64:
+    if val y = maybe(F, 1.5):
+        print "{y}"
+    0
+"""
+            expect(native_program_output(opt_ret, "modlam_gen_opt_ret_refused")).to_contain("the function type of the module lambda `F` is not known where it is used")
+
+            step("Verify unbound return TypeParam fn(T) -> U stays fail-closed")
+            val unbound_ret = """
+fn mk<T, U>(f: fn(T) -> U, v: T) -> U: f(v)
+val F = \x: x + 1
+fn main() -> i64:
+    print "{mk(F, 4)}"
+    0
+"""
+            expect(native_program_output(unbound_ret, "modlam_gen_unbound_ret_refused")).to_contain("the function type of the module lambda `F` is not known where it is used")
