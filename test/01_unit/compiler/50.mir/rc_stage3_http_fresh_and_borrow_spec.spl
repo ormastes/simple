@@ -1,0 +1,332 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @tag: unit, compiler, mir, memory
+"""
+# Stage-3 native RC fresh births & borrowing for HTTP server runtime calls
+
+Direct MIR unit spec verifying `rc_text_release_v1` at `SIMPLE_NATIVE_TEXT_RC=3`
+for Wave 5F-31 (`native_http_serve_keeps_every_request_2026-12-30`):
+1. `rt_string_to_lower`, `rt_string_to_upper`, `rt_text_to_lower_ascii`,
+   `rt_text_to_upper_ascii`, and `rt_string_slice_fresh` share their fresh text
+   results via `rt_rc_share_fresh_value`, borrow their inputs without escaping
+   retains, and release at exit.
+2. `rt_io_tcp_write_text`, `rt_io_tcp_write`, `rt_io_tcp_write_bytes`, and
+   `rt_simd_str_search` borrow their text / `[u8]` inputs without emitting an
+   unpaired escaping `rt_rc_retain_value`.
+3. `rt_io_tcp_read` (`[u8]?`) and `rt_io_tcp_peer_addr` (`text?`) participate in
+   `RCS_FRESH_OPTION_FNS`: the fresh option word is shared at birth and adopted
+   at `rt_unwrap_or_self` so the unwrapped value is released at exit.
+4. Overwriting a text local with `rt_slice_text_bytes(s, ...)` defers releasing
+   the overwritten `old_slot` until AFTER the `rc_rep_share` / `rc_rep_retain`
+   branch merges (preventing a use-after-free when a slice returns `arg0` on
+   an identity fast path).
+"""
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.hir.function_cold_attrs_v1.{function_cold_attrs_v1}
+use compiler.mir.mir_data.*
+use compiler.mir.array_move.rc_retain_v1.{rc_text_release_v1}
+
+fn dummy_span() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1, file: "", length: 0)
+
+fn str_type() -> MirType:
+    MirType(kind: MirTypeKind.Opaque("str"))
+
+fn u8_array_type() -> MirType:
+    MirType(kind: MirTypeKind.Array(MirType(kind: MirTypeKind.U8), 0))
+
+fn copy_op(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Copy(LocalId(id: id)))
+
+fn const_i64(n: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(n), MirType.i64()))
+
+fn call_op(name: text, origin: MirCallOrigin) -> MirOperand:
+    MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str(name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ),
+        call_origin: origin
+    )
+
+fn call_inst(dest_id: i64, name: text, origin: MirCallOrigin, args: [MirOperand]) -> MirInst:
+    val dest: LocalId? = if dest_id >= 0: Some(LocalId(id: dest_id)) else: None
+    MirInst(kind: MirInstKind.Call(dest, call_op(name, origin), args), span: nil)
+
+fn make_single_block_fn(name: text, params: [MirType], locals: [MirLocal], insts: [MirInst]) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: 960),
+        name: name,
+        signature: MirSignature(params: params, return_type: MirType.i64(), is_variadic: false),
+        locals: locals,
+        blocks: [MirBlock(
+            id: BlockId(id: 0),
+            label: Some("entry"),
+            instructions: insts,
+            terminator: MirTerminator.Ret(Some(const_i64(0)))
+        )],
+        entry_block: BlockId(id: 0),
+        span: dummy_span(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        cold: function_cold_attrs_v1(None, None, None, None),
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+fn make_blocks_fn(name: text, params: [MirType], locals: [MirLocal], blocks: [MirBlock]) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: 961),
+        name: name,
+        signature: MirSignature(params: params, return_type: MirType.i64(), is_variadic: false),
+        locals: locals,
+        blocks: blocks,
+        entry_block: BlockId(id: 0),
+        span: dummy_span(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        cold: function_cold_attrs_v1(None, None, None, None),
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+fn op_local(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn callee_of(inst: MirInst) -> text:
+    match inst.kind:
+        case Call(_, callee, _):
+            match callee.kind:
+                case Const(value, _):
+                    match value:
+                        case Str(n): n
+                        case _: ""
+                case _: ""
+        case _: ""
+
+fn count_rc_calls(func: MirFunction, fn_name: text, target_local: i64) -> i64:
+    var count = 0
+    for block in func.blocks:
+        for inst in block.instructions:
+            if callee_of(inst) == fn_name:
+                match inst.kind:
+                    case Call(_, _, args):
+                        if target_local < 0:
+                            count = count + 1
+                        elif args.len() > 0 and op_local(args[0]) == target_local:
+                            count = count + 1
+                    case _: ()
+    count
+
+describe "rc_text_release_v1 stage 3 HTTP fresh births and borrows":
+    it "shares fresh case-fold and fresh-slice results and borrows their inputs":
+        val f = make_single_block_fn(
+            "http_case_and_slice",
+            [MirType.i64()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("n"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("src"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("lo"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 3), name: Some("hi"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 4), name: Some("alo"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 5), name: Some("ahi"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 6), name: Some("sl"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 7), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            [
+                call_inst(1, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
+                call_inst(2, "rt_string_to_lower", MirCallOrigin.Runtime, [copy_op(1)]),
+                call_inst(3, "rt_string_to_upper", MirCallOrigin.Runtime, [copy_op(1)]),
+                call_inst(4, "rt_text_to_lower_ascii", MirCallOrigin.Runtime, [copy_op(1)]),
+                call_inst(5, "rt_text_to_upper_ascii", MirCallOrigin.Runtime, [copy_op(1)]),
+                call_inst(6, "rt_string_slice_fresh", MirCallOrigin.Runtime, [copy_op(1), const_i64(0), const_i64(2), const_i64(1)])
+            ]
+        )
+        val out = rc_text_release_v1(f, 3, {}, true)
+        expect(count_rc_calls(out, "rt_rc_retain_value", 1)).to_equal(0)
+        expect(count_rc_calls(out, "rt_rc_share_fresh_value", 2)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_share_fresh_value", 3)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_share_fresh_value", 4)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_share_fresh_value", 5)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_share_fresh_value", 6)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_retain_value", 2)).to_equal(0)
+        expect(count_rc_calls(out, "rt_rc_retain_value", 3)).to_equal(0)
+        expect(count_rc_calls(out, "rt_rc_retain_value", 4)).to_equal(0)
+        expect(count_rc_calls(out, "rt_rc_retain_value", 5)).to_equal(0)
+        expect(count_rc_calls(out, "rt_rc_retain_value", 6)).to_equal(0)
+        expect(count_rc_calls(out, "rt_rc_release_value", 2)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_release_value", 3)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_release_value", 4)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_release_value", 5)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_release_value", 6)).to_equal(1)
+
+    it "borrows wire text and byte buffers on TCP writes and SIMD search without pinning":
+        val f = make_single_block_fn(
+            "http_write_and_search",
+            [MirType.i64()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("fd"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("wire"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("needle"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 3), name: Some("buf"), type_: u8_array_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 4), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            [
+                call_inst(1, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
+                call_inst(2, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
+                call_inst(3, "rt_byte_array_new", MirCallOrigin.Runtime, [const_i64(16)]),
+                call_inst(-1, "rt_simd_str_search", MirCallOrigin.Foreign, [copy_op(1), copy_op(2)]),
+                call_inst(-1, "rt_io_tcp_write_text", MirCallOrigin.Foreign, [copy_op(0), copy_op(1)]),
+                call_inst(-1, "rt_io_tcp_write", MirCallOrigin.Foreign, [copy_op(0), copy_op(3)]),
+                call_inst(-1, "rt_io_tcp_write_bytes", MirCallOrigin.Foreign, [copy_op(0), copy_op(3)])
+            ]
+        )
+        val out = rc_text_release_v1(f, 3, {}, true)
+        expect(count_rc_calls(out, "rt_rc_retain_value", 1)).to_equal(0)
+        expect(count_rc_calls(out, "rt_rc_retain_value", 2)).to_equal(0)
+        expect(count_rc_calls(out, "rt_rc_retain_value", 3)).to_equal(0)
+        expect(count_rc_calls(out, "rt_rc_release_value", 1)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_release_value", 2)).to_equal(1)
+        expect(count_rc_calls(out, "rt_rc_release_value", 3)).to_equal(1)
+
+    it "shares and adopts fresh option results from rt_io_tcp_read and rt_io_tcp_peer_addr":
+        val f_read = make_blocks_fn(
+            "tcp_read_option",
+            [MirType.i64()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("fd"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("opt"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("ok"), type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false),
+                MirLocal(id: LocalId(id: 3), name: Some("chunk"), type_: u8_array_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 4), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            [
+                MirBlock(
+                    id: BlockId(id: 0),
+                    label: Some("entry"),
+                    instructions: [
+                        call_inst(1, "rt_io_tcp_read", MirCallOrigin.Foreign, [copy_op(0), const_i64(4096)]),
+                        call_inst(2, "rt_is_some", MirCallOrigin.Runtime, [copy_op(1)])
+                    ],
+                    terminator: MirTerminator.If(copy_op(2), BlockId(id: 1), BlockId(id: 2))
+                ),
+                MirBlock(
+                    id: BlockId(id: 1),
+                    label: Some("some"),
+                    instructions: [
+                        call_inst(3, "rt_unwrap_or_self", MirCallOrigin.Runtime, [copy_op(1)])
+                    ],
+                    terminator: MirTerminator.Goto(BlockId(id: 2))
+                ),
+                MirBlock(
+                    id: BlockId(id: 2),
+                    label: Some("done"),
+                    instructions: [],
+                    terminator: MirTerminator.Ret(Some(const_i64(0)))
+                )
+            ]
+        )
+        val out_read = rc_text_release_v1(f_read, 3, {}, true)
+        expect(count_rc_calls(out_read, "rt_rc_share_fresh_value", 1)).to_equal(1)
+        expect(count_rc_calls(out_read, "rt_rc_retain_value", 1)).to_equal(0)
+        expect(count_rc_calls(out_read, "rt_rc_retain_value", 3)).to_equal(0)
+        expect(count_rc_calls(out_read, "rt_rc_release_value", 3)).to_equal(1)
+
+        val f_peer = make_blocks_fn(
+            "tcp_peer_option",
+            [MirType.i64()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("fd"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("opt"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: Some("ok"), type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false),
+                MirLocal(id: LocalId(id: 3), name: Some("peer"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 4), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            [
+                MirBlock(
+                    id: BlockId(id: 0),
+                    label: Some("entry"),
+                    instructions: [
+                        call_inst(1, "rt_io_tcp_peer_addr", MirCallOrigin.Foreign, [copy_op(0)]),
+                        call_inst(2, "rt_is_some", MirCallOrigin.Runtime, [copy_op(1)])
+                    ],
+                    terminator: MirTerminator.If(copy_op(2), BlockId(id: 1), BlockId(id: 2))
+                ),
+                MirBlock(
+                    id: BlockId(id: 1),
+                    label: Some("some"),
+                    instructions: [
+                        call_inst(3, "rt_unwrap_or_self", MirCallOrigin.Runtime, [copy_op(1)])
+                    ],
+                    terminator: MirTerminator.Goto(BlockId(id: 2))
+                ),
+                MirBlock(
+                    id: BlockId(id: 2),
+                    label: Some("done"),
+                    instructions: [],
+                    terminator: MirTerminator.Ret(Some(const_i64(0)))
+                )
+            ]
+        )
+        val out_peer = rc_text_release_v1(f_peer, 3, {}, true)
+        expect(count_rc_calls(out_peer, "rt_rc_share_fresh_value", 1)).to_equal(1)
+        expect(count_rc_calls(out_peer, "rt_rc_retain_value", 1)).to_equal(0)
+        expect(count_rc_calls(out_peer, "rt_rc_retain_value", 3)).to_equal(0)
+        expect(count_rc_calls(out_peer, "rt_rc_release_value", 3)).to_equal(1)
+
+    it "defers overwrite release until after rt_slice_text_bytes share-or-retain merge":
+        val f = make_single_block_fn(
+            "slice_self_overwrite",
+            [MirType.i64()],
+            [
+                MirLocal(id: LocalId(id: 0), name: Some("n"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+                MirLocal(id: LocalId(id: 1), name: Some("s"), type_: str_type(), kind: LocalKind.Var, is_ghost: false),
+                MirLocal(id: LocalId(id: 2), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)
+            ],
+            [
+                call_inst(1, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
+                call_inst(1, "rt_slice_text_bytes", MirCallOrigin.Runtime, [copy_op(1), const_i64(0), const_i64(1), const_i64(1)])
+            ]
+        )
+        val out = rc_text_release_v1(f, 3, {}, true)
+        # Entry block must NOT release the overwritten slot before branching to rc_rep_share/rc_rep_retain;
+        # the overwrite release must appear in rc_rep_cont after the branch merges.
+        var entry_releases = 0
+        var cont_releases = 0
+        for b in out.blocks:
+            val lbl = b.label ?? ""
+            for inst in b.instructions:
+                if callee_of(inst) == "rt_rc_release_value":
+                    if lbl == "entry":
+                        entry_releases = entry_releases + 1
+                    elif lbl == "rc_rep_cont":
+                        cont_releases = cont_releases + 1
+        expect(entry_releases).to_equal(0)
+        expect(cont_releases).to_equal(2)

@@ -2176,7 +2176,13 @@ SPL_BSS_SECTION("spl_core_heap") static atomic_flag rt_core_heap_lifecycle_lock 
 
 static void rt_core_heap_lifecycle_acquire(void) {
     while (atomic_flag_test_and_set_explicit(
-        &rt_core_heap_lifecycle_lock, memory_order_acquire)) {}
+        &rt_core_heap_lifecycle_lock, memory_order_acquire)) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+    }
 }
 
 static void rt_core_heap_lifecycle_release(void) {
@@ -13937,18 +13943,70 @@ static int core_rc_owned(const RtCoreRcNode* n, uint32_t allowed_scope) {
     return !tag || *tag == 0 || *tag == allowed_scope;
 }
 
+#define RT_CORE_RC_WALK_INLINE_CAP 16
+
 typedef struct RtCoreRcWalk {
     RtCoreRcNode* nodes;
     size_t len;
     size_t cap;
     RtCoreRcSet seen;
+    RtCoreRcNode inline_nodes[RT_CORE_RC_WALK_INLINE_CAP];
 } RtCoreRcWalk;
 
+static inline void core_rc_walk_init(RtCoreRcWalk* w) {
+    w->nodes = NULL;
+    w->len = 0;
+    w->cap = 0;
+    w->seen = (RtCoreRcSet){0};
+}
+
+static inline RtCoreRcNode* core_rc_walk_items(RtCoreRcWalk* w) {
+    return w->nodes ? w->nodes : w->inline_nodes;
+}
+
+static inline int core_rc_walk_contains(RtCoreRcWalk* w, uintptr_t ptr) {
+    if (!w->nodes) {
+        for (size_t i = 0; i < w->len; i++) {
+            if ((uintptr_t)w->inline_nodes[i].ptr == ptr) return 1;
+        }
+        return 0;
+    }
+    return core_rc_set_find(&w->seen, ptr) != NULL;
+}
+
 static int core_rc_walk_push(RtCoreRcWalk* w, RtCoreRcNode n) {
-    if (core_rc_set_find(&w->seen, (uintptr_t)n.ptr)) return 1;
+    if (core_rc_walk_contains(w, (uintptr_t)n.ptr)) return 1;
+    if (!w->nodes) {
+        if (w->len < RT_CORE_RC_WALK_INLINE_CAP) {
+            w->inline_nodes[w->len++] = n;
+            return 1;
+        }
+        size_t next = RT_CORE_RC_WALK_INLINE_CAP * 4;
+        RtCoreRcNode* fresh = (RtCoreRcNode*)malloc(next * sizeof(RtCoreRcNode));
+        if (!fresh) return 0;
+        RtCoreRcSet seen = {0};
+        for (size_t i = 0; i < w->len; i++) {
+            if (!core_rc_set_insert(&seen, (uintptr_t)w->inline_nodes[i].ptr, 1)) {
+                free(fresh);
+                core_rc_set_free(&seen);
+                return 0;
+            }
+        }
+        if (!core_rc_set_insert(&seen, (uintptr_t)n.ptr, 1)) {
+            free(fresh);
+            core_rc_set_free(&seen);
+            return 0;
+        }
+        memcpy(fresh, w->inline_nodes, w->len * sizeof(RtCoreRcNode));
+        w->nodes = fresh;
+        w->cap = next;
+        w->seen = seen;
+        w->nodes[w->len++] = n;
+        return 1;
+    }
     if (!core_rc_set_insert(&w->seen, (uintptr_t)n.ptr, 1)) return 0;
     if (w->len == w->cap) {
-        size_t next = w->cap == 0 ? 32 : w->cap * 2;
+        size_t next = w->cap * 2;
         RtCoreRcNode* fresh = (RtCoreRcNode*)realloc(w->nodes, next * sizeof(RtCoreRcNode));
         if (!fresh) return 0;
         w->nodes = fresh;
@@ -13959,9 +14017,11 @@ static int core_rc_walk_push(RtCoreRcWalk* w, RtCoreRcNode n) {
 }
 
 static void core_rc_walk_free(RtCoreRcWalk* w) {
-    free(w->nodes);
-    core_rc_set_free(&w->seen);
-    *w = (RtCoreRcWalk){0};
+    if (w->nodes) {
+        free(w->nodes);
+        core_rc_set_free(&w->seen);
+    }
+    core_rc_walk_init(w);
 }
 
 /* Lifecycle lock held. Appends `root` and its owned non-rc descendants to
@@ -13969,10 +14029,10 @@ static void core_rc_walk_free(RtCoreRcWalk* w) {
 static int core_rc_collect(RtCoreRcNode root, uint32_t allowed_scope,
         RtCoreRcWalk* owned, RtCoreRcWalk* rc_children) {
     size_t start = owned->len;
-    if (core_rc_set_find(&owned->seen, (uintptr_t)root.ptr)) return 1;
+    if (core_rc_walk_contains(owned, (uintptr_t)root.ptr)) return 1;
     if (!core_rc_walk_push(owned, root)) return 0;
     for (size_t i = start; i < owned->len; i++) {
-        RtCoreRcNode n = owned->nodes[i];
+        RtCoreRcNode n = core_rc_walk_items(owned)[i];
         int64_t count = core_rc_child_count(&n);
         for (int64_t j = 0; j < count; j++) {
             int64_t value;
@@ -14068,8 +14128,16 @@ static int core_rc_is_leaf_node(const RtCoreRcNode* n) {
         n->kind == RT_VALUE_HEAP_INT ||
         n->kind == RT_VALUE_HEAP_UINT) return 1;
     if (n->kind == RT_VALUE_HEAP_ARRAY) {
-        uint32_t flags = ((RtCoreArray*)n->ptr)->flags;
-        if (flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)) return 1;
+        RtCoreArray* a = (RtCoreArray*)n->ptr;
+        if ((a->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)) ||
+            !a->data || a->len == 0) return 1;
+    }
+    if (n->kind == RT_VALUE_HEAP_DICT) {
+        RtCoreDict* d = (RtCoreDict*)n->ptr;
+        if (!d->entries || d->len == 0) return 1;
+    }
+    if (n->kind == RT_VALUE_HEAP_CLOSURE) {
+        if (((RtCoreClosure*)n->ptr)->capture_count == 0) return 1;
     }
     return 0;
 }
@@ -14089,16 +14157,28 @@ static int8_t core_rc_share_locked(RtCoreRcNode root) {
         if (tag) *tag = 0;
         return 1;
     }
-    core_rc_raw_walk_load();
     const char* check = getenv("SIMPLE_RC_CYCLE_CHECK");
     int check_cycle = check && check[0] == '1';
+    uint32_t active_scope = core_rc_active_scope();
+    /* When no transient scope is active, core_rc_owned(child, 0) admits only
+     * children whose scope/transient tags are already 0, so walking owned
+     * descendants is a pure no-op when cycle checking is off. */
+    if (!check_cycle && active_scope == 0) {
+        if (!core_rc_set_insert(&rt_core_rc_table, (uintptr_t)root.ptr, 1)) return 0;
+        uint32_t* tag = core_rc_scope_slot(&root);
+        if (tag) *tag = 0;
+        return 1;
+    }
+    core_rc_raw_walk_load();
     if (check_cycle && core_rc_has_cycle(root) != 0) return 0;
-    RtCoreRcWalk owned = {0};
+    RtCoreRcWalk owned;
+    core_rc_walk_init(&owned);
     int8_t ok = 0;
-    if (core_rc_collect(root, core_rc_active_scope(), &owned, NULL) &&
+    if (core_rc_collect(root, active_scope, &owned, NULL) &&
             core_rc_set_insert(&rt_core_rc_table, (uintptr_t)root.ptr, 1)) {
+        RtCoreRcNode* items = core_rc_walk_items(&owned);
         for (size_t i = 0; i < owned.len; i++) {
-            RtCoreRcNode n = owned.nodes[i];
+            RtCoreRcNode n = items[i];
             if (n.kind == RT_VALUE_HEAP_STRING) {
                 ((RtCoreString*)n.ptr)->reserved &= ~RT_CORE_STRING_FLAG_TRANSIENT;
             } else {
@@ -14203,19 +14283,24 @@ int8_t rt_rc_release(int64_t value) {
      * 0. Everything is collected first and freed after, so no node is read
      * after it is freed. On OOM the uncollected remainder leaks (never freed
      * while reachable). */
-    RtCoreRcWalk dead = {0};
-    RtCoreRcWalk zero_roots = {0};
+    RtCoreRcWalk dead;
+    RtCoreRcWalk zero_roots;
+    core_rc_walk_init(&dead);
+    core_rc_walk_init(&zero_roots);
     core_rc_set_erase(&rt_core_rc_table, (uintptr_t)root.ptr);
     int ok = core_rc_walk_push(&zero_roots, root);
     for (size_t k = 0; ok && k < zero_roots.len; k++) {
-        RtCoreRcWalk kids = {0};
-        ok = core_rc_collect(zero_roots.nodes[k], 0, &dead, &kids);
+        RtCoreRcWalk kids;
+        core_rc_walk_init(&kids);
+        RtCoreRcNode zr = core_rc_walk_items(&zero_roots)[k];
+        ok = core_rc_collect(zr, 0, &dead, &kids);
+        RtCoreRcNode* kid_items = core_rc_walk_items(&kids);
         for (size_t i = 0; ok && i < kids.len; i++) {
-            uintptr_t kid = (uintptr_t)kids.nodes[i].ptr;
+            uintptr_t kid = (uintptr_t)kid_items[i].ptr;
             uint32_t* krc = core_rc_set_find(&rt_core_rc_table, kid);
             if (krc && --(*krc) == 0) {
                 core_rc_set_erase(&rt_core_rc_table, kid);
-                ok = core_rc_walk_push(&zero_roots, kids.nodes[i]);
+                ok = core_rc_walk_push(&zero_roots, kid_items[i]);
             }
         }
         core_rc_walk_free(&kids);
@@ -14223,27 +14308,28 @@ int8_t rt_rc_release(int64_t value) {
     /* Raw blocks are unregistered under the lifecycle lock (so no concurrent
      * release can claim them again) and rt_free'd after it: rt_free takes the
      * struct / raw registry locks.  Their slots in `dead` are reused. */
+    RtCoreRcNode* dead_items = core_rc_walk_items(&dead);
     size_t raw_dead = 0;
     for (size_t i = 0; i < dead.len; i++) {
-        if (dead.nodes[i].kind == RT_CORE_RC_RAW) {
+        if (dead_items[i].kind == RT_CORE_RC_RAW) {
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
             /* A foreign thread may not free owner blocks (rt_free no-ops):
              * keep the block registered and live, and count it. */
-            if (!spl_persistent_raw_unregister_v1((uintptr_t)dead.nodes[i].ptr)) {
+            if (!spl_persistent_raw_unregister_v1((uintptr_t)dead_items[i].ptr)) {
                 core_rc_raw_release_skipped++;
                 continue;
             }
 #else
-            rt_persistent_raw_unregister(dead.nodes[i].ptr);
+            rt_persistent_raw_unregister(dead_items[i].ptr);
 #endif
-            dead.nodes[raw_dead++] = dead.nodes[i];
+            dead_items[raw_dead++] = dead_items[i];
         } else {
-            core_rc_free_node(dead.nodes[i]);
+            core_rc_free_node(dead_items[i]);
         }
     }
     core_rc_walk_free(&zero_roots);
     rt_core_heap_lifecycle_release();
-    for (size_t i = 0; i < raw_dead; i++) rt_free(dead.nodes[i].ptr);
+    for (size_t i = 0; i < raw_dead; i++) rt_free(dead_items[i].ptr);
 #if defined(__GLIBC__)
     size_t freed_nodes = dead.len;
 #endif
@@ -14284,10 +14370,11 @@ int64_t rt_rc_release_value(int64_t value) {
         rt_core_heap_lifecycle_release();
         return 1;
     }
-    RtCoreRcWalk dead = {0};
+    RtCoreRcWalk dead;
+    core_rc_walk_init(&dead);
     int ok = core_rc_walk_push(&dead, root);
     for (size_t k = 0; ok && k < dead.len; k++) {
-        RtCoreRcNode n = dead.nodes[k];
+        RtCoreRcNode n = core_rc_walk_items(&dead)[k];
         int64_t count = core_rc_child_count(&n);
         for (int64_t j = 0; ok && j < count; j++) {
             int64_t child_value;
@@ -14309,7 +14396,8 @@ int64_t rt_rc_release_value(int64_t value) {
             }
         }
     }
-    for (size_t i = 0; i < dead.len; i++) core_rc_free_node(dead.nodes[i]);
+    RtCoreRcNode* dead_items = core_rc_walk_items(&dead);
+    for (size_t i = 0; i < dead.len; i++) core_rc_free_node(dead_items[i]);
     core_rc_walk_free(&dead);
     rt_core_heap_lifecycle_release();
     return 1;
@@ -14519,10 +14607,12 @@ int64_t rt_heap_graph_bytes(int64_t value) {
     rt_core_heap_lifecycle_acquire();
     core_rc_raw_walk_load();
     if (core_rc_root_node(value, &root)) {
-        RtCoreRcWalk owned = {0};
+        RtCoreRcWalk owned;
+        core_rc_walk_init(&owned);
         if (core_rc_collect(root, core_rc_active_scope(), &owned, NULL)) {
+            RtCoreRcNode* items = core_rc_walk_items(&owned);
             total = 0;
-            for (size_t i = 0; i < owned.len; i++) total += core_rc_node_bytes(&owned.nodes[i]);
+            for (size_t i = 0; i < owned.len; i++) total += core_rc_node_bytes(&items[i]);
         }
         core_rc_walk_free(&owned);
     }

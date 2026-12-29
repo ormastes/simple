@@ -14,10 +14,13 @@ Direct MIR unit spec verifying `rc_text_release_v1` at `SIMPLE_NATIVE_TEXT_RC=3`
 4. Read-only text calls (`rt_string_starts_with`, `rt_string_contains`,
    `rt_string_find`, `rt_string_byte_at`, foreign `rt_term_write`,
    `rt_string_trim`, `rt_string_to_lower`, `rt_string_split`) borrow their text
-   inputs without escaping retains, and non-fresh transforms/splits stay unshared.
-5. Aliasing/shallow-copying calls (`rt_slice`, `rt_slice_text_bytes`,
-   `rt_string_replace`, `rt_string_split_limit`, `rt_string_trim_start_matches`)
-   stay escaping and non-fresh.
+   inputs without escaping retains; `rt_string_to_lower` shares its fresh text
+   result directly, `rt_string_trim` and `rt_slice_text_bytes` use the guarded
+   `res != arg0` fresh-share vs alias-retain split, and unread `rt_string_split`
+   stays unshared.
+5. Remaining aliasing/shallow-copying calls (`rt_slice`, `rt_string_replace`,
+   `rt_string_split_limit`, `rt_string_trim_start_matches`) stay escaping and
+   non-fresh.
 """
 
 use std.spec.*
@@ -235,7 +238,10 @@ describe "rc_text_release_v1 stage 3 fresh births and text borrowing":
         expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 4)).to_equal(1)
         expect(count_rc_calls(out3, "rt_rc_retain_value", 4)).to_equal(1)
         expect(count_rc_calls(out3, "rt_rc_release_value", 4)).to_equal(1)
-        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 5)).to_equal(0)
+        # rt_string_to_lower allocates a fresh lowercased string (or nil/shared empty).
+        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 5)).to_equal(1)
+        expect(count_rc_calls(out3, "rt_rc_retain_value", 5)).to_equal(0)
+        expect(count_rc_calls(out3, "rt_rc_release_value", 5)).to_equal(1)
         expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 6)).to_equal(0)
         expect(count_rc_calls(out3, "rt_rc_release_value", 2)).to_equal(1)
         expect(count_rc_calls(out3, "rt_rc_release_value", 3)).to_equal(1)
@@ -276,8 +282,12 @@ describe "rc_text_release_v1 stage 3 fresh births and text borrowing":
         val out3 = rc_text_release_v1(f, 3, {}, true)
         expect(count_rc_calls(out3, "rt_rc_retain_value", 1)).to_equal(1)
         expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 2)).to_equal(0)
-        expect(count_rc_calls(out3, "rt_rc_retain_value", 3)).to_equal(1)
-        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 4)).to_equal(0)
+        # rt_slice_text_bytes borrows its receiver and uses the guarded
+        # `res != arg0` fresh-share vs alias-retain split (safe on both C and Rust).
+        expect(count_rc_calls(out3, "rt_rc_retain_value", 3)).to_equal(0)
+        expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 4)).to_equal(1)
+        expect(count_rc_calls(out3, "rt_rc_retain_value", 4)).to_equal(1)
+        expect(count_rc_calls(out3, "rt_rc_release_value", 4)).to_equal(1)
         expect(count_rc_calls(out3, "rt_rc_retain_value", 5)).to_equal(1)
         expect(count_rc_calls(out3, "rt_rc_share_fresh_value", 7)).to_equal(0)
         expect(count_rc_calls(out3, "rt_rc_retain_value", 8)).to_equal(1)
