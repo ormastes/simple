@@ -60,28 +60,28 @@ val C_SIDE = "#include <stdio.h>\n#include <stdlib.h>\ntypedef long long W;\n" +
     "W rt_enum_id(W v) \{ return -1; \}\nvoid* rt_struct_alloc_typed(W a, W b) \{ return calloc(16, 8); \}\n" +
     "void rt_panic(const char* m, W n) \{ exit(70); \}\n"
 
-val RECORD_BODY = ":\n    row: i32\n    big: i64\n    size: f64\n    un: u32\n    small: u8\n    name: text\n"
+val RECORD_BODY = ":\n    row: i32\n    big: i64\n    size: f64\n    un: u32\n    small: u8\n    name: text\n    inner: Inner\n"
 
 # Answers, one per body, for a record with row 4, big 7, size 3.7, un 9, small 5
-# and name "12". `head` is the parameter and what narrows it to `r`.
+# name "12" and an inner record with big 3; `n` is 4. `head` is the parameter and what narrows it to `r`.
 fn answers(name: text, record: text, head: text, bodies: [text]) -> text:
-    var source = record + " Ref" + RECORD_BODY
+    var source = "struct Inner:\n    big: i64\n\n" + record + " Ref" + RECORD_BODY
     var externs = ""
     var calls = ""
     var i = 0
     for body in bodies:
         val f = "f" + i.to_text()
         source = source + "\npub fn " + f + head + body + "\n"
-        externs = externs + "extern W " + f + "(W*) __asm__(\"" + name + "." + f + "\");\n"
-        calls = calls + "printf(\"%lld \", " + f + "(r)); "
+        externs = externs + "extern W " + f + "(W*, W) __asm__(\"" + name + "." + f + "\");\n"
+        calls = calls + "printf(\"%lld \", " + f + "(r, 4)); "
         i = i + 1
     val ir = ir_of(name, source)
     if ir.starts_with("error: "): return ir
     val dir = cwd_process() + "/build/test/field_arithmetic_to_int"
     expect(dir_create_all(dir)).to_equal(true)
     val base = dir + "/" + name
-    val entry = C_SIDE + externs + "int main(void) \{ static W r[6] = \{4, 7, 0, 9, 5\}; double size = 3.7;\n" +
-        "__builtin_memcpy(r + 2, &size, 8); r[5] = (W)\"12\"; " + calls + "return 0; \}\n"
+    val entry = C_SIDE + externs + "int main(void) \{ static W inner[1] = \{3\}, r[7] = \{4, 7, 0, 9, 5\}; double size = 3.7;\n" +
+        "__builtin_memcpy(r + 2, &size, 8); r[5] = (W)\"12\"; r[6] = (W)inner; " + calls + "return 0; \}\n"
     expect(file_write(base + ".ll", ir)).to_equal(true)
     expect(file_write(base + ".c", entry)).to_equal(true)
     val (_, cerr, crc) = process_run_timeout(find_clang_portable(), ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
@@ -116,6 +116,18 @@ for record in ["struct", "class"]:
 
         it "still parses a text field":
             expect(answers(record + "_text", record, NARROWED, ["r.name.to_i64()", "val n = r.name\n    n.to_int()"])).to_equal("12 12")
+
+describe "arithmetic on a field whose owner is not a binding":
+    it "converts the result after unwrap and through a nested record":
+        expect(answers("owner", "struct", NARROWED, ["(r.unwrap().row + 1).to_i64()", "(r.unwrap().big + 1).to_i64()", "val v = r.unwrap().big + 1\n    v.to_i64()",
+            "(r.inner.big + 1).to_i64()", "(r.unwrap().inner.big + 1).to_i64()"])).to_equal("5 8 8 4 4")
+
+describe "a local whose integer comes from an if or a match":
+    it "is converted by value":
+        expect(answers("branches", "struct", "(r: Ref, n: i32) -> i64:\n    ", ["val a = if n >= 0: 1 + n else: n\n    a.to_i64()",
+            "val a = if n >= 0: n else: r.row\n    a.to_i64()", "val a = if n >= 0: 5 else: n\n    a.to_i64()", "var a = if n >= 0: 1 + n else: n\n    a = a + 0\n    a.to_i64()",
+            "val a = if n >= 0: n.to_i64() + 1 else: n.to_i64()\n    a.to_i64()", "val a = if n > 9: 1 elif n > 3: n + 1 else: n\n    a.to_i64()",
+            "val a = match n:\n        0: n\n        _: n + 1\n    a.to_i64()"])).to_equal("5 4 5 5 5 5 5")
 
 describe "every way to narrow":
     it "converts the result after each check":
