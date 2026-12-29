@@ -695,12 +695,9 @@ fn link_native_unix_with_engine(object_files: [text], output: text, config: Nati
             has_archive_obj = true
             break
     val wrap_ld_group = has_archive_obj and linker_type == LinkerType.Ld and os != "macos" and os != "darwin"
-    if wrap_ld_group:
-        args.push("--start-group")
-    for obj in object_files:
-        args.push(obj)
-    if wrap_ld_group:
-        args.push("--end-group")
+    val wrap_rt_for_smf = native_objects_reference_smf_host_table_v1(object_files)
+    for arg in direct_unix_object_args_v1(object_files, os, wrap_ld_group, wrap_rt_for_smf):
+        args.push(arg)
 
     # Library search paths from CRT discovery
     for dir in crt.lib_dirs:
@@ -2334,12 +2331,35 @@ fn _internal_link_native_with_operations_impl(os: text, arch: text, config: Nati
     var objects: [[u8]] = []
     var archives: [[u8]] = []
     for path in before: objects.push(source.read(path)?)
+    var has_simple_rt = false
+    for path in object_files:
+        if _is_simple_rt_archive_path_v1(path):
+            has_simple_rt = true
+            break
+    var input_bytes: [[u8]] = []
+    var input_is_archive: [bool] = []
+    var wrap_rt_for_smf = false
     for path in object_files:
         val bytes = source.read(path)?
-        if internal_coff_is_archive(bytes):
-            archives.push(bytes)
+        val is_ar = internal_coff_is_archive(bytes)
+        if has_simple_rt and not is_ar and not wrap_rt_for_smf and _elf_object_references_smf_host_table_v1(bytes):
+            wrap_rt_for_smf = true
+        input_bytes.push(bytes)
+        input_is_archive.push(is_ar)
+    var oi: i64 = 0
+    while oi < object_files.len():
+        val path = object_files[oi]
+        val bytes = input_bytes[oi]
+        if input_is_archive[oi]:
+            if wrap_rt_for_smf and _is_simple_rt_archive_path_v1(path):
+                val rt_members = _ar_extract_elf_members_v1(bytes)?
+                for member_bytes in rt_members:
+                    objects.push(member_bytes)
+            else:
+                archives.push(bytes)
         else:
             objects.push(bytes)
+        oi = oi + 1
     for path in after: objects.push(source.read(path)?)
     for path in system_archives: archives.push(source.read(path)?)
     var runtime_dir = config.runtime_path
@@ -2721,10 +2741,121 @@ fn native_msvc_llvm_all_inputs(configured: [text], objects: [text], runtime: [te
         val _admitted = native_runtime_strict_archives_v1(root, [selected[selected.len() - 1]])?
     return Ok(selected)
 
+fn _is_simple_rt_archive_path_v1(path: text) -> bool:
+    val p = path.replace("\\", "/")
+    p == "libsimple_rt.a" or p.ends_with("/libsimple_rt.a")
+
+fn _bytes_contains_ascii_v1(bytes: [u8], needle: text) -> bool:
+    val needle_bytes = needle.bytes()
+    val nlen = needle_bytes.len()
+    val blen = bytes.len()
+    if nlen == 0:
+        return true
+    if blen < nlen:
+        return false
+    val first = needle_bytes[0] as i64
+    val last = needle_bytes[nlen - 1] as i64
+    val limit = blen - nlen
+    var i: i64 = 0
+    while i <= limit:
+        if (bytes[i] as i64) == first and (bytes[i + nlen - 1] as i64) == last:
+            var j: i64 = 1
+            var matched = true
+            while j < nlen - 1:
+                if (bytes[i + j] as i64) != (needle_bytes[j] as i64):
+                    matched = false
+                    break
+                j = j + 1
+            if matched:
+                return true
+        i = i + 1
+    false
+
+fn _elf_object_references_smf_host_table_v1(bytes: [u8]) -> bool:
+    if bytes.len() < 4 or bytes[0] != 0x7f or bytes[1] != 0x45 or bytes[2] != 0x4c or bytes[3] != 0x46:
+        return false
+    if not _bytes_contains_ascii_v1(bytes, "spl_host_symbol_address_v1"):
+        return false
+    use compiler.backend.linker.elf_parser.{elf_parse_object, elf_undefined_symbols}
+    match elf_parse_object(bytes):
+        case Ok(parsed):
+            for sym in elf_undefined_symbols(parsed):
+                if sym.name == "spl_host_symbol_address_v1":
+                    return true
+            false
+        case Err(_):
+            false
+
+fn _ar_extract_elf_members_v1(archive_bytes: [u8]) -> Result<[[u8]], text>:
+    use compiler.backend.linker.archive_parser.{ar_parse, ar_member_data}
+    val reader = ar_parse(archive_bytes)?
+    var out: [[u8]] = []
+    for m in reader.members:
+        if m.name == "" or m.name.starts_with("/"):
+            continue
+        val data = ar_member_data(reader, m)
+        if data.len() >= 4 and data[0] == 0x7f and data[1] == 0x45 and data[2] == 0x4c and data[3] == 0x46:
+            out.push(data)
+    Ok(out)
+
+fn native_objects_reference_smf_host_table_v1(object_files: [text]) -> bool:
+    var has_rt_archive = false
+    for obj in object_files:
+        if _is_simple_rt_archive_path_v1(obj):
+            has_rt_archive = true
+            break
+    if not has_rt_archive:
+        return false
+    for obj in object_files:
+        if obj.ends_with(".a") or obj.ends_with(".lib"):
+            continue
+        if not file_exists(obj):
+            continue
+        val bytes = file_read_bytes(obj)
+        if _elf_object_references_smf_host_table_v1(bytes):
+            return true
+    false
+
+fn direct_unix_object_args_v1(object_files: [text], os: text, wrap_ld_group: bool, wrap_rt_for_smf: bool) -> [text]:
+    var args: [text] = []
+    if wrap_ld_group:
+        args.push("--start-group")
+    val is_darwin = os == "macos" or os == "darwin"
+    for obj in object_files:
+        if wrap_rt_for_smf and _is_simple_rt_archive_path_v1(obj):
+            if is_darwin:
+                args.push("-force_load")
+                args.push(obj)
+            else:
+                args.push("--whole-archive")
+                args.push(obj)
+                args.push("--no-whole-archive")
+        else:
+            args.push(obj)
+    if wrap_ld_group:
+        args.push("--end-group")
+    args
+
 fn cc_fallback_object_args(object_files: [text]) -> [text]:
     var args: [text] = []
     for obj in object_files:
         args.push(obj)
+    args
+
+fn cc_fallback_object_args_for_os_v1(object_files: [text], link_os: text) -> [text]:
+    val wrap_rt_for_smf = native_objects_reference_smf_host_table_v1(object_files)
+    val is_darwin = link_os == "macos" or link_os == "darwin"
+    var args: [text] = []
+    for obj in object_files:
+        if wrap_rt_for_smf and _is_simple_rt_archive_path_v1(obj):
+            if is_darwin:
+                args.push("-Wl,-force_load," + obj)
+            else:
+                args.push("-Wl,--whole-archive")
+                args.push(obj)
+                args.push("-Wl,--no-whole-archive")
+        else:
+            args.push(obj)
     args
 
 fn native_msvc_runtime_libraries(configured: [text], selected: [text]) -> [text]:
@@ -3146,7 +3277,7 @@ fn link_native_cc(object_files: [text], output: text, config: NativeLinkConfig) 
             args.push(requested_fuse_ld)
         for target_arg in hosted_cross_c_target_args(target, os_name, arch_name):
             args.push(target_arg)
-        for obj in cc_fallback_object_args(object_files):
+        for obj in cc_fallback_object_args_for_os_v1(object_files, link_os):
             args.push(obj)
         val brew_prefix = detect_macos_homebrew_prefix(host_arch())
         # The table passes no SDL2 or -lc/-lm/-lpthread (libSystem is the C library)
@@ -3202,7 +3333,7 @@ fn link_native_cc(object_files: [text], output: text, config: NativeLinkConfig) 
                 args.push("-Wl,--threads={fbsd_lt}")
             elif fbsd_lt < 0 and object_files.len() > 64:
                 args.push("-Wl,--threads=2")
-        for obj in cc_fallback_object_args(object_files):
+        for obj in cc_fallback_object_args_for_os_v1(object_files, link_os):
             args.push(obj)
         if not config.pie:
             args.push("-no-pie")
@@ -3266,7 +3397,7 @@ fn link_native_cc(object_files: [text], output: text, config: NativeLinkConfig) 
         val retained_target = if target != "": target else: config.target_triple
         for flag in native_retained_symbol_cc_args_for_target(config.retained_symbols, link_os, retained_target):
             args.push(flag)
-        for obj in object_files:
+        for obj in cc_fallback_object_args_for_os_v1(object_files, link_os):
             args.push(obj)
         val runtime_args = _cc_fallback_runtime_lib_args(config)
         for flag in runtime_args:
