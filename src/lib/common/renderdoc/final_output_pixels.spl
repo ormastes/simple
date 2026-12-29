@@ -58,12 +58,16 @@ fn _error(code: text, field: text, message: text) -> FinalOutputError:
     FinalOutputError(code: code, field: field, message: message)
 
 fn _lower_sha256(value: text) -> bool:
-    if value.len() != 64:
+    if value.byte_len() != 64:
         return false
-    val digits = "0123456789abcdef"
-    for character in value:
-        if not digits.contains(character.to_text()):
+    var i: i64 = 0
+    while i < 64:
+        val b = value.byte_at(i)
+        val is_digit = b >= 48u8 and b <= 57u8
+        val is_hex = b >= 97u8 and b <= 102u8
+        if not is_digit and not is_hex:
             return false
+        i = i + 1
     true
 
 fn final_output_validate(capture: FinalOutputCapture) -> Result<FinalOutputCapture, FinalOutputError>:
@@ -117,9 +121,7 @@ fn final_output_validate(capture: FinalOutputCapture) -> Result<FinalOutputCaptu
             row = row + 1
     Ok(capture)
 
-pub fn final_output_canonical_rgba(capture: FinalOutputCapture) -> Result<[i64], FinalOutputError>:
-    """Return tightly packed, top-left-origin, straight-alpha sRGB RGBA bytes."""
-    val valid = final_output_validate(capture)?
+fn _canonical_rgba_unchecked(valid: FinalOutputCapture) -> Result<[i64], FinalOutputError>:
     val m = valid.metadata
     var out: [i64] = []
     var y = 0
@@ -145,6 +147,11 @@ pub fn final_output_canonical_rgba(capture: FinalOutputCapture) -> Result<[i64],
     if out.len() != m.crop_width * m.crop_height * 4:
         return Err(_error("capture-error", "pixel_bytes", "canonical RGBA byte length is invalid"))
     Ok(out)
+
+pub fn final_output_canonical_rgba(capture: FinalOutputCapture) -> Result<[i64], FinalOutputError>:
+    """Return tightly packed, top-left-origin, straight-alpha sRGB RGBA bytes."""
+    val valid = final_output_validate(capture)?
+    _canonical_rgba_unchecked(valid)
 
 pub fn final_output_rgba_u8(rgba: [i64]) -> [u8]:
     """Narrow canonical RGBA channel values (0..255) to a [u8] buffer for byte hashing."""
@@ -181,10 +188,10 @@ fn compare_final_output_pixels(left: FinalOutputCapture, right: FinalOutputCaptu
         return _comparison(false, "invalid-tolerance", "fixture_id", 0, 0, 0)
     if left.metadata.crop_width != right.metadata.crop_width or left.metadata.crop_height != right.metadata.crop_height:
         return _comparison(false, "domain-mismatch", "crop", 0, 0, 0)
-    match final_output_canonical_rgba(left):
+    match _canonical_rgba_unchecked(left):
         case Err(err): return _comparison(false, "left-" + err.code, err.field, 0, 0, 0)
         case Ok(left_rgba):
-            match final_output_canonical_rgba(right):
+            match _canonical_rgba_unchecked(right):
                 case Err(err): return _comparison(false, "right-" + err.code, err.field, 0, 0, 0)
                 case Ok(right_rgba):
                     if left_rgba.len() != right_rgba.len() or left_rgba.len() != left.metadata.crop_width * left.metadata.crop_height * 4:

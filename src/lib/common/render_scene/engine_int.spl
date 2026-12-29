@@ -17,6 +17,12 @@ fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32:
     if v > hi: return hi
     v
 
+fn clamp_i64_to_i32(v: i64, lo: i64, hi: i64) -> i32:
+    """Clamp i64 value to [lo, hi] range and narrow to i32."""
+    if v < lo: return lo.to_i32()
+    if v > hi: return hi.to_i32()
+    v.to_i32()
+
 # ============================================================================
 # CORDIC-style sine table (256 entries per quadrant, scaled by 256)
 # Integer sin approximation: sin(angle_deg) * 256
@@ -55,7 +61,7 @@ fn int_sin_256(angle_deg: i32) -> i32:
 
 fn int_cos_256(angle_deg: i32) -> i32:
     """Integer cosine approximation. Returns cos(angle) * 256."""
-    int_sin_256(angle_deg + 90)
+    int_sin_256((angle_deg % 360) + 90)
 
 # ============================================================================
 # IntEffectEngine
@@ -104,9 +110,9 @@ impl EffectEngine for IntEffectEngine:
         val av = (a & 0xFFu32).to_i64()
         val bv = (b & 0xFFu32).to_i64()
         if t_den == 0:
-            return (av & 0xFF).to_u32()
+            return av.to_u32()
         val result = av + ((bv - av) * t_num.to_i64()) / t_den.to_i64()
-        (result & 0xFF).to_u32()
+        clamp_i64_to_i32(result, 0, 255).to_u32()
 
     fn gradient_color(c1: u32, c2: u32, position: i32, total: i32) -> u32:
         """Compute gradient color at position/total using per-channel lerp."""
@@ -125,48 +131,51 @@ impl EffectEngine for IntEffectEngine:
         """
         if ring_count <= 0:
             return 0
-        val num = base_alpha * (ring_count - ring)
-        val den = ring_count * ring_count
+        val rc = ring_count.to_i64()
+        val num = base_alpha.to_i64() * (rc - ring.to_i64())
+        val den = rc * rc
         if den == 0:
             return 0
         val result = num / den
-        clamp_i32(result, 0, 255)
+        clamp_i64_to_i32(result, 0, 255)
 
     fn filter_brightness(r: i32, g: i32, b: i32, amount: i32) -> [i32]:
         """Adjust brightness. amount is 8.8 fixed-point (256 = 1.0 = no change)."""
-        val out_r = clamp_i32((r * amount) / 256, 0, 255)
-        val out_g = clamp_i32((g * amount) / 256, 0, 255)
-        val out_b = clamp_i32((b * amount) / 256, 0, 255)
+        val amt = amount.to_i64()
+        val out_r = clamp_i64_to_i32((r.to_i64() * amt) / 256, 0, 255)
+        val out_g = clamp_i64_to_i32((g.to_i64() * amt) / 256, 0, 255)
+        val out_b = clamp_i64_to_i32((b.to_i64() * amt) / 256, 0, 255)
         [out_r, out_g, out_b]
 
     fn filter_contrast(channel: i32, amount: i32) -> i32:
         """Adjust contrast. amount is 8.8 fixed-point (256 = 1.0 = no change)."""
-        clamp_i32(((channel - 128) * amount) / 256 + 128, 0, 255)
+        clamp_i64_to_i32(((channel.to_i64() - 128) * amount.to_i64()) / 256 + 128, 0, 255)
 
     fn filter_grayscale(r: i32, g: i32, b: i32, amount: i32) -> [i32]:
         """Convert to grayscale using BT.709 integer coefficients.
         amount is 8.8 fixed-point: 256 = full grayscale, 0 = no change.
         """
+        val ri = r.to_i64()
+        val gi = g.to_i64()
+        val bi = b.to_i64()
+        val amt = amount.to_i64()
         # BT.709 luminance: (r * 54 + g * 183 + b * 18) / 255
-        val lum = (r * 54 + g * 183 + b * 18) / 255
+        val lum = (ri * 54 + gi * 183 + bi * 18) / 255
         # Blend between original and grayscale by amount/256
-        val out_r = clamp_i32(r + ((lum - r) * amount) / 256, 0, 255)
-        val out_g = clamp_i32(g + ((lum - g) * amount) / 256, 0, 255)
-        val out_b = clamp_i32(b + ((lum - b) * amount) / 256, 0, 255)
+        val out_r = clamp_i64_to_i32(ri + ((lum - ri) * amt) / 256, 0, 255)
+        val out_g = clamp_i64_to_i32(gi + ((lum - gi) * amt) / 256, 0, 255)
+        val out_b = clamp_i64_to_i32(bi + ((lum - bi) * amt) / 256, 0, 255)
         [out_r, out_g, out_b]
 
     fn filter_hue_rotate(r: i32, g: i32, b: i32, angle_deg: i32) -> [i32]:
         """Rotate hue by angle_deg degrees using integer sin/cos approximation.
         Uses the standard hue rotation matrix in the RGB color space.
         """
-        # Hue rotation matrix (all values scaled by 256):
-        # The matrix is:
-        #   [ 0.213 + 0.787*cos - 0.213*sin,  0.715 - 0.715*cos - 0.715*sin,  0.072 - 0.072*cos + 0.928*sin ]
-        #   [ 0.213 - 0.213*cos + 0.143*sin,  0.715 + 0.285*cos + 0.140*sin,  0.072 - 0.072*cos - 0.283*sin ]
-        #   [ 0.213 - 0.213*cos - 0.787*sin,  0.715 - 0.715*cos + 0.715*sin,  0.072 + 0.928*cos + 0.072*sin ]
-        # All coefficients scaled by 256 and using integer sin/cos * 256
-        val cos_v = int_cos_256(angle_deg)  # cos * 256
-        val sin_v = int_sin_256(angle_deg)  # sin * 256
+        val cos_v = int_cos_256(angle_deg).to_i64()  # cos * 256
+        val sin_v = int_sin_256(angle_deg).to_i64()  # sin * 256
+        val ri = r.to_i64()
+        val gi = g.to_i64()
+        val bi = b.to_i64()
 
         # Pre-compute matrix elements * 256 * 256 (we'll divide by 256*256 = 65536)
         # Row 0
@@ -182,24 +191,28 @@ impl EffectEngine for IntEffectEngine:
         val m21 = 183 * 256 - 183 * cos_v + 183 * sin_v
         val m22 = 18 * 256 + 237 * cos_v + 18 * sin_v
 
-        val out_r = clamp_i32((r * m00 + g * m01 + b * m02) / 65536, 0, 255)
-        val out_g = clamp_i32((r * m10 + g * m11 + b * m12) / 65536, 0, 255)
-        val out_b = clamp_i32((r * m20 + g * m21 + b * m22) / 65536, 0, 255)
+        val out_r = clamp_i64_to_i32((ri * m00 + gi * m01 + bi * m02) / 65536, 0, 255)
+        val out_g = clamp_i64_to_i32((ri * m10 + gi * m11 + bi * m12) / 65536, 0, 255)
+        val out_b = clamp_i64_to_i32((ri * m20 + gi * m21 + bi * m22) / 65536, 0, 255)
         [out_r, out_g, out_b]
 
     fn filter_sepia(r: i32, g: i32, b: i32, amount: i32) -> [i32]:
         """Apply sepia tone using integer matrix coefficients scaled by 256.
         amount is 8.8 fixed-point: 256 = full sepia, 0 = no change.
         """
+        val ri = r.to_i64()
+        val gi = g.to_i64()
+        val bi = b.to_i64()
+        val amt = amount.to_i64()
         # Sepia matrix (coefficients * 256):
         # [0.393, 0.769, 0.189]   -> [101, 197, 48]
         # [0.349, 0.686, 0.168]   -> [89, 176, 43]
         # [0.272, 0.534, 0.131]   -> [70, 137, 34]
-        val sep_r = clamp_i32((r * 101 + g * 197 + b * 48) / 256, 0, 255)
-        val sep_g = clamp_i32((r * 89 + g * 176 + b * 43) / 256, 0, 255)
-        val sep_b = clamp_i32((r * 70 + g * 137 + b * 34) / 256, 0, 255)
+        val sep_r = clamp_i64_to_i32((ri * 101 + gi * 197 + bi * 48) / 256, 0, 255).to_i64()
+        val sep_g = clamp_i64_to_i32((ri * 89 + gi * 176 + bi * 43) / 256, 0, 255).to_i64()
+        val sep_b = clamp_i64_to_i32((ri * 70 + gi * 137 + bi * 34) / 256, 0, 255).to_i64()
         # Blend between original and sepia by amount/256
-        val out_r = clamp_i32(r + ((sep_r - r) * amount) / 256, 0, 255)
-        val out_g = clamp_i32(g + ((sep_g - g) * amount) / 256, 0, 255)
-        val out_b = clamp_i32(b + ((sep_b - b) * amount) / 256, 0, 255)
+        val out_r = clamp_i64_to_i32(ri + ((sep_r - ri) * amt) / 256, 0, 255)
+        val out_g = clamp_i64_to_i32(gi + ((sep_g - gi) * amt) / 256, 0, 255)
+        val out_b = clamp_i64_to_i32(bi + ((sep_b - bi) * amt) / 256, 0, 255)
         [out_r, out_g, out_b]

@@ -107,6 +107,7 @@ fn _native_glyph_contract_resolve_validated_blob(text: text,
     # identically here and in the measurement lane.
     var gids: [i64] = []
     var advances: [i64] = []
+    var meta: [i64] = [0; 20]
     var index: i64 = 0
     for ch in text:
         val cp = ch.char_code_at(0)
@@ -115,10 +116,11 @@ fn _native_glyph_contract_resolve_validated_blob(text: text,
         val gid = sfnt_cmap_glyph_id(font, cp as u32)
         if gid == 0:
             return Err("native-glyph-contract-unsupported-shaping")
-        var meta: [i64] = [0; 20]
+        meta[7] = 0
+        meta[18] = 0
         sfnt_glyph_advance_into(blob, _NATIVE_GLYPH_SELECTOR_INDEX,
             gid as i64, size_px, meta)
-        if meta[7] != _NATIVE_GLYPH_ADVANCE_COOKIE:
+        if meta[7] != _NATIVE_GLYPH_ADVANCE_COOKIE or meta[18] <= 0:
             return Err("native-glyph-contract-unsupported-shaping")
         gids.push(gid as i64)
         advances.push(meta[18])
@@ -138,7 +140,14 @@ fn _native_glyph_contract_resolve_validated_blob(text: text,
             advance_milli_px: advances[index],
             kern_after_milli_px: kern_after,
             pen_milli_px: pen))
-        pen = pen + advances[index] + kern_after
+        val adv = advances[index]
+        if adv > 9223372036854775807 - pen:
+            return Err("native-glyph-contract-pen-overflow")
+        val next_base = pen + adv
+        if (kern_after > 0 and kern_after > 9223372036854775807 - next_base) or
+            (kern_after < 0 and kern_after < (-9223372036854775807 - 1) - next_base):
+            return Err("native-glyph-contract-pen-overflow")
+        pen = next_base + kern_after
         index = index + 1
     Ok(NativeGlyphContractSubset(
         format: NATIVE_GLYPH_CONTRACT_FORMAT,
@@ -163,9 +172,11 @@ pub fn native_glyph_contract_resolve_bytes(text: text,
     work happens here."""
     val identity = _native_glyph_contract_preflight_inputs(
         text, candidate, size_px, flags)?
+    if blob.len() != NATIVE_GLYPH_CONTRACT_FONT_BYTES:
+        return Err("native-glyph-contract-font-bytes-invalid")
     val cand_path: text = candidate.local_path
     val validation = validate_selected_font_asset(cand_path, blob)
-    if not validation.valid or blob.len() != NATIVE_GLYPH_CONTRACT_FONT_BYTES:
+    if not validation.valid:
         return Err("native-glyph-contract-font-bytes-invalid")
     _native_glyph_contract_resolve_validated_blob(text, identity, blob, size_px)
 
@@ -230,7 +241,13 @@ fn native_glyph_contract_preflight(
             val prior_pen: i64 = prior.pen_milli_px
             if cluster <= prior.cluster:
                 return Err("native-glyph-contract-preflight-cluster-regression")
-            if pen != prior_pen + prior_advance + prior_kern:
+            if prior_advance > 9223372036854775807 - prior_pen:
+                return Err("native-glyph-contract-preflight-pen-divergence")
+            val expected_base = prior_pen + prior_advance
+            if (prior_kern > 0 and prior_kern > 9223372036854775807 - expected_base) or
+                (prior_kern < 0 and prior_kern < (-9223372036854775807 - 1) - expected_base):
+                return Err("native-glyph-contract-preflight-pen-divergence")
+            if pen != expected_base + prior_kern:
                 return Err("native-glyph-contract-preflight-pen-divergence")
         index = index + 1
     Ok(subset)

@@ -52,6 +52,8 @@ fn _sort_back_to_front(proxies: [HitProxy2D]) -> [HitProxy2D]:
         j = j + 1
     out
 
+val SIMPLE_2D_HIT_GRID_MAX_CELLS: i64 = 16777216
+
 fn simple_2d_hit_grid_rasterize(proxies: [HitProxy2D], width: i32, height: i32) -> HitGridU32:
     """CPU software-backend rasterizer for the GPU ID-buffer hit-test kernel
     `simple_2d_hit_grid_u32`. Every visible, enabled, hit-testable proxy
@@ -59,8 +61,14 @@ fn simple_2d_hit_grid_rasterize(proxies: [HitProxy2D], width: i32, height: i32) 
     node id across its half-open AABB clipped to the grid extent, processed
     bottom-to-front so overlapping proxies resolve to the topmost by the
     core's flattened paint key -- the same rule hit_stack applies."""
+    if width <= 0 or height <= 0:
+        return HitGridU32(width: 0, height: 0, cells: [])
+    val w64 = width.to_i64()
+    val h64 = height.to_i64()
+    if w64 > SIMPLE_2D_HIT_GRID_MAX_CELLS / h64:
+        return HitGridU32(width: 0, height: 0, cells: [])
+    val total = w64 * h64
     var cells: [i64] = []
-    val total = (width * height) as i64
     var fill_i: i64 = 0
     while fill_i < total:
         cells.push(SIMPLE_2D_HIT_GRID_MISS)
@@ -83,11 +91,17 @@ fn simple_2d_hit_grid_rasterize(proxies: [HitProxy2D], width: i32, height: i32) 
             var bottom = p.bottom
             if bottom > height:
                 bottom = height
-            var py = top
-            while py < bottom:
-                var px = left
-                while px < right:
-                    cells[(py * width + px) as i64] = p.node_id
+            var py = top.to_i64()
+            val py_end = bottom.to_i64()
+            val px_start = left.to_i64()
+            val px_end = right.to_i64()
+            while py < py_end:
+                val row_off = py * w64
+                var px = px_start
+                while px < px_end:
+                    val idx = row_off + px
+                    if idx >= 0 and idx < total:
+                        cells[idx] = p.node_id
                     px = px + 1
                 py = py + 1
         oi = oi + 1
@@ -97,9 +111,14 @@ fn simple_2d_hit_grid_query(grid: HitGridU32, x: i32, y: i32) -> i64:
     """Single texel read: the Stage B replacement for hit_stack's proxy
     walk. Out-of-bounds coordinates and untouched cells both read back as
     SIMPLE_2D_HIT_GRID_MISS."""
+    if grid.width <= 0 or grid.height <= 0:
+        return SIMPLE_2D_HIT_GRID_MISS
     if x < 0 or x >= grid.width or y < 0 or y >= grid.height:
         return SIMPLE_2D_HIT_GRID_MISS
-    grid.cells[(y * grid.width + x) as i64]
+    val idx = y.to_i64() * grid.width.to_i64() + x.to_i64()
+    if idx < 0 or idx >= grid.cells.len():
+        return SIMPLE_2D_HIT_GRID_MISS
+    grid.cells[idx]
 
 export SIMPLE_2D_HIT_GRID_MISS
 export HitGridU32
