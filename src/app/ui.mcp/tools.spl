@@ -10,6 +10,9 @@ use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
 use common.ui.state.{init_state}
 
 use std.io_runtime.{file_exists}
+use std.common.code_mode.contracts.{ToolDescriptorV1, ToolCatalogSnapshotV1, cm_tool_descriptor_from_mcp}
+use std.common.code_mode.catalog.{cm_catalog_build}
+use std.common.code_mode.mcp_adapter.{cm_handle_mcp_tool_call, cm_json_extract_str}
 
 # =========================================================================
 # MCP Tool Definitions
@@ -195,3 +198,57 @@ fn search_widget_path(doc: SdnDocument, path: text, target_id: text) -> text:
             has_more = false
 
     return ""
+
+# =========================================================================
+# Code Mode Integration (std.common.code_mode)
+# =========================================================================
+
+pub fn ui_mcp_code_mode_snapshot() -> ToolCatalogSnapshotV1:
+    val rb = "}"
+    var descs: [ToolDescriptorV1] = []
+    descs.push(cm_tool_descriptor_from_mcp("ui-mcp", "ui", "ui_render_file", "Parse and render a .ui.sdn file, returning a widget tree summary.", "{\"type\":\"object\",\"properties\":{},\"required\":[]}", true, false, true, false, ["ui"]))
+    descs.push(cm_tool_descriptor_from_mcp("ui-mcp", "ui", "ui_list_widgets", "List all widget IDs with their types.", "{\"type\":\"object\",\"properties\":{},\"required\":[]}", true, false, true, false, ["ui"]))
+    descs.push(cm_tool_descriptor_from_mcp("ui-mcp", "ui", "ui_get_state", "Get the current UI state (mode, focused widget, visible widgets).", "{\"type\":\"object\",\"properties\":{},\"required\":[]}", true, false, true, false, ["ui"]))
+    descs.push(cm_tool_descriptor_from_mcp("ui-mcp", "ui", "ui_set_widget", "Modify a widget property by writing to the .ui.sdn file.", "{\"type\":\"object\",\"properties\":{\"widget_id\":{\"type\":\"string\"},\"prop\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}" + rb + ",\"required\":[\"widget_id\",\"prop\",\"value\"]}", false, false, false, false, ["ui"]))
+    descs.push(cm_tool_descriptor_from_mcp("ui-mcp", "ui", "ui_add_widget", "Add a new widget to a parent container.", "{\"type\":\"object\",\"properties\":{\"parent_id\":{\"type\":\"string\"},\"widget_type\":{\"type\":\"string\"},\"widget_id\":{\"type\":\"string\"}" + rb + ",\"required\":[\"parent_id\",\"widget_type\",\"widget_id\"]}", false, false, false, false, ["ui"]))
+    descs.push(cm_tool_descriptor_from_mcp("ui-mcp", "ui", "ui_send_event", "Simulate a UI event (key press or action).", "{\"type\":\"object\",\"properties\":{\"event_type\":{\"type\":\"string\"},\"event_data\":{\"type\":\"string\"}" + rb + ",\"required\":[\"event_type\"]}", false, false, false, false, ["ui"]))
+    cm_catalog_build("ui-mcp-v1", "policy-v1", "ws:default", descs)
+
+# reason: Code Mode broker policy flag (read-only default vs explicit mutating) at UI MCP adapter boundary
+@allow(primitive_api)
+pub fn ui_mcp_handle_code_mode(
+    tools: McpUiTools,
+    tool_name: text,
+    args_raw: text,
+    allow_mutating: bool
+) -> Result<text, text>:
+    val snap = ui_mcp_code_mode_snapshot()
+    val dispatch_cb = fn(inner_name: text, inner_args: text) -> Result<text, text>:
+        if inner_name == "ui_render_file":
+            return tools.ui_render_file()
+        if inner_name == "ui_list_widgets":
+            return tools.ui_list_widgets()
+        if inner_name == "ui_get_state":
+            return tools.ui_get_state()
+        if inner_name == "ui_set_widget":
+            return tools.ui_set_widget(
+                cm_json_extract_str(inner_args, "widget_id"),
+                cm_json_extract_str(inner_args, "prop"),
+                cm_json_extract_str(inner_args, "value")
+            )
+        if inner_name == "ui_add_widget":
+            return tools.ui_add_widget(
+                cm_json_extract_str(inner_args, "parent_id"),
+                cm_json_extract_str(inner_args, "widget_type"),
+                cm_json_extract_str(inner_args, "widget_id")
+            )
+        if inner_name == "ui_send_event":
+            return tools.ui_send_event(
+                cm_json_extract_str(inner_args, "event_type"),
+                cm_json_extract_str(inner_args, "event_data")
+            )
+        Err("unknown ui mcp tool: " + inner_name)
+    cm_handle_mcp_tool_call(snap, tool_name, args_raw, dispatch_cb, allow_mutating)
+
+export ui_mcp_code_mode_snapshot
+export ui_mcp_handle_code_mode

@@ -1,0 +1,480 @@
+#![allow(primitive_api)]
+# reason: Code Mode broker execution state and step records expose line numbers, call counts, and closed/valid booleans.
+# Common Code Mode Broker & Safe Read-Only Program Evaluator
+#
+# Enforces authorization, catalog revision pinning, read-only default gating,
+# call/byte budgets, cancellation, and per-call receipts at the effect boundary.
+#
+# Supports executing sequential Simple Code Mode workflows that compose
+# existing MCP/CLI/plugin handlers in-process without spawning child
+# interpreters per tool call:
+#
+#   use tools.core.{ToolError}
+#   use tools.simple.{simple_read, simple_symbols}
+#   val a = simple_read({"path": "README.md"})?
+#   val b = simple_symbols({"file": "src/main.spl"})?
+#   return b
+
+use std.common.code_mode.contracts.{
+    ToolDescriptorV1, ToolCatalogSnapshotV1, ToolInvokeContextV1,
+    ToolInvokeRequestV1, ToolResultV1, ToolCallReceiptV1,
+    ToolResultErrorClass, ToolApprovalClass,
+    CodeModeRunLimitsV1, CodeModeRunReceiptV1,
+    cm_effect_name, cm_effect_is_read_only, cm_clamp_limits, cm_default_limits,
+    cm_tool_result_ok, cm_tool_result_err, cm_error_class_name
+}
+use std.common.code_mode.catalog.{cm_catalog_find, cm_descriptor_is_authorized}
+
+pub struct CodeModeStepV1:
+    bind_var: text
+    tool_ref: text
+    args_expr: text
+    line_no: i64
+
+pub struct CodeModeProgramV1:
+    valid: bool
+    error_class: ToolResultErrorClass
+    error_message: text
+    imports: [text]
+    steps: [CodeModeStepV1]
+    return_expr: text
+
+# --- Broker dispatch with live grant & revision enforcement ---
+
+pub class CodeModeBroker:
+    snapshot: ToolCatalogSnapshotV1
+    dispatcher: fn(text, text) -> Result<text, text>
+    closed: bool
+    call_count: i64
+    receipts: [ToolCallReceiptV1]
+
+    static fn create(
+        snapshot: ToolCatalogSnapshotV1,
+        dispatcher: fn(text, text) -> Result<text, text>
+    ) -> CodeModeBroker:
+        CodeModeBroker(
+            snapshot: snapshot,
+            dispatcher: dispatcher,
+            closed: false,
+            call_count: 0,
+            receipts: []
+        )
+
+    me close():
+        self.closed = true
+
+    me invoke(req: ToolInvokeRequestV1, limits: CodeModeRunLimitsV1) -> ToolResultV1:
+        val ctx = req.context
+        if self.closed:
+            return cm_tool_result_err(ToolResultErrorClass.Cancelled, "broker dispatch gate is closed")
+        if ctx.cancelled:
+            self.closed = true
+            return cm_tool_result_err(ToolResultErrorClass.Cancelled, "request cancelled before dispatch")
+        if ctx.catalog_revision != "" and ctx.catalog_revision != self.snapshot.revision:
+            return cm_tool_result_err(
+                ToolResultErrorClass.StaleCatalog,
+                "stale catalog revision: expected " + ctx.catalog_revision + ", current " + self.snapshot.revision
+            )
+        if ctx.workspace_handle != "" and self.snapshot.workspace_handle != "" and ctx.workspace_handle != self.snapshot.workspace_handle:
+            return cm_tool_result_err(
+                ToolResultErrorClass.PolicyDenied,
+                "workspace handle mismatch: " + ctx.workspace_handle
+            )
+        val max_calls = if limits.max_calls > 0: limits.max_calls else: 32
+        if self.call_count >= max_calls:
+            return cm_tool_result_err(
+                ToolResultErrorClass.BudgetExceeded,
+                "call budget exceeded: max_calls=" + "{max_calls}"
+            )
+
+        val desc_opt = cm_catalog_find(self.snapshot, req.tool_id)
+        match desc_opt:
+            case None:
+                return cm_tool_result_err(
+                    ToolResultErrorClass.ValidationError,
+                    "unknown tool in pinned catalog: " + req.tool_id
+                )
+            case Some(desc):
+                if not cm_descriptor_is_authorized(desc, ctx.granted_scopes, ctx.allow_mutating):
+                    val reason = if not ctx.allow_mutating and not cm_effect_is_read_only(desc.effect):
+                        "policy denied: tool '" + desc.operation_id + "' has effect '" + cm_effect_name(desc.effect) + "' under read-only profile"
+                    else:
+                        "policy denied: missing required grants for tool '" + desc.operation_id + "'"
+                    val err_cls = match desc.approval:
+                        case ToolApprovalClass.ExplicitApproval: ToolResultErrorClass.ApprovalRequired
+                        case ToolApprovalClass.SingleUseGrant: ToolResultErrorClass.ApprovalRequired
+                        case _: ToolResultErrorClass.PolicyDenied
+                    self.receipts.push(ToolCallReceiptV1(
+                        run_id: ctx.correlation_id,
+                        call_index: self.call_count,
+                        tool_id: desc.operation_id,
+                        provider_instance_id: desc.provider_instance_id,
+                        catalog_revision: self.snapshot.revision,
+                        status: "denied",
+                        error_class: err_cls,
+                        result_bytes: 0,
+                        truncated: false
+                    ))
+                    return cm_tool_result_err(err_cls, reason)
+
+                self.call_count = self.call_count + 1
+                val call_idx = self.call_count
+                val dispatch_fn = self.dispatcher
+                val outcome = dispatch_fn(desc.binding_ref, req.arguments_json)
+                match outcome:
+                    case Ok(payload):
+                        val byte_cap = if limits.max_output_bytes > 0 and limits.max_output_bytes < desc.max_result_bytes:
+                            limits.max_output_bytes
+                        else:
+                            desc.max_result_bytes
+                        val res = cm_tool_result_ok(payload, "", byte_cap)
+                        self.receipts.push(ToolCallReceiptV1(
+                            run_id: ctx.correlation_id,
+                            call_index: call_idx,
+                            tool_id: desc.operation_id,
+                            provider_instance_id: desc.provider_instance_id,
+                            catalog_revision: self.snapshot.revision,
+                            status: "ok",
+                            error_class: ToolResultErrorClass.Ok,
+                            result_bytes: res.byte_count,
+                            truncated: res.truncated
+                        ))
+                        return res
+                    case Err(err_msg):
+                        self.receipts.push(ToolCallReceiptV1(
+                            run_id: ctx.correlation_id,
+                            call_index: call_idx,
+                            tool_id: desc.operation_id,
+                            provider_instance_id: desc.provider_instance_id,
+                            catalog_revision: self.snapshot.revision,
+                            status: "error",
+                            error_class: ToolResultErrorClass.ToolFailure,
+                            result_bytes: err_msg.byte_len(),
+                            truncated: false
+                        ))
+                        return cm_tool_result_err(ToolResultErrorClass.ToolFailure, err_msg)
+
+# --- Lightweight Code Mode Simple program validator & parser ---
+
+fn _cm_find_byte(s: text, target: i64) -> i64:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        if s.byte_at(i) == target:
+            return i
+        i = i + 1
+    -1
+
+fn _cm_rfind_byte(s: text, target: i64) -> i64:
+    var i = s.byte_len() - 1
+    while i >= 0:
+        if s.byte_at(i) == target:
+            return i
+        i = i - 1
+    -1
+
+fn _cm_strip_trailing_qmark(s: text) -> text:
+    val t = s.trim()
+    if t.ends_with("?"):
+        return t.substring(0, t.byte_len() - 1).trim()
+    t
+
+fn _cm_parse_call_expr(expr: text) -> (bool, text, text):
+    val cleaned = _cm_strip_trailing_qmark(expr)
+    val lparen = _cm_find_byte(cleaned, 40)
+    val rparen = _cm_rfind_byte(cleaned, 41)
+    if lparen <= 0 or rparen <= lparen:
+        return (false, "", "")
+    val callee = cleaned.substring(0, lparen).trim()
+    val raw_args = cleaned.substring(lparen + 1, rparen).trim()
+    val args_json = if raw_args == "": "{}" else: raw_args
+    (true, callee, args_json)
+
+pub fn cm_parse_and_validate_program(
+    source: text,
+    snapshot: ToolCatalogSnapshotV1,
+    limits: CodeModeRunLimitsV1
+) -> CodeModeProgramV1:
+    val max_src = if limits.max_source_bytes > 0: limits.max_source_bytes else: 32768
+    if source.byte_len() > max_src:
+        return CodeModeProgramV1(
+            valid: false,
+            error_class: ToolResultErrorClass.BudgetExceeded,
+            error_message: "source exceeds max_source_bytes (" + "{max_src}" + ")",
+            imports: [],
+            steps: [],
+            return_expr: ""
+        )
+    if source.trim() == "":
+        return CodeModeProgramV1(
+            valid: false,
+            error_class: ToolResultErrorClass.ValidationError,
+            error_message: "empty code_mode source",
+            imports: [],
+            steps: [],
+            return_expr: ""
+        )
+
+    var imports: [text] = []
+    var steps: [CodeModeStepV1] = []
+    var return_expr = ""
+    val lines = source.split("\n")
+    var line_no: i64 = 0
+    for raw_line in lines:
+        line_no = line_no + 1
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line.starts_with("extern "):
+            return CodeModeProgramV1(
+                valid: false,
+                error_class: ToolResultErrorClass.PolicyDenied,
+                error_message: "line " + "{line_no}" + ": extern declarations are disallowed in Code Mode",
+                imports: imports,
+                steps: steps,
+                return_expr: ""
+            )
+        if line.starts_with("use "):
+            val mod_spec = line.substring(4).trim()
+            if not mod_spec.starts_with("tools."):
+                return CodeModeProgramV1(
+                    valid: false,
+                    error_class: ToolResultErrorClass.PolicyDenied,
+                    error_message: "line " + "{line_no}" + ": disallowed import '" + mod_spec + "' (only tools.* imports are admitted)",
+                    imports: imports,
+                    steps: steps,
+                    return_expr: ""
+                )
+            imports.push(mod_spec)
+            continue
+        if line.starts_with("fn main("):
+            continue
+        if line.starts_with("return "):
+            return_expr = line.substring(7).trim()
+            continue
+        if line.starts_with("Ok(") and line.ends_with(")"):
+            return_expr = line.substring(3, line.byte_len() - 1).trim()
+            continue
+        if line.starts_with("val ") or line.starts_with("var "):
+            val rest = line.substring(4).trim()
+            val eq_idx = _cm_find_byte(rest, 61)
+            if eq_idx <= 0:
+                return CodeModeProgramV1(
+                    valid: false,
+                    error_class: ToolResultErrorClass.ValidationError,
+                    error_message: "line " + "{line_no}" + ": expected '=' in binding",
+                    imports: imports,
+                    steps: steps,
+                    return_expr: ""
+                )
+            val lhs = rest.substring(0, eq_idx).trim()
+            val rhs = rest.substring(eq_idx + 1).trim()
+            val parsed = _cm_parse_call_expr(rhs)
+            if not parsed.0:
+                return CodeModeProgramV1(
+                    valid: false,
+                    error_class: ToolResultErrorClass.ValidationError,
+                    error_message: "line " + "{line_no}" + ": expected tool call expression on right-hand side",
+                    imports: imports,
+                    steps: steps,
+                    return_expr: ""
+                )
+            val callee = parsed.1
+            val args_expr = parsed.2
+            match cm_catalog_find(snapshot, callee):
+                case None:
+                    return CodeModeProgramV1(
+                        valid: false,
+                        error_class: ToolResultErrorClass.ValidationError,
+                        error_message: "line " + "{line_no}" + ": unresolved tool '" + callee + "' in catalog " + snapshot.revision,
+                        imports: imports,
+                        steps: steps,
+                        return_expr: ""
+                    )
+                case Some(_):
+                    steps.push(CodeModeStepV1(bind_var: lhs, tool_ref: callee, args_expr: args_expr, line_no: line_no))
+                    return_expr = lhs
+            continue
+        # Bare call statement
+        val bare = _cm_parse_call_expr(line)
+        if bare.0:
+            val callee = bare.1
+            val args_expr = bare.2
+            match cm_catalog_find(snapshot, callee):
+                case None:
+                    return CodeModeProgramV1(
+                        valid: false,
+                        error_class: ToolResultErrorClass.ValidationError,
+                        error_message: "line " + "{line_no}" + ": unresolved tool '" + callee + "' in catalog " + snapshot.revision,
+                        imports: imports,
+                        steps: steps,
+                        return_expr: ""
+                    )
+                case Some(_):
+                    steps.push(CodeModeStepV1(bind_var: "_last", tool_ref: callee, args_expr: args_expr, line_no: line_no))
+                    return_expr = "_last"
+            continue
+        return_expr = line
+
+    val max_calls = if limits.max_calls > 0: limits.max_calls else: 32
+    if steps.len() > max_calls:
+        return CodeModeProgramV1(
+            valid: false,
+            error_class: ToolResultErrorClass.BudgetExceeded,
+            error_message: "program invokes " + "{steps.len()}" + " calls, exceeding max_calls=" + "{max_calls}",
+            imports: imports,
+            steps: steps,
+            return_expr: return_expr
+        )
+    CodeModeProgramV1(
+        valid: true,
+        error_class: ToolResultErrorClass.Ok,
+        error_message: "",
+        imports: imports,
+        steps: steps,
+        return_expr: return_expr
+    )
+
+fn _cm_resolve_var(names: [text], values: [text], key: text) -> text?:
+    var i = names.len() - 1
+    while i >= 0:
+        if names[i] == key:
+            return Some(values[i])
+        i = i - 1
+    None
+
+pub fn cm_broker_run_program(
+    broker: CodeModeBroker,
+    source: text,
+    run_args_json: text,
+    ctx: ToolInvokeContextV1,
+    requested_limits: CodeModeRunLimitsV1
+) -> CodeModeRunReceiptV1:
+    val limits = cm_clamp_limits(requested_limits, cm_default_limits())
+    if ctx.cancelled:
+        broker.close()
+        return CodeModeRunReceiptV1(
+            run_id: ctx.correlation_id,
+            catalog_revision: broker.snapshot.revision,
+            workspace_handle: broker.snapshot.workspace_handle,
+            status: "cancelled",
+            error_class: ToolResultErrorClass.Cancelled,
+            error_message: "run cancelled before admission",
+            engine: "simple-code-mode-v1",
+            worker_placement: "in_process",
+            calls: broker.receipts,
+            output_json: "",
+            output_text: "",
+            truncated: false
+        )
+    if ctx.catalog_revision != "" and ctx.catalog_revision != broker.snapshot.revision:
+        broker.close()
+        return CodeModeRunReceiptV1(
+            run_id: ctx.correlation_id,
+            catalog_revision: broker.snapshot.revision,
+            workspace_handle: broker.snapshot.workspace_handle,
+            status: "stale_catalog",
+            error_class: ToolResultErrorClass.StaleCatalog,
+            error_message: "stale catalog revision: expected " + ctx.catalog_revision + ", current " + broker.snapshot.revision + "; refresh with code_search",
+            engine: "simple-code-mode-v1",
+            worker_placement: "in_process",
+            calls: broker.receipts,
+            output_json: "",
+            output_text: "",
+            truncated: false
+        )
+
+    val prog = cm_parse_and_validate_program(source, broker.snapshot, limits)
+    if not prog.valid:
+        broker.close()
+        return CodeModeRunReceiptV1(
+            run_id: ctx.correlation_id,
+            catalog_revision: broker.snapshot.revision,
+            workspace_handle: broker.snapshot.workspace_handle,
+            status: cm_error_class_name(prog.error_class),
+            error_class: prog.error_class,
+            error_message: prog.error_message,
+            engine: "simple-code-mode-v1",
+            worker_placement: "in_process",
+            calls: broker.receipts,
+            output_json: "",
+            output_text: "",
+            truncated: false
+        )
+
+    var var_names: [text] = []
+    var var_values: [text] = []
+    var_names.push("args")
+    var_values.push(if run_args_json == "": "{}" else: run_args_json)
+
+    var any_truncated = false
+    for step in prog.steps:
+        var resolved_args = step.args_expr
+        if not resolved_args.starts_with("{"):
+            match _cm_resolve_var(var_names, var_values, resolved_args):
+                case Some(v):
+                    resolved_args = v
+                case None:
+                    resolved_args = "{}"
+        val req = ToolInvokeRequestV1(
+            tool_id: step.tool_ref,
+            arguments_json: resolved_args,
+            context: ctx
+        )
+        val res = broker.invoke(req, limits)
+        if not res.ok:
+            broker.close()
+            return CodeModeRunReceiptV1(
+                run_id: ctx.correlation_id,
+                catalog_revision: broker.snapshot.revision,
+                workspace_handle: broker.snapshot.workspace_handle,
+                status: cm_error_class_name(res.error_class),
+                error_class: res.error_class,
+                error_message: res.error_message,
+                engine: "simple-code-mode-v1",
+                worker_placement: "in_process",
+                calls: broker.receipts,
+                output_json: "",
+                output_text: "",
+                truncated: res.truncated
+            )
+        if res.truncated:
+            any_truncated = true
+        var_names.push(step.bind_var)
+        var_values.push(res.text_content)
+
+    # Resolve final output expression
+    var final_text = ""
+    val ret_key = prog.return_expr.trim()
+    if ret_key != "":
+        match _cm_resolve_var(var_names, var_values, ret_key):
+            case Some(v):
+                final_text = v
+            case None:
+                final_text = ret_key
+    elif var_values.len() > 1:
+        final_text = var_values[var_values.len() - 1]
+
+    var out_truncated = any_truncated
+    if final_text.byte_len() > limits.max_output_bytes:
+        final_text = final_text.substring(0, limits.max_output_bytes)
+        out_truncated = true
+
+    broker.close()
+    CodeModeRunReceiptV1(
+        run_id: ctx.correlation_id,
+        catalog_revision: broker.snapshot.revision,
+        workspace_handle: broker.snapshot.workspace_handle,
+        status: "ok",
+        error_class: ToolResultErrorClass.Ok,
+        error_message: "",
+        engine: "simple-code-mode-v1",
+        worker_placement: "in_process",
+        calls: broker.receipts,
+        output_json: "",
+        output_text: final_text,
+        truncated: out_truncated
+    )
+
+export CodeModeStepV1, CodeModeProgramV1, CodeModeBroker
+export cm_parse_and_validate_program, cm_broker_run_program

@@ -1,0 +1,94 @@
+# Main Simple MCP Server — Code Mode Adapter
+#
+# Lazy-loaded only when `--tool-set=code-mode` / `--code-mode` /
+# `SIMPLE_MCP_CODE_MODE=1` is active or when `code_search` / `code_describe` /
+# `code_run` is invoked. Projects the full `tool_table` into the shared
+# `ToolCatalogSnapshotV1` and routes `code_run` calls back into the existing
+# `dispatch_tool` handler without spawning child interpreters per call.
+
+use .main_lazy_json.{make_tool_result, make_tool_error}
+use .tool_table.{get_tool_table}
+use .main_dispatch.{dispatch_tool}
+use std.common.code_mode.contracts.{
+    ToolDescriptorV1, ToolCatalogSnapshotV1, ToolPlacement,
+    cm_tool_descriptor_from_mcp
+}
+use std.common.code_mode.catalog.{cm_catalog_build}
+use std.common.code_mode.mcp_adapter.{
+    cm_code_mode_instructions, cm_code_mode_tools_list_result_json,
+    cm_handle_mcp_tool_call
+}
+
+pub fn mcp_code_mode_instructions_text() -> text:
+    cm_code_mode_instructions("simple-mcp")
+
+pub fn mcp_code_mode_tools_list_json() -> text:
+    cm_code_mode_tools_list_result_json()
+
+pub fn mcp_code_mode_snapshot() -> ToolCatalogSnapshotV1:
+    val table = get_tool_table()
+    var descs: [ToolDescriptorV1] = []
+    var i = 0
+    while i < table.len():
+        val entry = table[i]
+        val input_schema = "{\"type\":\"object\",\"properties\":" + entry.props_json + ",\"required\":" + entry.required_json + "}"
+        val ns = if entry.category != "": entry.category else: "simple"
+        var d = cm_tool_descriptor_from_mcp(
+            "simple-mcp",
+            ns,
+            entry.tool_name,
+            entry.description,
+            input_schema,
+            entry.read_only,
+            entry.destructive,
+            entry.idempotent,
+            entry.open_world,
+            [ns, entry.handler_kind]
+        )
+        val placement = if entry.handler_kind == "cli":
+            ToolPlacement.SubprocessCli
+        else:
+            ToolPlacement.InProcess
+        descs.push(ToolDescriptorV1(
+            provider_instance_id: d.provider_instance_id,
+            operation_id: d.operation_id,
+            tool_name: d.tool_name,
+            namespace_alias: d.namespace_alias,
+            simple_fn_name: d.simple_fn_name,
+            summary: d.summary,
+            tags: d.tags,
+            params: d.params,
+            input_schema_json: d.input_schema_json,
+            output_schema_json: d.output_schema_json,
+            effect: d.effect,
+            approval: d.approval,
+            placement: placement,
+            required_grants: d.required_grants,
+            timeout_ms: if entry.timeout_s > 0: entry.timeout_s * 1000 else: d.timeout_ms,
+            max_result_bytes: d.max_result_bytes,
+            binding_kind: d.binding_kind,
+            binding_ref: d.binding_ref,
+            read_only: d.read_only,
+            destructive: d.destructive,
+            idempotent: d.idempotent,
+            open_world: d.open_world
+        ))
+        i = i + 1
+    cm_catalog_build("simple-mcp-table-v1", "policy-v1", "ws:default", descs)
+
+pub fn mcp_code_mode_dispatch(id: text, tool_name: text, args_raw: text) -> text:
+    val snap = mcp_code_mode_snapshot()
+    val dispatch_cb = fn(inner_name: text, inner_args: text) -> Result<text, text>:
+        val body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"" + inner_name + "\",\"arguments\":" + (if inner_args != "": inner_args else: "{}") + "}" + "}"
+        val resp = dispatch_tool("1", inner_name, body)
+        if resp.contains("\"isError\":true") or resp.contains("\"error\":"):
+            return Err(resp)
+        Ok(resp)
+    match cm_handle_mcp_tool_call(snap, tool_name, args_raw, dispatch_cb, false):
+        case Ok(payload): make_tool_result(id, payload)
+        case Err(reason): make_tool_error(id, -32000, reason)
+
+export mcp_code_mode_instructions_text
+export mcp_code_mode_tools_list_json
+export mcp_code_mode_snapshot
+export mcp_code_mode_dispatch

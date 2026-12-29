@@ -1,0 +1,92 @@
+# Simple LSP MCP Server — Code Mode Adapter
+#
+# Projects all 25 Simple LSP/visibility/SAML/perf-agent tools from protocol.spl
+# into the shared ToolCatalogSnapshotV1 and handles code_search / code_describe
+# / code_run in-process via handle_tool_call.
+
+use std.common.code_mode.contracts.{ToolDescriptorV1, ToolCatalogSnapshotV1, cm_tool_descriptor_from_mcp}
+use std.common.code_mode.catalog.{cm_catalog_build}
+use std.common.code_mode.mcp_adapter.{
+    cm_code_mode_instructions, cm_code_mode_tools_list_result_json,
+    cm_handle_mcp_tool_call, cm_json_str
+}
+
+fn _lsp_cm_rpc_result(id: text, result_json: text) -> text:
+    "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result_json + "}"
+
+fn _lsp_cm_rpc_error(id: text, code: i64, msg: text) -> text:
+    "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":" + "{code}" + ",\"message\":" + cm_json_str(msg) + "}" + "}"
+
+fn _lsp_cm_entry(name: text, summary: text, read_only: bool, category: text) -> ToolDescriptorV1:
+    cm_tool_descriptor_from_mcp(
+        "simple-lsp-mcp",
+        category,
+        name,
+        summary,
+        "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+        read_only,
+        false,
+        read_only,
+        false,
+        ["lsp", category]
+    )
+
+pub fn lsp_code_mode_snapshot() -> ToolCatalogSnapshotV1:
+    var descs: [ToolDescriptorV1] = []
+    descs.push(_lsp_cm_entry("lsp_definition", "Find where a symbol is defined in a Simple source file.", true, "lsp"))
+    descs.push(_lsp_cm_entry("lsp_references", "Find symbol references in Simple source.", true, "lsp"))
+    descs.push(_lsp_cm_entry("lsp_hover", "Get hover information for a symbol in Simple source.", true, "lsp"))
+    descs.push(_lsp_cm_entry("lsp_symbols", "Public-view symbols of a Simple source file (MDSOC+).", true, "lsp"))
+    descs.push(_lsp_cm_entry("lsp_workspace_symbols", "MDSOC+ workspace public view by feature, layer, or query.", true, "lsp"))
+    descs.push(_lsp_cm_entry("lsp_visibility", "MDSOC two-set view for a requester location.", true, "lsp"))
+    descs.push(_lsp_cm_entry("simple_set_visibility", "Set the session MDSOC+ view for symbol tools.", false, "lsp"))
+    descs.push(_lsp_cm_entry("lsp_diagnostics", "Run lightweight diagnostics via simple check.", true, "lsp"))
+    descs.push(_lsp_cm_entry("lsp_completion", "Get code completions at a position in a Simple source file.", true, "lsp"))
+    descs.push(_lsp_cm_entry("lsp_type_at", "Get the inferred type of a symbol at a position.", true, "lsp"))
+    descs.push(_lsp_cm_entry("lsp_signature_help", "Get function signature information at a call site.", true, "lsp"))
+    descs.push(_lsp_cm_entry("lsp_implementation", "Go to implementation of a trait or interface.", true, "lsp"))
+    descs.push(_lsp_cm_entry("lsp_document_highlight", "Highlight all occurrences of a symbol in the same file.", true, "lsp"))
+    descs.push(_lsp_cm_entry("lsp_type_definition", "Navigate to the type definition of a symbol.", true, "lsp"))
+    descs.push(_lsp_cm_entry("lsp_incoming_calls", "Callers of the function at a position.", true, "lsp"))
+    descs.push(_lsp_cm_entry("lsp_outgoing_calls", "Callees invoked by the function at a position.", true, "lsp"))
+    descs.push(_lsp_cm_entry("saml_analyze", "Analyze a SAML (.saml) module for schema reach and evidence state.", true, "saml"))
+    descs.push(_lsp_cm_entry("explain_diagnostic", "Explain a diagnostic with rule rationale and symbolic cost evidence.", true, "perf"))
+    descs.push(_lsp_cm_entry("get_cost_summary", "Get the parameterized symbolic cost summary for a symbol.", true, "perf"))
+    descs.push(_lsp_cm_entry("get_cost_contributions", "Get caller-to-callee cost provenance chain for a symbol.", true, "perf"))
+    descs.push(_lsp_cm_entry("list_fix_candidates", "List ranked fix candidates for a diagnostic or file.", true, "perf"))
+    descs.push(_lsp_cm_entry("resolve_fix", "Revalidate document revision and fingerprint to resolve an edit plan.", true, "perf"))
+    descs.push(_lsp_cm_entry("preview_fix", "Preview minimal unified diff and cost delta without modifying source.", true, "perf"))
+    descs.push(_lsp_cm_entry("apply_fix", "Apply a VerifiedSafe or authorized fix to a matching snapshot.", false, "perf"))
+    descs.push(_lsp_cm_entry("validate_fix", "Validate post-apply snapshot hash and obligations for a change_id.", true, "perf"))
+    cm_catalog_build("simple-lsp-mcp-v1", "policy-v1", "ws:default", descs)
+
+pub fn lsp_code_mode_tools_list_response(id: text) -> text:
+    _lsp_cm_rpc_result(id, cm_code_mode_tools_list_result_json())
+
+pub fn lsp_code_mode_init_response(id: text, server_name: text, server_version: text) -> text:
+    val caps = "{\"tools\":{\"listChanged\":false}" + "}"
+    val info = "{\"name\":" + cm_json_str(server_name) + ",\"version\":" + cm_json_str(server_version) + "}"
+    val instr = cm_json_str(cm_code_mode_instructions(server_name))
+    val result = "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":" + caps + ",\"instructions\":" + instr + ",\"serverInfo\":" + info + "}"
+    _lsp_cm_rpc_result(id, result)
+
+pub fn lsp_code_mode_dispatch(id: text, tool_name: text, args_raw: text) -> text:
+    use app.simple_lsp_mcp.tools.{handle_tool_call}
+    val snap = lsp_code_mode_snapshot()
+    val dispatch_cb = fn(inner_name: text, inner_args: text) -> Result<text, text>:
+        val inner_msg = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":" + cm_json_str(inner_name) + ",\"arguments\":" + (if inner_args != "": inner_args else: "{}") + "}" + "}"
+        val resp = handle_tool_call("1", inner_msg)
+        if resp.contains("\"isError\":true") or resp.contains("\"error\":"):
+            return Err(resp)
+        Ok(resp)
+    match cm_handle_mcp_tool_call(snap, tool_name, args_raw, dispatch_cb, false):
+        case Ok(payload):
+            val content = "[{\"type\":\"text\",\"text\":" + cm_json_str(payload) + "}]"
+            _lsp_cm_rpc_result(id, "{\"content\":" + content + "}")
+        case Err(reason):
+            _lsp_cm_rpc_error(id, -32000, reason)
+
+export lsp_code_mode_snapshot
+export lsp_code_mode_tools_list_response
+export lsp_code_mode_init_response
+export lsp_code_mode_dispatch

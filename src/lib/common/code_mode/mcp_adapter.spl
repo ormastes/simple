@@ -1,0 +1,427 @@
+#![allow(primitive_api)]
+# reason: MCP Code Mode JSON-RPC adapter exposes JSON integer extraction and opt-in boolean predicates at the protocol edge.
+# Common Code Mode Server-Side MCP Adapter
+#
+# Provides the fixed 3-tool MCP Code Mode surface (`code_search`,
+# `code_describe`, `code_run`) reusable across EVERY Simple MCP server:
+#   - src/lib/nogc_sync_mut/mcp_sdk/server/app.spl (shared McpServer facade)
+#   - src/app/mcp (main Simple MCP)
+#   - src/app/simple_lsp_mcp (Simple LSP MCP)
+#   - src/app/lsp_mcp (minimal LSP MCP)
+#   - src/app/spipe_mcp (SPipe MCP)
+#   - src/app/mcpgdb (mcpgdb MCP)
+#   - src/app/serial_mcp (serial MCP)
+#   - src/app/t32_mcp_server (TRACE32 MCP)
+#   - src/app/ui.mcp & src/lib/editor/mcp
+#
+# All JSON helpers here use `cm_json_*` names to guarantee zero collisions with
+# app-local JSON modules (`main_lazy_json`, `mcp_sdk.core.json`, `json_helpers`).
+
+use std.common.code_mode.contracts.{
+    CODE_MODE_MCP_PROFILE_NAME,
+    ToolCatalogSnapshotV1, ToolInvokeContextV1, CodeModeRunLimitsV1,
+    CodeModeRunReceiptV1, ToolResultErrorClass,
+    cm_default_context, cm_default_limits, cm_error_class_name
+}
+use std.common.code_mode.catalog.{
+    CodeModeSearchResponseV1, CodeModeDescribeResponseV1,
+    cm_catalog_search, cm_catalog_describe
+}
+use std.common.code_mode.broker.{CodeModeBroker, cm_broker_run_program}
+
+# --- Self-contained JSON helpers (cm_json_* prefixed, zero symbol collision) ---
+
+pub fn cm_json_escape(s: text) -> text:
+    var parts: [text] = []
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 34:
+            parts.push("\\\"")
+        elif b == 92:
+            parts.push("\\\\")
+        elif b == 10:
+            parts.push("\\n")
+        elif b == 13:
+            parts.push("\\r")
+        elif b == 9:
+            parts.push("\\t")
+        else:
+            parts.push(s.substring(i, i + 1))
+        i = i + 1
+    parts.join("")
+
+pub fn cm_json_str(s: text) -> text:
+    "\"" + cm_json_escape(s) + "\""
+
+fn _cm_is_ws(b: i64) -> bool:
+    b == 32 or b == 9 or b == 10 or b == 13
+
+fn _cm_find_key_value_start(json: text, key: text) -> i64:
+    val needle = "\"" + key + "\""
+    val nlen = needle.byte_len()
+    val jlen = json.byte_len()
+    var i = 0
+    while i + nlen < jlen:
+        if json.substring(i, i + nlen) == needle:
+            var p = i + nlen
+            while p < jlen and _cm_is_ws(json.byte_at(p)):
+                p = p + 1
+            if p < jlen and json.byte_at(p) == 58:
+                p = p + 1
+                while p < jlen and _cm_is_ws(json.byte_at(p)):
+                    p = p + 1
+                return p
+        i = i + 1
+    -1
+
+fn _cm_unescape(raw: text) -> text:
+    var parts: [text] = []
+    val n = raw.byte_len()
+    var i = 0
+    while i < n:
+        val b = raw.byte_at(i)
+        if b == 92 and i + 1 < n:
+            val nxt = raw.byte_at(i + 1)
+            if nxt == 110:
+                parts.push("\n")
+            elif nxt == 114:
+                parts.push("\r")
+            elif nxt == 116:
+                parts.push("\t")
+            elif nxt == 34:
+                parts.push("\"")
+            elif nxt == 92:
+                parts.push("\\")
+            else:
+                parts.push(raw.substring(i + 1, i + 2))
+            i = i + 2
+        else:
+            parts.push(raw.substring(i, i + 1))
+            i = i + 1
+    parts.join("")
+
+pub fn cm_json_extract_str(json: text, key: text) -> text:
+    val start = _cm_find_key_value_start(json, key)
+    if start < 0 or start >= json.byte_len():
+        return ""
+    if json.byte_at(start) != 34:
+        return ""
+    var i = start + 1
+    val n = json.byte_len()
+    var escaped = false
+    while i < n:
+        val b = json.byte_at(i)
+        if escaped:
+            escaped = false
+        elif b == 92:
+            escaped = true
+        elif b == 34:
+            return _cm_unescape(json.substring(start + 1, i))
+        i = i + 1
+    ""
+
+pub fn cm_json_extract_int(json: text, key: text, default_val: i64) -> i64:
+    val start = _cm_find_key_value_start(json, key)
+    if start < 0 or start >= json.byte_len():
+        return default_val
+    var i = start
+    val n = json.byte_len()
+    var neg = false
+    if i < n and json.byte_at(i) == 45:
+        neg = true
+        i = i + 1
+    var digits: i64 = 0
+    var acc: i64 = 0
+    while i < n:
+        val b = json.byte_at(i)
+        if b < 48 or b > 57:
+            break
+        acc = (acc * 10) + (b - 48)
+        digits = digits + 1
+        i = i + 1
+    if digits == 0:
+        return default_val
+    if neg: -acc else: acc
+
+pub fn cm_json_extract_obj(json: text, key: text) -> text:
+    val start = _cm_find_key_value_start(json, key)
+    if start < 0 or start >= json.byte_len():
+        return ""
+    if json.byte_at(start) != 123:
+        return ""
+    var depth = 0
+    var in_str = false
+    var escaped = false
+    var i = start
+    val n = json.byte_len()
+    while i < n:
+        val b = json.byte_at(i)
+        if in_str:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                in_str = false
+        else:
+            if b == 34:
+                in_str = true
+            elif b == 123:
+                depth = depth + 1
+            elif b == 125:
+                depth = depth - 1
+                if depth == 0:
+                    return json.substring(start, i + 1)
+        i = i + 1
+    ""
+
+pub fn cm_json_extract_str_array(json: text, key: text) -> [text]:
+    var out: [text] = []
+    val start = _cm_find_key_value_start(json, key)
+    if start < 0 or start >= json.byte_len():
+        return out
+    if json.byte_at(start) != 91:
+        return out
+    var i = start + 1
+    val n = json.byte_len()
+    while i < n:
+        while i < n and (_cm_is_ws(json.byte_at(i)) or json.byte_at(i) == 44):
+            i = i + 1
+        if i >= n or json.byte_at(i) == 93:
+            break
+        if json.byte_at(i) == 34:
+            val s_start = i + 1
+            i = s_start
+            var escaped = false
+            while i < n:
+                val b = json.byte_at(i)
+                if escaped:
+                    escaped = false
+                elif b == 92:
+                    escaped = true
+                elif b == 34:
+                    out.push(_cm_unescape(json.substring(s_start, i)))
+                    i = i + 1
+                    break
+                i = i + 1
+        else:
+            i = i + 1
+    out
+
+# --- Opt-in CLI / environment mode detection ---
+
+pub fn cm_env_enables_code_mode(env_code_mode: text, env_profile: text, env_tool_set: text) -> bool:
+    val c = env_code_mode.trim().to_lower()
+    if c == "1" or c == "true" or c == "yes" or c == "on":
+        return true
+    val p = env_profile.trim().to_lower()
+    if p == CODE_MODE_MCP_PROFILE_NAME or p == "code_mode":
+        return true
+    val t = env_tool_set.trim().to_lower()
+    t == CODE_MODE_MCP_PROFILE_NAME or t == "code_mode"
+
+pub fn cm_args_enable_code_mode(args: [text]) -> bool:
+    for arg in args:
+        if arg == "--code-mode" or arg == "--profile=code-mode" or arg == "--profile=code_mode" or arg == "--tool-set=code-mode" or arg == "--tool-set=code_mode":
+            return true
+    false
+
+pub fn cm_strip_code_mode_args(args: [text]) -> [text]:
+    var out: [text] = []
+    for arg in args:
+        if arg == "--code-mode" or arg == "--profile=code-mode" or arg == "--profile=code_mode":
+            continue
+        out.push(arg)
+    out
+
+# --- Fixed 3-tool MCP Code Mode surface ---
+
+pub fn cm_is_code_mode_tool(name: text) -> bool:
+    name == "code_search" or name == "code_describe" or name == "code_run"
+
+pub fn cm_code_mode_instructions(server_name: text) -> text:
+    server_name + " is running in Code Mode. Use code_search to find authorized tools and get catalog_revision, code_describe to inspect Simple signatures and schemas, and code_run to execute a bounded read-only Simple program against the broker."
+
+pub fn cm_code_mode_tools_array_json() -> text:
+    val rb = "}"
+    val search_schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Bounded search query across tool name, namespace, summary, and tags\"},\"namespace\":{\"type\":\"string\",\"description\":\"Optional namespace filter\"},\"workspace_handle\":{\"type\":\"string\",\"description\":\"Optional approved workspace handle\"},\"cursor\":{\"type\":\"string\",\"description\":\"Pagination cursor bound to filter and catalog revision\"},\"page_size\":{\"type\":\"integer\",\"description\":\"Page size 1..100 (default 20)\"}" + rb + ",\"required\":[]}"
+    val search_ann = "{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}"
+    val search_tool = "{\"name\":\"code_search\",\"description\":\"Search the authorized tool catalog without activating plugins or starting workers. Returns ranked summaries and catalog_revision.\",\"inputSchema\":" + search_schema + ",\"annotations\":" + search_ann + "}"
+
+    val desc_schema = "{\"type\":\"object\",\"properties\":{\"tool_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"One or more stable operation IDs or tool names\"},\"tool_id\":{\"type\":\"string\",\"description\":\"Single tool ID shorthand\"},\"workspace_handle\":{\"type\":\"string\",\"description\":\"Optional approved workspace handle\"},\"catalog_revision\":{\"type\":\"string\",\"description\":\"Optional pinned catalog revision; mismatch returns stale_catalog\"}" + rb + ",\"required\":[]}"
+    val desc_ann = "{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}"
+    val desc_tool = "{\"name\":\"code_describe\",\"description\":\"Return generated Simple signatures, input/output schemas, effect metadata, and short usage examples for selected tools only.\",\"inputSchema\":" + desc_schema + ",\"annotations\":" + desc_ann + "}"
+
+    val run_schema = "{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\",\"description\":\"Inline Simple Code Mode program using tools.* imports\"},\"arguments\":{\"type\":\"object\",\"description\":\"Optional JSON object passed as args\"},\"workspace_handle\":{\"type\":\"string\",\"description\":\"Optional approved workspace handle\"},\"catalog_revision\":{\"type\":\"string\",\"description\":\"Pinned catalog revision from code_search\"},\"max_calls\":{\"type\":\"integer\",\"description\":\"Optional caller ceiling lower than server max_calls\"},\"max_output_bytes\":{\"type\":\"integer\",\"description\":\"Optional caller ceiling lower than server max_output_bytes\"}" + rb + ",\"required\":[\"source\"]}"
+    val run_ann = "{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}"
+    val run_tool = "{\"name\":\"code_run\",\"description\":\"Validate and execute a bounded Simple Code Mode program against the request-scoped tool broker, returning structured result and per-call receipts.\",\"inputSchema\":" + run_schema + ",\"annotations\":" + run_ann + "}"
+
+    "[" + search_tool + "," + desc_tool + "," + run_tool + "]"
+
+pub fn cm_code_mode_tools_list_result_json() -> text:
+    "{\"tools\":" + cm_code_mode_tools_array_json() + "}"
+
+# --- Structured JSON serialization of Code Mode tool responses ---
+
+pub fn cm_search_response_to_json(resp: CodeModeSearchResponseV1) -> text:
+    var hit_parts: [text] = []
+    for h in resp.hits:
+        var obj = "{"
+        obj = obj + "\"operation_id\":" + cm_json_str(h.operation_id)
+        obj = obj + ",\"tool_name\":" + cm_json_str(h.tool_name)
+        obj = obj + ",\"namespace\":" + cm_json_str(h.namespace_alias)
+        obj = obj + ",\"simple_fn\":" + cm_json_str(h.simple_fn_name)
+        obj = obj + ",\"summary\":" + cm_json_str(h.summary)
+        obj = obj + ",\"effect\":" + cm_json_str(h.effect)
+        obj = obj + ",\"approval\":" + cm_json_str(h.approval)
+        obj = obj + ",\"placement\":" + cm_json_str(h.placement)
+        obj = obj + ",\"score\":" + "{h.score}"
+        obj = obj + "}"
+        hit_parts.push(obj)
+    var out = "{"
+    out = out + "\"catalog_revision\":" + cm_json_str(resp.catalog_revision)
+    out = out + ",\"workspace_handle\":" + cm_json_str(resp.workspace_handle)
+    out = out + ",\"total_matches\":" + "{resp.total_matches}"
+    out = out + ",\"next_cursor\":" + cm_json_str(resp.next_cursor)
+    out = out + ",\"hits\":[" + hit_parts.join(",") + "]"
+    out = out + "}"
+    out
+
+pub fn cm_describe_response_to_json(resp: CodeModeDescribeResponseV1) -> text:
+    var entry_parts: [text] = []
+    for e in resp.entries:
+        var grants: [text] = []
+        for g in e.required_grants:
+            grants.push(cm_json_str(g))
+        var obj = "{"
+        obj = obj + "\"operation_id\":" + cm_json_str(e.operation_id)
+        obj = obj + ",\"tool_name\":" + cm_json_str(e.tool_name)
+        obj = obj + ",\"namespace\":" + cm_json_str(e.namespace_alias)
+        obj = obj + ",\"simple_fn\":" + cm_json_str(e.simple_fn_name)
+        obj = obj + ",\"summary\":" + cm_json_str(e.summary)
+        obj = obj + ",\"simple_signature\":" + cm_json_str(e.simple_signature)
+        obj = obj + ",\"simple_example\":" + cm_json_str(e.simple_example)
+        obj = obj + ",\"input_schema\":" + (if e.input_schema_json != "": e.input_schema_json else: "{}")
+        obj = obj + ",\"effect\":" + cm_json_str(e.effect)
+        obj = obj + ",\"approval\":" + cm_json_str(e.approval)
+        obj = obj + ",\"placement\":" + cm_json_str(e.placement)
+        obj = obj + ",\"required_grants\":[" + grants.join(",") + "]"
+        obj = obj + "}"
+        entry_parts.push(obj)
+    var miss_parts: [text] = []
+    for m in resp.missing_ids:
+        miss_parts.push(cm_json_str(m))
+    var out = "{"
+    out = out + "\"ok\":" + (if resp.ok: "true" else: "false")
+    out = out + ",\"error_class\":" + cm_json_str(cm_error_class_name(resp.error_class))
+    out = out + ",\"error_message\":" + cm_json_str(resp.error_message)
+    out = out + ",\"catalog_revision\":" + cm_json_str(resp.catalog_revision)
+    out = out + ",\"entries\":[" + entry_parts.join(",") + "]"
+    out = out + ",\"missing_ids\":[" + miss_parts.join(",") + "]"
+    out = out + "}"
+    out
+
+pub fn cm_run_receipt_to_json(receipt: CodeModeRunReceiptV1) -> text:
+    var call_parts: [text] = []
+    for c in receipt.calls:
+        var obj = "{"
+        obj = obj + "\"call_index\":" + "{c.call_index}"
+        obj = obj + ",\"tool_id\":" + cm_json_str(c.tool_id)
+        obj = obj + ",\"provider_instance_id\":" + cm_json_str(c.provider_instance_id)
+        obj = obj + ",\"catalog_revision\":" + cm_json_str(c.catalog_revision)
+        obj = obj + ",\"status\":" + cm_json_str(c.status)
+        obj = obj + ",\"error_class\":" + cm_json_str(cm_error_class_name(c.error_class))
+        obj = obj + ",\"result_bytes\":" + "{c.result_bytes}"
+        obj = obj + ",\"truncated\":" + (if c.truncated: "true" else: "false")
+        obj = obj + "}"
+        call_parts.push(obj)
+    var out = "{"
+    out = out + "\"run_id\":" + cm_json_str(receipt.run_id)
+    out = out + ",\"catalog_revision\":" + cm_json_str(receipt.catalog_revision)
+    out = out + ",\"workspace_handle\":" + cm_json_str(receipt.workspace_handle)
+    out = out + ",\"status\":" + cm_json_str(receipt.status)
+    out = out + ",\"error_class\":" + cm_json_str(cm_error_class_name(receipt.error_class))
+    out = out + ",\"error_message\":" + cm_json_str(receipt.error_message)
+    out = out + ",\"engine\":" + cm_json_str(receipt.engine)
+    out = out + ",\"worker_placement\":" + cm_json_str(receipt.worker_placement)
+    out = out + ",\"truncated\":" + (if receipt.truncated: "true" else: "false")
+    out = out + ",\"calls\":[" + call_parts.join(",") + "]"
+    out = out + ",\"output\":" + cm_json_str(receipt.output_text)
+    out = out + "}"
+    out
+
+# --- Unified handler for `code_search`, `code_describe`, `code_run` ---
+
+pub fn cm_handle_mcp_tool_call(
+    snapshot: ToolCatalogSnapshotV1,
+    tool_name: text,
+    args_raw: text,
+    dispatch_fn: fn(text, text) -> Result<text, text>,
+    allow_mutating: bool
+) -> Result<text, text>:
+    if tool_name == "code_search":
+        val query = cm_json_extract_str(args_raw, "query")
+        val ns = cm_json_extract_str(args_raw, "namespace")
+        val cursor = cm_json_extract_str(args_raw, "cursor")
+        val page_size = cm_json_extract_int(args_raw, "page_size", 20)
+        val resp = cm_catalog_search(snapshot, query, ns, cursor, page_size)
+        return Ok(cm_search_response_to_json(resp))
+
+    if tool_name == "code_describe":
+        var ids = cm_json_extract_str_array(args_raw, "tool_ids")
+        val single_id = cm_json_extract_str(args_raw, "tool_id")
+        if single_id != "":
+            ids.push(single_id)
+        val rev = cm_json_extract_str(args_raw, "catalog_revision")
+        val resp = cm_catalog_describe(snapshot, ids, rev)
+        val payload = cm_describe_response_to_json(resp)
+        if not resp.ok:
+            return Err(payload)
+        return Ok(payload)
+
+    if tool_name == "code_run":
+        val source = cm_json_extract_str(args_raw, "source")
+        val ws = cm_json_extract_str(args_raw, "workspace_handle")
+        val rev = cm_json_extract_str(args_raw, "catalog_revision")
+        val run_args = cm_json_extract_obj(args_raw, "arguments")
+        val req_calls = cm_json_extract_int(args_raw, "max_calls", 0)
+        val req_bytes = cm_json_extract_int(args_raw, "max_output_bytes", 0)
+        val base_lim = cm_default_limits()
+        val limits = CodeModeRunLimitsV1(
+            max_source_bytes: base_lim.max_source_bytes,
+            max_calls: if req_calls > 0: req_calls else: base_lim.max_calls,
+            max_output_bytes: if req_bytes > 0: req_bytes else: base_lim.max_output_bytes,
+            timeout_ms: base_lim.timeout_ms
+        )
+        var ctx = cm_default_context(
+            if ws != "": ws else: snapshot.workspace_handle,
+            rev
+        )
+        ctx = ToolInvokeContextV1(
+            correlation_id: ctx.correlation_id,
+            principal_id: ctx.principal_id,
+            workspace_handle: ctx.workspace_handle,
+            catalog_revision: ctx.catalog_revision,
+            granted_scopes: ctx.granted_scopes,
+            allow_mutating: allow_mutating,
+            deadline_ms: ctx.deadline_ms,
+            cancelled: false
+        )
+        val broker = CodeModeBroker.create(snapshot, dispatch_fn)
+        val receipt = cm_broker_run_program(broker, source, run_args, ctx, limits)
+        val payload = cm_run_receipt_to_json(receipt)
+        if receipt.status != "ok":
+            return Err(payload)
+        return Ok(payload)
+
+    Err("unknown code mode tool: " + tool_name)
+
+export cm_json_escape, cm_json_str
+export cm_json_extract_str, cm_json_extract_int, cm_json_extract_obj, cm_json_extract_str_array
+export cm_env_enables_code_mode, cm_args_enable_code_mode, cm_strip_code_mode_args
+export cm_is_code_mode_tool, cm_code_mode_instructions
+export cm_code_mode_tools_array_json, cm_code_mode_tools_list_result_json
+export cm_search_response_to_json, cm_describe_response_to_json, cm_run_receipt_to_json
+export cm_handle_mcp_tool_call
