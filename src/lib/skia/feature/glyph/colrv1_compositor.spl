@@ -58,13 +58,42 @@ fn _bitmap_blend_over(dst: Bitmap, src: Bitmap):
             x = x + 1
         y = y + 1
 
+val _COLR_MAX_DIM: i64 = 4096
+val _COLR_MAX_PIXELS: i64 = 4194304
+val _COLR_MAX_DEPTH: i64 = 32
+val _COLR_MAX_NODES: i64 = 512
+
+fn _colr_clamp_u8(v: f64) -> u8:
+    if not (v > 0.0):
+        return 0u8
+    if v >= 255.0:
+        return 255u8
+    v as u8
+
 # compose_paint_graph recursively decodes the paint-graph subtree starting at
 # paint_offset and rasterizes it into a Bitmap sized by context.bounds.
 fn compose_paint_graph(blob: [u8], paint_offset: u32, context: PaintGraphContext) -> Bitmap:
-    val w = (context.bounds.right - context.bounds.left) as i64
-    val h = (context.bounds.bottom - context.bounds.top) as i64
-    val bw = if w > 0: w else: 1 as i64
-    val bh = if h > 0: h else: 1 as i64
+    var budget: [i64] = [_COLR_MAX_NODES]
+    var visiting: [u32] = []
+    _compose_paint_graph_inner(blob, paint_offset, context, 0, budget, visiting)
+
+fn _compose_paint_graph_inner(blob: [u8], paint_offset: u32, context: PaintGraphContext, depth: i64, mut budget: [i64], mut visiting: [u32]) -> Bitmap:
+    val raw_w = context.bounds.right - context.bounds.left
+    val raw_h = context.bounds.bottom - context.bounds.top
+    val bw = if raw_w == raw_w and raw_w > 0.0 and raw_w <= _COLR_MAX_DIM.to_f64(): raw_w as i64 elif raw_w > _COLR_MAX_DIM.to_f64(): _COLR_MAX_DIM else: 1 as i64
+    val bh_raw = if raw_h == raw_h and raw_h > 0.0 and raw_h <= _COLR_MAX_DIM.to_f64(): raw_h as i64 elif raw_h > _COLR_MAX_DIM.to_f64(): _COLR_MAX_DIM else: 1 as i64
+    val bh = if bw > 0 and bh_raw > _COLR_MAX_PIXELS / bw: 1 as i64 else: bh_raw
+
+    if depth > _COLR_MAX_DEPTH or budget[0] <= 0:
+        return Bitmap.zeros(bw, bh)
+    budget[0] = budget[0] - 1
+
+    # Cycle guard on active ancestor chain
+    var vi: i64 = 0
+    while vi < visiting.len():
+        if visiting[vi] == paint_offset:
+            return Bitmap.zeros(bw, bh)
+        vi = vi + 1
 
     # Out-of-bounds offset: return transparent bitmap without crashing
     if paint_offset as i64 >= blob.len() as i64:
@@ -80,6 +109,7 @@ fn compose_paint_graph(blob: [u8], paint_offset: u32, context: PaintGraphContext
         None:
             return Bitmap.zeros(bw, bh)
     val out = Bitmap.zeros(bw, bh)
+    visiting.push(paint_offset)
 
     if node.kind == PaintKind.Solid:
         val alpha_scale = node.alpha_fixed.to_f64() / 16384.0
@@ -100,39 +130,43 @@ fn compose_paint_graph(blob: [u8], paint_offset: u32, context: PaintGraphContext
             var px = 0 as i64
             while px < bw:
                 val idx = (py * bw + px) * 4
-                out.pixels[idx]     = (fill_color.r * 255.0) as u8
-                out.pixels[idx + 1] = (fill_color.g * 255.0) as u8
-                out.pixels[idx + 2] = (fill_color.b * 255.0) as u8
-                out.pixels[idx + 3] = (fill_color.a * 255.0) as u8
+                out.pixels[idx]     = _colr_clamp_u8(fill_color.r * 255.0)
+                out.pixels[idx + 1] = _colr_clamp_u8(fill_color.g * 255.0)
+                out.pixels[idx + 2] = _colr_clamp_u8(fill_color.b * 255.0)
+                out.pixels[idx + 3] = _colr_clamp_u8(fill_color.a * 255.0)
                 px = px + 1
             py = py + 1
+        visiting.pop()
         out
 
     else if node.kind == PaintKind.ColrLayers:
         val off = paint_offset as i64
         if off + 6 > blob.len() as i64:
+            visiting.pop()
             return out
         val num_layers = blob[off + 1] as i64
         val first_layer_idx = read_u32_be(blob, off + 2) as i64
         var layer_i = 0 as i64
-        while layer_i < num_layers:
+        while layer_i < num_layers and budget[0] > 0:
             val entry_off = (first_layer_idx + layer_i) * 4
-            if entry_off + 4 <= blob.len() as i64:
+            if entry_off >= 0 and entry_off + 4 <= blob.len() as i64:
                 val child_offset = read_u32_be(blob, entry_off)
-                val child_bmp = compose_paint_graph(blob, child_offset, context)
+                val child_bmp = _compose_paint_graph_inner(blob, child_offset, context, depth + 1, budget, visiting)
                 _bitmap_blend_over(out, child_bmp)
             layer_i = layer_i + 1
+        visiting.pop()
         out
 
     else if node.kind == PaintKind.Composite:
         val off = paint_offset as i64
         if off + 10 > blob.len() as i64:
+            visiting.pop()
             return out
         val src_offset = read_u32_be(blob, off + 1)
         val mode_byte = blob[off + 5] as i64
         val backdrop_offset = read_u32_be(blob, off + 6)
-        val backdrop_bmp = compose_paint_graph(blob, backdrop_offset, context)
-        val src_bmp = compose_paint_graph(blob, src_offset, context)
+        val backdrop_bmp = _compose_paint_graph_inner(blob, backdrop_offset, context, depth + 1, budget, visiting)
+        val src_bmp = _compose_paint_graph_inner(blob, src_offset, context, depth + 1, budget, visiting)
         val mode = if mode_byte == 3: SkBlendMode.SrcOver
             else if mode_byte == 4: SkBlendMode.DstOver
             else if mode_byte == 5: SkBlendMode.SrcIn
@@ -294,7 +328,7 @@ fn compose_paint_graph(blob: [u8], paint_offset: u32, context: PaintGraphContext
             pt1: SkPoint(x: 0.0, y: 0.0),
             center: SkPoint(x: sweep_cx, y: sweep_cy),
             radius: 0.0,
-            local_matrix: nil
+            local_matrix: None
         )
         var py4 = 0 as i64
         while py4 < bh:

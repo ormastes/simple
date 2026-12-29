@@ -21,6 +21,9 @@ fn sk_image_info_make(width: i64, height: i64, ct: SkColorType, at: SkAlphaType)
 fn sk_image_info_n32_premul(width: i64, height: i64) -> SkImageInfo:
     SkImageInfo(width: width, height: height, color_type: SkColorType.Rgba8888, alpha_type: SkAlphaType.Premul)
 
+val _SK_MAX_IMAGE_DIM: i64 = 32767
+val _SK_MAX_IMAGE_PIXELS: i64 = 67108864
+
 impl SkImageInfo:
     fn size() -> SkISize:
         SkISize(width: self.width, height: self.height)
@@ -30,6 +33,7 @@ impl SkImageInfo:
 
     fn bytes_per_pixel() -> i64:
         match self.color_type:
+            case SkColorType.Unknown: 0
             case SkColorType.Alpha8: 1
             case SkColorType.Rgb565: 2
             case SkColorType.Argb4444: 2
@@ -37,10 +41,16 @@ impl SkImageInfo:
             case SkColorType.Rgb888x: 4
             case SkColorType.Bgra8888: 4
             case SkColorType.Gray8: 1
+            case SkColorType.RgbaF16Norm: 8
+            case SkColorType.RgbaF16: 8
+            case SkColorType.RgbaF32: 16
             case _: 4
 
     fn min_row_bytes() -> i64:
-        self.width * self.bytes_per_pixel()
+        val bpp = self.bytes_per_pixel()
+        if self.width <= 0 or bpp <= 0 or self.width > 9223372036854775807 / bpp:
+            return 0
+        self.width * bpp
 
 # ============================================================================
 # SkImage — immutable raster image
@@ -54,9 +64,12 @@ fn sk_image_make(info: SkImageInfo, pixels: [i64]) -> SkImage:
     SkImage(info: info, pixels: pixels)
 
 fn sk_image_empty(width: i64, height: i64) -> SkImage:
+    if width <= 0 or height <= 0 or width > _SK_MAX_IMAGE_DIM or height > _SK_MAX_IMAGE_DIM or width > _SK_MAX_IMAGE_PIXELS / height:
+        val empty_info = sk_image_info_n32_premul(0, 0)
+        return SkImage(info: empty_info, pixels: [])
     val info = sk_image_info_n32_premul(width, height)
     val size = width * height * 4
-    val pixels: [i64] = if size > 0: [0i64; size] else: []
+    val pixels: [i64] = [0i64; size]
     SkImage(info: info, pixels: pixels)
 
 impl SkImage:
@@ -78,14 +91,37 @@ impl SkImage:
 
     fn subset(rect: SkIRect) -> SkImage?:
         if rect.left < 0 or rect.top < 0 or rect.right > self.info.width or rect.bottom > self.info.height:
-            nil
+            None
         elif rect.left >= rect.right or rect.top >= rect.bottom:
-            nil
+            None
         else:
+            val new_w = rect.right - rect.left
+            val new_h = rect.bottom - rect.top
+            val bpp = self.info.bytes_per_pixel()
+            val stride = if bpp > 0: bpp else: 4
+            var out_pixels: [i64] = []
+            val max_i64 = 9223372036854775807
+            val valid_src = stride > 0 and self.info.width > 0 and self.info.height > 0 and self.info.width <= max_i64 / stride and (self.info.width * stride) <= max_i64 / self.info.height
+            val total_need = if valid_src: self.info.height * (self.info.width * stride) else: max_i64
+            if valid_src and self.pixels.len() >= total_need and new_h > 0 and new_w > 0 and new_w <= _SK_MAX_IMAGE_PIXELS / new_h:
+                val src_row = self.info.width * stride
+                val dst_row = new_w * stride
+                out_pixels = [0i64; new_h * dst_row]
+                var ry: i64 = 0
+                while ry < new_h:
+                    val s_base = (rect.top + ry) * src_row + rect.left * stride
+                    val d_base = ry * dst_row
+                    var cx: i64 = 0
+                    while cx < dst_row:
+                        out_pixels[d_base + cx] = self.pixels[s_base + cx]
+                        cx = cx + 1
+                    ry = ry + 1
+            else:
+                out_pixels = self.pixels
             val new_info = SkImageInfo(
-                width: rect.right - rect.left,
-                height: rect.bottom - rect.top,
+                width: new_w,
+                height: new_h,
                 color_type: self.info.color_type,
                 alpha_type: self.info.alpha_type
             )
-            Some(SkImage(info: new_info, pixels: self.pixels))
+            Some(SkImage(info: new_info, pixels: out_pixels))

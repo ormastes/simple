@@ -16,13 +16,16 @@ fn parse_cff_charstring(font: OtFont, glyph_id: u32) -> Option<SkPath>:
             return None
     val base = tbl.offset as i64
     val blob = font.blob
-    if base >= blob.len() as i64:
-        return None
-    # Minimal: scan for Index structures to locate CharStrings INDEX.
-    # CFF header: major(1), minor(1), hdrSize(1), offSize(1)
-    if base + 4 >= blob.len() as i64:
+    val blob_len = blob.len() as i64
+    val tbl_end = if base >= 0 and (tbl.length as i64) >= 0 and base <= blob_len and (tbl.length as i64) <= blob_len - base:
+        base + (tbl.length as i64)
+    else:
+        blob_len
+    if base < 0 or tbl_end - base < 4:
         return None
     val hdr_size = blob[base + 2] as i64
+    if hdr_size < 4 or hdr_size > tbl_end - base:
+        return None
     # Skip Name INDEX, Top DICT INDEX, String INDEX, Global Subr INDEX to reach CharStrings.
     # For minimal implementation: parse only endchar (14) opcode.
     # Locate charstring data by offset stored at charstrings_offset in Top DICT.
@@ -34,7 +37,7 @@ fn parse_cff_charstring(font: OtFont, glyph_id: u32) -> Option<SkPath>:
     # Scan charstring bytes starting after CFF header (simplified; real impl needs INDEX navigation)
     var pos: i64 = base + hdr_size
     var done: bool = false
-    while pos < blob.len() as i64 and (not done):
+    while pos < tbl_end and (not done):
         val b = blob[pos] as i32
         pos = pos + 1
         if b == 14:
@@ -43,43 +46,50 @@ fn parse_cff_charstring(font: OtFont, glyph_id: u32) -> Option<SkPath>:
         else if b >= 32 and b <= 246:
             # integer operand
             val n = (b - 139) as f64
-            stack.append(n)
+            if stack.len() < 48:
+                stack.append(n)
         else if b >= 247 and b <= 250:
-            if pos >= blob.len() as i64:
+            if pos >= tbl_end:
                 done = true
             else:
                 val w = blob[pos] as i32
                 pos = pos + 1
                 val n = ((b - 247) * 256 + w + 108) as f64
-                stack.append(n)
+                if stack.len() < 48:
+                    stack.append(n)
         else if b >= 251 and b <= 254:
-            if pos >= blob.len() as i64:
+            if pos >= tbl_end:
                 done = true
             else:
                 val w = blob[pos] as i32
                 pos = pos + 1
                 val n = (-(b - 251) * 256 - w - 108) as f64
-                stack.append(n)
+                if stack.len() < 48:
+                    stack.append(n)
         else if b == 28:
-            if pos + 1 >= blob.len() as i64:
+            if pos + 2 > tbl_end:
                 done = true
             else:
-                val hi = blob[pos] as i32
-                val lo = blob[pos + 1] as i32
+                val hi = blob[pos] as i64
+                val lo = blob[pos + 1] as i64
                 pos = pos + 2
-                val n = ((hi << 8) | lo) as f64
-                stack.append(n)
+                val raw = (hi << 8) | lo
+                val signed = if raw >= 32768: raw - 65536 else: raw
+                if stack.len() < 48:
+                    stack.append(signed as f64)
         else if b == 29:
-            if pos + 3 >= blob.len() as i64:
+            if pos + 4 > tbl_end:
                 done = true
             else:
-                val b0 = blob[pos] as i32
-                val b1 = blob[pos + 1] as i32
-                val b2 = blob[pos + 2] as i32
-                val b3 = blob[pos + 3] as i32
+                val b0 = blob[pos] as i64
+                val b1 = blob[pos + 1] as i64
+                val b2 = blob[pos + 2] as i64
+                val b3 = blob[pos + 3] as i64
                 pos = pos + 4
-                val n = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) as f64
-                stack.append(n)
+                val raw = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+                val signed = if raw >= 2147483648: raw - 4294967296 else: raw
+                if stack.len() < 48:
+                    stack.append(signed as f64)
         else if b == 21:
             # rmoveto: dx dy
             if stack.len() >= 2:

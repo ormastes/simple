@@ -1,0 +1,304 @@
+# @cover src/lib/skia/entity/image.spl 60%
+# @cover src/lib/skia/entity/surface.spl 60%
+# @cover src/lib/skia/entity/font.spl 40%
+# @cover src/lib/skia/entity/glyph_outline.spl 40%
+# @cover src/lib/skia/feature/codec/raw_rgba.spl 70%
+# @cover src/lib/skia/feature/color_management/tone_map.spl 40%
+# @cover src/lib/skia/feature/stroke/dash.spl 50%
+# @cover src/lib/skia/feature/path_effect/corner_discrete.spl 50%
+# @cover src/lib/skia/feature/filter/blur.spl 50%
+# @cover src/lib/skia/feature/filter/gaussian_blur.spl 50%
+# @cover src/lib/skia/feature/filter/color_matrix.spl 80%
+# @cover src/lib/skia/feature/glyph_cache/cache.spl 50%
+# @cover src/lib/skia/feature/blend/hsl.spl 50%
+"""
+## Purpose and audience
+Unit tests for boundary, overflow, non-finite float, malformed-input, and cap
+hardening across `std.skia`.
+"""
+
+use std.spec.*
+use std.skia.backend.cpu.raster_prims.{Bitmap, fill_rrect}
+use std.skia.backend.cpu.backend.{sk_cpu_surface_make}
+use std.skia.backend.cpu.shaders.{interpolate_stops, tile_coord}
+use std.skia.entity.color.{SkColor4f}
+use std.skia.entity.enums.{SkColorType, SkAlphaType, SkPathFillType, SkPathVerb, SkTileMode}
+use std.skia.entity.font.{sk_extract_ttc_face_blob}
+use std.skia.entity.geometry.{SkIRect, SkPoint, SkRect}
+use std.skia.entity.glyph_outline.{outline_from_glyph_id}
+use std.skia.entity.image.{SkImageInfo, SkImage, sk_image_empty}
+use std.skia.entity.path.{SkPath, SkPathSegment, sk_path_new}
+use std.skia.entity.picture.{sk_picture_recorder_new, SkPictureOp, SkPictureOpKind}
+use std.skia.entity.region.{sk_region_from_rect}
+use std.skia.entity.shader.{sk_shader_make_color}
+use std.skia.entity.surface.{sk_surface_make_raster}
+use std.skia.feature.blend.hsl.{blend_hard_light, blend_hue}
+use std.skia.feature.codec.raw_rgba.{RAW_RGBA_MAGIC, encode_raw_rgba, decode_raw_rgba}
+use std.skia.feature.color_management.icc_profile.{IccTag, parse_icc_header, read_xyz_tag}
+use std.skia.feature.color_management.icc_writer.{encode_u16_be, encode_u32_be, encode_s15fixed16}
+use std.skia.feature.color_management.tone_map.{srgb_encode, srgb_decode}
+use std.skia.feature.filter.blur.{blur_filter_new}
+use std.skia.feature.filter.color_matrix.{apply_color_matrix}
+use std.skia.feature.filter.gaussian_blur.{ImageBuffer, gaussian_kernel}
+use std.skia.feature.filter.mask_filter.{mask_filter_shadow, apply_mask_filter}
+use std.skia.feature.glyph.colrv1_compositor.{PaintGraphContext, compose_paint_graph}
+use std.skia.feature.glyph.rasterize.{GlyphOutline, GlyphMetrics, rasterize_outline_with_upem}
+use std.skia.feature.glyph_cache.cache.{GlyphCacheKey, glyph_cache_new}
+use std.skia.feature.glyph.rasterize.{GlyphBitmap}
+use std.skia.feature.path_effect.corner_discrete.{DiscretePathEffectParams, apply_discrete_path_effect}
+use std.skia.feature.resample.scale.{SamplingFilter, scale_bitmap}
+use std.skia.feature.stroke.dash.{DashPattern, dash_path}
+use std.skia.feature.text.text_render_parity.{bitmap_8x16_argb_buffer}
+
+fn _nan() -> f64:
+    0.0 / 0.0
+
+fn _inf() -> f64:
+    1.0 / 0.0
+
+fn _u32_bytes(v: i64) -> [u8]:
+    [
+        ((v >> 24) & 0xFF) as u8,
+        ((v >> 16) & 0xFF) as u8,
+        ((v >> 8) & 0xFF) as u8,
+        (v & 0xFF) as u8
+    ]
+
+describe "skia hardening — dimensions and allocation guards":
+    it "Bitmap.zeros rejects negative and overflowing dimensions":
+        val neg_both = Bitmap.zeros(-10, -10)
+        expect(neg_both.width).to_equal(0)
+        expect(neg_both.height).to_equal(0)
+        expect(neg_both.pixels.len()).to_equal(0)
+        val huge = Bitmap.zeros(1000000, 1000000)
+        expect(huge.pixels.len()).to_equal(0)
+
+    it "sk_image_empty rejects negative-cancel and oversized dimensions":
+        val neg = sk_image_empty(-8, -8)
+        expect(neg.width()).to_equal(0)
+        expect(neg.pixels.len()).to_equal(0)
+        val huge = sk_image_empty(100000, 100000)
+        expect(huge.pixels.len()).to_equal(0)
+
+    it "SkImageInfo bytes_per_pixel and min_row_bytes handle F16/F32/Unknown and overflow":
+        val f16_info = SkImageInfo(width: 4, height: 4, color_type: SkColorType.RgbaF16, alpha_type: SkAlphaType.Premul)
+        expect(f16_info.bytes_per_pixel()).to_equal(8)
+        expect(f16_info.min_row_bytes()).to_equal(32)
+        val f32_info = SkImageInfo(width: 2, height: 2, color_type: SkColorType.RgbaF32, alpha_type: SkAlphaType.Premul)
+        expect(f32_info.bytes_per_pixel()).to_equal(16)
+        val unk_info = SkImageInfo(width: 2, height: 2, color_type: SkColorType.Unknown, alpha_type: SkAlphaType.Unknown)
+        expect(unk_info.bytes_per_pixel()).to_equal(0)
+        val ov_info = SkImageInfo(width: 9223372036854775807, height: 2, color_type: SkColorType.Rgba8888, alpha_type: SkAlphaType.Premul)
+        expect(ov_info.min_row_bytes()).to_equal(0)
+
+    it "SkImage.subset crops subregion accurately and returns None for invalid rects":
+        var px: [i64] = []
+        var i: i64 = 0
+        while i < 16:
+            px.push(i)
+            i = i + 1
+        val img = SkImage(
+            info: SkImageInfo(width: 2, height: 2, color_type: SkColorType.Rgba8888, alpha_type: SkAlphaType.Premul),
+            pixels: px
+        )
+        val sub_opt = img.subset(SkIRect(left: 1, top: 1, right: 2, bottom: 2))
+        match sub_opt:
+            Some(sub):
+                expect(sub.width()).to_equal(1)
+                expect(sub.height()).to_equal(1)
+                expect(sub.pixels.len()).to_equal(4)
+                expect(sub.pixels[0]).to_equal(12)
+            None:
+                expect(false).to_equal(true)
+        expect(img.subset(SkIRect(left: -1, top: 0, right: 1, bottom: 1))).to_be_nil()
+
+    it "sk_surface_make_raster and sk_cpu_surface_make reject invalid dimensions":
+        val s = sk_surface_make_raster(-4, -4)
+        expect(s.width).to_equal(0)
+        expect(s.bitmap.pixels.len()).to_equal(0)
+        val cs = sk_cpu_surface_make(-4, -4)
+        expect(cs.width()).to_equal(0)
+        expect(cs.pixels.len()).to_equal(0)
+        val valid_cs = sk_cpu_surface_make(2, 2)
+        val oob = valid_cs.read_pixels(SkIRect(left: -5, top: -5, right: 10, bottom: 10))
+        expect(oob.len()).to_equal(16)
+
+    it "bitmap_8x16_argb_buffer rejects overflowing scale":
+        val buf = bitmap_8x16_argb_buffer("A", 0xFFFFFFFFu32, 0u32, 100000)
+        expect(buf.width as i64).to_equal(0)
+        expect(buf.pixels.len()).to_equal(0)
+
+    it "scale_bitmap rejects negative or overflowing target dims":
+        val src = Bitmap.zeros(2, 2)
+        val bad = scale_bitmap(src, -2, -2, SamplingFilter.Nearest)
+        expect(bad.width).to_equal(0)
+        expect(bad.pixels.len()).to_equal(0)
+
+describe "skia hardening — codecs and binary parsers":
+    it "decode_raw_rgba rejects forged huge dimensions and zero dims":
+        var blob: [u8] = []
+        for b in _u32_bytes(RAW_RGBA_MAGIC): blob.push(b)
+        for b in _u32_bytes(1): blob.push(b)
+        for b in _u32_bytes(65536): blob.push(b)
+        for b in _u32_bytes(65536): blob.push(b)
+        expect(decode_raw_rgba(blob)).to_be_nil()
+        val zero_bmp = Bitmap(width: 0, height: 0, pixels: [])
+        val enc = encode_raw_rgba(zero_bmp)
+        expect(enc.len()).to_equal(16)
+
+    it "sk_extract_ttc_face_blob rejects oversized or truncated TTC blobs":
+        var bad_ttc: [u8] = [0x74u8, 0x74u8, 0x63u8, 0x66u8, 0u8, 1u8, 0u8, 0u8]
+        for b in _u32_bytes(1): bad_ttc.push(b)
+        for b in _u32_bytes(16): bad_ttc.push(b)
+        # truncated offset table header
+        expect(sk_extract_ttc_face_blob(bad_ttc, 0).len()).to_equal(0)
+        expect(sk_extract_ttc_face_blob(bad_ttc, -1).len()).to_equal(0)
+
+    it "outline_from_glyph_id safely handles empty and negative glyph ids":
+        val empty: [u8] = []
+        val o1 = outline_from_glyph_id(empty, 0)
+        expect(o1.contours.len()).to_equal(0)
+        val o2 = outline_from_glyph_id(empty, -5)
+        expect(o2.contours.len()).to_equal(0)
+
+    it "icc_profile rejects non-XYZ tags and negative/truncated headers":
+        var short_hdr: [u8] = [0u8; 128]
+        # set magic 'acsp' at 36..40
+        short_hdr[36] = 0x61u8
+        short_hdr[37] = 0x63u8
+        short_hdr[38] = 0x73u8
+        short_hdr[39] = 0x70u8
+        expect(parse_icc_header([0u8; 16])).to_be_nil()
+        val bad_tag = IccTag(signature: 0, offset: 0, size: 20)
+        val xyz = read_xyz_tag(short_hdr, bad_tag)
+        expect(xyz.0).to_equal(0.0)
+        expect(xyz.1).to_equal(0.0)
+        val short_tag = IccTag(signature: 0, offset: 120, size: 8)
+        val xyz2 = read_xyz_tag(short_hdr, short_tag)
+        expect(xyz2.0).to_equal(0.0)
+
+    it "icc_writer emits unsigned bytes and clamps s15Fixed16":
+        val u16 = encode_u16_be(-1)
+        expect(u16[0]).to_equal(255)
+        expect(u16[1]).to_equal(255)
+        val u32 = encode_u32_be(-1)
+        expect(u32[0]).to_equal(255)
+        val fixed_nan = encode_s15fixed16(_nan())
+        expect(fixed_nan[0]).to_equal(0)
+        expect(fixed_nan[1]).to_equal(0)
+
+describe "skia hardening — loops, recursion, NaN, and malformed paths":
+    it "dash_path rejects negative, tiny, and non-finite patterns without hanging":
+        val p = sk_path_new().move_to(0.0, 0.0).line_to(100.0, 0.0)
+        val neg = dash_path(p, DashPattern(intervals: [10.0, -5.0], phase: 0.0))
+        expect(neg.is_empty()).to_equal(true)
+        val tiny = dash_path(p, DashPattern(intervals: [1.0e-12, 1.0e-12], phase: 0.0))
+        expect(tiny.is_empty()).to_equal(true)
+        val inf_phase = dash_path(p, DashPattern(intervals: [5.0, 5.0], phase: _inf()))
+        expect(inf_phase.is_empty()).to_equal(true)
+        val ok = dash_path(p, DashPattern(intervals: [10.0, 10.0], phase: 0.0))
+        expect(ok.is_empty()).to_equal(false)
+
+    it "apply_discrete_path_effect rejects NaN and tiny step sizes":
+        val p = sk_path_new().move_to(0.0, 0.0).line_to(20.0, 0.0)
+        val r_nan = apply_discrete_path_effect(p, DiscretePathEffectParams(length: _nan(), deviation: 1.0, seed: 1))
+        expect(r_nan.is_empty()).to_equal(true)
+        val r_tiny = apply_discrete_path_effect(p, DiscretePathEffectParams(length: 1.0e-12, deviation: 1.0, seed: 1))
+        expect(r_tiny.is_empty()).to_equal(true)
+
+    it "blur and gaussian_kernel handle NaN, Inf, and tiny sigma safely":
+        val bf_nan = blur_filter_new(_nan(), _inf())
+        expect(bf_nan.sigma_x).to_equal(0.0)
+        expect(bf_nan.sigma_y).to_equal(128.0)
+        val k_tiny = gaussian_kernel(1.0e-200)
+        expect(k_tiny.len()).to_equal(1)
+        expect(k_tiny[0]).to_equal(1.0)
+        val k_nan = gaussian_kernel(_nan())
+        expect(k_nan.len()).to_equal(1)
+        val k_huge = gaussian_kernel(1.0e9)
+        expect(k_huge.len()).to_be_less_than(1000)
+
+    it "apply_color_matrix returns input when matrix length < 20":
+        val buf = ImageBuffer(width: 1, height: 1, pixels: [SkColor4f(r: 0.5, g: 0.2, b: 0.1, a: 1.0)])
+        val out = apply_color_matrix(buf, [1.0, 0.0])
+        expect(out.pixels.len()).to_equal(1)
+        expect(out.pixels[0].r).to_equal(0.5)
+
+    it "apply_mask_filter shadow clamps huge offsets":
+        val src = Bitmap.zeros(2, 2)
+        val mf = mask_filter_shadow(1.0e9, 1.0e9, 1.0)
+        val out = apply_mask_filter(src, mf)
+        expect(out.width).to_equal(258)
+        expect(out.height).to_equal(258)
+
+    it "SkPath.contains ignores malformed segments with missing points":
+        val bad_seg = SkPathSegment(verb: SkPathVerb.Cubic, pts: [], weight: 0.0)
+        val bad_path = SkPath(fill_type: SkPathFillType.Winding, segments: [bad_seg])
+        expect(bad_path.contains(0.0, 0.0)).to_equal(false)
+
+    it "glyph_cache with capacity 0 does not crash on insert":
+        val cache = glyph_cache_new(0)
+        val k = GlyphCacheKey(font_hash: 1, glyph_id: 1, size_fixed: 256)
+        cache.insert(k, GlyphBitmap(width: 1, height: 1, left: 0, top: 0, pixels: [0u8]))
+        expect(cache.size()).to_equal(0)
+
+    it "SkShader.is_opaque masks alpha byte properly":
+        val sh = sk_shader_make_color(-1) # 0xFFFFFFFF...
+        expect(sh.is_opaque()).to_equal(true)
+
+    it "SkPictureRecorder rejects record after finish_recording":
+        var rec = sk_picture_recorder_new().begin_recording(SkRect(left: 0.0, top: 0.0, right: 10.0, bottom: 10.0))
+        val pic = rec.finish_recording()
+        expect(rec.is_recording()).to_equal(false)
+        expect(pic.op_count).to_equal(0)
+
+    it "colrv1 compose_paint_graph breaks self-referential cycle safely":
+        # Format 11 ColrLayers pointing back to offset 0
+        val cyc: [u8] = [11u8, 1u8, 0u8, 0u8, 0u8, 0u8]
+        val ctx = PaintGraphContext(bounds: SkRect(left: 0.0, top: 0.0, right: 2.0, bottom: 2.0), palette: [], em_units: 1000)
+        val bmp = compose_paint_graph(cyc, 0, ctx)
+        expect(bmp.width).to_equal(2)
+        expect(bmp.height).to_equal(2)
+
+    it "rasterize_outline_with_upem guards NaN/negative size_px":
+        val m = GlyphMetrics(advance_x: 10.0, advance_y: 0.0, bounds: SkRect(left: 0.0, top: 0.0, right: 10.0, bottom: 10.0))
+        val ol = GlyphOutline(path: sk_path_new(), metrics: m)
+        val bmp = rasterize_outline_with_upem(ol, _nan(), 1000)
+        expect(bmp.width).to_equal(1)
+        expect(bmp.height).to_equal(1)
+
+    it "tone_map handles extreme values without hanging":
+        val s1 = srgb_encode(1.0e6)
+        expect(s1).to_be_greater_than(0.0)
+        val s2 = srgb_decode(0.0)
+        expect(s2).to_equal(0.0)
+
+    it "blend_hard_light evaluates white-on-white as white":
+        val w = SkColor4f(r: 1.0, g: 1.0, b: 1.0, a: 1.0)
+        val r = blend_hard_light(w, w)
+        expect(r.r).to_equal(1.0)
+        expect(r.g).to_equal(1.0)
+        expect(r.b).to_equal(1.0)
+
+    it "shaders interpolate_stops and tile_coord guard short arrays and NaN":
+        val c = interpolate_stops([0xFFFF0000, 0xFF00FF00], [0.0], 0.5)
+        expect(c.a).to_equal(1.0)
+        expect(tile_coord(_nan(), SkTileMode.Decal)).to_equal(-1.0)
+        expect(tile_coord(_nan(), SkTileMode.Clamp)).to_equal(0.0)
+        expect(tile_coord(_inf(), SkTileMode.Repeat)).to_equal(0.0)
+        val m = tile_coord(-0.25, SkTileMode.Mirror)
+        expect(m).to_be_greater_than(0.24)
+        expect(m).to_be_less_than(0.26)
+
+    it "fill_rrect safely skips degenerate zero-width rect":
+        val bmp = Bitmap.zeros(4, 4)
+        fill_rrect(bmp, SkRect(left: 1.5, top: 1.0, right: 1.5, bottom: 3.0), 2.0, 2.0, SkColor4f(r: 1.0, g: 0.0, b: 0.0, a: 1.0))
+        expect(bmp.pixels[0] as i64).to_equal(0)
+
+    it "SkRegion.op_difference runs cleanly and respects non-overlap":
+        val a = sk_region_from_rect(SkIRect(left: 0, top: 0, right: 10, bottom: 10))
+        val b = sk_region_from_rect(SkIRect(left: 2, top: 2, right: 8, bottom: 8))
+        val diff = a.op_difference(b)
+        expect(diff.rects.len()).to_be_greater_than(0)
+        expect(diff.contains(5, 5)).to_equal(false)
+        expect(diff.contains(1, 1)).to_equal(true)
