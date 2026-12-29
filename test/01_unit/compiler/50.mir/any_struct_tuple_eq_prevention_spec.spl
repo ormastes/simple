@@ -1,0 +1,69 @@
+# @req REQ-BUG-NATIVE-SPEC-MATCHER-AGGREGATE-EQ
+# @cover src/compiler/50.mir/_MirLoweringExpr/tuple_dict_key_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_direct_invoke_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/call_args_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_call_return_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_binary_ops_v1.spl
+#
+# Prevention spec for native_spec_matcher_aggregate_equality_and_truthiness_2026-12-24:
+# Verifies all struct/tuple equality cases behind `any` parameters, `any` class
+# fields (mirroring ExpectHelper), untyped method parameters (`to_equal` /
+# `to_not_equal`), nested tuples, tuples containing structs, tuple arity/type
+# mismatch non-equality, and ensures typed generic `T` identity calls still
+# preserve native tuple destructuring layout.
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val MATCHER_MATRIX_SRC = r"""
+struct Pt:
+    x: i64
+    y: i64
+
+struct NamedPt:
+    label: text
+    p: Pt
+
+class BoxedExpect:
+    value: any
+
+    fn eq_other(expected) -> bool:
+        self.value == expected
+
+    fn ne_other(expected) -> bool:
+        self.value != expected
+
+fn wrap(v) -> BoxedExpect:
+    BoxedExpect(value: v)
+
+fn id_generic<T>(x: T) -> T:
+    x
+
+fn main():
+    val e_pt = wrap(Pt(x: 1, y: 2))
+    val c1 = e_pt.eq_other(Pt(x: 1, y: 2))
+    val c2 = e_pt.ne_other(Pt(x: 1, y: 2))
+    val c3 = e_pt.eq_other(Pt(x: 1, y: 9))
+    val e_np = wrap(NamedPt(label: "ok", p: Pt(x: 3, y: 4)))
+    val c4 = e_np.eq_other(NamedPt(label: "ok", p: Pt(x: 3, y: 4)))
+    val c5 = e_np.eq_other(NamedPt(label: "no", p: Pt(x: 3, y: 4)))
+    val e_tup = wrap((1, "a"))
+    val c6 = e_tup.eq_other((1, "a"))
+    val c7 = e_tup.ne_other((1, "a"))
+    val c8 = e_tup.eq_other((1, "b"))
+    val e_nested = wrap((1, (2, Pt(x: 5, y: 6))))
+    val c9 = e_nested.eq_other((1, (2, Pt(x: 5, y: 6))))
+    val c10 = e_nested.eq_other((1, (2, Pt(x: 5, y: 7))))
+    val e_bool_tup = wrap((true, "yes"))
+    val c11 = e_bool_tup.eq_other((true, "yes"))
+    val c12 = e_bool_tup.eq_other((false, "yes"))
+    val c13 = wrap((1, 2)).eq_other((1, 2, 3))
+    val kept = id_generic((40, 2))
+    val sum = kept.0 + kept.1
+    print "{c1} {c2} {c3} {c4} {c5} {c6} {c7} {c8} {c9} {c10} {c11} {c12} {c13} {sum}"
+"""
+
+describe "native any struct and tuple structural equality prevention":
+    it "compares structs, nested structs, tuples, nested tuples, and preserves generic tuple layout":
+        val out = native_program_output(MATCHER_MATRIX_SRC, "any_struct_tuple_eq_prev")
+        expect(out.trim()).to_equal("true false false true false true false false true false true false false 42")

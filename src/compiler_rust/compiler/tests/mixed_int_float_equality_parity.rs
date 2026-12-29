@@ -42,6 +42,12 @@ fn main() -> i64:
     if not (umax == 18446744073709551616.0): return 18
     if umax != 18446744073709551616.0: return 19
     if not (umax != 9223372036854775808.0): return 20
+    if not (18446744073709551616.0 == umax): return 33
+    if 18446744073709551616.0 != umax: return 34
+    if umax < 18446744073709551616.0: return 35
+    if not (umax <= 18446744073709551616.0): return 36
+    if umax > 18446744073709551616.0: return 37
+    if not (umax >= 18446744073709551616.0): return 38
 
     val imin: i64 = -9223372036854775808
     if not (imin == -9223372036854775808.0): return 21
@@ -60,43 +66,10 @@ fn main() -> i64:
     val wide: i64 = 16777217
     if wide == 16777216.0f32: return 31
     if not (wide != 16777216.0f32): return 32
-    return 0
-"#;
-
-// Cranelift's `coerce_binop_operands` still converts a mixed int operand with
-// `fcvt_from_sint` even for unsigned `u64` (a pre-existing codegen gap that
-// also affects `<` / `>=`), so high-bit `u64` rows run on the interpreter above.
-const JIT_SOURCE: &str = r#"
-fn main() -> i64:
-    val neg: i64 = -5
-    if not (neg == -5.0): return 1
-    if not (-5.0 == neg): return 2
-    if neg != -5.0: return 3
-    if -5.0 != neg: return 4
-    if not (neg != -5.5): return 5
-    if not (5.0 != neg): return 6
-
-    val zero: i64 = 0
-    if not (zero == 0.0): return 7
-    if not (0.0 == zero): return 8
-    if zero != 0.0: return 9
-    if not (zero == -0.0): return 10
-
-    val imin: i64 = -9223372036854775808
-    if not (imin == -9223372036854775808.0): return 11
-    if imin != -9223372036854775808.0: return 12
-
-    val f32_neg: f32 = -5.0f32
-    if not (neg == f32_neg): return 13
-    if not (f32_neg == neg): return 14
-    if neg != f32_neg: return 15
-    if not (neg != -5.5f32): return 16
-    if not (zero == 0.0f32): return 17
-    if zero != 0.0f32: return 18
-
-    val wide: i64 = 16777217
-    if wide == 16777216.0f32: return 19
-    if not (wide != 16777216.0f32): return 20
+    if not (wide > 16777216.0f32): return 39
+    if not (16777216.0f32 < wide): return 40
+    if 16777216.0f32 == wide: return 41
+    if not (16777216.0f32 != wide): return 42
     return 0
 "#;
 
@@ -125,7 +98,7 @@ fn mixed_int_float_equality_interpreter() {
 
 #[test]
 fn mixed_int_float_equality_jit() {
-    let row = run_jit(JIT_SOURCE);
+    let row = run_jit(SOURCE);
     assert_eq!(row, 0, "JIT failed at row {row}");
 }
 
@@ -136,7 +109,10 @@ fn nullable_eq_promotes_mixed_int_float() {
     assert!(Value::Float(-5.0).nullable_eq(&Value::Int(-5)));
     assert!(!Value::Int(-5).nullable_eq(&Value::Float(-5.5)));
     assert!(Value::UInt { value: 1u64 << 63, width: 64 }.nullable_eq(&Value::Float(9223372036854775808.0)));
+    assert!(Value::UInt { value: u64::MAX, width: 64 }.nullable_eq(&Value::Float(18446744073709551616.0)));
     assert!(Value::Int(0).nullable_eq(&Value::Float32(0.0)));
     assert!(!Value::Bool(true).nullable_eq(&Value::Float(1.0)));
-    assert!(Value::UInt { value: u64::MAX, width: 64 }.nullable_eq(&Value::Int(-1)));
+    // Cross-sign int equality compares by mathematical magnitude: -1 != u64::MAX.
+    assert!(!Value::UInt { value: u64::MAX, width: 64 }.nullable_eq(&Value::Int(-1)));
+    assert!(Value::UInt { value: 7, width: 64 }.nullable_eq(&Value::Int(7)));
 }
