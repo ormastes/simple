@@ -129,8 +129,12 @@ static uint64_t check(void)
 
 void spl_start(void)
 {
-    __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
-        : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
+    uint64_t sctlr_cur;
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr_cur));
+    if (!(sctlr_cur & 1ULL)) {
+        __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\ndsb sy\nisb"
+            : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
+    }
     uint64_t failure = check();
     if (failure) {
         serial_puts("EL0_FILE_PERMISSION_FAILURE_STEP=");
