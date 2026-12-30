@@ -3850,6 +3850,34 @@ fn wrapped_subject_reads(
         _ => {}
     });
     visit_lists(body, &mut |list| {
+        // `if l.is_some():` / the code after `if l.is_none(): return` reads `l`
+        // through a name bound straight to its payload (`narrow_optional_local`).
+        for (idx, stmt) in list.iter().enumerate() {
+            let HirStmt::Let {
+                local_index,
+                ty,
+                value: Some(init),
+            } = stmt
+            else {
+                continue;
+            };
+            let HirExprKind::BuiltinCall { args, .. } = &init.kind else {
+                continue;
+            };
+            if *local_index == l
+                || validate_wrapped_binding_init(init, l, *ty, local_ty, shape, same_wrapped_type) != Some((1, true))
+            {
+                continue;
+            }
+            let binding = WrappedPayloadBinding {
+                local_index: *local_index,
+                let_stmt: stmt as *const HirStmt,
+                is_struct_payload: true,
+            };
+            if validate_wrapped_payload_binding(body, None, WrappedArmBody::Stmts(&list[idx..]), l, &binding) {
+                out.insert(&args[0] as *const HirExpr);
+            }
+        }
         for idx in 0..list.len().saturating_sub(1) {
             let (
                 HirStmt::Let {
