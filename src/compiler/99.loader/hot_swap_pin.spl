@@ -233,9 +233,353 @@ fn hot_swap_image_live(slot: HotSwapSlot, generation: i64) -> bool:
     val e = slot.entry_for(generation)
     e.holds_generation() == generation and not e.is_reclaimed()
 
+# ============================================================================
+# Fixed-capacity lockless generation lease ring for EntryCell (TODO #662/#743)
+# ============================================================================
+#
+# Shares the exact `HOT_SWAP_RECLAIMED` (-1) / `HOT_SWAP_RELEASED` (-2) atomic
+# CAS protocol with `HotSwapSlot`, generalized to per-UnitId `EntryCell` code
+# versions without requiring a full SMF byte image per JIT function entry:
+#   - Fixed `capacity` slots allocated once and never resized (O(1) memory).
+#   - Monotonic `generation` (`0` baseline, `+1` per publish/invalidate CAS).
+#   - `active_slot` (`-1` when on baseline or invalidated; `0..capacity-1` when
+#     a `Published` version is live). Readers pin in O(1) without scanning and
+#     re-verify `(slot.generation == cur, ring.generation == cur, active_slot)`
+#     after incrementing `readers`, so an invalidated or superseded generation
+#     can never acquire a new lease and a pinned generation can never be
+#     reclaimed (`0 -> HOT_SWAP_RECLAIMED`) until its last lease releases.
+
+class HotSwapLeaseSlot:
+    slot_index: i64
+    generation: AtomicI64
+    version_id: AtomicI64
+    target: AtomicI64
+    readers: AtomicI64
+
+    fn reader_count() -> i64:
+        val r = self.readers
+        r.load(MemoryOrdering.SeqCst)
+
+    fn holds_generation() -> i64:
+        val g = self.generation
+        g.load(MemoryOrdering.SeqCst)
+
+    fn holds_version_id() -> i64:
+        val v = self.version_id
+        v.load(MemoryOrdering.SeqCst)
+
+    fn holds_target() -> i64:
+        val t = self.target
+        t.load(MemoryOrdering.SeqCst)
+
+    fn is_reclaimed() -> bool:
+        self.reader_count() == HOT_SWAP_RECLAIMED
+
+class HotSwapGenerationLease:
+    entry: HotSwapLeaseSlot
+    pinned_generation: i64
+    pinned_version_id: i64
+    pinned_target: i64
+    released: AtomicI64
+
+    fn generation() -> i64:
+        self.pinned_generation
+
+    fn version_id() -> i64:
+        self.pinned_version_id
+
+    fn target() -> i64:
+        self.pinned_target
+
+    fn is_released() -> bool:
+        val rel = self.released
+        rel.load(MemoryOrdering.SeqCst) != 0
+
+class HotSwapLeaseRing:
+    capacity: i64
+    generation: AtomicI64
+    active_slot: AtomicI64
+    slots: [HotSwapLeaseSlot]
+
+    fn current_generation() -> i64:
+        val g = self.generation
+        g.load(MemoryOrdering.SeqCst)
+
+    fn active_slot_index() -> i64:
+        val a = self.active_slot
+        a.load(MemoryOrdering.SeqCst)
+
+    fn is_closed() -> bool:
+        self.current_generation() == HOT_SWAP_RELEASED
+
+    fn live_slot_count() -> i64:
+        var count = 0
+        for s in self.slots:
+            if not s.is_reclaimed():
+                count = count + 1
+        count
+
+    fn total_active_readers() -> i64:
+        var total = 0
+        for s in self.slots:
+            val c = s.reader_count()
+            if c > 0:
+                total = total + c
+        total
+
+    fn reader_count_for_generation(generation: i64) -> i64:
+        if generation <= 0:
+            return 0
+        for s in self.slots:
+            if not s.is_reclaimed() and s.holds_generation() == generation:
+                val c = s.reader_count()
+                return if c > 0: c else: 0
+        0
+
+    fn is_generation_live(generation: i64) -> bool:
+        if generation <= 0:
+            return false
+        for s in self.slots:
+            if not s.is_reclaimed() and s.holds_generation() == generation:
+                return true
+        false
+
+# reason: Result carries the loader diagnostic text
+@allow(primitive_api)
+fn _hot_swap_lease_slot_empty(slot_index: i64) -> Result<HotSwapLeaseSlot, text>:
+    match atomic_i64_try_new(0 - 1):
+        Some(gen):
+            match atomic_i64_try_new(0):
+                Some(ver):
+                    match atomic_i64_try_new(0):
+                        Some(tgt):
+                            match atomic_i64_try_new(HOT_SWAP_RECLAIMED):
+                                Some(readers):
+                                    Ok(HotSwapLeaseSlot(
+                                        slot_index: slot_index,
+                                        generation: gen,
+                                        version_id: ver,
+                                        target: tgt,
+                                        readers: readers
+                                    ))
+                                None: Err("SMF-E-HOTSWAP-ATOMIC: lease reader-count atomic allocation failed")
+                        None: Err("SMF-E-HOTSWAP-ATOMIC: lease target atomic allocation failed")
+                None: Err("SMF-E-HOTSWAP-ATOMIC: lease version atomic allocation failed")
+        None: Err("SMF-E-HOTSWAP-ATOMIC: lease generation atomic allocation failed")
+
+# reason: Result carries the loader diagnostic text
+@allow(primitive_api)
+fn hot_swap_lease_ring_new(capacity: i64 = HOT_SWAP_CAPACITY) -> Result<HotSwapLeaseRing, text>:
+    if capacity <= 0 or capacity > 64:
+        return Err("SMF-E-HOTSWAP-CAPACITY: lease ring capacity must be in 1..64, got {capacity}")
+    var table: [HotSwapLeaseSlot] = []
+    var idx = 0
+    while idx < capacity:
+        table.push(_hot_swap_lease_slot_empty(idx)?)
+        idx = idx + 1
+    match atomic_i64_try_new(0):
+        Some(gen):
+            match atomic_i64_try_new(0 - 1):
+                Some(act):
+                    Ok(HotSwapLeaseRing(
+                        capacity: capacity,
+                        generation: gen,
+                        active_slot: act,
+                        slots: table
+                    ))
+                None: Err("SMF-E-HOTSWAP-ATOMIC: active-slot atomic allocation failed")
+        None: Err("SMF-E-HOTSWAP-ATOMIC: ring generation atomic allocation failed")
+
+fn _hot_swap_lease_slot_fill(slot: HotSwapLeaseSlot, generation: i64, version_id: i64, target: i64):
+    val v = slot.version_id
+    v.store(version_id, MemoryOrdering.SeqCst)
+    val t = slot.target
+    t.store(target, MemoryOrdering.SeqCst)
+    val g = slot.generation
+    g.store(generation, MemoryOrdering.SeqCst)
+    val r = slot.readers
+    r.store(0, MemoryOrdering.SeqCst)
+
+fn _hot_swap_lease_slot_reset_unpinned(slot: HotSwapLeaseSlot):
+    val r = slot.readers
+    var n = 0
+    while n < HOT_SWAP_RETRIES:
+        if r.compare_exchange(0, HOT_SWAP_RECLAIMED, MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+            val g = slot.generation
+            g.store(0 - 1, MemoryOrdering.SeqCst)
+            val v = slot.version_id
+            v.store(0, MemoryOrdering.SeqCst)
+            val t = slot.target
+            t.store(0, MemoryOrdering.SeqCst)
+            return
+        n = n + 1
+
+# Publish `(version_id, target)` into a reclaimed slot and advance `ring.generation`
+# from `observed` to `observed + 1` with one CAS. Fails closed on closed ring,
+# null target, full ring, or lost generation CAS.
+# reason: Result carries the loader diagnostic text
+@allow(primitive_api)
+fn hot_swap_lease_publish(
+    ring: HotSwapLeaseRing,
+    observed: i64,
+    version_id: i64,
+    target: i64
+) -> Result<i64, text>:
+    val cur = ring.current_generation()
+    if cur == HOT_SWAP_RELEASED or cur < 0:
+        return Err("SMF-E-HOTSWAP-RELEASED: lease ring has been closed")
+    if version_id <= 0 or target == 0:
+        return Err("SMF-E-HOTSWAP-INVALID-TARGET: version_id ({version_id}) and target ({target}) must be non-zero")
+    if cur != observed:
+        return Err("SMF-E-HOTSWAP-STALE: generation {observed} is no longer current (current={cur})")
+    var chosen_idx = -1
+    var i = 0
+    while i < ring.capacity:
+        if ring.slots[i].is_reclaimed():
+            chosen_idx = i
+            break
+        i = i + 1
+    if chosen_idx < 0:
+        return Err("SMF-E-HOTSWAP-FULL: all {ring.capacity} lease slots hold live or pinned generations; reclaim first")
+    val next = observed + 1
+    val entry = ring.slots[chosen_idx]
+    _hot_swap_lease_slot_fill(entry, next, version_id, target)
+    val generation = ring.generation
+    if not generation.compare_exchange(observed, next, MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+        _hot_swap_lease_slot_reset_unpinned(entry)
+        return Err("SMF-E-HOTSWAP-STALE: generation {observed} is no longer current")
+    val act = ring.active_slot
+    act.store(chosen_idx, MemoryOrdering.SeqCst)
+    Ok(next)
+
+# Invalidate the currently published slot for all future entries while keeping
+# its slot entry alive until active readers drain to zero.
+# reason: Result carries the loader diagnostic text
+@allow(primitive_api)
+fn hot_swap_lease_invalidate(ring: HotSwapLeaseRing, observed: i64) -> Result<i64, text>:
+    val cur = ring.current_generation()
+    if cur == HOT_SWAP_RELEASED or cur < 0:
+        return Err("SMF-E-HOTSWAP-RELEASED: lease ring has been closed")
+    if cur != observed:
+        return Err("SMF-E-HOTSWAP-STALE: generation {observed} is no longer current (current={cur})")
+    if ring.active_slot_index() < 0:
+        return Err("SMF-E-HOTSWAP-NO-ACTIVE: lease ring has no published active generation")
+    val next = observed + 1
+    val generation = ring.generation
+    if not generation.compare_exchange(observed, next, MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+        return Err("SMF-E-HOTSWAP-STALE: generation {observed} is no longer current")
+    val act = ring.active_slot
+    act.store(0 - 1, MemoryOrdering.SeqCst)
+    Ok(next)
+
+# Acquire a reader lease on the currently published generation, or `Ok(None)`
+# when the cell is on its baseline target (uncompiled or invalidated).
+# reason: Result carries the loader diagnostic text
+@allow(primitive_api)
+fn hot_swap_lease_acquire(ring: HotSwapLeaseRing) -> Result<HotSwapGenerationLease?, text>:
+    var attempts = 0
+    while attempts < HOT_SWAP_RETRIES:
+        val cur = ring.current_generation()
+        if cur < 0:
+            return Err("SMF-E-HOTSWAP-RELEASED: lease ring was closed")
+        val idx = ring.active_slot_index()
+        if idx < 0:
+            if ring.current_generation() == cur:
+                return Ok(None)
+        elif idx < ring.capacity:
+            val entry = ring.slots[idx]
+            val readers = entry.readers
+            val c = readers.load(MemoryOrdering.SeqCst)
+            if c >= 0 and readers.compare_exchange(c, c + 1, MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+                if entry.holds_generation() == cur and ring.current_generation() == cur and ring.active_slot_index() == idx:
+                    val pinned_ver = entry.holds_version_id()
+                    val pinned_tgt = entry.holds_target()
+                    match atomic_i64_try_new(0):
+                        Some(rel):
+                            return Ok(Some(HotSwapGenerationLease(
+                                entry: entry,
+                                pinned_generation: cur,
+                                pinned_version_id: pinned_ver,
+                                pinned_target: pinned_tgt,
+                                released: rel
+                            )))
+                        None:
+                            readers.fetch_sub(1, MemoryOrdering.SeqCst)
+                            return Err("SMF-E-HOTSWAP-ATOMIC: lease release-flag atomic allocation failed")
+                readers.fetch_sub(1, MemoryOrdering.SeqCst)
+        attempts = attempts + 1
+    Err("SMF-E-HOTSWAP-NO-IMAGE: failed to stabilize generation lease")
+
+# Release one reader lease. Fails closed on a duplicate release.
+# Returns the remaining active reader count on that generation slot (`>= 0`).
+# reason: Result carries the loader diagnostic text
+@allow(primitive_api)
+fn hot_swap_lease_release(lease: HotSwapGenerationLease) -> Result<i64, text>:
+    val rel = lease.released
+    if not rel.compare_exchange(0, 1, MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+        return Err("SMF-E-HOTSWAP-DOUBLE-RELEASE: generation lease was already released")
+    val readers = lease.entry.readers
+    val prev = readers.fetch_sub(1, MemoryOrdering.SeqCst)
+    Ok(prev - 1)
+
+# Reclaim a specific non-active generation slot via a `0 -> HOT_SWAP_RECLAIMED`
+# CAS. Returns `Ok(true)` if reclaimed now, `Ok(false)` if already reclaimed or
+# still pinned (`readers > 0`), and `Err` if `generation` is still the active
+# published slot.
+# reason: Result carries the loader diagnostic text
+@allow(primitive_api)
+fn hot_swap_lease_try_reclaim_generation(ring: HotSwapLeaseRing, generation: i64) -> Result<bool, text>:
+    if generation <= 0:
+        return Ok(false)
+    val act_idx = ring.active_slot_index()
+    if not ring.is_closed() and act_idx >= 0 and act_idx < ring.capacity:
+        if ring.slots[act_idx].holds_generation() == generation:
+            return Err("SMF-E-HOTSWAP-ACTIVE: cannot reclaim currently published generation {generation}")
+    for s in ring.slots:
+        if not s.is_reclaimed() and s.holds_generation() == generation:
+            val r = s.readers
+            if r.compare_exchange(0, HOT_SWAP_RECLAIMED, MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+                val g = s.generation
+                g.store(0 - 1, MemoryOrdering.SeqCst)
+                val v = s.version_id
+                v.store(0, MemoryOrdering.SeqCst)
+                val t = s.target
+                t.store(0, MemoryOrdering.SeqCst)
+                return Ok(true)
+            return Ok(false)
+    Ok(false)
+
+# Close the lease ring and reclaim every unpinned slot (`0 -> HOT_SWAP_RECLAIMED`).
+# Any still-pinned slot stays valid until its holder calls `hot_swap_lease_release`.
+# reason: Result carries the loader diagnostic text
+@allow(primitive_api)
+fn hot_swap_lease_ring_close(ring: HotSwapLeaseRing) -> Result<i64, text>:
+    val generation = ring.generation
+    val cur = generation.load(MemoryOrdering.SeqCst)
+    if cur < 0 or not generation.compare_exchange(cur, HOT_SWAP_RELEASED, MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+        return Err("SMF-E-HOTSWAP-RELEASED: lease ring already closed")
+    val act = ring.active_slot
+    act.store(0 - 1, MemoryOrdering.SeqCst)
+    var freed = 0
+    for s in ring.slots:
+        val r = s.readers
+        if r.compare_exchange(0, HOT_SWAP_RECLAIMED, MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+            val g = s.generation
+            g.store(0 - 1, MemoryOrdering.SeqCst)
+            val v = s.version_id
+            v.store(0, MemoryOrdering.SeqCst)
+            val t = s.target
+            t.store(0, MemoryOrdering.SeqCst)
+            freed = freed + 1
+    Ok(freed)
+
 export HotSwapSlot, HotSwapImage, HotSwapRead, hot_swap_slot_new, hot_swap_slot_load, hot_swap_try
 export hot_swap_read_begin, hot_swap_read_end, hot_swap_reclaim, hot_swap_image_live, hot_swap_rollback
 export hot_swap_slot_release
+export HotSwapLeaseSlot, HotSwapGenerationLease, HotSwapLeaseRing
+export hot_swap_lease_ring_new, hot_swap_lease_publish, hot_swap_lease_invalidate
+export hot_swap_lease_acquire, hot_swap_lease_release, hot_swap_lease_try_reclaim_generation
+export hot_swap_lease_ring_close
 export use compiler.loader.spy_variant_switch_v1.{
     LOADER_HOTSWAP_MAX_SLOTS_V1, SMF_E_HOTSWAP_FULL_V1,
     LOADER_E_STALE_MANIFEST_V1, LOADER_E_UNSUPPORTED_DEVICE_V1,
