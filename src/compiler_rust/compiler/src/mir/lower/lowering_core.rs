@@ -5535,7 +5535,7 @@ impl<'a> MirLowerer<'a> {
     /// containers that get no closure. Any other expression shape counts as a
     /// call.
     fn stmts_call_nothing_unknown(&self, stmts: &[HirStmt]) -> bool {
-        let mut known = true;
+        let mut known = !self.stmts_run_hidden_code(stmts);
         super::returned_struct_free::visit_lists(stmts, &mut |list| {
             for stmt in list {
                 known &= match stmt {
@@ -5573,15 +5573,167 @@ impl<'a> MirLowerer<'a> {
             | HirExprKind::If { .. } => true,
             // Its statements are visited as a list of their own.
             HirExprKind::Block(_) => return true,
-            HirExprKind::Binary { left, right, .. } => plain(left.ty) && plain(right.ty),
-            HirExprKind::Unary { operand, .. } => plain(operand.ty),
-            HirExprKind::Index { receiver, .. } | HirExprKind::MethodCall { receiver, .. } => plain(receiver.ty),
+            // `stmts_run_hidden_code` judged the operands.
+            HirExprKind::Binary { .. } | HirExprKind::Unary { .. } | HirExprKind::Index { .. } => true,
+            HirExprKind::MethodCall { receiver, .. } => plain(receiver.ty),
             HirExprKind::Call { .. } => super::returned_struct_free::wrapper_ctor(e).is_some(),
             _ => false,
         };
         let mut children = Vec::new();
         super::array_move::expr_children(e, &mut children);
         known && children.into_iter().all(|c| self.expr_calls_nothing_unknown(c))
+    }
+
+    /// True when `stmts` may run code of the program without a call of it in
+    /// the text: a builtin that gets a function (`xs.map(bump)`), an operator
+    /// (`k == j` runs `K.__eq__`), `print` or interpolation of a struct, an
+    /// iterator, an index. Such code can write anything a global, a parameter
+    /// or a closure reaches. Decided by type: only operands that hold nothing
+    /// but scalars and text run no code, and a type this module does not know
+    /// counts as one that does.
+    /// Bug: doc/08_tracking/bug/db/seed_struct_read_in_place_across_hidden_call_2026-12-31.sdn
+    fn stmts_run_hidden_code(&self, stmts: &[HirStmt]) -> bool {
+        let mut hidden = false;
+        super::returned_struct_free::visit_lists(stmts, &mut |list| {
+            for stmt in list {
+                hidden |= match stmt {
+                    HirStmt::For { iterable, .. } => {
+                        !self.is_builtin_container(iterable.ty)
+                            && !matches!(iterable.kind, HirExprKind::BuiltinCall { .. })
+                    }
+                    HirStmt::If { condition, .. }
+                    | HirStmt::While { condition, .. }
+                    | HirStmt::Assert { condition, .. }
+                    | HirStmt::Assume { condition, .. }
+                    | HirStmt::Admit { condition, .. } => !self.holds_only_plain_data(condition.ty),
+                    HirStmt::InlineAsm { .. } => true,
+                    _ => false,
+                };
+                for e in super::array_move::stmt_direct_exprs(stmt) {
+                    hidden = hidden || self.expr_runs_hidden_code(e);
+                }
+            }
+        });
+        hidden
+    }
+
+    fn expr_runs_hidden_code(&self, e: &HirExpr) -> bool {
+        let plain = |e: &HirExpr| self.holds_only_plain_data(e.ty);
+        let hidden = match &e.kind {
+            HirExprKind::Integer(_)
+            | HirExprKind::Float(_)
+            | HirExprKind::String(_)
+            | HirExprKind::Bool(_)
+            | HirExprKind::Nil
+            | HirExprKind::Local(_)
+            | HirExprKind::Global(_)
+            | HirExprKind::FieldAccess { .. }
+            | HirExprKind::Tuple(_)
+            | HirExprKind::Array(_)
+            | HirExprKind::ArrayRepeat { .. }
+            | HirExprKind::Dict(_)
+            | HirExprKind::StructInit { .. }
+            | HirExprKind::LetIn { .. }
+            // The alias analysis sees a call and judges it itself.
+            | HirExprKind::Call { .. } => false,
+            // Its statements are visited as a list of their own.
+            HirExprKind::Block(_) => return false,
+            HirExprKind::If { condition, .. } => !plain(condition),
+            HirExprKind::Binary { op, left, right } => {
+                let nil = |e: &HirExpr| matches!(e.kind, HirExprKind::Nil);
+                let equality = matches!(op, crate::hir::BinOp::Eq | crate::hir::BinOp::NotEq);
+                let data = |e: &HirExpr| plain(e) || (equality && self.equality_runs_no_code(e.ty));
+                !(data(left) && data(right) || nil(left) || nil(right))
+            }
+            HirExprKind::Unary { operand, .. } => !plain(operand),
+            HirExprKind::Cast { expr, target } => expr.ty != *target && !plain(expr),
+            HirExprKind::Index { receiver, index } => !self.is_builtin_container(receiver.ty) || !plain(index),
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } => {
+                // A method of a user type is a visible call. These builtin ones
+                // only move elements, they never look into one.
+                let moves_only = matches!(method.as_str(), "len" | "is_empty" | "push" | "append" | "pop" | "clear");
+                let data = |e: &HirExpr| self.holds_only_plain_data(e.ty) || (moves_only && self.is_struct_value(e.ty));
+                !self.is_user_type(receiver.ty)
+                    && (!args.iter().all(data) || !(plain(receiver) || moves_only))
+            }
+            HirExprKind::BuiltinCall { name, args } => {
+                // Tag tests and payload reads of an Option, Result or enum.
+                let tag_or_payload = matches!(
+                    name.as_str(),
+                    "rt_is_some"
+                        | "rt_is_none"
+                        | "rt_is_none_variant"
+                        | "rt_is_present"
+                        | "rt_enum_id"
+                        | "rt_enum_discriminant"
+                        | "rt_enum_check_variant"
+                        | "rt_enum_payload"
+                        | "rt_unwrap_or_self"
+                        | "rt_unwrap_or_trap"
+                        | "rt_value_is_nil"
+                );
+                !tag_or_payload && !args.iter().all(plain)
+            }
+            _ => true,
+        };
+        let mut children = Vec::new();
+        super::array_move::expr_children(e, &mut children);
+        hidden || children.into_iter().any(|c| self.expr_runs_hidden_code(c))
+    }
+
+    /// `==` on an enum without payloads, or on a struct without an `__eq__` or
+    /// `__ne__` of its own.
+    fn equality_runs_no_code(&self, ty: TypeId) -> bool {
+        match self.type_registry.and_then(|r| r.get(ty)) {
+            Some(crate::hir::HirType::Enum { variants, .. }) => variants.iter().all(|(_, fields)| fields.is_none()),
+            Some(crate::hir::HirType::Struct { .. }) => !self.has_user_eq_method(ty),
+            _ => false,
+        }
+    }
+
+    fn is_struct_value(&self, ty: TypeId) -> bool {
+        matches!(
+            self.type_registry.and_then(|r| r.get(ty)),
+            Some(crate::hir::HirType::Struct { .. })
+        )
+    }
+
+    /// A struct, class or user enum, whose methods are calls in the text.
+    fn is_user_type(&self, ty: TypeId) -> bool {
+        match self.type_registry.and_then(|r| r.get(ty)) {
+            Some(crate::hir::HirType::Struct { .. }) => true,
+            Some(crate::hir::HirType::Pointer { inner, .. }) => self.is_struct_value(*inner),
+            Some(crate::hir::HirType::Enum { name, .. }) => !matches!(name.as_str(), "Option" | "Result"),
+            _ => false,
+        }
+    }
+
+    /// Scalars, text, and arrays, dicts, tuples, `Option` and `Result` of them.
+    /// Not a function, `any`, an unknown type or anything with methods of its
+    /// own.
+    fn holds_only_plain_data(&self, ty: TypeId) -> bool {
+        use crate::hir::HirType;
+        if ty == TypeId::ANY || !ty.is_known() {
+            return false;
+        }
+        if Self::is_pure_primitive_scalar(ty) || ty == TypeId::STRING || ty == TypeId::NIL {
+            return true;
+        }
+        let plain = |ty: &TypeId| self.holds_only_plain_data(*ty);
+        match self.type_registry.and_then(|r| r.get(ty)) {
+            Some(HirType::String) => true,
+            Some(HirType::Array { element, .. }) => plain(element),
+            Some(HirType::Dict { key, value }) => plain(key) && plain(value),
+            Some(HirType::Tuple(items)) => items.iter().all(plain),
+            Some(HirType::Pointer { inner, .. }) => plain(inner),
+            Some(HirType::Enum { name, variants, .. }) => {
+                matches!(name.as_str(), "Option" | "Result")
+                    && variants.iter().all(|(_, fields)| fields.iter().flatten().all(plain))
+            }
+            _ => false,
+        }
     }
 
     fn scan_push_elided_expr(&self, e: &HirExpr, body: &[HirStmt], out: &mut HashSet<usize>) {
