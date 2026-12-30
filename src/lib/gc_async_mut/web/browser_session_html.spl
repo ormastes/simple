@@ -139,6 +139,36 @@ fn own_text(value: text) -> text:
     # Force a fresh owned text value instead of retaining a borrowed slice.
     "{value}"
 
+# Offset of the first quote that opens an attribute value (`="` or `='`), or -1.
+fn _html_attr_quote_at(tag: text) -> i64:
+    val dq = tag.index_of("=\"", 0)
+    val sq = tag.index_of("='", 0)
+    if dq < 0 and sq < 0:
+        return -1
+    if dq < 0 or (sq >= 0 and sq < dq):
+        return sq + 1
+    dq + 1
+
+# The `>` that closes a tag whose first attribute quote is at `quote_pos`: one
+# inside a quoted value does not count. An unclosed quote keeps `first_gt`.
+fn _html_quoted_tag_end(html: text, quote_pos: i64, first_gt: i64) -> i64:
+    var open_at = quote_pos
+    var gt = first_gt
+    while true:
+        val quote = html.substring(open_at, open_at + 1)
+        val close_at = html.index_of(quote, open_at + 1)
+        if close_at < 0:
+            return first_gt
+        if close_at > gt:
+            gt = html.index_of(">", close_at)
+            if gt < 0:
+                return first_gt
+        val next_quote = _html_attr_quote_at(html.substring(close_at + 1, gt))
+        if next_quote < 0:
+            return gt
+        open_at = close_at + 1 + next_quote
+    gt
+
 fn html_to_text(html: text) -> text:
     val html_len = html.byte_len()
     if html_len == 0:
@@ -188,11 +218,14 @@ fn html_to_text(html: text) -> text:
             tag_start = lt + 1
             pos = lt + 1
             continue
-        val gt = html.index_of(">", pos)
+        var gt = html.index_of(">", pos)
         if gt < 0:
             break
         val next_lt = html.index_of("<", pos)
-        if next_lt >= 0 and next_lt < gt:
+        val quote_at = _html_attr_quote_at(html.substring(pos, gt))
+        if quote_at >= 0 and (next_lt < 0 or next_lt > pos + quote_at):
+            gt = _html_quoted_tag_end(html, pos + quote_at, gt)
+        elif next_lt >= 0 and next_lt < gt:
             tag_start = next_lt + 1
             pos = next_lt + 1
             continue
@@ -462,6 +495,9 @@ fn strip_template_blocks(html: text) -> text:
 fn strip_noscript_blocks(html: text) -> text:
     strip_tag_block(html, "noscript")
 
+fn _is_tag_name_delimiter(byte: i64) -> bool:
+    byte == 62 or byte == 32 or byte == 9 or byte == 10 or byte == 13 or byte == 12 or byte == 47
+
 # reason: primitive text API for HTML meta-refresh extraction matching browser_session_html conventions
 @allow(primitive_api)
 pub fn extract_meta_refresh_url(html: text, base_url: text) -> text:
@@ -486,14 +522,14 @@ pub fn extract_meta_refresh_url(html: text, base_url: text) -> text:
         val http_equiv = extract_attr_value(tag_body, "http-equiv").trim().lower()
         if http_equiv == "refresh":
             val content = extract_attr_value(tag_body, "content").trim()
-            val semi = content.index_of(";", 0)
+            val semi = find_text(content, ";", 0)
             if semi >= 0:
                 var rest = content.substring(semi + 1, content.byte_len()).trim()
                 val lower_rest = rest.lower()
                 if lower_rest.starts_with("url="):
                     rest = rest.substring(4, rest.byte_len()).trim()
                 elif lower_rest.starts_with("url "):
-                    val eq = rest.index_of("=", 0)
+                    val eq = find_text(rest, "=", 0)
                     if eq >= 0:
                         rest = rest.substring(eq + 1, rest.byte_len()).trim()
                 val rlen = rest.byte_len()
@@ -506,9 +542,6 @@ pub fn extract_meta_refresh_url(html: text, base_url: text) -> text:
                     return collapse_url_dot_segments(resolve_relative_url(base_url, rest))
         pos = close + 1
     ""
-
-fn _is_tag_name_delimiter(byte: i64) -> bool:
-    byte == 62 or byte == 32 or byte == 9 or byte == 10 or byte == 13 or byte == 12 or byte == 47
 
 fn strip_tag_block(html: text, tag_name: text) -> text:
     val sb = StringBuilder.new()
@@ -923,15 +956,13 @@ fn _css_background_url_spans_in_value(
         _find_ascii_case_insensitive(value, "var(", 0) >= 0
     ):
         return []
-    var pos = 0
-    val value_len = value.byte_len()
+    val vlen = value.byte_len()
+    var pos: i64 = 0
     var found_spans: [BrowserCssBackgroundUrlSpan] = []
     var top_level_commas = 0
-    while pos < value_len:
-        if (
-            pos + 1 < value_len and
-            value.slice(pos, pos + 2) == "/*"
-        ):
+    while pos < vlen:
+        val b = value.byte_at(pos)
+        if b == 47 and pos + 1 < vlen and value.byte_at(pos + 1) == 42:
             val close = find_text(value, "*/", pos + 2)
             if close < 0:
                 return []
@@ -945,9 +976,9 @@ fn _css_background_url_spans_in_value(
             val quote = b
             pos = pos + 1
             var closed_quote = false
-            while pos < value_len and not closed_quote:
-                val quoted_ch = value.slice(pos, pos + 1)
-                if quoted_ch == "\\" and pos + 1 < value_len:
+            while pos < vlen and not closed_quote:
+                val qb = value.byte_at(pos)
+                if qb == 92 and pos + 1 < vlen:
                     pos = pos + 2
                 else:
                     pos = pos + 1
@@ -955,53 +986,42 @@ fn _css_background_url_spans_in_value(
             if not closed_quote:
                 return []
             continue
-        if pos + 4 <= value_len and _find_ascii_case_insensitive(value, "url(", pos) == pos:
+        if (
+            pos + 4 <= vlen and
+            (b == 117 or b == 85) and
+            (value.byte_at(pos + 1) == 114 or value.byte_at(pos + 1) == 82) and
+            (value.byte_at(pos + 2) == 108 or value.byte_at(pos + 2) == 76) and
+            value.byte_at(pos + 3) == 40
+        ):
             val token_start = pos
             pos = pos + 4
-            while pos < value_len and (
-                value.slice(pos, pos + 1) == " " or
-                value.slice(pos, pos + 1) == "\n" or
-                value.slice(pos, pos + 1) == "\r" or
-                value.slice(pos, pos + 1) == "\t"
-            ):
+            while pos < vlen and _css_is_ascii_ws_byte(value.byte_at(pos)):
                 pos = pos + 1
             var authored_start = pos
             var authored_end = pos
             var valid = false
-            if pos < value_len and (
-                value.slice(pos, pos + 1) == "\"" or
-                value.slice(pos, pos + 1) == "'"
-            ):
-                val quote = value.slice(pos, pos + 1)
+            if pos < vlen and (value.byte_at(pos) == 34 or value.byte_at(pos) == 39):
+                val quote = value.byte_at(pos)
                 pos = pos + 1
                 authored_start = pos
                 var closed_quote = false
-                while pos < value_len and not closed_quote:
-                    val quoted_ch = value.slice(pos, pos + 1)
-                    if quoted_ch == "\\" and pos + 1 < value_len:
+                while pos < vlen and not closed_quote:
+                    val qb = value.byte_at(pos)
+                    if qb == 92 and pos + 1 < vlen:
                         pos = pos + 2
                     else:
                         if qb == quote:
                             authored_end = pos
                             closed_quote = true
                         pos = pos + 1
-                while pos < value_len and (
-                    value.slice(pos, pos + 1) == " " or
-                    value.slice(pos, pos + 1) == "\n" or
-                    value.slice(pos, pos + 1) == "\r" or
-                    value.slice(pos, pos + 1) == "\t"
-                ):
+                while pos < vlen and _css_is_ascii_ws_byte(value.byte_at(pos)):
                     pos = pos + 1
-                valid = closed_quote and pos < value_len and (
-                    value.slice(pos, pos + 1) == ")"
-                )
+                valid = closed_quote and pos < vlen and value.byte_at(pos) == 41
             else:
-                while pos < value_len and (
-                    value.slice(pos, pos + 1) != ")"
-                ):
+                while pos < vlen and value.byte_at(pos) != 41:
                     pos = pos + 1
                 authored_end = pos
-                valid = pos < value_len
+                valid = pos < vlen
             if not valid:
                 return []
             val authored = value.substring(authored_start, authored_end).trim()
@@ -1345,12 +1365,10 @@ fn css_import_source_count(css_text: text) -> i32:
     count
 
 fn strip_css_imports(css_text: text) -> text:
-    val sb = StringBuilder.new()
-    var pos = 0
     val css_len = css_text.byte_len()
     if _find_ascii_case_insensitive(css_text, "@import", 0) < 0:
         return css_text
-    val out = StringBuilder.new()
+    val sb = StringBuilder.new()
     var pos: i64 = 0
     while pos < css_len:
         val at = _find_ascii_case_insensitive(css_text, "@import", pos)

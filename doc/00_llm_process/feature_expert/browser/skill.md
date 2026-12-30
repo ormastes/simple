@@ -936,3 +936,12 @@ register-held receiver" (bare and `setup_globals` harnesses).
 - **Run one site:** `simple run src/app/browser_corpus/main.spl <id> <out.png>`. `RENDERED` means a non-uniform frame, not a match with Chrome.
 - Spec: `test/01_unit/lib/gc_async_mut/gpu/browser_engine/replay_corpus_spec.spl` (synthetic archive, no store or network).
 - Open defects: `doc/08_tracking/bug/browser_top100_first_five_replayed_sites_render_defects_2026-12-22.md`.
+
+## Merging main's browser work into the release (2026-12-30)
+
+- PR #22397 merged main's Waves 1-5 but left out part of Wave 5 (scoped properties, theme classes, `@layer`, `@container`) and broke scripts and transitions. The files loaded, and nine green specs hid it: 134 specs had 382 failing tests before the repair and 68 after, all 68 also failing before. Run the session, transition and web animation specs after any merge of these files.
+- `css_rules.spl` and `style/kept_sheet.spl` must share one extractor. Merging only one of them drops rules without an error.
+- Create the script runtime only when `_admitted_blocks_have_js` holds. Without it, `text/simple` bodies keep their script text.
+- Compare fonts exactly in `_sfnt_memo_holds_font`. A sample of bytes gives one font the glyphs of another, and the exact scan of a 17.8 MB font takes about 1 ms.
+- Never write `val blob = font.blob`: it copies the whole font. Pinned by `sfnt_glyf_no_whole_font_copy_prevention_spec.spl`.
+- Specs that put `{` of a style sheet in a normal string read it as interpolation (`variable background not found`): use `{{` or a raw string. `css_interaction_host_style_spec` and `browser_session_host_style_spec` still fail for this reason.
