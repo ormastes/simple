@@ -99,7 +99,6 @@ const ALLOWED_KNOWN_GAPS: &[(&str, &str)] = &[
     ("rt_cache_host_publish_noreplace_v1", "see rt_cache_host_open_cas_kind_v1"),
     ("rt_cache_host_publish_retained_noreplace_v2", "see rt_cache_host_open_cas_kind_v1"),
     ("rt_cache_host_quarantine_v1", "see rt_cache_host_open_cas_kind_v1"),
-    ("rt_fd_stat_snapshot_v1", "raw out-pointer fstat snapshot; JIT-native only"),
     ("rt_file_apply_under_root_mode_tagged_v1", "under-root file mode helper; JIT links natively, no interpreter handler yet"),
     ("rt_linux_group_cancel_v1", "Linux process-group owner (runtime_linux_group_owner_impl.h); no interpreter bridge for the family"),
     ("rt_linux_group_parent_release_v1", "see rt_linux_group_cancel_v1"),
