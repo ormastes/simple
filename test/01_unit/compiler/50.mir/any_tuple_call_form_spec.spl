@@ -1,0 +1,57 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_direct_invoke_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/call_args_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# A call and `v.N` use the same form of a tuple in an `any`
+
+Guard for `native_any_tuple_no_single_form_2026-12-30`: a call made a runtime
+tuple for an `any` parameter while `v.0` read a native block (exit 139).
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering, mir_error_is_fatal}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirOperandKind}
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+
+fn calls_of(body: text, wanted: text) -> i64:
+    """How often the function `f` calls the runtime function `wanted`."""
+    val parsed = parse_full_frontend(body, "src/any_member.spl", "any_member", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("src/any_member.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    for problem in lowering.errors:
+        if mir_error_is_fatal(problem): return -1
+    var found = 0
+    for function in mir.functions.values():
+        if function.name == "f" or function.name.ends_with(".f"):
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == wanted: found = found + 1
+                                case _: pass
+                        case _: pass
+    found
+
+describe "a tuple passed as `any`":
+    it "keeps the form that v.N reads":
+        val read = calls_of("fn f(v: any) -> i64:\n    v.1\n", "rt_index_get")
+        val direct = calls_of("fn g(v: any) -> i64:\n    v.1\n\nfn f() -> i64:\n    g((\"k\", 5))\n", "rt_tuple_new")
+        val method = calls_of("struct S:\n    n: i64\n    fn g(v: any) -> i64:\n        v.1\n\nfn f(s: S) -> i64:\n    s.g((\"k\", 5))\n", "rt_tuple_new")
+        expect("{read} {direct} {method}").to_equal("0 0 0")
+
+describe "an optional passed to an `any` parameter of a method":
+    it "arrives as its payload or nil":
+        val body = "struct S:\n    n: i64\n    fn g(v: any) -> bool:\n        v == nil\n\nfn f(s: S, o: i64?) -> bool:\n    s.g(o)\n"
+        expect(calls_of(body, "rt_is_none") > 0).to_equal(true)
