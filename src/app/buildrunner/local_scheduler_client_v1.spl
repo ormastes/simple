@@ -23,6 +23,9 @@ use app.buildrunner.local_scheduler_types_v1.{
 use app.buildrunner.local_scheduler_daemon_v1.{
     local_scheduler_daemon_config_v1, local_scheduler_daemon_run_v1
 }
+use app.buildrunner.local_scheduler_probe_v1.{
+    scheduler_probe_host_capacity_v1, scheduler_provider_qualified_default_v1
+}
 
 pub fn local_scheduler_default_dir_v1() -> text:
     val explicit = env_get("SIMPLE_LOCAL_SCHEDULER_DIR") ?? ""
@@ -257,7 +260,31 @@ pub fn local_scheduler_cli_dispatch_v1(args: [text]) -> i64:
     print "error: \"unknown scheduler subcommand\""
     2
 
+# Resolve effective scheduler directory with opt-out, explicit strict mode,
+# and qualified-Linux default attach (offline-safe standalone fallback).
+@allow(primitive_api) # reason: returns (scheduler_dir, strict_required, mode_reason)
+pub fn local_scheduler_resolve_effective_dir_v1(explicit_dir: text,
+        no_local_scheduler: bool) -> (text, bool, text):
+    val toggle = (env_get("SIMPLE_LOCAL_SCHEDULER") ?? "").trim().to_lower()
+    if no_local_scheduler or toggle == "0" or toggle == "off" or toggle == "false":
+        return ("", false, "disabled")
+    if explicit_dir.trim() != "":
+        return (explicit_dir.trim(), true, "explicit_flag")
+    val env_dir = (env_get("SIMPLE_LOCAL_SCHEDULER_DIR") ?? "").trim()
+    if env_dir != "":
+        return (env_dir, true, "explicit_env")
+    val cap = scheduler_probe_host_capacity_v1(0, 0, 0, 0, 0)
+    val qual = scheduler_provider_qualified_default_v1(cap)
+    if not qual.0:
+        return ("", false, qual.1)
+    val default_dir = local_scheduler_default_dir_v1()
+    val ping = local_scheduler_client_ping_v1(default_dir, 400)
+    if ping.request_id != "" and ping.status == 0:
+        return (default_dir, false, "default_qualified_linux_attached")
+    ("", false, "default_qualified_linux_standalone_fallback")
+
 export local_scheduler_default_dir_v1
+export local_scheduler_resolve_effective_dir_v1
 export local_scheduler_client_ping_v1, local_scheduler_client_register_v1
 export local_scheduler_client_submit_v1, local_scheduler_client_wait_grant_v1
 export local_scheduler_client_ack_launch_v1, local_scheduler_client_heartbeat_v1
