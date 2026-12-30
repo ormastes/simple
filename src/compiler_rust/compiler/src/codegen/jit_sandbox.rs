@@ -184,10 +184,12 @@ pub unsafe extern "C" fn sandbox_slow_path(state: *mut SandboxState) {
 }
 
 /// Sub-slice handed to a self-recursive register-fuel body between two stack/refill checks.
-/// Bounded-frame candidates (`<= 16` locals, `<= 32` MIR instructions -> frame `<= 256` B)
-/// grow the stack by at most `2048 * 256 = 512 KiB` (`<= STACK_RESERVE_BYTES`), typically
-/// `2048 * 32 = 64 KiB`, so `sp < stack_limit` only needs to be checked on slice refill.
-pub const REGFUEL_SLICE: i64 = 2048;
+/// Bounded-frame candidates (`<= 6` params, `<= 16` locals, `<= 32` MIR instructions ->
+/// worst-case frame with live spills + saved registers `<= 512` B, typically `32..64` B)
+/// grow the stack by at most `512 * 512 B = 256 KiB` (`<= STACK_RESERVE_BYTES / 2`),
+/// keeping at least a 2x margin (`>= 256 KiB`) inside `STACK_RESERVE_BYTES` (`512 KiB`)
+/// for `sandbox_regfuel_refill` and trap teardown before the OS guard page.
+pub const REGFUEL_SLICE: i64 = 512;
 
 /// Carve the initial register-fuel sub-slice out of `state.fuel` when entering a
 /// self-recursive register-fuel wrapper.
@@ -289,6 +291,31 @@ pub fn func_needs_stack_check(func: &MirFunction) -> bool {
     })
 }
 
+/// True when every block in `func.blocks` has a unique `BlockId` and every CFG
+/// terminator edge points strictly forward in `func.blocks` order (`succ_idx > i`).
+/// This is a strict topological order proof: the CFG is guaranteed acyclic (zero
+/// loops or self-edges) and guaranteed to have zero retreating edges during
+/// `compile_function_body`'s linear block translation.
+fn cfg_has_strict_forward_block_order(func: &MirFunction) -> bool {
+    let mut block_index = std::collections::HashMap::with_capacity(func.blocks.len());
+    for (idx, block) in func.blocks.iter().enumerate() {
+        if block_index.insert(block.id, idx).is_some() {
+            return false;
+        }
+    }
+    if !block_index.contains_key(&func.entry_block) {
+        return false;
+    }
+    for (idx, block) in func.blocks.iter().enumerate() {
+        for succ in block.terminator.successors() {
+            if !block_index.get(&succ).is_some_and(|&succ_idx| succ_idx > idx) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn is_self_recursive_regfuel_candidate(func: &MirFunction) -> bool {
     use crate::hir::BinOp;
     use crate::mir::{MirInst, Terminator};
@@ -302,6 +329,7 @@ fn is_self_recursive_regfuel_candidate(func: &MirFunction) -> bool {
         || func.generator_states.is_some()
         || func.async_states.is_some()
         || func.fresh_closure_call_ids.is_some()
+        || !cfg_has_strict_forward_block_order(func)
     {
         return false;
     }
@@ -704,22 +732,41 @@ pub fn poll_active_deadline() {
     }
 }
 
+/// True when allocating `extra_bytes` more would exceed the active sandbox
+/// task's `memory_limit` on this thread (without raising yet, allowing callers
+/// to drop temporary Rust buffers before trapping).
+#[inline]
+pub fn would_exceed_active_memory_allowance(extra_bytes: usize) -> bool {
+    let state = ACTIVE_STATE.with(|s| s.get());
+    if state.is_null() {
+        return false;
+    }
+    // SAFETY: `state` is valid while compiled sandbox code runs on this thread.
+    let s = unsafe { &*state };
+    if s.memory_limit == 0 {
+        return false;
+    }
+    let live_growth = crate::mem_trace::live().saturating_sub(s.memory_base);
+    live_growth.saturating_add(extra_bytes) > s.memory_limit
+}
+
+/// Record `TRAP_MEMORY` on the active `SandboxState` (if any) and leave the sandbox.
+pub fn raise_active_memory_limit() -> ! {
+    let state = ACTIVE_STATE.with(|s| s.get());
+    if !state.is_null() {
+        // SAFETY: `state` is valid while compiled sandbox code runs on this thread.
+        unsafe { (*state).stop = TRAP_MEMORY };
+    }
+    sandbox_raise(TRAP_MEMORY)
+}
+
 /// Check whether allocating `extra_bytes` more (on top of `extra_non_transient`
 /// C-heap bytes already allocated during this task) would exceed the active
 /// sandbox task's `memory_limit`; if so, leave immediately with `TRAP_MEMORY`.
 #[inline]
 pub fn check_active_memory_allowance(extra_bytes: usize) {
-    let state = ACTIVE_STATE.with(|s| s.get());
-    if !state.is_null() {
-        // SAFETY: `state` is valid while compiled sandbox code runs on this thread.
-        let s = unsafe { &mut *state };
-        if s.memory_limit > 0 {
-            let live_growth = crate::mem_trace::live().saturating_sub(s.memory_base);
-            if live_growth.saturating_add(extra_bytes) > s.memory_limit {
-                s.stop = TRAP_MEMORY;
-                sandbox_raise(TRAP_MEMORY);
-            }
-        }
+    if would_exceed_active_memory_allowance(extra_bytes) {
+        raise_active_memory_limit();
     }
 }
 
@@ -772,11 +819,11 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-pub struct ActiveHostJitScope {
-    _private: (),
+pub struct ActiveHostJitScope<'a> {
+    _marker: std::marker::PhantomData<&'a std::collections::HashMap<String, HostJitFnEntry>>,
 }
 
-impl Drop for ActiveHostJitScope {
+impl Drop for ActiveHostJitScope<'_> {
     fn drop(&mut self) {
         let _ = ACTIVE_HOST_JITS.try_with(|stack| {
             stack.borrow_mut().pop();
@@ -785,20 +832,17 @@ impl Drop for ActiveHostJitScope {
 }
 
 /// Push `table` as the active host JIT function directory on this thread while
-/// the returned guard lives.
-///
-/// # Safety
-/// `table` must outlive the returned `ActiveHostJitScope` (bound to its borrow
-/// lifetime `'a`).
+/// the returned guard lives. The `'a` lifetime ties the returned guard to the
+/// borrow of `table` so `table` cannot be dropped or mutated before `Drop` pops
+/// its pointer from `ACTIVE_HOST_JITS`.
 pub fn enter_active_host_jit<'a>(
     table: &'a std::collections::HashMap<String, HostJitFnEntry>,
-) -> ActiveHostJitScope {
+) -> ActiveHostJitScope<'a> {
     let ptr = table as *const std::collections::HashMap<String, HostJitFnEntry>;
     ACTIVE_HOST_JITS.with(|stack| stack.borrow_mut().push(ptr));
-    // Tie the scope functionally to `'a` via lifetime inference at call sites;
-    // Drop pops `ptr` before `'a` ends (save against unwinds too).
-    let _ = table;
-    ActiveHostJitScope { _private: () }
+    ActiveHostJitScope {
+        _marker: std::marker::PhantomData,
+    }
 }
 
 /// True when a host `JitCompiler` scope is active on this thread.
@@ -1085,5 +1129,111 @@ mod tests {
         // An overspent negative fuel never reports more than step_limit.
         s.fuel = -10;
         assert_eq!(s.steps_used(), FUEL_SLICE + 3);
+    }
+
+    #[test]
+    fn regfuel_candidate_accepts_acyclic_self_recursion_and_rejects_loops() {
+        use crate::hir::{BinOp, TypeId};
+        use crate::mir::{BlockId, CallTarget, MirBlock, MirInst, MirLocal, Terminator, VReg};
+        use simple_parser::ast::Visibility;
+
+        assert_eq!(REGFUEL_SLICE, 512);
+
+        let make_param = |name: &str| MirLocal {
+            name: name.to_string(),
+            ty: TypeId::I64,
+            kind: crate::mir::LocalKind::Parameter,
+            is_ghost: false,
+        };
+
+        // Acyclic fib-like DAG: Block(0) -> Branch(Block(1), Block(2)), both return.
+        let mut dag_fn = MirFunction::new("fib_dag".to_string(), TypeId::I64, Visibility::Public);
+        dag_fn.params.push(make_param("n"));
+        dag_fn.blocks.clear();
+        let mut b0 = MirBlock::new(BlockId(0));
+        b0.instructions.push(MirInst::ConstInt {
+            dest: VReg(1),
+            value: 1,
+        });
+        b0.terminator = Terminator::Branch {
+            cond: VReg(1),
+            then_block: BlockId(1),
+            else_block: BlockId(2),
+        };
+        let mut b1 = MirBlock::new(BlockId(1));
+        b1.terminator = Terminator::Return(Some(VReg(0)));
+        let mut b2 = MirBlock::new(BlockId(2));
+        b2.instructions.push(MirInst::BinOp {
+            dest: VReg(2),
+            op: BinOp::Sub,
+            left: VReg(0),
+            right: VReg(1),
+        });
+        b2.instructions.push(MirInst::Call {
+            dest: Some(VReg(3)),
+            target: CallTarget::Pure("fib_dag".to_string()),
+            args: vec![VReg(2)],
+        });
+        b2.terminator = Terminator::Return(Some(VReg(3)));
+        dag_fn.blocks = vec![b0, b1, b2];
+        assert!(is_self_recursive_regfuel_candidate(&dag_fn));
+
+        // Self-recursive function with an internal loop back-edge Block(2) -> Block(1) MUST be rejected.
+        let mut loop_fn = dag_fn.clone();
+        loop_fn.name = "rec_with_loop".to_string();
+        loop_fn.blocks[2].instructions[1] = MirInst::Call {
+            dest: Some(VReg(3)),
+            target: CallTarget::Pure("rec_with_loop".to_string()),
+            args: vec![VReg(2)],
+        };
+        loop_fn.blocks[1].terminator = Terminator::Jump(BlockId(2));
+        loop_fn.blocks[2].terminator = Terminator::Branch {
+            cond: VReg(1),
+            then_block: BlockId(1),
+            else_block: BlockId(3),
+        };
+        let mut b3 = MirBlock::new(BlockId(3));
+        b3.terminator = Terminator::Return(Some(VReg(3)));
+        loop_fn.blocks.push(b3);
+        assert!(!is_self_recursive_regfuel_candidate(&loop_fn));
+
+        // Self-loop Block(1) -> Block(1) MUST also be rejected.
+        let mut self_loop_fn = dag_fn;
+        self_loop_fn.blocks[1].terminator = Terminator::Jump(BlockId(1));
+        assert!(!is_self_recursive_regfuel_candidate(&self_loop_fn));
+    }
+
+    #[test]
+    fn active_host_jit_scope_tracks_lifetime_and_pops_in_lifo_order() {
+        let mut outer = std::collections::HashMap::new();
+        outer.insert(
+            "host_f".to_string(),
+            HostJitFnEntry {
+                ptr: 0x1111,
+                params: vec![HostJitArgKind::Int],
+                ret: HostJitArgKind::Int,
+            },
+        );
+        assert!(!has_active_host_jit());
+        {
+            let _outer_guard = enter_active_host_jit(&outer);
+            assert!(has_active_host_jit());
+            assert_eq!(lookup_active_host_jit_fn("host_f").unwrap().ptr, 0x1111);
+            {
+                let mut inner = std::collections::HashMap::new();
+                inner.insert(
+                    "host_f".to_string(),
+                    HostJitFnEntry {
+                        ptr: 0x2222,
+                        params: vec![HostJitArgKind::Int],
+                        ret: HostJitArgKind::Int,
+                    },
+                );
+                let _inner_guard = enter_active_host_jit(&inner);
+                assert_eq!(lookup_active_host_jit_fn("host_f").unwrap().ptr, 0x2222);
+            }
+            assert_eq!(lookup_active_host_jit_fn("host_f").unwrap().ptr, 0x1111);
+        }
+        assert!(!has_active_host_jit());
     }
 }
