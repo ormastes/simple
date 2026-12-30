@@ -1,0 +1,73 @@
+# @tag:unix
+# Reproducer spec for seed_test_core_c_abi_probe_panics_out_of_memory_2026-12-23:
+# compiles a standalone core-C ABI probe against src/runtime/runtime_native.c and
+# verifies both that normal core-C ABI operations succeed and that the over-cap
+# array allocation rt_array_new(100000001LL) stops with exit code 1, empty
+# stdout, and "panic: out of memory: array: 100000001 x 8 bytes" on stderr
+# (per commit c32843cb55).
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{shell}
+
+describe "core-C ABI probe over-cap array OOM stop reproducer":
+    it "passes normal ABI checks and stops with OOM panic on rt_array_new(100000001LL)":
+        val res = shell("""set -eu
+mkdir -p build
+WORK=$(mktemp -d build/.core_c_abi_oom_repro_XXXXXX)
+trap 'rm -rf "$WORK"' EXIT
+cat > "$WORK/probe.c" <<'EOF'
+#include <stdint.h>
+#include <string.h>
+#include "runtime.h"
+
+int main(int argc, char** argv) {
+    __simple_runtime_init();
+    if (argc > 1 && strcmp(argv[1], "--oom-array") == 0) {
+        if (rt_array_new(100000001LL) != NULL) return 42;
+        __simple_runtime_shutdown();
+        return 0;
+    }
+    SplArray* values = rt_array_new(2);
+    if (!values || !rt_array_push(values, rt_value_int(10)) || !rt_array_push(values, rt_value_int(21))) return 10;
+    SplArray* words_left = rt_array_new_with_cap_u64(1);
+    if (!words_left || !rt_typed_words_u64_push(words_left, 0x100000000LL)) return 36;
+    SplArray* mixed_words = rt_array_concat(words_left, values);
+    if (!mixed_words || rt_array_len(mixed_words) != 3) return 41;
+    if (rt_value_as_int(rt_array_get(mixed_words, 0)) != 0x100000000LL) return 42;
+    if (rt_array_get(mixed_words, 1) != rt_value_int(10)) return 43;
+    int64_t ok = rt_string_new((const uint8_t*)"ABI_OK", 6);
+    rt_stdout_write(ok);
+    rt_stdout_flush();
+    __simple_runtime_shutdown();
+    return 0;
+}
+EOF
+CC_BIN=$(command -v clang || command -v cc)
+PIE_FLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  UNDEF_FLAG="-Wl,-undefined,dynamic_lookup"
+else
+  PIE_FLAGS="-fno-pie -no-pie"
+  UNDEF_FLAG="-Wl,--unresolved-symbols=ignore-all"
+fi
+"$CC_BIN" $PIE_FLAGS -std=gnu11 -O1 -D_GNU_SOURCE -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 \
+  -Isrc/runtime -w \
+  "$WORK/probe.c" \
+  src/runtime/runtime_native.c src/runtime/runtime_any_ops.c src/runtime/runtime_memory.c \
+  src/runtime/runtime_legacy_core.c src/runtime/runtime_memtrack.c src/runtime/runtime_simd_utf8.c \
+  src/runtime/runtime_db.c \
+  -lm -lpthread -ldl "$UNDEF_FLAG" -o "$WORK/probe"
+
+OUT_NORMAL=$("$WORK/probe")
+set +e
+OUT_OOM=$("$WORK/probe" --oom-array 2>"$WORK/oom.err")
+RC_OOM=$?
+set -e
+ERR_OOM=$(cat "$WORK/oom.err")
+printf 'NORMAL=%s\nRC_OOM=%d\nOUT_OOM=%s\nERR_OOM=%s\n' "$OUT_NORMAL" "$RC_OOM" "$OUT_OOM" "$ERR_OOM"
+""")
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("NORMAL=ABI_OK\n")
+        expect(res.stdout).to_contain("RC_OOM=1\n")
+        expect(res.stdout).to_contain("OUT_OOM=\n")
+        expect(res.stdout).to_contain("panic: out of memory: array: 100000001 x 8 bytes")
