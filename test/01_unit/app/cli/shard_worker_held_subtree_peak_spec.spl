@@ -1,0 +1,111 @@
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use app.cli.shard_mem_clamp.{shard_worker_held_subtree_kib_v1, shard_worker_slots_compact_kib_v1,
+    shard_worker_subtree_peak_kib_v1}
+use app.cli.shard_worker_reap_v1.{shard_proc_children_from_text_v1, shard_proc_work_append_unique_v1}
+
+# Bug: file_worker_peak_far_above_estimate_second_worker_idle_2026-12-30
+# Single-sample fork-to-exec COW overcounts in /proc subtree walks must not
+# latch pid_peak_kib, and /proc BFS walks must deduplicate PIDs.
+
+# Simulate the pool loop's per-slot hold over a sequence of live subtree samples.
+fn simulate_slot_held_peak(samples: [i64], root_hwm_kib: i64, cgroup_used_kib: i64) -> i64:
+    var prev_subtree_kib: i64 = 0
+    var pid_peak_kib: i64 = 0
+    for cur in samples:
+        var held = shard_worker_held_subtree_kib_v1(prev_subtree_kib, cur, 0)
+        if held > pid_peak_kib:
+            held = shard_worker_held_subtree_kib_v1(prev_subtree_kib, cur, cgroup_used_kib)
+        val slot_peak = shard_worker_subtree_peak_kib_v1(root_hwm_kib, held)
+        if slot_peak > pid_peak_kib:
+            pid_peak_kib = slot_peak
+        prev_subtree_kib = cur
+    pid_peak_kib
+
+describe "shard worker 2-sample held subtree peak":
+    it "filters a single-sample fork-race spike and never latches 13.7 GB":
+        val peak = simulate_slot_held_peak([3800000, 13726639, 3900000], 300000, 0)
+        expect(peak).to_equal(3900000)
+
+        # Even if the very first sample hits a fork race, the hold stays 0 until sample 2.
+        val first_spike_peak = simulate_slot_held_peak([13726639, 3900000], 300000, 0)
+        expect(first_spike_peak).to_equal(3900000)
+
+    it "captures a sustained 2-sample high":
+        expect(shard_worker_held_subtree_kib_v1(4200000, 4500000, 0)).to_equal(4200000)
+        val sustained = simulate_slot_held_peak([4200000, 4500000], 300000, 0)
+        expect(sustained).to_equal(4200000)
+        val rising = simulate_slot_held_peak([4200000, 4500000, 4600000], 300000, 0)
+        expect(rising).to_equal(4500000)
+
+    it "returns 0 when either sample is non-positive":
+        expect(shard_worker_held_subtree_kib_v1(0, 4200000, 0)).to_equal(0)
+        expect(shard_worker_held_subtree_kib_v1(4200000, 0, 0)).to_equal(0)
+        expect(shard_worker_held_subtree_kib_v1(-1, 4200000, 5500000)).to_equal(0)
+        expect(shard_worker_held_subtree_kib_v1(4200000, -1, 5500000)).to_equal(0)
+
+    it "clamps a sustained overcount against cgroup_used_kib when positive":
+        expect(shard_worker_held_subtree_kib_v1(9000000, 9500000, 5500000)).to_equal(5500000)
+        expect(simulate_slot_held_peak([9000000, 9500000], 300000, 5500000)).to_equal(5500000)
+        # Non-positive cgroup (unavailable or unknown) does not clamp.
+        expect(shard_worker_held_subtree_kib_v1(9000000, 9500000, 0)).to_equal(9000000)
+        expect(shard_worker_held_subtree_kib_v1(9000000, 9500000, -1)).to_equal(9000000)
+        # Cgroup above held leaves held unchanged.
+        expect(shard_worker_held_subtree_kib_v1(4200000, 4500000, 8000000)).to_equal(4200000)
+
+    it "lets root_hwm_kib dominate on sample 1 while sustained child RSS still raises thin wrappers":
+        val root_first = simulate_slot_held_peak([4174000], 4174000, 0)
+        expect(root_first).to_equal(4174000)
+        val thin_wrapper = simulate_slot_held_peak([3500000, 3600000], 300000, 6000000)
+        expect(thin_wrapper).to_equal(3500000)
+
+describe "shard worker slot compaction and respawn":
+    it "drops reaped slots and resets newly spawned slots to 0 so prior samples never leak":
+        # Slot 0 (4.5 GiB) exits while slot 1 (3.1 GiB) stays live.
+        var slot_last: [i64] = [4500000, 3100000]
+        slot_last = shard_worker_slots_compact_kib_v1(slot_last, [true, false])
+        expect(slot_last).to_equal([3100000])
+
+        # New worker spawns into slot 1 with initial previous sample 0.
+        slot_last = slot_last.push(0)
+        expect(slot_last).to_equal([3100000, 0])
+
+        # Existing live worker (now index 0) retains its hold history.
+        expect(shard_worker_held_subtree_kib_v1(slot_last[0], 3200000, 0)).to_equal(3100000)
+        # Newly spawned worker (index 1) cannot inherit reaped slot 0's 4.5 GiB on a sample-1 spike.
+        expect(shard_worker_held_subtree_kib_v1(slot_last[1], 13726639, 0)).to_equal(0)
+
+    it "handles reaping all slots and shorter sample arrays safely":
+        expect(shard_worker_slots_compact_kib_v1([4000000, 5000000], [true, true])).to_equal([])
+        expect(shard_worker_slots_compact_kib_v1([4000000], [false, false])).to_equal([4000000, 0])
+
+describe "proc subtree PID deduplication":
+    it "deduplicates repeated and invalid PIDs when parsing task children":
+        expect(shard_proc_children_from_text_v1("100 200 100 0 1 -5 300 200")).to_equal([100, 200, 300])
+        expect(shard_proc_children_from_text_v1("")).to_equal([])
+        expect(shard_proc_children_from_text_v1("   1  0  abc  ")).to_equal([])
+
+    it "prevents duplicate visits and cycles in BFS work queues":
+        var work: [i64] = [100]
+        # Root 100 lists duplicate child 200, self-cycle 100, invalid 1, and child 300.
+        work = shard_proc_work_append_unique_v1(work, [200, 200, 100, 1, 300])
+        expect(work).to_equal([100, 200, 300])
+        # Child 200 lists back-edge to root 100, sibling 300, and new grandchild 400.
+        work = shard_proc_work_append_unique_v1(work, [100, 300, 400, 400])
+        expect(work).to_equal([100, 200, 300, 400])
+        # Empty child list leaves work unchanged.
+        work = shard_proc_work_append_unique_v1(work, [])
+        expect(work).to_equal([100, 200, 300, 400])
+
+describe "pool loop and proc walker wiring":
+    it "wires 2-sample hold, lazy cgroup clamp, and lockstep compaction in native_build_main.spl":
+        val src = file_read("src/app/cli/native_build_main.spl") ?? ""
+        expect(src).to_contain("var slot_last_subtree_kib: [i64] = []")
+        expect(src).to_contain("shard_worker_held_subtree_kib_v1(prev_subtree_kib, slot_subtree_kib, 0)")
+        expect(src).to_contain("shard_worker_held_subtree_kib_v1(prev_subtree_kib, slot_subtree_kib, probe_cgroup_kib)")
+        expect(src).to_contain("slot_last_subtree_kib = slot_last_subtree_kib.push(0)")
+        expect(src).to_contain("slot_last_subtree_kib = shard_worker_slots_compact_kib_v1(slot_last_subtree_kib, ready_flags)")
+
+    it "wires PID deduplication in both Linux subtree walkers in shard_worker_reap_v1.spl":
+        val src = file_read("src/app/cli/shard_worker_reap_v1.spl") ?? ""
+        expect(src).to_contain("work = shard_proc_work_append_unique_v1(work, shard_proc_children_v1(cur))")
