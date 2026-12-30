@@ -1,0 +1,42 @@
+"""
+# Image message type checks
+
+`json_to_string` returns an optional text. Comparing it with a plain text
+without unwrapping it is false, which skipped the image checks of the proxy.
+"""
+use std.spec.*
+use app.llm_caret.server.{multimodal_messages_have_image_v1, validate_proxy_image_messages_with_limits_v1}
+
+fn message(role: text, part: text) -> text:
+    "[{{\"role\":\"" + role + "\",\"content\":[" + part + "]}}]"
+
+fn url_part(url: text) -> text:
+    "{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"" + url + "\"}}}}"
+
+fn source_part(kind: text) -> text:
+    "{{\"type\":\"image\",\"source\":{{\"type\":\"" + kind + "\",\"media_type\":\"image/png\",\"data\":\"AAAA\"}}}}"
+
+fn check(messages: text, max_images: i64) -> text:
+    validate_proxy_image_messages_with_limits_v1(messages, 1000000, max_images, 1000000)
+
+describe "image message type checks":
+    it "finds both image part forms and ignores text":
+        expect(multimodal_messages_have_image_v1(message("user", url_part("data:image/png;base64,AAAA")))).to_equal(true)
+        expect(multimodal_messages_have_image_v1(message("user", source_part("base64")))).to_equal(true)
+        expect(multimodal_messages_have_image_v1(message("user", "{{\"type\":\"text\",\"text\":\"image\"}}"))).to_equal(false)
+
+    it "refuses an image outside a user message":
+        expect(check(message("assistant", url_part("data:image/png;base64,AAAA")), 4)).to_equal("image input parts require a user message")
+
+    it "refuses more images than the limit":
+        expect(check(message("user", url_part("data:image/png;base64,AAAA")), 0)).to_equal("image count exceeds configured profile limit")
+
+    it "refuses images that are not inline":
+        expect(check(message("user", url_part("https://example.com/a.png")), 4)).to_equal("proxy requires PNG, JPEG, or WebP data URLs")
+        expect(check(message("user", source_part("url")), 4)).to_equal("only inline base64 image sources are allowed")
+
+    it "accepts a text message":
+        expect(check(message("user", "{{\"type\":\"text\",\"text\":\"hi\"}}"), 0)).to_equal("")
+
+    it "accepts a valid inline image":
+        expect(check(message("user", url_part("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")), 1)).to_equal("")
