@@ -10,7 +10,7 @@ use compiler.frontend.frontend_aop_owner.{frontend_aop_bind_module_owner}
 use compiler.frontend.parser_types.{ParserModule, DomainBlock}
 use compiler.frontend.flat_ast_bridge.{parse_and_build_module, parse_and_build_module_scoped, parse_and_build_module_in_borrowed_scope}
 use compiler.frontend.flat_ast_bridge.{build_module_from_flat_pool_blob, flat_pool_capture_arm, flat_pool_capture_take, flat_pool_capture_already_captured, flat_pool_capture_record}
-use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_enabled}
+use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_enabled, frontend_parse_cache_dir}
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_load, frontend_parse_cache_store}
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_store_phase3_immutable_v1, frontend_parse_cache_last_verify_us}
 use compiler.frontend.frontend_shared_parse_cas_v1.{
@@ -144,14 +144,16 @@ pub fn frontend_restore_from_shared_cas_hit_v1(
     if not frontend_parse_cache_replay_parser_warnings(
             input.key, input.file_path, input.parse_source_sha):
         return None
-    val _hydrated = if input.fpc_identity == "":
-        false
-    else:
-        frontend_parse_cache_store_phase3_immutable_v1(
-            input.key, input.shared_loaded.blob, input.fpc_identity)
-    if input.shared_loaded.unit_conflicts.len() > 0:
-        val _hydrated_u006 = frontend_parse_cache_store_unit_conflicts(
+    if input.key != "" and input.fpc_identity != "":
+        val u006_ready = frontend_parse_cache_store_unit_conflicts(
             input.key, input.shared_loaded.unit_conflicts)
+        if u006_ready:
+            val hydrated = frontend_parse_cache_store_phase3_immutable_v1(
+                input.key, input.shared_loaded.blob, input.fpc_identity)
+            if not hydrated and input.shared_loaded.unit_conflicts.len() > 0:
+                val fpc_path = frontend_parse_cache_dir() + "/" + input.key + ".fpc"
+                if not file_exists(fpc_path):
+                    val _cleanup = frontend_parse_cache_store_unit_conflicts(input.key, [])
     frontend_parse_cache_note_hit()
     unit_constraint_requeue_conflicts(
         input.file_path, input.shared_loaded.unit_conflicts)
@@ -256,7 +258,7 @@ fn frontend_parse_or_restore(parse_source: text, file_path: text, streaming_scop
         # Streaming scope reclaims parse-time strings: no sidecar, so a later
         # hit on a reported file re-parses (see frontend_parse_cache_replay_parser_warnings).
         val _pwarn_stored = if streaming_scope: false else: frontend_parse_cache_store_parser_warnings(key, parse_source_sha, parser_warnings_get())
-        val _u006_stored = frontend_parse_cache_store_unit_conflicts(key,
+        val u006_stored = frontend_parse_cache_store_unit_conflicts(key,
             fresh_unit_conflicts)
         if (env_get("SIMPLE_M4_WORK_RECEIPT") ?? "") == "1":
             print "[M4 parse] module={file_path} work=1 imports={fresh.imports.len()}"
@@ -273,12 +275,17 @@ fn frontend_parse_or_restore(parse_source: text, file_path: text, streaming_scop
         # _fab_captured_blob before ending its transient scope, leaving
         # _fab_captured_trace/_refs reclaimed; skip .spab store there.
         val spab_enabled = frontend_spab_enabled_v1()
-        val spab_stored = if spab_enabled and not streaming_scope and captured_blob != "":
+        val spab_stored = if u006_stored and spab_enabled and not streaming_scope and captured_blob != "":
             frontend_spab_store_v1(key, file_path, captured_blob, flat_pool_capture_take_trace(),
                 flat_pool_capture_take_refs(), parse_source_sha)
         else:
             false
-        val stored = if spab_stored: true else: frontend_parse_cache_store(key, captured_blob, fpc_identity)
+        val stored = if not u006_stored:
+            false
+        elif spab_stored:
+            true
+        else:
+            frontend_parse_cache_store(key, captured_blob, fpc_identity)
         val _shared_stored = frontend_shared_parse_store_cell_with_conflicts_v1(
             SharedParseStoreInputV1(
                 source_sha: raw_source_sha,
