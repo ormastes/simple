@@ -1708,6 +1708,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         "rt_file_open_under_root_read_v1",
         file_io::rt_file_open_under_root_read_v1
     );
+    insert_simple!("rt_fd_stat_snapshot_v1", file_io::rt_fd_stat_snapshot_v1);
     insert_simple!(
         "rt_file_read_regular_no_follow_bounded_bytes",
         file_io::rt_file_read_regular_no_follow_bounded_bytes
