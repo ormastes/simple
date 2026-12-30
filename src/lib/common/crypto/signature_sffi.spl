@@ -289,10 +289,68 @@ pub fn ed25519_verify_native(pubkey: [u8], message: [u8], signature: [u8]) -> Re
     """
     ed25519_verify_native_checked(pubkey, message, signature)
 
+fn _ed25519_point_accepted(bytes: [u8], at: i64) -> bool:
+    """The 32 bytes from `at` encode y < p and none of the eight points of small order.
+    Those points have only five y values; the sign bit does not matter for them."""
+    # Second bytes of the five values; almost every other point ends here, before the table is built.
+    val second = bytes[at + 1].to_i64()
+    if second != 0 and second != 0xFF and second != 0xE8 and second != 0x17:
+        return true
+    # y of the four points of order 8; the other such value is p - y.
+    val order8: [u8] = [
+        0x26u8, 0xe8u8, 0x95u8, 0x8fu8, 0xc2u8, 0xb2u8, 0x27u8, 0xb0u8,
+        0x45u8, 0xc3u8, 0xf4u8, 0x89u8, 0xf2u8, 0xefu8, 0x98u8, 0xf0u8,
+        0xd5u8, 0xdfu8, 0xacu8, 0x05u8, 0xd3u8, 0xc6u8, 0x33u8, 0x39u8,
+        0xb1u8, 0x38u8, 0x02u8, 0x88u8, 0x6du8, 0x53u8, 0xfcu8, 0x05u8]
+    var low = true
+    var high = true
+    var same = true
+    var opposite = true
+    var i = 1
+    while i < 32:
+        val full = if i == 31: 0x7F else: 0xFF
+        val b = bytes[at + i].to_i64() & full
+        val t = order8[i].to_i64()
+        low = low and b == 0
+        high = high and b == full
+        same = same and b == t
+        opposite = opposite and b == full - t
+        if not (low or high or same or opposite):
+            return true
+        i = i + 1
+    val first = bytes[at].to_i64()
+    # 0 and 1; p - 1 and everything from p on.
+    not ((low and first <= 1) or (high and first >= 0xEC) or
+        (same and first == 0x26) or (opposite and first == 0xC7))
+
+fn _ed25519_scalar_accepted(signature: [u8]) -> bool:
+    """The second half of the signature is below the group order L."""
+    val top = signature[63].to_i64()
+    if top != 0x10:
+        return top < 0x10
+    val order: [u8] = [
+        0xedu8, 0xd3u8, 0xf5u8, 0x5cu8, 0x1au8, 0x63u8, 0x12u8, 0x58u8,
+        0xd6u8, 0x9cu8, 0xf7u8, 0xa2u8, 0xdeu8, 0xf9u8, 0xdeu8, 0x14u8]
+    var i = 30
+    while i >= 0:
+        val b = signature[32 + i].to_i64()
+        val l = if i >= 16: 0 else: order[i].to_i64()
+        if b != l:
+            return b < l
+        i = i - 1
+    false
+
 @allow(primitive_api) # reason: raw key/message/signature byte buffers at the crypto SFFI boundary
 pub fn ed25519_verify_native_checked(
     pubkey: [u8], message: [u8], signature: [u8]
 ) -> Result<bool, text>:
+    """The provider is asked only for a public key and an R that are canonical and not of small
+    order, and for S below the group order; anything else is an invalid signature. A wrong
+    length still goes to the provider, which reports it as malformed input."""
+    if pubkey.len() == 32 and signature.len() == 64:
+        if not (_ed25519_point_accepted(pubkey, 0) and _ed25519_point_accepted(signature, 0) and
+                _ed25519_scalar_accepted(signature)):
+            return Ok(false)
     _checked_verify_result(_ed25519_verify_raw_checked(message, pubkey, signature), "Ed25519")
 
 fn _ecdsa_p256_spki_to_point(spki: [u8]) -> Result<[u8], text>:

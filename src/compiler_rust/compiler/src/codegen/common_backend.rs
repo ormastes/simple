@@ -2590,6 +2590,9 @@ impl<M: Module> CodegenBackend<M> {
                     data_desc.define_zeroinit(size);
                 }
 
+                // The slot can hold a pointer: a collector that scans data word by
+                // word only sees it on a word boundary. Unset means 1.
+                data_desc.set_align(8);
                 self.module
                     .define_data(data_id, &data_desc)
                     .map_err(|e| BackendError::ModuleError(e.to_string()))?;
@@ -3174,6 +3177,7 @@ impl<M: Module> CodegenBackend<M> {
 
             let mut data_desc = cranelift_module::DataDescription::new();
             data_desc.define(vec![0u8; n * 8].into_boxed_slice());
+            data_desc.set_align(8);
 
             // For each method slot, write a relocation pointing to the implementing
             // function — skipping slots this impl doesn't override (left zero).

@@ -1,0 +1,783 @@
+# @platform: linux, macos, windows
+# @req REL-01 PACK-02 PACK-04
+# @manual_section Qualify streaming spool provider and cross-OS payload relocation contracts
+"""
+Unit verification for TODO #787:
+1. macOS / Linux / Windows streaming spool provider contracts and fail-closed refusal.
+2. Bounded-memory multi-chunk streaming spool execution (zero whole-archive RAM buffering)
+   and deterministic zero-leftover cleanup on Linux.
+3. Cross-OS (macOS Mach-O 64 arm64/x86_64, Windows PE32+ MSVC/GNU, Linux ELF64 glibc/musl)
+   host target ABI and payload relocation contracts, plus live RetainedFile inspection on
+   the native host executable.
+
+**Requirements:** doc/05_design/infra/simple_registry_package_distribution.md
+**Plan:** doc/08_tracking/todo/package_registry_remaining_acceptance_2026-12-02.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+"""
+
+use std.spec.*
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase, PackageDescriptorVariant}
+use app.pkg.archive_host.{PackageHostCompatibility, collect_package_archive_host}
+use app.pkg.archive_selection.{PackageArchiveCandidate, PackageArchiveSelection}
+use app.pkg.archive_spool.{
+    PackageArchiveSpoolPhaseV1,
+    PackageSpoolProviderKindV1,
+    create_package_archive_spool_v1,
+    package_spool_provider_for_triple_v1,
+    stream_retained_source_to_package_spool_v1
+}
+use app.pkg.payload_relocation.{
+    PayloadBinaryFormatV1,
+    PayloadRoleKindV1,
+    payload_abi_contract_for_host_v1,
+    verify_payload_bytes_relocation_v1,
+    verify_payload_member_path_contract_v1,
+    verify_retained_payload_relocation_v1
+}
+use app.pkg.storage.{PackageStorageSelection}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.common.storage_roots.{CanonicalPath}
+use std.io_runtime.{cwd, dir_create_all, dir_remove_all, file_exists, host_os}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_size_raw, secure_temp_dir}
+use std.nogc_sync_mut.io.retained_file.{retained_file_open, retained_file_read_exact_at, retained_file_sync}
+use std.nogc_sync_mut.package.resumable_stream.{ResumableSpoolTransfer}
+
+class _BinBuilder:
+    var data: [u8]
+
+    static fn create() -> _BinBuilder:
+        _BinBuilder(data: [])
+
+    me u8_val(v: i64):
+        self.data.push((v & 255) as u8)
+
+    me u16_le(v: i64):
+        self.data.push((v & 255) as u8)
+        self.data.push(((v >> 8) & 255) as u8)
+
+    me u32_le(v: i64):
+        self.data.push((v & 255) as u8)
+        self.data.push(((v >> 8) & 255) as u8)
+        self.data.push(((v >> 16) & 255) as u8)
+        self.data.push(((v >> 24) & 255) as u8)
+
+    me u64_le(v: i64):
+        self.u32_le(v & 4294967295)
+        self.u32_le((v >> 32) & 4294967295)
+
+    me push_all(src: [u8]):
+        for b in src:
+            self.data.push(b)
+
+    me pad_to(target_len: i64):
+        while (self.data.len() as i64) < target_len:
+            self.data.push(0u8)
+
+    me ascii_nul_padded(s: text, align: i64):
+        var i = 0
+        val n = s.byte_len()
+        while i < n:
+            self.data.push(s.byte_at(i) as u8)
+            i = i + 1
+        self.data.push(0u8)
+        while ((self.data.len() as i64) % align) != 0:
+            self.data.push(0u8)
+
+fn _variant_for(host: text, libc: text?) -> PackageDescriptorVariant:
+    PackageDescriptorVariant(
+        role: "distribution",
+        host: host,
+        profile: "release",
+        package_epoch: 3,
+        cpu_baseline: None,
+        libc: libc,
+        minimum_libc: None,
+        compiler_abi: Some(7),
+        runtime_abi: Some(8),
+        plugin_abi: Some(9),
+        phase: Some(PackageDescriptorPhase(schema: "simple-bootstrap-phase/1", number: 4))
+    )
+
+fn _selection_for(host: text, sha256: text, length: i64) -> PackageArchiveSelection:
+    val libc = if host.ends_with("-linux-gnu"): Some("glibc") elif host.ends_with("-linux-musl"): Some("musl") else: None
+    val identity = PackageDescriptorIdentity(
+        registry: "simple.fixture",
+        name: "@fixture/spool-787",
+        version: "1.0.0",
+        kind: "compiler"
+    )
+    PackageArchiveSelection(
+        identity: identity,
+        sidecar_sha256: "e".repeat(64),
+        artifact: PackageArchiveCandidate(variant: _variant_for(host, libc), sha256: sha256, length: length)
+    )
+
+fn _build_macho_64_fixture(cputype: i64, filetype: i64, flags: i64,
+        dylibs: [text], rpaths: [text], include_codesign: bool) -> [u8]:
+    var cmds = _BinBuilder.create()
+    var ncmds: i64 = 0
+    for dep in dylibs:
+        var pad_str = _BinBuilder.create()
+        pad_str.ascii_nul_padded(dep, 8)
+        val csz = 24 + (pad_str.data.len() as i64)
+        cmds.u32_le(12)     # LC_LOAD_DYLIB
+        cmds.u32_le(csz)
+        cmds.u32_le(24)     # lc_str offset
+        cmds.u32_le(2)      # timestamp
+        cmds.u32_le(65536)  # current_version
+        cmds.u32_le(65536)  # compatibility_version
+        cmds.push_all(pad_str.data)
+        ncmds = ncmds + 1
+    for rp in rpaths:
+        var pad_str = _BinBuilder.create()
+        pad_str.ascii_nul_padded(rp, 8)
+        val csz = 12 + (pad_str.data.len() as i64)
+        cmds.u32_le(2147483676) # LC_RPATH (0x8000001C)
+        cmds.u32_le(csz)
+        cmds.u32_le(12)         # lc_str offset
+        cmds.push_all(pad_str.data)
+        ncmds = ncmds + 1
+    val sizeofcmds_without_cs = cmds.data.len() as i64
+    val cs_off = 32 + sizeofcmds_without_cs + (if include_codesign: 16 else: 0)
+    if include_codesign:
+        cmds.u32_le(29)      # LC_CODE_SIGNATURE
+        cmds.u32_le(16)      # cmdsize
+        cmds.u32_le(cs_off)  # dataoff
+        cmds.u32_le(32)      # datasize
+        ncmds = ncmds + 1
+
+    var out = _BinBuilder.create()
+    out.u32_le(4277009103) # MH_MAGIC_64 (0xFEEDFACF)
+    out.u32_le(cputype)
+    out.u32_le(0)          # cpusubtype
+    out.u32_le(filetype)
+    out.u32_le(ncmds)
+    out.u32_le(cmds.data.len() as i64)
+    out.u32_le(flags)
+    out.u32_le(0)          # reserved
+    out.push_all(cmds.data)
+    if include_codesign:
+        var k = 0
+        while k < 32:
+            out.u8_val(170)
+            k = k + 1
+    out.data
+
+fn _build_pe32_plus_fixture(machine: i64, characteristics: i64, dll_chars: i64,
+        reloc_rva: i64, reloc_size: i64) -> [u8]:
+    var out = _BinBuilder.create()
+    out.u8_val(77) # 'M'
+    out.u8_val(90) # 'Z'
+    out.pad_to(60)
+    out.u32_le(64)    # e_lfanew = 64
+    out.u32_le(17744) # "PE\0\0"
+    # COFF FileHeader (20 bytes)
+    out.u16_le(machine)
+    out.u16_le(1)     # NumberOfSections
+    out.u32_le(0)     # TimeDateStamp
+    out.u32_le(0)     # PointerToSymbolTable
+    out.u32_le(0)     # NumberOfSymbols
+    out.u16_le(240)   # SizeOfOptionalHeader (PE32+ with 16 data dirs)
+    out.u16_le(characteristics)
+    # OptionalHeader PE32+ (240 bytes starting at offset 88)
+    val opt_start = out.data.len() as i64
+    out.u16_le(523)   # 0x020B PE32+
+    out.pad_to(opt_start + 70)
+    out.u16_le(dll_chars)
+    out.pad_to(opt_start + 108)
+    out.u32_le(16)    # NumberOfRvaAndSizes = 16
+    # DataDirectory[5] (Base Relocation Table) at opt_start + 112 + 40 = opt_start + 152
+    out.pad_to(opt_start + 152)
+    out.u32_le(reloc_rva)
+    out.u32_le(reloc_size)
+    out.pad_to(opt_start + 240)
+    out.data
+
+fn _build_elf64_fixture(e_type: i64, e_machine: i64, interp: text, runpath: text, needed: text) -> [u8]:
+    var out = _BinBuilder.create()
+    out.u8_val(127)
+    out.u8_val(69)
+    out.u8_val(76)
+    out.u8_val(70)
+    out.u8_val(2) # ELFCLASS64
+    out.u8_val(1) # ELFDATA2LSB
+    out.u8_val(1) # EV_CURRENT
+    out.pad_to(16)
+    val phnum = if interp != "": 3 else: 2
+    out.u16_le(e_type)
+    out.u16_le(e_machine)
+    out.u32_le(1)      # e_version
+    out.u64_le(4096)   # e_entry
+    out.u64_le(64)     # e_phoff
+    out.u64_le(0)      # e_shoff
+    out.u32_le(0)      # e_flags
+    out.u16_le(64)     # e_ehsize
+    out.u16_le(56)     # e_phentsize
+    out.u16_le(phnum)  # e_phnum
+    out.u16_le(0)      # e_shentsize
+    out.u16_le(0)      # e_shnum
+    out.u16_le(0)      # e_shstrndx
+
+    # Program header 0: PT_LOAD (1) mapping 0..512 at vaddr 0
+    out.u32_le(1)
+    out.u32_le(5)
+    out.u64_le(0)
+    out.u64_le(0)
+    out.u64_le(0)
+    out.u64_le(512)
+    out.u64_le(512)
+    out.u64_le(4096)
+
+    if interp != "":
+        val ilen = interp.byte_len() + 1
+        out.u32_le(3)
+        out.u32_le(4)
+        out.u64_le(232)
+        out.u64_le(232)
+        out.u64_le(232)
+        out.u64_le(ilen)
+        out.u64_le(ilen)
+        out.u64_le(1)
+
+    # Program header last: PT_DYNAMIC (2) at offset 296, size 96
+    out.u32_le(2)
+    out.u32_le(6)
+    out.u64_le(296)
+    out.u64_le(296)
+    out.u64_le(296)
+    out.u64_le(96)
+    out.u64_le(96)
+    out.u64_le(8)
+
+    out.pad_to(232)
+    if interp != "":
+        out.ascii_nul_padded(interp, 1)
+    out.pad_to(296)
+
+    var dynstr = _BinBuilder.create()
+    dynstr.u8_val(0)
+    val rp_off: i64 = 1
+    dynstr.ascii_nul_padded(runpath, 1)
+    val needed_off: i64 = dynstr.data.len() as i64
+    dynstr.ascii_nul_padded(needed, 1)
+    val strsz = dynstr.data.len() as i64
+
+    out.u64_le(5)          # DT_STRTAB
+    out.u64_le(392)
+    out.u64_le(10)         # DT_STRSZ
+    out.u64_le(strsz)
+    if runpath != "":
+        out.u64_le(29)     # DT_RUNPATH
+        out.u64_le(rp_off)
+    if needed != "":
+        out.u64_le(1)      # DT_NEEDED
+        out.u64_le(needed_off)
+    out.u64_le(0)          # DT_NULL
+    out.u64_le(0)
+    out.pad_to(392)
+    out.push_all(dynstr.data)
+    out.pad_to(512)
+    out.data
+
+fn _build_elf32_fixture(e_type: i64, e_machine: i64, interp: text, runpath: text, needed: text) -> [u8]:
+    var out = _BinBuilder.create()
+    out.u8_val(127)
+    out.u8_val(69)
+    out.u8_val(76)
+    out.u8_val(70)
+    out.u8_val(1) # ELFCLASS32
+    out.u8_val(1) # ELFDATA2LSB
+    out.u8_val(1) # EV_CURRENT
+    out.pad_to(16)
+    val phnum = if interp != "": 3 else: 2
+    out.u16_le(e_type)
+    out.u16_le(e_machine)
+    out.u32_le(1)      # e_version
+    out.u32_le(4096)   # e_entry
+    out.u32_le(52)     # e_phoff
+    out.u32_le(0)      # e_shoff
+    out.u32_le(0)      # e_flags
+    out.u16_le(52)     # e_ehsize
+    out.u16_le(32)     # e_phentsize
+    out.u16_le(phnum)  # e_phnum
+    out.u16_le(0)      # e_shentsize
+    out.u16_le(0)      # e_shnum
+    out.u16_le(0)      # e_shstrndx
+
+    # Program header 0: PT_LOAD (1) mapping 0..512 at vaddr 0 (Elf32_Phdr = 32 bytes)
+    out.u32_le(1)      # p_type
+    out.u32_le(0)      # p_offset
+    out.u32_le(0)      # p_vaddr
+    out.u32_le(0)      # p_paddr
+    out.u32_le(512)    # p_filesz
+    out.u32_le(512)    # p_memsz
+    out.u32_le(5)      # p_flags
+    out.u32_le(4096)   # p_align
+
+    if interp != "":
+        val ilen = interp.byte_len() + 1
+        out.u32_le(3)      # PT_INTERP
+        out.u32_le(160)    # p_offset
+        out.u32_le(160)    # p_vaddr
+        out.u32_le(160)    # p_paddr
+        out.u32_le(ilen)   # p_filesz
+        out.u32_le(ilen)   # p_memsz
+        out.u32_le(4)      # p_flags
+        out.u32_le(1)      # p_align
+
+    # Program header last: PT_DYNAMIC (2) at offset 224, size 48 (6 x 8-byte Elf32_Dyn)
+    out.u32_le(2)      # PT_DYNAMIC
+    out.u32_le(224)    # p_offset
+    out.u32_le(224)    # p_vaddr
+    out.u32_le(224)    # p_paddr
+    out.u32_le(48)     # p_filesz
+    out.u32_le(48)     # p_memsz
+    out.u32_le(6)      # p_flags
+    out.u32_le(4)      # p_align
+
+    out.pad_to(160)
+    if interp != "":
+        out.ascii_nul_padded(interp, 1)
+    out.pad_to(224)
+
+    var dynstr = _BinBuilder.create()
+    dynstr.u8_val(0)
+    val rp_off: i64 = 1
+    dynstr.ascii_nul_padded(runpath, 1)
+    val needed_off: i64 = dynstr.data.len() as i64
+    dynstr.ascii_nul_padded(needed, 1)
+    val strsz = dynstr.data.len() as i64
+
+    out.u32_le(5)          # DT_STRTAB
+    out.u32_le(272)
+    out.u32_le(10)         # DT_STRSZ
+    out.u32_le(strsz)
+    if runpath != "":
+        out.u32_le(29)     # DT_RUNPATH
+        out.u32_le(rp_off)
+    if needed != "":
+        out.u32_le(1)      # DT_NEEDED
+        out.u32_le(needed_off)
+    out.u32_le(0)          # DT_NULL
+    out.u32_le(0)
+    out.pad_to(272)
+    out.push_all(dynstr.data)
+    out.pad_to(512)
+    out.data
+
+fn _write_large_elf64_retained_fixture(path: text, e_machine: i64, interp: text,
+        runpath: text, needed: text) -> i64:
+    """Write an ELF64 PIE whose PT_DYNAMIC (offset 70000) and DT_STRTAB (offset 70256)
+    both reside strictly beyond the initial 64 KiB (65536-byte) header window."""
+    val total_len: i64 = 71680
+    val dyn_off: i64 = 70000
+    val dyn_sz: i64 = 96
+    val str_off: i64 = 70256
+    val str_vaddr: i64 = 135792 # vaddr base 65536 + (70256 - 70000) + 65280 => PT_LOAD[1] maps file 69632..71680 at vaddr 135168
+
+    var head = _BinBuilder.create()
+    head.u8_val(127)
+    head.u8_val(69)
+    head.u8_val(76)
+    head.u8_val(70)
+    head.u8_val(2) # ELFCLASS64
+    head.u8_val(1) # ELFDATA2LSB
+    head.u8_val(1) # EV_CURRENT
+    head.pad_to(16)
+    head.u16_le(3)         # ET_DYN
+    head.u16_le(e_machine)
+    head.u32_le(1)
+    head.u64_le(4096)
+    head.u64_le(64)        # e_phoff
+    head.u64_le(0)
+    head.u32_le(0)
+    head.u16_le(64)
+    head.u16_le(56)
+    head.u16_le(4)         # 4 phdrs: PT_LOAD[0], PT_LOAD[1], PT_INTERP, PT_DYNAMIC
+    head.u16_le(0)
+    head.u16_le(0)
+    head.u16_le(0)
+
+    # PT_LOAD[0]: file 0..4096 -> vaddr 0..4096
+    head.u32_le(1)
+    head.u32_le(5)
+    head.u64_le(0)
+    head.u64_le(0)
+    head.u64_le(0)
+    head.u64_le(4096)
+    head.u64_le(4096)
+    head.u64_le(4096)
+
+    # PT_LOAD[1]: file 69632..71680 (size 2048) -> vaddr 135168..137216
+    head.u32_le(1)
+    head.u32_le(6)
+    head.u64_le(69632)
+    head.u64_le(135168)
+    head.u64_le(135168)
+    head.u64_le(2048)
+    head.u64_le(2048)
+    head.u64_le(4096)
+
+    # PT_INTERP at offset 320
+    val ilen = interp.byte_len() + 1
+    head.u32_le(3)
+    head.u32_le(4)
+    head.u64_le(320)
+    head.u64_le(320)
+    head.u64_le(320)
+    head.u64_le(ilen)
+    head.u64_le(ilen)
+    head.u64_le(1)
+
+    # PT_DYNAMIC at file offset 70000 (> 65536), vaddr 135536
+    head.u32_le(2)
+    head.u32_le(6)
+    head.u64_le(dyn_off)
+    head.u64_le(135536)
+    head.u64_le(135536)
+    head.u64_le(dyn_sz)
+    head.u64_le(dyn_sz)
+    head.u64_le(8)
+
+    head.pad_to(320)
+    head.ascii_nul_padded(interp, 1)
+    head.pad_to(512)
+
+    var tail = _BinBuilder.create()
+    var dynstr = _BinBuilder.create()
+    dynstr.u8_val(0)
+    val rp_off: i64 = 1
+    dynstr.ascii_nul_padded(runpath, 1)
+    val needed_off: i64 = dynstr.data.len() as i64
+    dynstr.ascii_nul_padded(needed, 1)
+    val strsz = dynstr.data.len() as i64
+
+    # Tail chunk starts at file offset 70000 (dyn_off); DT_STRTAB is at file 70256 -> vaddr 135792.
+    tail.u64_le(5)          # DT_STRTAB
+    tail.u64_le(str_vaddr)
+    tail.u64_le(10)         # DT_STRSZ
+    tail.u64_le(strsz)
+    if runpath != "":
+        tail.u64_le(29)     # DT_RUNPATH
+        tail.u64_le(rp_off)
+    if needed != "":
+        tail.u64_le(1)      # DT_NEEDED
+        tail.u64_le(needed_off)
+    tail.u64_le(0)
+    tail.u64_le(0)
+    tail.pad_to(str_off - dyn_off)
+    tail.push_all(dynstr.data)
+    tail.pad_to(total_len - dyn_off)
+
+    var wf = retained_file_open(path, total_len as u64, true).unwrap()
+    expect(wf.write(head.data).unwrap()).to_equal(true)
+    var zero_chunk: [u8] = []
+    var zi = 0
+    while zi < 1024:
+        zero_chunk.push(0u8)
+        zi = zi + 1
+    var written: i64 = head.data.len() as i64
+    while written < dyn_off:
+        val rem = dyn_off - written
+        if rem >= 1024:
+            expect(wf.write(zero_chunk).unwrap()).to_equal(true)
+            written = written + 1024
+        else:
+            var rem_buf: [u8] = []
+            var ri = 0
+            while ri < rem:
+                rem_buf.push(0u8)
+                ri = ri + 1
+            expect(wf.write(rem_buf).unwrap()).to_equal(true)
+            written = written + rem
+    expect(wf.write(tail.data).unwrap()).to_equal(true)
+    expect(retained_file_sync(wf)).to_equal(true)
+    expect(wf.close()).to_equal(true)
+    total_len
+
+fn _spool_scratch_root() -> text:
+    val base = cwd().replace("\\", "/") + "/build/test-artifacts"
+    assert(dir_create_all(base))
+    secure_temp_dir(base, "pkg-787-spool-").unwrap()
+
+describe "TODO #787: macOS streaming spool provider & cross-OS payload relocation contracts":
+    it "binds exact macOS, Linux, and Windows streaming spool provider contracts and refuses unknown hosts":
+        step("Verify Apple Silicon and x86_64 Darwin retained descriptor spool contracts")
+        val darwin_arm = package_spool_provider_for_triple_v1("aarch64-apple-darwin").unwrap()
+        val darwin_x64 = package_spool_provider_for_triple_v1("x86_64-apple-darwin").unwrap()
+        expect(darwin_arm.kind).to_equal(PackageSpoolProviderKindV1.DarwinRetainedDescriptorV1)
+        expect(darwin_x64.kind).to_equal(PackageSpoolProviderKindV1.DarwinRetainedDescriptorV1)
+        expect(darwin_arm.os_family).to_equal("macos")
+        expect(darwin_arm.metadata_abi).to_equal("rt_fd_stat_snapshot_v1")
+        expect(darwin_arm.positional_read_abi).to_equal("pread")
+        expect(darwin_arm.sync_abi).to_equal("fsync")
+        expect(darwin_arm.open_create_flags).to_equal(16780037)
+        expect(darwin_arm.open_readonly_flags).to_equal(16777476)
+        expect(darwin_arm.directory_nofollow_flags).to_equal(17826052)
+        expect(darwin_arm.verify_chunk_bytes).to_equal(65536)
+        expect(darwin_arm.max_io_window_bytes).to_equal(1048576)
+
+        step("Verify Linux openat+statx and Windows CreateFileW+FileIdInfo spool contracts")
+        val linux_arm = package_spool_provider_for_triple_v1("aarch64-unknown-linux-gnu").unwrap()
+        val linux_musl = package_spool_provider_for_triple_v1("x86_64-unknown-linux-musl").unwrap()
+        val win_msvc = package_spool_provider_for_triple_v1("x86_64-pc-windows-msvc").unwrap()
+        val win_gnu = package_spool_provider_for_triple_v1("x86_64-pc-windows-gnu").unwrap()
+        expect(linux_arm.kind).to_equal(PackageSpoolProviderKindV1.LinuxOpenatStatxV1)
+        expect(linux_musl.kind).to_equal(PackageSpoolProviderKindV1.LinuxOpenatStatxV1)
+        expect(win_msvc.kind).to_equal(PackageSpoolProviderKindV1.WindowsHandleFileIdV1)
+        expect(win_gnu.kind).to_equal(PackageSpoolProviderKindV1.WindowsHandleFileIdV1)
+
+        step("Refuse unsupported Darwin architectures and non-spool host triples fail-closed")
+        expect(package_spool_provider_for_triple_v1("riscv64-apple-darwin").is_err()).to_equal(true)
+        expect(package_spool_provider_for_triple_v1("x86_64-unknown-freebsd").is_err()).to_equal(true)
+        expect(package_spool_provider_for_triple_v1("invalid-triple").is_err()).to_equal(true)
+
+    it "streams multi-chunk archives in bounded 512-byte windows without whole-archive RAM buffering and leaves zero temp leftovers":
+        step("Create a 4 KiB (8 x 512 B) multi-chunk binary archive fixture on disk")
+        val scratch = _spool_scratch_root()
+        val spool_parent = scratch + "/spool-store"
+        val resumable_dir = scratch + "/resumable"
+        assert(dir_create_all(spool_parent))
+        assert(dir_create_all(resumable_dir))
+
+        val chunk_len: i64 = 512
+        val num_chunks: i64 = 8
+        val total_bytes: i64 = chunk_len * num_chunks
+        var chunk_buf: [u8] = []
+        var idx: i64 = 0
+        while idx < chunk_len:
+            chunk_buf.push(((idx * 31 + 11) % 256) as u8)
+            idx = idx + 1
+
+        val src_path = scratch + "/source-4k.spk"
+        var writer = retained_file_open(src_path, total_bytes as u64, true).unwrap()
+        var stream_hasher = sha256_stream_v1_new()
+        var c: i64 = 0
+        while c < num_chunks:
+            chunk_buf[0] = ((100 + c) % 256) as u8
+            chunk_buf[chunk_len - 1] = ((200 + c) % 256) as u8
+            expect(stream_hasher.update(chunk_buf)).to_equal(true)
+            expect(writer.write(chunk_buf).unwrap()).to_equal(true)
+            c = c + 1
+        expect(retained_file_sync(writer)).to_equal(true)
+        expect(writer.close()).to_equal(true)
+        val expected_sha = stream_hasher.finish_hex().unwrap()
+
+        step("Stream retained source into PackageArchiveSpoolV1 for aarch64-apple-darwin selection in 512 B chunks")
+        var reader = retained_file_open(src_path, total_bytes as u64, false).unwrap()
+        val selection = _selection_for("aarch64-apple-darwin", expected_sha, total_bytes)
+        val storage = PackageStorageSelection(path: CanonicalPath(value: spool_parent), receipts: [])
+        var spool = stream_retained_source_to_package_spool_v1(selection, storage, reader, total_bytes, chunk_len).unwrap()
+        expect(reader.close()).to_equal(true)
+
+        expect(spool.phase).to_equal(PackageArchiveSpoolPhaseV1.Verified)
+        expect(spool.max_chunk_bytes_observed()).to_equal(chunk_len)
+        expect(spool.append_chunk_count()).to_equal(num_chunks)
+        expect(spool.verify_chunk_count()).to_equal(1)
+
+        val cross_boundary = spool.read_at(508, 8).unwrap()
+        expect(cross_boundary.len()).to_equal(8)
+        expect(cross_boundary[3]).to_equal(200u8)
+        expect(cross_boundary[4]).to_equal(101u8)
+        expect(spool.close().is_ok()).to_equal(true)
+        expect(dir_list(spool_parent).len()).to_equal(0)
+
+        step("Verify SHA-256 mismatch and truncated stream both clean up private spool directories completely")
+        var bad_reader = retained_file_open(src_path, total_bytes as u64, false).unwrap()
+        val bad_sel = _selection_for("aarch64-apple-darwin", "0".repeat(64), total_bytes)
+        expect(stream_retained_source_to_package_spool_v1(bad_sel, storage, bad_reader, total_bytes, chunk_len).is_err()).to_equal(true)
+        expect(bad_reader.close()).to_equal(true)
+        expect(dir_list(spool_parent).len()).to_equal(0)
+
+        var trunc_spool = create_package_archive_spool_v1(selection, storage, total_bytes).unwrap()
+        expect(trunc_spool.append([1u8, 2u8, 3u8, 4u8]).is_ok()).to_equal(true)
+        expect(trunc_spool.verify_finish().is_err()).to_equal(true)
+        expect(dir_list(spool_parent).len()).to_equal(0)
+
+        step("Verify ResumableSpoolTransfer streams 4 KiB in 512 B chunks with bounded observation and zero leftovers")
+        val out_spk = scratch + "/published-4k.spk"
+        var xfer = ResumableSpoolTransfer.begin_or_resume(
+            resumable_dir, "macos-arm64-stream", "https://packages.simple-lang.org",
+            "/objects/sha256/" + expected_sha + ".spk", total_bytes, expected_sha, "\"etag-787\""
+        ).unwrap()
+        var chunk_idx: i64 = 0
+        while chunk_idx < num_chunks:
+            chunk_buf[0] = ((100 + chunk_idx) % 256) as u8
+            chunk_buf[chunk_len - 1] = ((200 + chunk_idx) % 256) as u8
+            val pos = chunk_idx * chunk_len
+            val end_inc = pos + chunk_len - 1
+            expect(xfer.accept_range_chunk("bytes {pos}-{end_inc}/{total_bytes}", "\"etag-787\"", chunk_buf).unwrap()).to_equal(pos + chunk_len)
+            chunk_idx = chunk_idx + 1
+        expect(xfer.max_chunk_observed()).to_equal(chunk_len)
+        expect(xfer.finalize_verified_to_path(out_spk).unwrap()).to_equal(total_bytes)
+        expect(file_size_raw(out_spk)).to_equal(total_bytes)
+        expect(dir_list(resumable_dir).len()).to_equal(0)
+
+        dir_remove_all(scratch)
+        expect(file_exists(scratch)).to_equal(false)
+
+    it "validates macOS arm64 and x86_64 Mach-O relocation, @rpath/@executable_path/@loader_path, and codesign rules":
+        step("Accept thin arm64 Mach-O MH_EXECUTE (MH_PIE) with relocatable load commands and LC_CODE_SIGNATURE")
+        val arm_variant = _variant_for("aarch64-apple-darwin", None)
+        val x64_variant = _variant_for("x86_64-apple-darwin", None)
+        val valid_arm = _build_macho_64_fixture(
+            16777228, 2, 2097152,
+            ["@executable_path/../lib/libsimple_runtime.dylib", "@rpath/libplug.dylib", "/usr/lib/libSystem.B.dylib"],
+            ["@executable_path/../lib"],
+            true
+        )
+        val arm_receipt = verify_payload_bytes_relocation_v1(valid_arm, valid_arm.len() as i64, arm_variant, PayloadRoleKindV1.Executable).unwrap()
+        expect(arm_receipt.format).to_equal(PayloadBinaryFormatV1.MachO)
+        expect(arm_receipt.is_relocatable_image).to_equal(true)
+        expect(arm_receipt.has_code_signature).to_equal(true)
+        expect(arm_receipt.rpaths).to_equal(["@executable_path/../lib"])
+        expect(arm_receipt.dependency_paths.len()).to_equal(3)
+        expect(verify_payload_member_path_contract_v1("aarch64-apple-darwin", PayloadRoleKindV1.Executable, "bin/simple", 493, true).is_ok()).to_equal(true)
+        expect(verify_payload_member_path_contract_v1("aarch64-apple-darwin", PayloadRoleKindV1.SharedLibrary, "lib/libsimple.dylib", 420, true).is_ok()).to_equal(true)
+
+        step("Accept x86_64 Mach-O executable without mandatory Apple Silicon LC_CODE_SIGNATURE, but refuse cross-arch mismatch")
+        val valid_x64 = _build_macho_64_fixture(
+            16777223, 2, 2097152,
+            ["@loader_path/libhelper.dylib", "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"],
+            [],
+            false
+        )
+        expect(verify_payload_bytes_relocation_v1(valid_x64, valid_x64.len() as i64, x64_variant, PayloadRoleKindV1.Executable).is_ok()).to_equal(true)
+        expect(verify_payload_bytes_relocation_v1(valid_x64, valid_x64.len() as i64, arm_variant, PayloadRoleKindV1.Executable).is_err()).to_equal(true)
+
+        step("Refuse fat/universal header, missing arm64 codesign, missing LC_RPATH, and non-relocatable build-machine paths")
+        var fat_bytes = _build_macho_64_fixture(16777228, 2, 2097152, [], [], true)
+        fat_bytes[0] = 202u8 # 0xCAFEBABE
+        fat_bytes[1] = 254u8
+        fat_bytes[2] = 186u8
+        fat_bytes[3] = 190u8
+        expect(verify_payload_bytes_relocation_v1(fat_bytes, fat_bytes.len() as i64, arm_variant, PayloadRoleKindV1.Executable).unwrap_err()).to_contain("Fat/universal")
+
+        val unsigned_arm = _build_macho_64_fixture(16777228, 2, 2097152, ["/usr/lib/libSystem.B.dylib"], [], false)
+        expect(verify_payload_bytes_relocation_v1(unsigned_arm, unsigned_arm.len() as i64, arm_variant, PayloadRoleKindV1.Executable).unwrap_err()).to_contain("LC_CODE_SIGNATURE")
+
+        val orphan_rpath = _build_macho_64_fixture(16777228, 2, 2097152, ["@rpath/libcore.dylib"], [], true)
+        expect(verify_payload_bytes_relocation_v1(orphan_rpath, orphan_rpath.len() as i64, arm_variant, PayloadRoleKindV1.Executable).unwrap_err()).to_contain("LC_RPATH")
+
+        for bad_dep in ["/Users/builder/out/libfoo.dylib", "/opt/homebrew/lib/libz.dylib", "@executable_path/../../../../etc/passwd"]:
+            val bad_macho = _build_macho_64_fixture(16777228, 2, 2097152, [bad_dep], ["@executable_path/../lib"], true)
+            expect(verify_payload_bytes_relocation_v1(bad_macho, bad_macho.len() as i64, arm_variant, PayloadRoleKindV1.Executable).is_err()).to_equal(true)
+
+    it "validates Windows MSVC/GNU PE32+ machine, DYNAMIC_BASE, and DLL .reloc relocation contracts":
+        step("Accept relocatable PE32+ executable and DLL payloads on x86_64 MSVC/GNU and aarch64 GNU")
+        val win_x64_msvc = _variant_for("x86_64-pc-windows-msvc", None)
+        val win_x64_gnu = _variant_for("x86_64-pc-windows-gnu", None)
+        val win_arm_gnu = _variant_for("aarch64-pc-windows-gnu", None)
+
+        val exe_x64 = _build_pe32_plus_fixture(34404, 34, 64, 4096, 128)
+        val dll_x64 = _build_pe32_plus_fixture(34404, 8226, 64, 8192, 256)
+        val exe_arm = _build_pe32_plus_fixture(43620, 34, 64, 4096, 64)
+
+        expect(verify_payload_bytes_relocation_v1(exe_x64, exe_x64.len() as i64, win_x64_msvc, PayloadRoleKindV1.Executable).is_ok()).to_equal(true)
+        expect(verify_payload_bytes_relocation_v1(dll_x64, dll_x64.len() as i64, win_x64_gnu, PayloadRoleKindV1.SharedLibrary).is_ok()).to_equal(true)
+        expect(verify_payload_bytes_relocation_v1(exe_arm, exe_arm.len() as i64, win_arm_gnu, PayloadRoleKindV1.Executable).is_ok()).to_equal(true)
+        expect(verify_payload_member_path_contract_v1("x86_64-pc-windows-msvc", PayloadRoleKindV1.Executable, "bin/simple.exe", 493, false).is_ok()).to_equal(true)
+        expect(verify_payload_member_path_contract_v1("x86_64-pc-windows-msvc", PayloadRoleKindV1.Executable, "bin/simple", 493, false).is_err()).to_equal(true)
+
+        step("Refuse cross-arch PE, stripped relocations with DYNAMIC_BASE, and DLL lacking .reloc table")
+        expect(verify_payload_bytes_relocation_v1(exe_x64, exe_x64.len() as i64, win_arm_gnu, PayloadRoleKindV1.Executable).is_err()).to_equal(true)
+        val stripped_exe = _build_pe32_plus_fixture(34404, 35, 64, 0, 0) # IMAGE_FILE_RELOCS_STRIPPED | EXECUTABLE
+        expect(verify_payload_bytes_relocation_v1(stripped_exe, stripped_exe.len() as i64, win_x64_msvc, PayloadRoleKindV1.Executable).is_err()).to_equal(true)
+        val no_reloc_dll = _build_pe32_plus_fixture(34404, 8226, 64, 0, 0)
+        expect(verify_payload_bytes_relocation_v1(no_reloc_dll, no_reloc_dll.len() as i64, win_x64_msvc, PayloadRoleKindV1.SharedLibrary).unwrap_err()).to_contain(".reloc")
+
+    it "validates Linux glibc/musl ELF64 relocation contracts and inspects a live host binary via RetainedFile":
+        step("Accept ELF64 PIE (ET_DYN) with matching glibc/musl PT_INTERP and $ORIGIN DT_RUNPATH")
+        val linux_arm_gnu = _variant_for("aarch64-unknown-linux-gnu", Some("glibc"))
+        val linux_x64_musl = _variant_for("x86_64-unknown-linux-musl", Some("musl"))
+
+        val elf_arm = _build_elf64_fixture(3, 183, "/lib/ld-linux-aarch64.so.1", "$ORIGIN/../lib", "libc.so.6")
+        val arm_rcpt = verify_payload_bytes_relocation_v1(elf_arm, elf_arm.len() as i64, linux_arm_gnu, PayloadRoleKindV1.Executable).unwrap()
+        expect(arm_rcpt.format).to_equal(PayloadBinaryFormatV1.Elf)
+        expect(arm_rcpt.is_relocatable_image).to_equal(true)
+        expect(arm_rcpt.interpreter_path).to_equal("/lib/ld-linux-aarch64.so.1")
+        expect(arm_rcpt.rpaths).to_equal(["$ORIGIN/../lib"])
+        expect(arm_rcpt.dependency_paths).to_equal(["libc.so.6"])
+
+        val elf_musl = _build_elf64_fixture(3, 62, "/lib/ld-musl-x86_64.so.1", "$ORIGIN", "libc.so")
+        expect(verify_payload_bytes_relocation_v1(elf_musl, elf_musl.len() as i64, linux_x64_musl, PayloadRoleKindV1.Executable).is_ok()).to_equal(true)
+
+        step("Refuse cross-libc PT_INTERP, non-PIE dynamic executables, and build-root/empty DT_RUNPATH")
+        val wrong_libc = _build_elf64_fixture(3, 183, "/lib/ld-musl-aarch64.so.1", "$ORIGIN/../lib", "libc.so")
+        expect(verify_payload_bytes_relocation_v1(wrong_libc, wrong_libc.len() as i64, linux_arm_gnu, PayloadRoleKindV1.Executable).unwrap_err()).to_contain("musl")
+
+        val non_pie_dyn = _build_elf64_fixture(2, 183, "/lib/ld-linux-aarch64.so.1", "$ORIGIN/../lib", "libc.so.6")
+        expect(verify_payload_bytes_relocation_v1(non_pie_dyn, non_pie_dyn.len() as i64, linux_arm_gnu, PayloadRoleKindV1.Executable).unwrap_err()).to_contain("ET_DYN")
+
+        for bad_rp in ["/home/builder/build/lib", ":/usr/lib", "$ORIGIN/../../../../tmp"]:
+            val bad_elf = _build_elf64_fixture(3, 183, "/lib/ld-linux-aarch64.so.1", bad_rp, "libc.so.6")
+            expect(verify_payload_bytes_relocation_v1(bad_elf, bad_elf.len() as i64, linux_arm_gnu, PayloadRoleKindV1.Executable).is_err()).to_equal(true)
+
+        step("Inspect an actual regular host executable through RetainedFile bounded positional slices using host-derived variant")
+        expect(payload_abi_contract_for_host_v1("riscv64-unknown-linux-gnu").unwrap().expected_machine_code).to_equal(243)
+        if host_os() == "linux":
+            val live_host = collect_package_archive_host(PackageHostCompatibility(
+                package_epoch: 3, compiler_abi: Some(7), runtime_abi: Some(8), plugin_abi: Some(9)
+            )).unwrap()
+            val live_variant = _variant_for(live_host.triple, live_host.libc)
+            var candidate_bin = "/usr/bin/env"
+            if not file_is_regular_no_follow(candidate_bin):
+                candidate_bin = "/bin/true"
+            if file_is_regular_no_follow(candidate_bin):
+                val sz = file_size_raw(candidate_bin)
+                var rf = retained_file_open(candidate_bin, (sz + 4096) as u64, false).unwrap()
+                val live_rcpt = verify_retained_payload_relocation_v1(rf, live_variant, PayloadRoleKindV1.Executable)
+                expect(rf.close()).to_equal(true)
+                expect(live_rcpt.is_ok()).to_equal(true)
+                expect(live_rcpt.unwrap().dependency_paths.len() > 0).to_equal(true)
+
+    it "inspects >64 KiB ELF64 PT_DYNAMIC/DT_STRTAB by position and validates 32-bit ELF dynamic tables":
+        step("Validate >64 KiB ELF64 whose PT_DYNAMIC and DT_STRTAB reside at 70000+ bytes (beyond 64 KiB window)")
+        val scratch = _spool_scratch_root()
+        val linux_arm_gnu = _variant_for("aarch64-unknown-linux-gnu", Some("glibc"))
+        val ok_large_path = scratch + "/large-ok-70k.elf"
+        val bad_large_path = scratch + "/large-bad-70k.elf"
+        val ok_sz = _write_large_elf64_retained_fixture(
+            ok_large_path, 183, "/lib/ld-linux-aarch64.so.1", "$ORIGIN/../lib", "libc.so.6"
+        )
+        val bad_sz = _write_large_elf64_retained_fixture(
+            bad_large_path, 183, "/lib/ld-linux-aarch64.so.1", "/home/builder/nonreloc/lib", "libc.so.6"
+        )
+
+        var ok_rf = retained_file_open(ok_large_path, (ok_sz + 4096) as u64, false).unwrap()
+        val head_only = retained_file_read_exact_at(ok_rf, 0u64, 65536).unwrap()
+        expect(verify_payload_bytes_relocation_v1(head_only, ok_sz, linux_arm_gnu, PayloadRoleKindV1.Executable).unwrap_err()).to_contain("outside inspected byte window")
+        val ok_large_rcpt = verify_retained_payload_relocation_v1(ok_rf, linux_arm_gnu, PayloadRoleKindV1.Executable).unwrap()
+        expect(ok_rf.close()).to_equal(true)
+        expect(ok_large_rcpt.rpaths).to_equal(["$ORIGIN/../lib"])
+        expect(ok_large_rcpt.dependency_paths).to_equal(["libc.so.6"])
+
+        var bad_rf = retained_file_open(bad_large_path, (bad_sz + 4096) as u64, false).unwrap()
+        val bad_large_res = verify_retained_payload_relocation_v1(bad_rf, linux_arm_gnu, PayloadRoleKindV1.Executable)
+        expect(bad_rf.close()).to_equal(true)
+        expect(bad_large_res.is_err()).to_equal(true)
+        expect(bad_large_res.unwrap_err()).to_contain("Non-relocatable ELF DT_RPATH/DT_RUNPATH")
+
+        dir_remove_all(scratch)
+        expect(file_exists(scratch)).to_equal(false)
+
+        step("Validate 32-bit ELF (i686 and riscv32) PT_DYNAMIC, DT_RUNPATH, and DT_NEEDED contracts")
+        val linux_i686_gnu = _variant_for("i686-unknown-linux-gnu", Some("glibc"))
+        val linux_rv32_gnu = _variant_for("riscv32-unknown-linux-gnu", Some("glibc"))
+        val valid_elf32 = _build_elf32_fixture(3, 3, "/lib/ld-linux.so.2", "$ORIGIN/../lib", "libc.so.6")
+        val rcpt32 = verify_payload_bytes_relocation_v1(valid_elf32, valid_elf32.len() as i64, linux_i686_gnu, PayloadRoleKindV1.Executable).unwrap()
+        expect(rcpt32.is_64bit).to_equal(false)
+        expect(rcpt32.machine_code).to_equal(3)
+        expect(rcpt32.rpaths).to_equal(["$ORIGIN/../lib"])
+        expect(rcpt32.dependency_paths).to_equal(["libc.so.6"])
+
+        val valid_rv32 = _build_elf32_fixture(3, 243, "/lib/ld-linux-riscv32-ilp32d.so.1", "$ORIGIN", "libc.so.6")
+        expect(verify_payload_bytes_relocation_v1(valid_rv32, valid_rv32.len() as i64, linux_rv32_gnu, PayloadRoleKindV1.Executable).is_ok()).to_equal(true)
+
+        val bad_rp_elf32 = _build_elf32_fixture(3, 3, "/lib/ld-linux.so.2", "/home/builder/out/lib", "libc.so.6")
+        expect(verify_payload_bytes_relocation_v1(bad_rp_elf32, bad_rp_elf32.len() as i64, linux_i686_gnu, PayloadRoleKindV1.Executable).unwrap_err()).to_contain("Non-relocatable ELF DT_RPATH/DT_RUNPATH")
+
+        val bad_dep_elf32 = _build_elf32_fixture(3, 3, "/lib/ld-linux.so.2", "$ORIGIN", "/usr/local/lib/evil.so")
+        expect(verify_payload_bytes_relocation_v1(bad_dep_elf32, bad_dep_elf32.len() as i64, linux_i686_gnu, PayloadRoleKindV1.Executable).unwrap_err()).to_contain("Non-relocatable ELF DT_NEEDED")
