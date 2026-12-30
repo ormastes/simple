@@ -3505,9 +3505,32 @@ impl FloatArrayKind {
     }
 }
 
+/// Bitmask constants for `ArrayData::clean_mask`: each bit records that every
+/// element currently stored in the array is known to need no declared-type
+/// coercion for that element type (`!value_needs_declared_coercion` and, for
+/// `[T?]`, bare/`Nil` normalized). Cleared on arbitrary `&mut Vec<Value>`
+/// access (`DerefMut`) and updated in O(1) by mask-preserving mutation methods.
+pub(crate) const ARRAY_CLEAN_BOOL: u32 = 1 << 0;
+pub(crate) const ARRAY_CLEAN_I8: u32 = 1 << 1;
+pub(crate) const ARRAY_CLEAN_I16: u32 = 1 << 2;
+pub(crate) const ARRAY_CLEAN_I32: u32 = 1 << 3;
+pub(crate) const ARRAY_CLEAN_I64: u32 = 1 << 4;
+pub(crate) const ARRAY_CLEAN_U8: u32 = 1 << 5;
+pub(crate) const ARRAY_CLEAN_U16: u32 = 1 << 6;
+pub(crate) const ARRAY_CLEAN_U32: u32 = 1 << 7;
+pub(crate) const ARRAY_CLEAN_U64: u32 = 1 << 8;
+pub(crate) const ARRAY_CLEAN_F32: u32 = 1 << 9;
+pub(crate) const ARRAY_CLEAN_F64: u32 = 1 << 10;
+pub(crate) const ARRAY_CLEAN_TEXT: u32 = 1 << 11;
+pub(crate) const ARRAY_CLEAN_OPT_NO_ENUM: u32 = 1 << 12;
+pub(crate) const ARRAY_CLEAN_OPT_SHIFT: u32 = 13;
+pub(crate) const ARRAY_CLEAN_SCALAR_ALL: u32 = (1 << 12) - 1;
+pub(crate) const ARRAY_CLEAN_ALL: u32 = (1 << 25) - 1;
+
 pub struct ArrayData {
     store: ArrayStore,
     float_kind: Option<FloatArrayKind>,
+    clean_mask: std::sync::atomic::AtomicU32,
 }
 
 enum ArrayStore {
@@ -3632,6 +3655,9 @@ impl Clone for ArrayData {
                 ArrayStore::Packed(p) => ArrayStore::Packed(p.clone()),
             },
             float_kind: self.float_kind,
+            clean_mask: std::sync::atomic::AtomicU32::new(
+                self.clean_mask.load(std::sync::atomic::Ordering::Relaxed),
+            ),
         }
     }
 }
@@ -3641,23 +3667,178 @@ impl Default for ArrayData {
         ArrayData {
             store: ArrayStore::Boxed(Vec::new()),
             float_kind: None,
+            clean_mask: std::sync::atomic::AtomicU32::new(ARRAY_CLEAN_ALL),
         }
     }
 }
 
 impl ArrayData {
+    /// Compute the exact set of `ARRAY_CLEAN_*` bits satisfied by a single
+    /// element `value`, matching `value_needs_declared_coercion` and
+    /// `flat_optional_inner` in `interpreter::node_exec`.
+    #[inline]
+    pub(crate) fn elem_clean_mask(value: &Value) -> u32 {
+        let scalar = match value {
+            Value::Int(i) => {
+                let mut m = ARRAY_CLEAN_BOOL | ARRAY_CLEAN_I64 | ARRAY_CLEAN_TEXT;
+                if (*i as i8 as i64) == *i {
+                    m |= ARRAY_CLEAN_I8;
+                }
+                if (*i as i16 as i64) == *i {
+                    m |= ARRAY_CLEAN_I16;
+                }
+                if (*i as i32 as i64) == *i {
+                    m |= ARRAY_CLEAN_I32;
+                }
+                m
+            }
+            Value::UInt { width, .. } => {
+                let mut m = ARRAY_CLEAN_BOOL | ARRAY_CLEAN_TEXT;
+                match width {
+                    8 => m |= ARRAY_CLEAN_U8,
+                    16 => m |= ARRAY_CLEAN_U16,
+                    32 => m |= ARRAY_CLEAN_U32,
+                    64 => m |= ARRAY_CLEAN_U64,
+                    _ => {}
+                }
+                m
+            }
+            Value::Float(_) => ARRAY_CLEAN_BOOL | ARRAY_CLEAN_F64 | ARRAY_CLEAN_TEXT,
+            Value::Float32(_) => ARRAY_CLEAN_BOOL | ARRAY_CLEAN_F32 | ARRAY_CLEAN_TEXT,
+            Value::Nil => return ARRAY_CLEAN_ALL & !ARRAY_CLEAN_BOOL,
+            Value::Symbol(_) => ARRAY_CLEAN_SCALAR_ALL & !ARRAY_CLEAN_TEXT,
+            Value::Enum {
+                enum_name,
+                variant,
+                payload,
+            } if enum_name == "Option" => {
+                if variant == "Some" && payload.is_some() {
+                    return 0;
+                }
+                return ARRAY_CLEAN_SCALAR_ALL & !ARRAY_CLEAN_BOOL;
+            }
+            _ => return ARRAY_CLEAN_ALL,
+        };
+        scalar | ARRAY_CLEAN_OPT_NO_ENUM | (scalar << ARRAY_CLEAN_OPT_SHIFT)
+    }
+
+    #[inline]
+    pub(crate) fn is_coercion_clean(&self, bit: u32) -> bool {
+        bit != 0 && (self.clean_mask.load(std::sync::atomic::Ordering::Relaxed) & bit) == bit
+    }
+
+    #[inline]
+    pub(crate) fn mark_coercion_clean(&self, bit: u32) {
+        if bit != 0 {
+            self.clean_mask.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clean_mask_bits(&self) -> u32 {
+        self.clean_mask.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn with_clean_mask(mut self, mask: u32) -> Self {
+        *self.clean_mask.get_mut() = mask;
+        self
+    }
+
+    /// Ensure boxed storage without clearing `clean_mask` (caller updates it).
+    #[inline]
+    fn boxed_mut_raw(&mut self) -> &mut Vec<Value> {
+        if let ArrayStore::Packed(p) = &mut self.store {
+            let values = p.view.take().unwrap_or_else(|| p.to_values());
+            self.store = ArrayStore::Boxed(values);
+        }
+        match &mut self.store {
+            ArrayStore::Boxed(values) => values,
+            ArrayStore::Packed(_) => unreachable!("converted to boxed above"),
+        }
+    }
+
+    /// Push `value` while incrementally preserving `clean_mask` in O(1).
+    pub(crate) fn push_value(&mut self, value: Value) {
+        let mask = *self.clean_mask.get_mut() & Self::elem_clean_mask(&value);
+        self.boxed_mut_raw().push(value);
+        *self.clean_mask.get_mut() = mask;
+    }
+
+    /// Pop the last element without invalidating `clean_mask`.
+    pub(crate) fn pop_value(&mut self) -> Option<Value> {
+        let popped = self.boxed_mut_raw().pop();
+        if self.len() == 0 {
+            *self.clean_mask.get_mut() = ARRAY_CLEAN_ALL;
+        }
+        popped
+    }
+
+    /// Overwrite an in-bounds element while incrementally preserving `clean_mask`.
+    pub(crate) fn set_value(&mut self, idx: usize, value: Value) {
+        let mask = *self.clean_mask.get_mut() & Self::elem_clean_mask(&value);
+        self.boxed_mut_raw()[idx] = value;
+        *self.clean_mask.get_mut() = mask;
+    }
+
+    /// Insert `value` at `idx` while incrementally preserving `clean_mask`.
+    pub(crate) fn insert_value(&mut self, idx: usize, value: Value) {
+        let mask = *self.clean_mask.get_mut() & Self::elem_clean_mask(&value);
+        self.boxed_mut_raw().insert(idx, value);
+        *self.clean_mask.get_mut() = mask;
+    }
+
+    /// Remove the element at `idx` without invalidating `clean_mask`.
+    pub(crate) fn remove_value(&mut self, idx: usize) -> Value {
+        let removed = self.boxed_mut_raw().remove(idx);
+        if self.len() == 0 {
+            *self.clean_mask.get_mut() = ARRAY_CLEAN_ALL;
+        }
+        removed
+    }
+
+    /// Clear all elements and reset `clean_mask` to `ARRAY_CLEAN_ALL`.
+    pub(crate) fn clear_values(&mut self) {
+        self.boxed_mut_raw().clear();
+        *self.clean_mask.get_mut() = ARRAY_CLEAN_ALL;
+    }
+
+    /// Extend from another `ArrayData`, intersecting both `clean_mask` values.
+    pub(crate) fn extend_from_array_data(&mut self, other: &ArrayData) {
+        let mask = *self.clean_mask.get_mut() & other.clean_mask_bits();
+        self.boxed_mut_raw().extend(other.iter().cloned());
+        *self.clean_mask.get_mut() = mask;
+    }
+
+    /// Extend from an iterator of values while folding `clean_mask` per element.
+    pub(crate) fn extend_from_values(&mut self, values: impl IntoIterator<Item = Value>) {
+        let mut mask = *self.clean_mask.get_mut();
+        let vec = self.boxed_mut_raw();
+        for value in values {
+            mask &= Self::elem_clean_mask(&value);
+            vec.push(value);
+        }
+        *self.clean_mask.get_mut() = mask;
+    }
+
     /// `[value; n]`: packed when `value` is in the packed domain and the
     /// array is large, boxed otherwise. Element-for-element equal either way.
     pub fn repeat(value: Value, n: usize) -> Self {
+        let mask = if n == 0 {
+            ARRAY_CLEAN_ALL
+        } else {
+            Self::elem_clean_mask(&value)
+        };
         if n >= PACKED_WORDS_MIN_LEN {
             if let Some((word, kind)) = packed_word_of(&value) {
                 return ArrayData {
                     store: ArrayStore::Packed(Box::new(PackedWords::repeat(word, kind, n))),
                     float_kind: None,
+                    clean_mask: std::sync::atomic::AtomicU32::new(mask),
                 };
             }
         }
-        ArrayData::from(vec![value; n])
+        ArrayData::from(vec![value; n]).with_clean_mask(mask)
     }
 
     pub fn with_float_kind(mut self, kind: Option<FloatArrayKind>) -> Self {
@@ -3767,15 +3948,21 @@ impl ArrayData {
     /// the store is an in-range overwrite with an in-domain value; any other
     /// store converts it to boxed first.
     pub fn assign_index(&mut self, idx: usize, value: Value) {
+        let mut val_mask = Self::elem_clean_mask(&value);
+        if idx > self.len() {
+            val_mask &= Self::elem_clean_mask(&Value::Nil);
+        }
+        let new_mask = *self.clean_mask.get_mut() & val_mask;
         if let ArrayStore::Packed(p) = &mut self.store {
             if idx < p.len() {
                 if let Some((word, kind)) = packed_word_of(&value) {
                     p.set(idx, word, kind);
+                    *self.clean_mask.get_mut() = new_mask;
                     return;
                 }
             }
         }
-        let arr: &mut Vec<Value> = self;
+        let arr = self.boxed_mut_raw();
         if idx < arr.len() {
             arr[idx] = value;
         } else {
@@ -3784,6 +3971,7 @@ impl ArrayData {
             }
             arr.push(value);
         }
+        *self.clean_mask.get_mut() = new_mask;
     }
 
     /// `dst[dst_off..dst_off+n] = src[src_off..src_off+n]` for a range the
@@ -3791,6 +3979,7 @@ impl ArrayData {
     /// this call (memmove semantics). Stays packed when every copied element
     /// is in the packed domain.
     pub fn write_span_from(&mut self, src: &ArrayData, dst_off: usize, src_off: usize, n: usize) {
+        let new_mask = *self.clean_mask.get_mut() & src.clean_mask_bits();
         if let (ArrayStore::Packed(dst), ArrayStore::Packed(s)) = (&mut self.store, &src.store) {
             dst.words[dst_off..dst_off + n].copy_from_slice(&s.words[src_off..src_off + n]);
             for i in 0..n {
@@ -3802,6 +3991,7 @@ impl ArrayData {
                 }
             }
             dst.view = std::sync::OnceLock::new();
+            *self.clean_mask.get_mut() = new_mask;
             return;
         }
         if let ArrayStore::Packed(dst) = &mut self.store {
@@ -3811,13 +4001,15 @@ impl ArrayData {
                 for (k, (word, kind)) in words.into_iter().enumerate() {
                     dst.set(dst_off + k, word, kind);
                 }
+                *self.clean_mask.get_mut() = new_mask;
                 return;
             }
         }
-        let dst: &mut Vec<Value> = self;
+        let dst = self.boxed_mut_raw();
         for k in 0..n {
             dst[dst_off + k] = src.get_value(src_off + k).expect("validated span");
         }
+        *self.clean_mask.get_mut() = new_mask;
     }
 }
 
@@ -3833,22 +4025,20 @@ impl std::ops::Deref for ArrayData {
 
 impl std::ops::DerefMut for ArrayData {
     fn deref_mut(&mut self) -> &mut Vec<Value> {
-        if let ArrayStore::Packed(p) = &mut self.store {
-            let values = p.view.take().unwrap_or_else(|| p.to_values());
-            self.store = ArrayStore::Boxed(values);
-        }
-        match &mut self.store {
-            ArrayStore::Boxed(values) => values,
-            ArrayStore::Packed(_) => unreachable!("converted to boxed above"),
-        }
+        // Any arbitrary mutable Vec borrow can insert values of any type, so
+        // invalidate the cached coercion-clean bitmask conservatively.
+        *self.clean_mask.get_mut() = 0;
+        self.boxed_mut_raw()
     }
 }
 
 impl From<Vec<Value>> for ArrayData {
     fn from(values: Vec<Value>) -> Self {
+        let mask = if values.is_empty() { ARRAY_CLEAN_ALL } else { 0 };
         ArrayData {
             store: ArrayStore::Boxed(values),
             float_kind: None,
+            clean_mask: std::sync::atomic::AtomicU32::new(mask),
         }
     }
 }

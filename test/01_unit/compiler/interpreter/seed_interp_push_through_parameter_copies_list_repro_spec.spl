@@ -1,0 +1,66 @@
+# Reproducer spec for seed_interp_push_through_parameter_copies_list_2026-12-25
+#
+# Verifies that passing a typed number list ([i64], [f64]) to a callee in the
+# seed interpreter does not re-scan every element on every call (O(N^2)), both
+# for push-through-parameter loops (push_through_parameter_cost.spl) and for
+# read-only loops over large lists.
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run_timeout, file_write, dir_create_all, dir_remove_all, getpid}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+
+fn run_interp_fixture(path: text) -> (text, text, i64, i64):
+    val bin = simple_binary()
+    val t0 = time_now_unix_micros()
+    val (out, err, code) = process_run_timeout(
+        "env",
+        ["SIMPLE_LIB=src", "SIMPLE_EXECUTION_MODE=interpreter", bin, "run", path],
+        120000
+    )
+    val elapsed_ms = (time_now_unix_micros() - t0) / 1000
+    (out, err, code, elapsed_ms)
+
+val READ_LOOP_SRC = """fn read_i64_len(a: [i64]) -> i64:
+    a.len()
+
+fn read_f64_len(a: [f64]) -> i64:
+    a.len()
+
+fn main():
+    var xs: [i64] = []
+    var fs: [f64] = []
+    var i = 0
+    while i < 10000:
+        xs.push(i)
+        fs.push(1.5)
+        i = i + 1
+    var total_i = 0
+    var total_f = 0
+    i = 0
+    while i < 10000:
+        total_i = total_i + read_i64_len(xs)
+        total_f = total_f + read_f64_len(fs)
+        i = i + 1
+    print "I={total_i} F={total_f}"
+"""
+
+describe "seed interpreter typed list parameter O(1) coercion cache reproducer":
+    it "runs push_through_parameter_cost.spl (40000 calls) in linear time without quadratic scanning":
+        val (out, err, code, elapsed_ms) = run_interp_fixture("test/fixtures/repro/boot_seed/push_through_parameter_cost.spl")
+        expect(code).to_equal(0)
+        expect(out.trim()).to_equal("40001")
+        # Pre-fix took ~32s on macOS arm64 (O(N^2) 800M scans); post-fix is ~0.5-2s.
+        expect(elapsed_ms < 10000).to_equal(true)
+
+    it "does not re-scan large [i64] and [f64] lists across 10000 read-only calls":
+        val tmp = "/tmp/simple_interp_list_scan_repro_{getpid()}"
+        dir_create_all(tmp)
+        val probe = "{tmp}/read_loop.spl"
+        file_write(probe, READ_LOOP_SRC)
+        val (out, err, code, elapsed_ms) = run_interp_fixture(probe)
+        dir_remove_all(tmp)
+        expect(code).to_equal(0)
+        expect(out).to_contain("I=100000000 F=100000000")
+        # Pre-fix took ~9s for 10k x 10k [i64]+[f64] scans; post-fix is < 1s.
+        expect(elapsed_ms < 5000).to_equal(true)
