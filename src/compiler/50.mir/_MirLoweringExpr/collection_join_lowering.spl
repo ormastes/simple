@@ -1,0 +1,2117 @@
+# Guarded typed optimizer-to-MIR equijoin lowering consumer (S7-I07-AC05).
+#
+# Recognizes nested `for left in left_rows: for right in right_rows: if <key_eq>: body`
+# equijoins over runtime arrays when typed collection optimization is active,
+# proves or refuses key/equality/ordering/effect/mutation/budget contracts via
+# `collection_plan_select`, and lowers admitted plans to:
+#   - Linear  (`lowering=nested-linear-join`): bounded O(n * m) direct MIR scan
+#   - Hash    (`lowering=open-address-hash-join`): O(m + n + k) bucket-chained hash join
+#   - Ordered (`lowering=sorted-merge-join`): O((m + n) log m + k) iterative bottom-up
+#             stable merge sort + monotonic merge cursor / lower_bound equal-range join
+# All three lowerings preserve exact `(outer_index, inner_index)` stable execution
+# order, duplicate key multiplicity, aggregate keys, and optional payload fields.
+
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.mir_target_context.{mir_collection_target_is_supported}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_types.{LocalId, LocalKind, MirType, MirTypeKind}
+use compiler.mir.mir_instruction_support.{MirBinOp, MirCallOrigin, BlockId, mir_operand_copy}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw}
+use compiler.semantics.perf.collection_plan_selection.*
+use compiler.semantics.perf.collection_plan_explain.{collection_plan_explain}
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{adaptive_set_feedback_for_site}
+
+enum JoinKeyAccessKindV1:
+    DirectScalarI64
+    SingleFieldI64(field_index: i64)
+    TwoFieldsI64(field0: i64, field1: i64)
+    NestedNominalStruct2I64(outer_field: i64)
+
+struct JoinSideInfoV1:
+    collection_sym_id: i64
+    collection_name: text
+    collection_local: LocalId
+    loop_var_sym: SymbolId
+    elem_hir: HirType?
+    elem_mir: MirType
+    elem_struct_name: text
+    static_len: i64
+
+struct JoinCandidateMatchV1:
+    left: JoinSideInfoV1
+    right: JoinSideInfoV1
+    left_key: JoinKeyAccessKindV1
+    right_key: JoinKeyAccessKindV1
+    match_body: HirBlock
+    key_kind_tag: text
+    key_refusal: text
+    equality_pure: bool
+    mutation_stable: bool
+    key_hashable: bool
+    key_orderable: bool
+    control_flow_safe: bool
+
+fn _join_single_block_expr(block: HirBlock) -> HirExpr?:
+    if block.stmts.len() == 1:
+        var trailing_unit = not block.has
+        if block.has:
+            match block.value.kind:
+                case HirExprKind.UnitLit: trailing_unit = true
+                case _: ()
+        if trailing_unit:
+            match block.stmts[0].kind:
+                case HirStmtKind.Expr(e): return Some(e)
+                case HirStmtKind.Block(inner_b): return _join_single_block_expr(inner_b)
+                case _: return None
+    if block.stmts.len() == 0 and block.has:
+        match block.value.kind:
+            case HirExprKind.Block(inner_b): return _join_single_block_expr(inner_b)
+            case _: return Some(block.value)
+    None
+
+fn _join_hir_type_key_refusal(type_: HirType) -> text:
+    match type_.kind:
+        case HirTypeKind.Int(bits, signed):
+            if bits == 64 and signed:
+                return ""
+            "integer-width-not-i64"
+        case HirTypeKind.Float(_):
+            "float-equality-not-canonical"
+        case HirTypeKind.Str:
+            "text-equality-not-modelled"
+        case HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Unit:
+            "key-type-unsupported"
+        case _:
+            "key-type-unsupported"
+
+fn _join_expr_mentions_sym(expr: HirExpr, sym_id: i64) -> bool:
+    match expr.kind:
+        case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _):
+            s.id == sym_id
+        case HirExprKind.Field(base, _, _):
+            _join_expr_mentions_sym(base, sym_id)
+        case HirExprKind.Index(base, idx):
+            _join_expr_mentions_sym(base, sym_id) or _join_expr_mentions_sym(idx, sym_id)
+        case HirExprKind.Binary(_, lhs, rhs):
+            _join_expr_mentions_sym(lhs, sym_id) or _join_expr_mentions_sym(rhs, sym_id)
+        case HirExprKind.Unary(_, inner):
+            _join_expr_mentions_sym(inner, sym_id)
+        case HirExprKind.Call(callee, args, _):
+            if _join_expr_mentions_sym(callee, sym_id):
+                return true
+            for a in args:
+                if _join_expr_mentions_sym(a.value, sym_id):
+                    return true
+            false
+        case HirExprKind.MethodCall(recv, _, args, _):
+            if _join_expr_mentions_sym(recv, sym_id):
+                return true
+            for a in args:
+                if _join_expr_mentions_sym(a.value, sym_id):
+                    return true
+            false
+        case _:
+            false
+
+fn _join_expr_has_call_effect(expr: HirExpr) -> bool:
+    match expr.kind:
+        case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _):
+            true
+        case HirExprKind.Field(base, _, _):
+            _join_expr_has_call_effect(base)
+        case HirExprKind.Index(base, idx):
+            _join_expr_has_call_effect(base) or _join_expr_has_call_effect(idx)
+        case HirExprKind.Binary(_, lhs, rhs):
+            _join_expr_has_call_effect(lhs) or _join_expr_has_call_effect(rhs)
+        case HirExprKind.Unary(_, inner):
+            _join_expr_has_call_effect(inner)
+        case _:
+            false
+
+fn _join_is_readonly_method_name(mname: text) -> bool:
+    """Explicit allow-list of pure read-only observation methods on join inputs."""
+    mname == "len" or mname == "is_empty" or mname == "contains" or
+        mname == "contains_key" or mname == "get" or
+        mname == "is_some" or mname == "is_none" or
+        mname == "to_text" or mname == "to_int"
+
+fn _join_expr_is_direct_var_sym(expr: HirExpr, sym_id: i64) -> bool:
+    match expr.kind:
+        case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _):
+            s.id == sym_id
+        case HirExprKind.Cast(inner, _) | HirExprKind.As(inner, _):
+            _join_expr_is_direct_var_sym(inner, sym_id)
+        case _:
+            false
+
+fn _join_block_may_reference_sym(block: HirBlock, sym_id: i64) -> bool:
+    for st in block.stmts:
+        match st.kind:
+            case HirStmtKind.Let(_, _, init):
+                if _join_expr_may_reference_sym(init, sym_id):
+                    return true
+            case HirStmtKind.Assign(t, _, v):
+                if _join_expr_may_reference_sym(t, sym_id) or _join_expr_may_reference_sym(v, sym_id):
+                    return true
+            case HirStmtKind.Expr(e):
+                if _join_expr_may_reference_sym(e, sym_id):
+                    return true
+            case HirStmtKind.Block(b):
+                if _join_block_may_reference_sym(b, sym_id):
+                    return true
+            case _:
+                return true
+    if block.has:
+        if _join_expr_may_reference_sym(block.value, sym_id):
+            return true
+    false
+
+fn _join_pattern_may_reference_or_unknown(pat: HirPattern, sym_id: i64) -> bool:
+    match pat.kind:
+        case HirPatternKind.Wildcard | HirPatternKind.Binding(_, _):
+            false
+        case HirPatternKind.Literal(lit):
+            _join_expr_may_reference_sym(lit, sym_id)
+        case HirPatternKind.Range(s, e, _):
+            _join_expr_may_reference_sym(s, sym_id) or _join_expr_may_reference_sym(e, sym_id)
+        case HirPatternKind.Tuple(items) | HirPatternKind.Array(items, _) | HirPatternKind.Or(items):
+            for p in items:
+                if _join_pattern_may_reference_or_unknown(p, sym_id):
+                    return true
+            false
+        case HirPatternKind.Struct(_, fields):
+            for f in fields:
+                if _join_pattern_may_reference_or_unknown(f.1, sym_id):
+                    return true
+            false
+        case HirPatternKind.Enum(_, _, pay_opt):
+            if val pay = pay_opt:
+                match pay:
+                    case HirPatternPayload.Tuple(ps):
+                        for p in ps:
+                            if _join_pattern_may_reference_or_unknown(p, sym_id):
+                                return true
+                        return false
+                    case HirPatternPayload.Struct(fs):
+                        for f in fs:
+                            if _join_pattern_may_reference_or_unknown(f.1, sym_id):
+                                return true
+                        return false
+            false
+        case _:
+            true
+
+fn _join_expr_may_reference_sym(expr: HirExpr, sym_id: i64) -> bool:
+    """Fail-closed (`case _: true`) symbol reference / escape detector."""
+    match expr.kind:
+        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) |
+             HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.UnitLit | HirExprKind.NilLit:
+            false
+        case HirExprKind.StringLit(_, interps_opt):
+            if val interps = interps_opt:
+                for it in interps:
+                    if _join_expr_may_reference_sym(it.expr, sym_id):
+                        return true
+            false
+        case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _):
+            s.id == sym_id
+        case HirExprKind.Field(base, _, _) | HirExprKind.TupleIndex(base, _) |
+             HirExprKind.OptionalChain(base, _) | HirExprKind.ExistsCheck(base) |
+             HirExprKind.Unwrap(base) | HirExprKind.Unary(_, base) |
+             HirExprKind.Cast(base, _) | HirExprKind.As(base, _) |
+             HirExprKind.ConvertCall(base, _) | HirExprKind.TypeTest(base, _):
+            _join_expr_may_reference_sym(base, sym_id)
+        case HirExprKind.Index(a, b) | HirExprKind.Binary(_, a, b) | HirExprKind.NullCoalesce(a, b) |
+             HirExprKind.ArrayRepeat(a, b, _):
+            _join_expr_may_reference_sym(a, sym_id) or _join_expr_may_reference_sym(b, sym_id)
+        case HirExprKind.ArrayLit(elems, _) | HirExprKind.TupleLit(elems) | HirExprKind.SetLit(elems, _):
+            for el in elems:
+                if _join_expr_may_reference_sym(el, sym_id):
+                    return true
+            false
+        case HirExprKind.DictLit(entries, _, _):
+            for ent in entries:
+                if _join_expr_may_reference_sym(ent.0, sym_id) or _join_expr_may_reference_sym(ent.1, sym_id):
+                    return true
+            false
+        case HirExprKind.StructLit(_, fields):
+            for f in fields:
+                if _join_expr_may_reference_sym(f.1, sym_id):
+                    return true
+            false
+        case HirExprKind.EnumLit(_, _, pay_opt):
+            if val pay = pay_opt:
+                match pay:
+                    case HirEnumPayload.Tuple(vals):
+                        for v in vals:
+                            if _join_expr_may_reference_sym(v, sym_id):
+                                return true
+                        return false
+                    case HirEnumPayload.Struct(fs):
+                        for f in fs:
+                            if _join_expr_may_reference_sym(f.1, sym_id):
+                                return true
+                        return false
+            false
+        case HirExprKind.Range(s_opt, e_opt, _, step_opt):
+            if val s = s_opt:
+                if _join_expr_may_reference_sym(s, sym_id):
+                    return true
+            if val e = e_opt:
+                if _join_expr_may_reference_sym(e, sym_id):
+                    return true
+            if val st = step_opt:
+                if _join_expr_may_reference_sym(st, sym_id):
+                    return true
+            false
+        case HirExprKind.Call(callee, args, _) | HirExprKind.MethodCall(callee, _, args, _):
+            if _join_expr_may_reference_sym(callee, sym_id):
+                return true
+            for a in args:
+                if _join_expr_may_reference_sym(a.value, sym_id):
+                    return true
+            false
+        case HirExprKind.StaticCall(_, _, args, _):
+            for a in args:
+                if _join_expr_may_reference_sym(a.value, sym_id):
+                    return true
+            false
+        case HirExprKind.Block(b):
+            _join_block_may_reference_sym(b, sym_id)
+        case HirExprKind.If(c, t, e_opt):
+            if _join_expr_may_reference_sym(c, sym_id) or _join_block_may_reference_sym(t, sym_id):
+                return true
+            if val eb = e_opt:
+                return _join_block_may_reference_sym(eb, sym_id)
+            false
+        case HirExprKind.IfChain(arms, e_opt):
+            for arm in arms:
+                if _join_expr_may_reference_sym(arm.cond, sym_id) or _join_block_may_reference_sym(arm.then_, sym_id):
+                    return true
+            if val eb = e_opt:
+                return _join_block_may_reference_sym(eb, sym_id)
+            false
+        case HirExprKind.MatchCase(scrut, arms):
+            if _join_expr_may_reference_sym(scrut, sym_id):
+                return true
+            for arm in arms:
+                if _join_pattern_may_reference_or_unknown(arm.pattern, sym_id):
+                    return true
+                if arm.has_guard and _join_expr_may_reference_sym(arm.guard, sym_id):
+                    return true
+                if _join_block_may_reference_sym(arm.body, sym_id):
+                    return true
+            false
+        case _:
+            true
+
+fn _join_pattern_has_nonlocal_exit(pat: HirPattern) -> bool:
+    match pat.kind:
+        case HirPatternKind.Wildcard | HirPatternKind.Binding(_, _):
+            false
+        case HirPatternKind.Literal(lit):
+            _join_expr_has_nonlocal_exit(lit)
+        case HirPatternKind.Range(s, e, _):
+            _join_expr_has_nonlocal_exit(s) or _join_expr_has_nonlocal_exit(e)
+        case HirPatternKind.Tuple(items) | HirPatternKind.Array(items, _) | HirPatternKind.Or(items):
+            for p in items:
+                if _join_pattern_has_nonlocal_exit(p):
+                    return true
+            false
+        case HirPatternKind.Struct(_, fields):
+            for f in fields:
+                if _join_pattern_has_nonlocal_exit(f.1):
+                    return true
+            false
+        case HirPatternKind.Enum(_, _, pay_opt):
+            if val pay = pay_opt:
+                match pay:
+                    case HirPatternPayload.Tuple(ps):
+                        for p in ps:
+                            if _join_pattern_has_nonlocal_exit(p):
+                                return true
+                        return false
+                    case HirPatternPayload.Struct(fs):
+                        for f in fs:
+                            if _join_pattern_has_nonlocal_exit(f.1):
+                                return true
+                        return false
+            false
+        case _:
+            true
+
+fn _join_block_has_nonlocal_exit(block: HirBlock) -> bool:
+    for st in block.stmts:
+        if _join_stmt_has_nonlocal_exit(st):
+            return true
+    if block.has:
+        if _join_expr_has_nonlocal_exit(block.value):
+            return true
+    false
+
+fn _join_stmt_has_nonlocal_exit(stmt: HirStmt) -> bool:
+    """Fail-closed (`case _: true`) statement control-flow check."""
+    match stmt.kind:
+        case HirStmtKind.Let(_, _, init):
+            _join_expr_has_nonlocal_exit(init)
+        case HirStmtKind.Assign(t, _, v):
+            _join_expr_has_nonlocal_exit(t) or _join_expr_has_nonlocal_exit(v)
+        case HirStmtKind.Expr(e):
+            _join_expr_has_nonlocal_exit(e)
+        case HirStmtKind.Block(b):
+            _join_block_has_nonlocal_exit(b)
+        case _:
+            true
+
+fn _join_expr_has_nonlocal_exit(expr: HirExpr) -> bool:
+    """Fail-closed (`case _: true`) expression control-flow check with explicit harmless allow-list."""
+    match expr.kind:
+        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) |
+             HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.UnitLit | HirExprKind.NilLit |
+             HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
+            false
+        case HirExprKind.StringLit(_, interps_opt):
+            if val interps = interps_opt:
+                for it in interps:
+                    if _join_expr_has_nonlocal_exit(it.expr):
+                        return true
+            false
+        case HirExprKind.Field(inner, _, _) | HirExprKind.TupleIndex(inner, _) |
+             HirExprKind.OptionalChain(inner, _) | HirExprKind.ExistsCheck(inner) |
+             HirExprKind.Unwrap(inner) | HirExprKind.Unary(_, inner) |
+             HirExprKind.Cast(inner, _) | HirExprKind.As(inner, _) |
+             HirExprKind.ConvertCall(inner, _) | HirExprKind.TypeTest(inner, _):
+            _join_expr_has_nonlocal_exit(inner)
+        case HirExprKind.Index(a, b) | HirExprKind.Binary(_, a, b) | HirExprKind.NullCoalesce(a, b) |
+             HirExprKind.ArrayRepeat(a, b, _):
+            _join_expr_has_nonlocal_exit(a) or _join_expr_has_nonlocal_exit(b)
+        case HirExprKind.ArrayLit(elems, _) | HirExprKind.TupleLit(elems) | HirExprKind.SetLit(elems, _):
+            for el in elems:
+                if _join_expr_has_nonlocal_exit(el):
+                    return true
+            false
+        case HirExprKind.DictLit(entries, _, _):
+            for ent in entries:
+                if _join_expr_has_nonlocal_exit(ent.0) or _join_expr_has_nonlocal_exit(ent.1):
+                    return true
+            false
+        case HirExprKind.StructLit(_, fields):
+            for f in fields:
+                if _join_expr_has_nonlocal_exit(f.1):
+                    return true
+            false
+        case HirExprKind.EnumLit(_, _, pay_opt):
+            if val pay = pay_opt:
+                match pay:
+                    case HirEnumPayload.Tuple(vals):
+                        for v in vals:
+                            if _join_expr_has_nonlocal_exit(v):
+                                return true
+                        return false
+                    case HirEnumPayload.Struct(fs):
+                        for f in fs:
+                            if _join_expr_has_nonlocal_exit(f.1):
+                                return true
+                        return false
+            false
+        case HirExprKind.Range(s_opt, e_opt, _, step_opt):
+            if val s = s_opt:
+                if _join_expr_has_nonlocal_exit(s):
+                    return true
+            if val e = e_opt:
+                if _join_expr_has_nonlocal_exit(e):
+                    return true
+            if val st = step_opt:
+                if _join_expr_has_nonlocal_exit(st):
+                    return true
+            false
+        case HirExprKind.Call(callee, args, _):
+            if _join_expr_has_nonlocal_exit(callee):
+                return true
+            for a in args:
+                if _join_expr_has_nonlocal_exit(a.value):
+                    return true
+            false
+        case HirExprKind.MethodCall(recv, _, args, _):
+            if _join_expr_has_nonlocal_exit(recv):
+                return true
+            for a in args:
+                if _join_expr_has_nonlocal_exit(a.value):
+                    return true
+            false
+        case HirExprKind.StaticCall(_, _, args, _):
+            for a in args:
+                if _join_expr_has_nonlocal_exit(a.value):
+                    return true
+            false
+        case HirExprKind.Block(b):
+            _join_block_has_nonlocal_exit(b)
+        case HirExprKind.If(c, t, e_opt):
+            if _join_expr_has_nonlocal_exit(c) or _join_block_has_nonlocal_exit(t):
+                return true
+            if val eb = e_opt:
+                return _join_block_has_nonlocal_exit(eb)
+            false
+        case HirExprKind.IfChain(arms, e_opt):
+            for arm in arms:
+                if _join_expr_has_nonlocal_exit(arm.cond) or _join_block_has_nonlocal_exit(arm.then_):
+                    return true
+            if val eb = e_opt:
+                return _join_block_has_nonlocal_exit(eb)
+            false
+        case HirExprKind.MatchCase(scrut, arms):
+            if _join_expr_has_nonlocal_exit(scrut):
+                return true
+            for arm in arms:
+                if _join_pattern_has_nonlocal_exit(arm.pattern):
+                    return true
+                if arm.has_guard and _join_expr_has_nonlocal_exit(arm.guard):
+                    return true
+                if _join_block_has_nonlocal_exit(arm.body):
+                    return true
+            false
+        case _:
+            true
+
+fn _join_pattern_mutates_sym(pat: HirPattern, sym_id: i64, forbid_alias: bool) -> bool:
+    match pat.kind:
+        case HirPatternKind.Wildcard | HirPatternKind.Binding(_, _):
+            false
+        case HirPatternKind.Literal(lit):
+            _join_expr_mutates_sym(lit, sym_id, forbid_alias)
+        case HirPatternKind.Range(s, e, _):
+            _join_expr_mutates_sym(s, sym_id, forbid_alias) or _join_expr_mutates_sym(e, sym_id, forbid_alias)
+        case HirPatternKind.Tuple(items) | HirPatternKind.Array(items, _) | HirPatternKind.Or(items):
+            for p in items:
+                if _join_pattern_mutates_sym(p, sym_id, forbid_alias):
+                    return true
+            false
+        case HirPatternKind.Struct(_, fields):
+            for f in fields:
+                if _join_pattern_mutates_sym(f.1, sym_id, forbid_alias):
+                    return true
+            false
+        case HirPatternKind.Enum(_, _, pay_opt):
+            if val pay = pay_opt:
+                match pay:
+                    case HirPatternPayload.Tuple(ps):
+                        for p in ps:
+                            if _join_pattern_mutates_sym(p, sym_id, forbid_alias):
+                                return true
+                        return false
+                    case HirPatternPayload.Struct(fs):
+                        for f in fs:
+                            if _join_pattern_mutates_sym(f.1, sym_id, forbid_alias):
+                                return true
+                        return false
+            false
+        case _:
+            true
+
+fn _join_block_mutates_sym(block: HirBlock, sym_id: i64, forbid_alias: bool = true) -> bool:
+    for st in block.stmts:
+        if _join_stmt_mutates_sym(st, sym_id, forbid_alias):
+            return true
+    if block.has:
+        if _join_expr_mutates_sym(block.value, sym_id, forbid_alias):
+            return true
+    false
+
+fn _join_stmt_mutates_sym(stmt: HirStmt, sym_id: i64, forbid_alias: bool = true) -> bool:
+    """Fail-closed (`case _: true`) statement mutation / alias-escape check."""
+    match stmt.kind:
+        case HirStmtKind.Assign(target, _, rhs):
+            if _join_expr_may_reference_sym(target, sym_id):
+                return true
+            if forbid_alias and _join_expr_is_direct_var_sym(rhs, sym_id):
+                return true
+            _join_expr_mutates_sym(target, sym_id, forbid_alias) or _join_expr_mutates_sym(rhs, sym_id, forbid_alias)
+        case HirStmtKind.Let(_, _, init):
+            if forbid_alias and _join_expr_is_direct_var_sym(init, sym_id):
+                return true
+            _join_expr_mutates_sym(init, sym_id, forbid_alias)
+        case HirStmtKind.Expr(e):
+            _join_expr_mutates_sym(e, sym_id, forbid_alias)
+        case HirStmtKind.Block(b):
+            _join_block_mutates_sym(b, sym_id, forbid_alias)
+        case _:
+            true
+
+fn _join_expr_mutates_sym(expr: HirExpr, sym_id: i64, forbid_alias: bool = true) -> bool:
+    """Fail-closed (`case _: true`) expression mutation / argument-escape check."""
+    match expr.kind:
+        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) |
+             HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.UnitLit | HirExprKind.NilLit |
+             HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
+            false
+        case HirExprKind.StringLit(_, interps_opt):
+            if val interps = interps_opt:
+                for it in interps:
+                    if _join_expr_mutates_sym(it.expr, sym_id, forbid_alias):
+                        return true
+            false
+        case HirExprKind.Field(inner, _, _) | HirExprKind.TupleIndex(inner, _) |
+             HirExprKind.OptionalChain(inner, _) | HirExprKind.ExistsCheck(inner) |
+             HirExprKind.Unwrap(inner) | HirExprKind.Unary(_, inner) |
+             HirExprKind.Cast(inner, _) | HirExprKind.As(inner, _) |
+             HirExprKind.ConvertCall(inner, _) | HirExprKind.TypeTest(inner, _):
+            _join_expr_mutates_sym(inner, sym_id, forbid_alias)
+        case HirExprKind.Index(a, b) | HirExprKind.Binary(_, a, b) | HirExprKind.NullCoalesce(a, b):
+            _join_expr_mutates_sym(a, sym_id, forbid_alias) or _join_expr_mutates_sym(b, sym_id, forbid_alias)
+        case HirExprKind.ArrayRepeat(v, cnt, _):
+            if forbid_alias and _join_expr_is_direct_var_sym(v, sym_id):
+                return true
+            _join_expr_mutates_sym(v, sym_id, forbid_alias) or _join_expr_mutates_sym(cnt, sym_id, forbid_alias)
+        case HirExprKind.ArrayLit(elems, _) | HirExprKind.TupleLit(elems) | HirExprKind.SetLit(elems, _):
+            for el in elems:
+                if forbid_alias and _join_expr_is_direct_var_sym(el, sym_id):
+                    return true
+                if _join_expr_mutates_sym(el, sym_id, forbid_alias):
+                    return true
+            false
+        case HirExprKind.DictLit(entries, _, _):
+            for ent in entries:
+                if forbid_alias and (_join_expr_is_direct_var_sym(ent.0, sym_id) or _join_expr_is_direct_var_sym(ent.1, sym_id)):
+                    return true
+                if _join_expr_mutates_sym(ent.0, sym_id, forbid_alias) or _join_expr_mutates_sym(ent.1, sym_id, forbid_alias):
+                    return true
+            false
+        case HirExprKind.StructLit(_, fields):
+            for f in fields:
+                if forbid_alias and _join_expr_is_direct_var_sym(f.1, sym_id):
+                    return true
+                if _join_expr_mutates_sym(f.1, sym_id, forbid_alias):
+                    return true
+            false
+        case HirExprKind.EnumLit(_, _, pay_opt):
+            if val pay = pay_opt:
+                match pay:
+                    case HirEnumPayload.Tuple(vals):
+                        for v in vals:
+                            if forbid_alias and _join_expr_is_direct_var_sym(v, sym_id):
+                                return true
+                            if _join_expr_mutates_sym(v, sym_id, forbid_alias):
+                                return true
+                        return false
+                    case HirEnumPayload.Struct(fs):
+                        for f in fs:
+                            if forbid_alias and _join_expr_is_direct_var_sym(f.1, sym_id):
+                                return true
+                            if _join_expr_mutates_sym(f.1, sym_id, forbid_alias):
+                                return true
+                        return false
+            false
+        case HirExprKind.Range(s_opt, e_opt, _, step_opt):
+            if val s = s_opt:
+                if _join_expr_mutates_sym(s, sym_id, forbid_alias):
+                    return true
+            if val e = e_opt:
+                if _join_expr_mutates_sym(e, sym_id, forbid_alias):
+                    return true
+            if val st = step_opt:
+                if _join_expr_mutates_sym(st, sym_id, forbid_alias):
+                    return true
+            false
+        case HirExprKind.MethodCall(recv, mname, args, _):
+            if expr.arrow_update and _join_expr_may_reference_sym(recv, sym_id):
+                return true
+            if _join_expr_may_reference_sym(recv, sym_id) and not _join_is_readonly_method_name(mname):
+                return true
+            if _join_expr_mutates_sym(recv, sym_id, forbid_alias):
+                return true
+            for a in args:
+                if _join_expr_may_reference_sym(a.value, sym_id) or _join_expr_mutates_sym(a.value, sym_id, forbid_alias):
+                    return true
+            false
+        case HirExprKind.Call(callee, args, _):
+            if _join_expr_may_reference_sym(callee, sym_id) or _join_expr_mutates_sym(callee, sym_id, forbid_alias):
+                return true
+            for a in args:
+                if _join_expr_may_reference_sym(a.value, sym_id) or _join_expr_mutates_sym(a.value, sym_id, forbid_alias):
+                    return true
+            false
+        case HirExprKind.StaticCall(_, _, args, _):
+            for a in args:
+                if _join_expr_may_reference_sym(a.value, sym_id) or _join_expr_mutates_sym(a.value, sym_id, forbid_alias):
+                    return true
+            false
+        case HirExprKind.If(c, t, e_opt):
+            if _join_expr_mutates_sym(c, sym_id, forbid_alias) or _join_block_mutates_sym(t, sym_id, forbid_alias):
+                return true
+            if val eb = e_opt:
+                return _join_block_mutates_sym(eb, sym_id, forbid_alias)
+            false
+        case HirExprKind.IfChain(arms, e_opt):
+            for arm in arms:
+                if _join_expr_mutates_sym(arm.cond, sym_id, forbid_alias) or _join_block_mutates_sym(arm.then_, sym_id, forbid_alias):
+                    return true
+            if val eb = e_opt:
+                return _join_block_mutates_sym(eb, sym_id, forbid_alias)
+            false
+        case HirExprKind.MatchCase(scrut, arms):
+            if (forbid_alias and _join_expr_is_direct_var_sym(scrut, sym_id)) or _join_expr_mutates_sym(scrut, sym_id, forbid_alias):
+                return true
+            for arm in arms:
+                if _join_pattern_mutates_sym(arm.pattern, sym_id, forbid_alias):
+                    return true
+                if arm.has_guard and _join_expr_mutates_sym(arm.guard, sym_id, forbid_alias):
+                    return true
+                if _join_block_mutates_sym(arm.body, sym_id, forbid_alias):
+                    return true
+            false
+        case HirExprKind.Return(v_opt) | HirExprKind.Break(_, v_opt):
+            if val v = v_opt:
+                return _join_expr_mutates_sym(v, sym_id, forbid_alias)
+            false
+        case HirExprKind.Continue(_):
+            false
+        case HirExprKind.Block(b):
+            _join_block_mutates_sym(b, sym_id, forbid_alias)
+        case _:
+            true
+
+fn _join_rt_fn(name: text, params: [MirType], ret: MirType) -> MirOperand:
+    MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str(name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: params, return_type: ret, is_variadic: false)))
+        ),
+        call_origin: MirCallOrigin.Runtime
+    )
+
+fn _join_mir_op_in_set(op: MirOperand, aliases: [i64]) -> bool:
+    match op.kind:
+        case MirOperandKind.Copy(l) | MirOperandKind.Move(l):
+            aliases.contains(l.id)
+        case _:
+            false
+
+fn _join_mir_inst_def_info(inst: MirInst, target_id: i64) -> (bool, i64, i64):
+    """Return (writes_target, array_agg_len_or_minus1, copy_move_src_or_minus1)."""
+    match inst.kind:
+        case MirInstKind.Aggregate(dest, agg_kind, ops):
+            if dest.id == target_id:
+                match agg_kind:
+                    case AggregateKind.Array(_): return (true, ops.len(), -1)
+                    case _: return (true, -1, -1)
+            (false, -1, -1)
+        case MirInstKind.Copy(dest, src) | MirInstKind.Move(dest, src):
+            if dest.id == target_id:
+                return (true, -1, src.id)
+            (false, -1, -1)
+        case MirInstKind.Const(dest, _, _) | MirInstKind.BinOp(dest, _, _, _) |
+             MirInstKind.UnaryOp(dest, _, _) | MirInstKind.CheckedBinOp(dest, _, _, _) |
+             MirInstKind.Alloc(dest, _) | MirInstKind.Load(dest, _) |
+             MirInstKind.GetElementPtr(dest, _, _) | MirInstKind.LoadGlobal(dest, _) |
+             MirInstKind.GetField(dest, _, _) | MirInstKind.Cast(dest, _, _) |
+             MirInstKind.Bitcast(dest, _, _) | MirInstKind.Ref(dest, _, _) |
+             MirInstKind.TransferOut(dest, _, _, _, _, _) | MirInstKind.TransferIn(dest, _, _, _) |
+             MirInstKind.AcquireSnapshot(dest, _):
+            (dest.id == target_id, -1, -1)
+        case MirInstKind.Call(dest_opt, _, _) | MirInstKind.CallIndirect(dest_opt, _, _, _) |
+             MirInstKind.Intrinsic(dest_opt, _, _) | MirInstKind.CommitUpdates(dest_opt, _, _):
+            if val d = dest_opt:
+                return (d.id == target_id, -1, -1)
+            (false, -1, -1)
+        case _:
+            (false, -1, -1)
+
+fn _join_is_readonly_array_rt_call(cname: text) -> bool:
+    cname == "rt_array_len" or cname == "rt_array_get" or cname == "rt_index_get" or cname == "rt_contains"
+
+fn _join_mir_inst_violates_immutable_array(inst: MirInst, root_id: i64, aliases: [i64]) -> bool:
+    """Fail-closed check across every MIR instruction touching any alias of `root_id`."""
+    match inst.kind:
+        case MirInstKind.Const(_, _, _) | MirInstKind.Alloc(_, _) |
+             MirInstKind.LoadGlobal(_, _) | MirInstKind.Nop | MirInstKind.DebugValue(_, _) |
+             MirInstKind.FreezeRegion(_) | MirInstKind.Drop(_):
+            false
+        case MirInstKind.Copy(_, _) | MirInstKind.Move(_, _):
+            false
+        case MirInstKind.Aggregate(dest, _, ops):
+            for op in ops:
+                if _join_mir_op_in_set(op, aliases):
+                    return true
+            false
+        case MirInstKind.BinOp(_, _, l, r) | MirInstKind.CheckedBinOp(_, _, l, r):
+            _join_mir_op_in_set(l, aliases) or _join_mir_op_in_set(r, aliases)
+        case MirInstKind.UnaryOp(_, _, op) | MirInstKind.Load(_, op) |
+             MirInstKind.GetField(_, op, _) | MirInstKind.Cast(_, op, _) |
+             MirInstKind.Bitcast(_, op, _) | MirInstKind.StoreGlobal(_, op):
+            _join_mir_op_in_set(op, aliases)
+        case MirInstKind.Store(ptr, v) | MirInstKind.SetField(ptr, _, v):
+            _join_mir_op_in_set(ptr, aliases) or _join_mir_op_in_set(v, aliases)
+        case MirInstKind.GetElementPtr(_, base, idxs):
+            if _join_mir_op_in_set(base, aliases):
+                return true
+            for idx in idxs:
+                if _join_mir_op_in_set(idx, aliases):
+                    return true
+            false
+        case MirInstKind.Ref(_, _, place):
+            aliases.contains(place.local.id)
+        case MirInstKind.Call(_, callee_op, args):
+            var touches = false
+            var idx = 0
+            while idx < args.len():
+                if _join_mir_op_in_set(args[idx], aliases):
+                    touches = true
+                    if idx != 0:
+                        return true
+                idx = idx + 1
+            if _join_mir_op_in_set(callee_op, aliases):
+                return true
+            if not touches:
+                return false
+            match callee_op.kind:
+                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                    not _join_is_readonly_array_rt_call(cname)
+                case _:
+                    true
+        case _:
+            # Fail closed if any unfamiliar instruction mentions any alias.
+            match inst.kind:
+                case MirInstKind.CallIndirect(_, ptr, args, _):
+                    if _join_mir_op_in_set(ptr, aliases):
+                        return true
+                    for a in args:
+                        if _join_mir_op_in_set(a, aliases):
+                            return true
+                    false
+                case MirInstKind.Intrinsic(_, _, args):
+                    for a in args:
+                        if _join_mir_op_in_set(a, aliases):
+                            return true
+                    false
+                case MirInstKind.TransferOut(_, src, _, _, _, _) | MirInstKind.AcquireSnapshot(_, src):
+                    aliases.contains(src.id)
+                case MirInstKind.CommitUpdates(_, base, upd):
+                    aliases.contains(base.id) or aliases.contains(upd.id)
+                case _:
+                    false
+
+impl MirLowering:
+    fn _join_trace_static_array_len(local: LocalId) -> i64:
+        """Recover proven immutable array literal length for `val rows = [...]`.
+        Scans all emitted blocks and current instructions without early return,
+        tracks forward Copy/Move aliases, and fails closed (`-1`) on any mutation or escape."""
+        var cur_id = local.id
+        var root_id: i64 = -1
+        var agg_len: i64 = -1
+        var chain: [i64] = []
+        var depth = 0
+        while depth < 4:
+            if cur_id < 0 or chain.contains(cur_id):
+                return -1
+            chain.push(cur_id)
+            var write_count: i64 = 0
+            var next_src: i64 = -1
+            var cur_agg_len: i64 = -1
+            var bad_def = false
+            for blk in self.builder.blocks:
+                for inst in blk.instructions:
+                    val d = _join_mir_inst_def_info(inst, cur_id)
+                    if d.0:
+                        write_count = write_count + 1
+                        if d.1 >= 0:
+                            cur_agg_len = d.1
+                        elif d.2 >= 0:
+                            next_src = d.2
+                        else:
+                            bad_def = true
+            for inst in self.builder.instructions:
+                val d = _join_mir_inst_def_info(inst, cur_id)
+                if d.0:
+                    write_count = write_count + 1
+                    if d.1 >= 0:
+                        cur_agg_len = d.1
+                    elif d.2 >= 0:
+                        next_src = d.2
+                    else:
+                        bad_def = true
+            if bad_def or write_count != 1:
+                return -1
+            if cur_agg_len >= 0:
+                root_id = cur_id
+                agg_len = cur_agg_len
+                break
+            if next_src >= 0 and next_src != cur_id:
+                cur_id = next_src
+                depth = depth + 1
+            else:
+                return -1
+        if root_id < 0 or agg_len < 0:
+            return -1
+
+        # Build complete forward Copy/Move alias closure from root_id.
+        var aliases: [i64] = []
+        for cid in chain:
+            if not aliases.contains(cid):
+                aliases.push(cid)
+        var changed = true
+        var guard_iters = 0
+        while changed and guard_iters < 8:
+            changed = false
+            guard_iters = guard_iters + 1
+            for blk in self.builder.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Copy(dest, src) | MirInstKind.Move(dest, src):
+                            if aliases.contains(src.id) and not aliases.contains(dest.id):
+                                aliases.push(dest.id)
+                                changed = true
+                        case _: ()
+            for inst in self.builder.instructions:
+                match inst.kind:
+                    case MirInstKind.Copy(dest, src) | MirInstKind.Move(dest, src):
+                        if aliases.contains(src.id) and not aliases.contains(dest.id):
+                            aliases.push(dest.id)
+                            changed = true
+                    case _: ()
+
+        for blk in self.builder.blocks:
+            for inst in blk.instructions:
+                if _join_mir_inst_violates_immutable_array(inst, root_id, aliases):
+                    return -1
+        for inst in self.builder.instructions:
+            if _join_mir_inst_violates_immutable_array(inst, root_id, aliases):
+                return -1
+        agg_len
+
+    me _join_resolve_side(iter_expr: HirExpr, loop_var_sym: SymbolId) -> JoinSideInfoV1?:
+        var coll_sym: SymbolId? = None
+        var coll_name = "rows"
+        match iter_expr.kind:
+            case HirExprKind.Var(s):
+                coll_sym = Some(s)
+                if val def = self.symbols.get_symbol_raw(s.id):
+                    coll_name = def.name
+            case HirExprKind.NamedVar(s, nm):
+                coll_sym = Some(s)
+                coll_name = nm
+            case _:
+                return None
+        val sym = coll_sym.unwrap()
+        val coll_local = self.find_local(sym.id)
+        if coll_local.id < 0 or not self.local_is_runtime_array(coll_local):
+            return None
+        var elem_hir: HirType? = None
+        var elem_mir = MirType.i64()
+        var struct_name = self.array_element_struct_syms.get(coll_local.id) ?? ""
+        if val coll_hir = self.for_collection_declared_type(coll_local, iter_expr):
+            match coll_hir.kind:
+                case HirTypeKind.Array(et, _) | HirTypeKind.Slice(et):
+                    elem_hir = Some(et)
+                    elem_mir = self.lower_type(et)
+                    if struct_name == "":
+                        match et.kind:
+                            case HirTypeKind.Named(esym, _):
+                                if val einfo = self.symbols.get_symbol_raw(esym.id):
+                                    if einfo.kind == SymbolKind.Struct:
+                                        struct_name = self.struct_value_provenance_key(einfo)
+                                    elif einfo.kind == SymbolKind.Class:
+                                        val ckey = mir_class_identity_raw(self.symbols, esym.id)
+                                        struct_name = if ckey != "": ckey else: einfo.name
+                            case _: ()
+                case _: ()
+        if not elem_hir.?:
+            if val cmt = self.local_mir_type_of(coll_local):
+                match cmt.kind:
+                    case MirTypeKind.Array(emt, _) | MirTypeKind.Slice(emt):
+                        elem_mir = emt
+                    case _: ()
+        val slen = self._join_trace_static_array_len(coll_local)
+        Some(JoinSideInfoV1(
+            collection_sym_id: sym.id,
+            collection_name: coll_name,
+            collection_local: coll_local,
+            loop_var_sym: loop_var_sym,
+            elem_hir: elem_hir,
+            elem_mir: elem_mir,
+            elem_struct_name: struct_name,
+            static_len: slen
+        ))
+
+    fn _join_lookup_struct_field(struct_key: text, field_name: text) -> (i64, HirType?, text):
+        """Return (field_index, field_hir_type, nested_struct_layout_key)."""
+        if struct_key == "" or struct_key == "__runtime_array__":
+            return (-1, None, "")
+        var key = struct_key
+        if not self.struct_field_order.contains_key(key):
+            val parts = key.split("::")
+            if parts.len() > 1:
+                val bare = parts[parts.len() - 1]
+                if self.struct_field_order.contains_key(bare):
+                    key = bare
+        if not self.struct_field_order.contains_key(key):
+            return (-1, None, "")
+        val order = self.struct_field_order[key]
+        val htypes = self.struct_field_hir_type.get(key) ?? []
+        val nested_keys = self.struct_field_type_ownership_key.get(key) ?? []
+        val nested_names = self.struct_field_type_name.get(key) ?? []
+        var idx = 0
+        while idx < order.len():
+            if order[idx] == field_name:
+                val hty: HirType? = if idx < htypes.len(): Some(htypes[idx]) else: None
+                var nkey = if idx < nested_keys.len(): nested_keys[idx] else: ""
+                if nkey == "" and idx < nested_names.len():
+                    nkey = nested_names[idx]
+                return (idx, hty, nkey)
+            idx = idx + 1
+        (-1, None, "")
+
+    me _join_nominal_two_i64_struct_key(struct_key: text) -> (text, text):
+        """Return (canonical_layout_key, refusal) for a 2-field i64 value struct with no custom __eq__."""
+        if struct_key == "":
+            return ("", "key-type-unsupported")
+        if self.record_is_class_for_eq_v1(struct_key):
+            return ("", "reference-class-key-identity-equality")
+        val canonical = self.declared_struct_layout_key(struct_key)
+        var key = if canonical != "": canonical else: struct_key
+        if not self.struct_field_order.contains_key(key):
+            val parts = key.split("::")
+            if parts.len() > 1:
+                val bare = parts[parts.len() - 1]
+                if self.struct_field_order.contains_key(bare):
+                    key = bare
+        if not self.struct_field_order.contains_key(key):
+            return ("", "key-type-unsupported")
+        val eq_key = self.struct_owner_method_key(key, "__eq__")
+        val plain_eq_key = self.struct_owner_method_key(key, "eq")
+        if (eq_key != "" and self.struct_method_key_present_v1(eq_key)) or
+                self.struct_method_key_present_v1(key + "::__eq__") or
+                (plain_eq_key != "" and self.struct_method_key_present_v1(plain_eq_key)) or
+                self.struct_method_key_present_v1(key + "::eq"):
+            return ("", "custom-nominal-equality-unproved")
+        val order = self.struct_field_order[key]
+        val htypes = self.struct_field_hir_type.get(key) ?? []
+        if order.len() != 2 or htypes.len() != 2:
+            return ("", "key-type-unsupported")
+        if _join_hir_type_key_refusal(htypes[0]) != "" or _join_hir_type_key_refusal(htypes[1]) != "":
+            return ("", "key-type-unsupported")
+        (key, "")
+
+    me _join_classify_single_side_expr(expr: HirExpr, side: JoinSideInfoV1) -> (i64, text, text):
+        """Return (slot_or_kind, refusal, nominal_struct2_layout_key):
+           slot >= 0 -> single i64 field/tuple slot index
+           slot == -2 -> direct scalar i64 element
+           slot == -100 - idx -> nested 2-field i64 nominal struct at field idx
+           slot == -1 -> refused with `refusal`."""
+        match expr.kind:
+            case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _):
+                if s.id != side.loop_var_sym.id:
+                    return (-1, "non-join-key-expression", "")
+                if val ehir = side.elem_hir:
+                    val r = _join_hir_type_key_refusal(ehir)
+                    if r == "":
+                        return (-2, "", "")
+                    return (-1, r, "")
+                match side.elem_mir.kind:
+                    case MirTypeKind.I64: return (-2, "", "")
+                    case MirTypeKind.F64 | MirTypeKind.F32: return (-1, "float-equality-not-canonical", "")
+                    case _: return (-1, "key-type-unsupported", "")
+            case HirExprKind.Field(base, fname, _):
+                match base.kind:
+                    case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _):
+                        if s.id != side.loop_var_sym.id:
+                            return (-1, "non-join-key-expression", "")
+                        val info = self._join_lookup_struct_field(side.elem_struct_name, fname)
+                        if info.0 < 0:
+                            return (-1, "unknown-key-field", "")
+                        if info.2 != "":
+                            val nom = self._join_nominal_two_i64_struct_key(info.2)
+                            if nom.0 != "":
+                                return (-100 - info.0, "", nom.0)
+                            if nom.1 == "reference-class-key-identity-equality" or nom.1 == "custom-nominal-equality-unproved":
+                                return (-1, nom.1, "")
+                        if val fty = info.1:
+                            val r = _join_hir_type_key_refusal(fty)
+                            if r == "":
+                                return (info.0, "", "")
+                            return (-1, r, "")
+                        return (-1, "key-type-unsupported", "")
+                    case _:
+                        return (-1, "non-join-key-expression", "")
+            case HirExprKind.Index(base, idx_expr):
+                match base.kind:
+                    case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _):
+                        if s.id != side.loop_var_sym.id:
+                            return (-1, "non-join-key-expression", "")
+                        var slot_idx: i64 = -1
+                        match idx_expr.kind:
+                            case HirExprKind.IntLit(iv, _): slot_idx = iv
+                            case _: return (-1, "non-constant-tuple-key-slot", "")
+                        if slot_idx < 0:
+                            return (-1, "non-constant-tuple-key-slot", "")
+                        if val ehir = side.elem_hir:
+                            match ehir.kind:
+                                case HirTypeKind.Tuple(items):
+                                    if slot_idx >= items.len():
+                                        return (-1, "tuple-key-slot-out-of-bounds", "")
+                                    val r = _join_hir_type_key_refusal(items[slot_idx])
+                                    if r == "":
+                                        return (slot_idx, "", "")
+                                    return (-1, r, "")
+                                case _: ()
+                        match side.elem_mir.kind:
+                            case MirTypeKind.Tuple(mitems):
+                                if slot_idx >= mitems.len():
+                                    return (-1, "tuple-key-slot-out-of-bounds", "")
+                                match mitems[slot_idx].kind:
+                                    case MirTypeKind.I64: return (slot_idx, "", "")
+                                    case MirTypeKind.F64 | MirTypeKind.F32: return (-1, "float-equality-not-canonical", "")
+                                    case _: return (-1, "key-type-unsupported", "")
+                            case _: ()
+                        return (-1, "key-type-unsupported", "")
+                    case _:
+                        return (-1, "non-join-key-expression", "")
+            case _:
+                if _join_expr_has_call_effect(expr):
+                    return (-1, "effectful-key-or-predicate", "")
+                return (-1, "non-join-key-expression", "")
+
+    me _join_match_eq_pair(cond: HirExpr, left: JoinSideInfoV1, right: JoinSideInfoV1) -> (i64, i64, text, bool)?:
+        """Match `lhs == rhs` between `left` and `right`, returning (left_slot, right_slot, refusal, nominal_struct2)."""
+        match cond.kind:
+            case HirExprKind.Binary(op, lhs, rhs):
+                if op != HirBinOp.Eq:
+                    return None
+                val lhs_has_l = _join_expr_mentions_sym(lhs, left.loop_var_sym.id)
+                val lhs_has_r = _join_expr_mentions_sym(lhs, right.loop_var_sym.id)
+                val rhs_has_l = _join_expr_mentions_sym(rhs, left.loop_var_sym.id)
+                val rhs_has_r = _join_expr_mentions_sym(rhs, right.loop_var_sym.id)
+                var l_expr = lhs
+                var r_expr = rhs
+                if lhs_has_l and not lhs_has_r and rhs_has_r and not rhs_has_l:
+                    l_expr = lhs
+                    r_expr = rhs
+                elif lhs_has_r and not lhs_has_l and rhs_has_l and not rhs_has_r:
+                    l_expr = rhs
+                    r_expr = lhs
+                else:
+                    return None
+                if _join_expr_has_call_effect(l_expr) or _join_expr_has_call_effect(r_expr):
+                    return Some((-1, -1, "effectful-key-or-predicate", false))
+                val lc = self._join_classify_single_side_expr(l_expr, left)
+                val rc = self._join_classify_single_side_expr(r_expr, right)
+                if lc.1 != "":
+                    return Some((-1, -1, lc.1, false))
+                if rc.1 != "":
+                    return Some((-1, -1, rc.1, false))
+                val l_is_nom = lc.2 != ""
+                val r_is_nom = rc.2 != ""
+                if l_is_nom != r_is_nom:
+                    return Some((-1, -1, "key-type-unsupported", false))
+                if l_is_nom and lc.2 != rc.2:
+                    return Some((-1, -1, "nominal-key-type-mismatch", false))
+                Some((lc.0, rc.0, "", l_is_nom))
+            case _:
+                None
+
+    me _join_match_candidate(
+        left_sym: SymbolId,
+        left_iter: HirExpr,
+        outer_body: HirBlock
+    ) -> JoinCandidateMatchV1?:
+        val inner_for_opt = _join_single_block_expr(outer_body)
+        if not inner_for_opt.?:
+            return None
+        var right_sym = SymbolId(id: -1)
+        var right_iter = left_iter
+        var inner_body = outer_body
+        match inner_for_opt.unwrap().kind:
+            case HirExprKind.For(rs, ri, ib, _):
+                right_sym = rs
+                right_iter = ri
+                inner_body = ib
+            case _:
+                return None
+        if right_sym.id < 0 or right_sym.id == left_sym.id:
+            return None
+        val if_expr_opt = _join_single_block_expr(inner_body)
+        if not if_expr_opt.?:
+            return None
+        var join_cond = left_iter
+        var match_body = outer_body
+        match if_expr_opt.unwrap().kind:
+            case HirExprKind.If(c, tb, eb):
+                if eb.?:
+                    return None
+                join_cond = c
+                match_body = tb
+            case HirExprKind.IfChain(arms, eb):
+                if eb.? or arms.len() != 1:
+                    return None
+                join_cond = arms[0].cond
+                match_body = arms[0].then_
+            case _:
+                return None
+        if not _join_expr_mentions_sym(join_cond, left_sym.id) or not _join_expr_mentions_sym(join_cond, right_sym.id):
+            return None
+        val left_side_opt = self._join_resolve_side(left_iter, left_sym)
+        val right_side_opt = self._join_resolve_side(right_iter, right_sym)
+        if not left_side_opt.? or not right_side_opt.?:
+            return None
+        val left_side = left_side_opt.unwrap()
+        val right_side = right_side_opt.unwrap()
+
+        var left_access = JoinKeyAccessKindV1.DirectScalarI64
+        var right_access = JoinKeyAccessKindV1.DirectScalarI64
+        var key_tag = "scalar-i64"
+        var refusal = ""
+        var eq_pure = true
+        var hashable = false
+        var orderable = false
+
+        match join_cond.kind:
+            case HirExprKind.Binary(HirBinOp.And, p0, p1):
+                val m0 = self._join_match_eq_pair(p0, left_side, right_side)
+                val m1 = self._join_match_eq_pair(p1, left_side, right_side)
+                if m0.? and m1.?:
+                    val r0 = m0.unwrap()
+                    val r1 = m1.unwrap()
+                    if r0.2 != "":
+                        refusal = r0.2
+                        eq_pure = refusal != "effectful-key-or-predicate" and refusal != "float-equality-not-canonical"
+                    elif r1.2 != "":
+                        refusal = r1.2
+                        eq_pure = refusal != "effectful-key-or-predicate" and refusal != "float-equality-not-canonical"
+                    elif r0.0 >= 0 and r1.0 >= 0 and r0.1 >= 0 and r1.1 >= 0:
+                        left_access = JoinKeyAccessKindV1.TwoFieldsI64(r0.0, r1.0)
+                        right_access = JoinKeyAccessKindV1.TwoFieldsI64(r0.1, r1.1)
+                        key_tag = "tuple2-i64"
+                        hashable = true
+                        orderable = true
+                    else:
+                        refusal = "key-type-unsupported"
+                        eq_pure = false
+                elif (m0.? or m1.?) and (_join_expr_has_call_effect(p0) or _join_expr_has_call_effect(p1)):
+                    refusal = "effectful-key-or-predicate"
+                    eq_pure = false
+                else:
+                    return None
+            case _:
+                val m = self._join_match_eq_pair(join_cond, left_side, right_side)
+                if not m.?:
+                    return None
+                val r = m.unwrap()
+                if r.2 != "":
+                    refusal = r.2
+                    eq_pure = false
+                elif r.3:
+                    left_access = JoinKeyAccessKindV1.NestedNominalStruct2I64(-(r.0 + 100))
+                    right_access = JoinKeyAccessKindV1.NestedNominalStruct2I64(-(r.1 + 100))
+                    key_tag = "nominal-struct2-i64"
+                    hashable = true
+                    orderable = false
+                elif r.0 == -2 and r.1 == -2:
+                    left_access = JoinKeyAccessKindV1.DirectScalarI64
+                    right_access = JoinKeyAccessKindV1.DirectScalarI64
+                    key_tag = "scalar-i64"
+                    hashable = true
+                    orderable = true
+                elif r.0 >= 0 and r.1 >= 0:
+                    left_access = JoinKeyAccessKindV1.SingleFieldI64(r.0)
+                    right_access = JoinKeyAccessKindV1.SingleFieldI64(r.1)
+                    key_tag = "field-i64"
+                    hashable = true
+                    orderable = true
+                else:
+                    refusal = "key-type-unsupported"
+                    eq_pure = false
+
+        val left_var_aliasable = key_tag != "scalar-i64" or left_side.elem_struct_name != ""
+        val right_var_aliasable = key_tag != "scalar-i64" or right_side.elem_struct_name != ""
+        val mutates_inputs =
+            _join_block_mutates_sym(match_body, left_side.collection_sym_id, true) or
+            _join_block_mutates_sym(match_body, right_side.collection_sym_id, true) or
+            _join_block_mutates_sym(match_body, left_side.loop_var_sym.id, left_var_aliasable) or
+            _join_block_mutates_sym(match_body, right_side.loop_var_sym.id, right_var_aliasable)
+        val cf_safe = not _join_block_has_nonlocal_exit(match_body)
+        if refusal == "" and mutates_inputs:
+            refusal = "mutation-during-traversal"
+        elif refusal == "" and not cf_safe:
+            refusal = "control-flow-exit-in-join-body"
+
+        Some(JoinCandidateMatchV1(
+            left: left_side,
+            right: right_side,
+            left_key: left_access,
+            right_key: right_access,
+            match_body: match_body,
+            key_kind_tag: key_tag,
+            key_refusal: refusal,
+            equality_pure: eq_pure and refusal != "effectful-key-or-predicate" and refusal != "float-equality-not-canonical",
+            mutation_stable: not mutates_inputs,
+            key_hashable: hashable and refusal == "",
+            key_orderable: orderable and refusal == "",
+            control_flow_safe: cf_safe
+        ))
+
+    me _join_decode_side_element(side: JoinSideInfoV1, idx_local: LocalId) -> LocalId:
+        var b = self.builder
+        val raw = b.emit_call_value(
+            _join_rt_fn("rt_array_get", [MirType.i64(), MirType.i64()], MirType.i64()),
+            [mir_operand_copy(side.collection_local), mir_operand_copy(idx_local)],
+            MirType.i64()
+        )
+        self.builder = b
+        val has_struct = side.elem_struct_name != "" and side.elem_struct_name != "__runtime_array__" and not self.layout_is_unit_v1(side.elem_struct_name)
+        if has_struct:
+            self.mark_runtime_value_local(raw.id)
+            return self.decode_runtime_value(raw, MirType(kind: MirTypeKind.Opaque(side.elem_struct_name)))
+        self.decode_runtime_value(raw, side.elem_mir)
+
+    me _join_bind_side_loop_var(side: JoinSideInfoV1, decoded_elem: LocalId):
+        val has_struct = side.elem_struct_name != "" and side.elem_struct_name != "__runtime_array__" and not self.layout_is_unit_v1(side.elem_struct_name)
+        var b = self.builder
+        val loop_var = b.new_local(None, side.elem_mir, LocalKind.Var)
+        b.emit_copy(loop_var, decoded_elem)
+        self.builder = b
+        val sym_id = side.loop_var_sym.id
+        self.bind_local(sym_id, loop_var)
+        if val ehir = side.elem_hir:
+            self.remember_local_hir_type(loop_var.id, ehir, 0, 0)
+        if has_struct:
+            self.struct_value_syms[loop_var.id] = side.elem_struct_name
+        self.remember_array_index_projection_provenance(side.collection_local, loop_var)
+
+    me _join_extract_key_words(elem_local: LocalId, access: JoinKeyAccessKindV1) -> (LocalId, LocalId):
+        var b = self.builder
+        val result = match access:
+            case JoinKeyAccessKindV1.DirectScalarI64:
+                (elem_local, b.emit_const_int(0))
+            case JoinKeyAccessKindV1.SingleFieldI64(fidx):
+                val k0 = b.emit_get_field(mir_operand_copy(elem_local), fidx, MirType.i64())
+                (k0, b.emit_const_int(0))
+            case JoinKeyAccessKindV1.TwoFieldsI64(f0, f1):
+                val k0 = b.emit_get_field(mir_operand_copy(elem_local), f0, MirType.i64())
+                val k1 = b.emit_get_field(mir_operand_copy(elem_local), f1, MirType.i64())
+                (k0, k1)
+            case JoinKeyAccessKindV1.NestedNominalStruct2I64(outer_f):
+                val sub = b.emit_get_field(mir_operand_copy(elem_local), outer_f, MirType.i64())
+                val k0 = b.emit_get_field(mir_operand_copy(sub), 0, MirType.i64())
+                val k1 = b.emit_get_field(mir_operand_copy(sub), 1, MirType.i64())
+                (k0, k1)
+        self.builder = b
+        result
+
+    me _join_emit_scratch_push(arr: LocalId, word: LocalId):
+        var b = self.builder
+        val boxed = b.emit_call_value(
+            _join_rt_fn("rt_value_int_wide", [MirType.i64()], MirType.i64()),
+            [mir_operand_copy(word)],
+            MirType.i64()
+        )
+        _ = b.emit_call(
+            _join_rt_fn("rt_array_push", [MirType.i64(), MirType.i64()], MirType.i64()),
+            [mir_operand_copy(arr), mir_operand_copy(boxed)],
+            MirType.i64()
+        )
+        self.builder = b
+
+    me _join_emit_scratch_get(arr: LocalId, idx: LocalId) -> LocalId:
+        var b = self.builder
+        val raw = b.emit_call_value(
+            _join_rt_fn("rt_array_get", [MirType.i64(), MirType.i64()], MirType.i64()),
+            [mir_operand_copy(arr), mir_operand_copy(idx)],
+            MirType.i64()
+        )
+        val unboxed = b.emit_call_value(
+            _join_rt_fn("rt_value_as_int_wide", [MirType.i64()], MirType.i64()),
+            [mir_operand_copy(raw)],
+            MirType.i64()
+        )
+        self.builder = b
+        unboxed
+
+    me _join_emit_scratch_set(arr: LocalId, idx: LocalId, word: LocalId):
+        var b = self.builder
+        val boxed = b.emit_call_value(
+            _join_rt_fn("rt_value_int_wide", [MirType.i64()], MirType.i64()),
+            [mir_operand_copy(word)],
+            MirType.i64()
+        )
+        _ = b.emit_call(
+            _join_rt_fn("rt_array_set", [MirType.i64(), MirType.i64(), MirType.i64()], MirType.i64()),
+            [mir_operand_copy(arr), mir_operand_copy(idx), mir_operand_copy(boxed)],
+            MirType.i64()
+        )
+        self.builder = b
+
+    me _join_emit_hash_slot(k0: LocalId, k1: LocalId, mask_local: LocalId) -> LocalId:
+        """Overflow-free 64-bit pair hash masked into [0..cap)."""
+        var b = self.builder
+        val mask30 = b.emit_const_int(1073741823)
+        val shift30 = b.emit_const_int(30)
+        val shift16 = b.emit_const_int(16)
+        val mul_a = b.emit_const_int(1103515245)
+        val mul_b = b.emit_const_int(2654435761)
+        val a_lo = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(k0), mir_operand_copy(mask30), MirType.i64())
+        val a_sh = b.emit_binop(MirBinOp.Shr, mir_operand_copy(k0), mir_operand_copy(shift30), MirType.i64())
+        val a_hi = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(a_sh), mir_operand_copy(mask30), MirType.i64())
+        val a_fold = b.emit_binop(MirBinOp.BitXor, mir_operand_copy(a_lo), mir_operand_copy(a_hi), MirType.i64())
+        val b_lo = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(k1), mir_operand_copy(mask30), MirType.i64())
+        val b_sh = b.emit_binop(MirBinOp.Shr, mir_operand_copy(k1), mir_operand_copy(shift30), MirType.i64())
+        val b_hi = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(b_sh), mir_operand_copy(mask30), MirType.i64())
+        val b_fold = b.emit_binop(MirBinOp.BitXor, mir_operand_copy(b_lo), mir_operand_copy(b_hi), MirType.i64())
+        val pa = b.emit_binop(MirBinOp.Mul, mir_operand_copy(a_fold), mir_operand_copy(mul_a), MirType.i64())
+        val pb = b.emit_binop(MirBinOp.Mul, mir_operand_copy(b_fold), mir_operand_copy(mul_b), MirType.i64())
+        val mix = b.emit_binop(MirBinOp.Add, mir_operand_copy(pa), mir_operand_copy(pb), MirType.i64())
+        val mix_sh = b.emit_binop(MirBinOp.Shr, mir_operand_copy(mix), mir_operand_copy(shift16), MirType.i64())
+        val mixed = b.emit_binop(MirBinOp.BitXor, mir_operand_copy(mix), mir_operand_copy(mix_sh), MirType.i64())
+        val slot = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(mixed), mir_operand_copy(mask_local), MirType.i64())
+        self.builder = b
+        slot
+
+    me _join_lower_body_once(cand: JoinCandidateMatchV1, left_elem: LocalId, right_elem: LocalId):
+        self._join_bind_side_loop_var(cand.left, left_elem)
+        self._join_bind_side_loop_var(cand.right, right_elem)
+        val pre_limit = self.builder.next_local_id
+        val pre_tagged = self.snapshot_tagged_text_locals()
+        val pre_rv = self.snapshot_runtime_value_local_ids()
+        val pre_opt = self.snapshot_decoded_text_option_locals()
+        val body_val = self.lower_block(cand.match_body)
+        self.maybe_free_discarded_block_value_v1(cand.match_body, body_val)
+        self.intersect_pre_branch_representation_marks(pre_limit, pre_tagged, pre_rv, pre_opt)
+
+    me _join_free_scratch_arrays(arrays: [LocalId]):
+        if not self.packed_f64_lane_target_v1():
+            return
+        for arr in arrays:
+            self.emit_array_buffer_free_v1(arr)
+
+    me _join_emit_linear_mir(cand: JoinCandidateMatchV1) -> LocalId:
+        var b = self.builder
+        val n_local = b.emit_call_value(_join_rt_fn("rt_array_len", [MirType.i64()], MirType.i64()), [mir_operand_copy(cand.left.collection_local)], MirType.i64())
+        val m_local = b.emit_call_value(_join_rt_fn("rt_array_len", [MirType.i64()], MirType.i64()), [mir_operand_copy(cand.right.collection_local)], MirType.i64())
+        val i_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val j_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val zero = b.emit_const_int(0)
+        val one = b.emit_const_int(1)
+        b.emit_copy(i_var, zero)
+        val outer_cond = b.new_block(Some("join_lin_outer_cond"))
+        val outer_body = b.new_block(Some("join_lin_outer_body"))
+        val inner_cond = b.new_block(Some("join_lin_inner_cond"))
+        val inner_test = b.new_block(Some("join_lin_inner_test"))
+        val inner_match = b.new_block(Some("join_lin_inner_match"))
+        val inner_inc = b.new_block(Some("join_lin_inner_inc"))
+        val outer_inc = b.new_block(Some("join_lin_outer_inc"))
+        val exit_blk = b.new_block(Some("join_lin_exit"))
+        b.terminate_goto(outer_cond)
+
+        b.switch_to_block(outer_cond)
+        val has_outer = b.emit_binop(MirBinOp.Lt, mir_operand_copy(i_var), mir_operand_copy(n_local), MirType.bool())
+        b.terminate_if(mir_operand_copy(has_outer), outer_body, exit_blk)
+
+        b.switch_to_block(outer_body)
+        self.builder = b
+        val left_elem = self._join_decode_side_element(cand.left, i_var)
+        val lkeys = self._join_extract_key_words(left_elem, cand.left_key)
+        b = self.builder
+        b.emit_copy(j_var, zero)
+        b.terminate_goto(inner_cond)
+
+        b.switch_to_block(inner_cond)
+        val has_inner = b.emit_binop(MirBinOp.Lt, mir_operand_copy(j_var), mir_operand_copy(m_local), MirType.bool())
+        b.terminate_if(mir_operand_copy(has_inner), inner_test, outer_inc)
+
+        b.switch_to_block(inner_test)
+        self.builder = b
+        val right_elem = self._join_decode_side_element(cand.right, j_var)
+        val rkeys = self._join_extract_key_words(right_elem, cand.right_key)
+        b = self.builder
+        val eq0 = b.emit_binop(MirBinOp.Eq, mir_operand_copy(lkeys.0), mir_operand_copy(rkeys.0), MirType.bool())
+        val eq1 = b.emit_binop(MirBinOp.Eq, mir_operand_copy(lkeys.1), mir_operand_copy(rkeys.1), MirType.bool())
+        val matched = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(eq0), mir_operand_copy(eq1), MirType.bool())
+        b.terminate_if(mir_operand_copy(matched), inner_match, inner_inc)
+
+        b.switch_to_block(inner_match)
+        self.builder = b
+        self._join_lower_body_once(cand, left_elem, right_elem)
+        b = self.builder
+        if not b.current_block_has_explicit_terminator():
+            b.terminate_goto(inner_inc)
+
+        b.switch_to_block(inner_inc)
+        val j_next = b.emit_binop(MirBinOp.Add, mir_operand_copy(j_var), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(j_var, j_next)
+        b.terminate_goto(inner_cond)
+
+        b.switch_to_block(outer_inc)
+        val i_next = b.emit_binop(MirBinOp.Add, mir_operand_copy(i_var), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(i_var, i_next)
+        b.terminate_goto(outer_cond)
+
+        b.switch_to_block(exit_blk)
+        val unit_out = b.new_temp(MirType.unit())
+        self.builder = b
+        unit_out
+
+    me _join_emit_hash_mir(cand: JoinCandidateMatchV1) -> LocalId:
+        var b = self.builder
+        val n_local = b.emit_call_value(_join_rt_fn("rt_array_len", [MirType.i64()], MirType.i64()), [mir_operand_copy(cand.left.collection_local)], MirType.i64())
+        val m_local = b.emit_call_value(_join_rt_fn("rt_array_len", [MirType.i64()], MirType.i64()), [mir_operand_copy(cand.right.collection_local)], MirType.i64())
+        val zero = b.emit_const_int(0)
+        val one = b.emit_const_int(1)
+        val two = b.emit_const_int(2)
+        val minus_one = b.emit_const_int(-1)
+        val non_empty_n = b.emit_binop(MirBinOp.Gt, mir_operand_copy(n_local), mir_operand_copy(zero), MirType.bool())
+        val non_empty_m = b.emit_binop(MirBinOp.Gt, mir_operand_copy(m_local), mir_operand_copy(zero), MirType.bool())
+        val both_non_empty = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_empty_n), mir_operand_copy(non_empty_m), MirType.bool())
+
+        val cap_loop_init = b.new_block(Some("join_hash_cap_init"))
+        val cap_loop_cond = b.new_block(Some("join_hash_cap_cond"))
+        val cap_loop_step = b.new_block(Some("join_hash_cap_step"))
+        val alloc_blk = b.new_block(Some("join_hash_alloc"))
+        val head_init_cond = b.new_block(Some("join_hash_head_cond"))
+        val head_init_body = b.new_block(Some("join_hash_head_body"))
+        val extract_init = b.new_block(Some("join_hash_extract_init"))
+        val extract_cond = b.new_block(Some("join_hash_extract_cond"))
+        val extract_body = b.new_block(Some("join_hash_extract_body"))
+        val link_init = b.new_block(Some("join_hash_link_init"))
+        val link_cond = b.new_block(Some("join_hash_link_cond"))
+        val link_body = b.new_block(Some("join_hash_link_body"))
+        val probe_init = b.new_block(Some("join_hash_probe_init"))
+        val probe_outer_cond = b.new_block(Some("join_hash_outer_cond"))
+        val probe_outer_body = b.new_block(Some("join_hash_outer_body"))
+        val probe_chain_cond = b.new_block(Some("join_hash_chain_cond"))
+        val probe_chain_test = b.new_block(Some("join_hash_chain_test"))
+        val probe_chain_match = b.new_block(Some("join_hash_chain_match"))
+        val probe_chain_next = b.new_block(Some("join_hash_chain_next"))
+        val probe_outer_inc = b.new_block(Some("join_hash_outer_inc"))
+        val cleanup_blk = b.new_block(Some("join_hash_cleanup"))
+        val exit_blk = b.new_block(Some("join_hash_exit"))
+
+        val cap_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val mask_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val idx_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val i_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val cur_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val rk0_arr = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val rk1_arr = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val next_arr = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val head_arr = b.new_local(None, MirType.i64(), LocalKind.Var)
+
+        b.terminate_if(mir_operand_copy(both_non_empty), cap_loop_init, exit_blk)
+
+        b.switch_to_block(cap_loop_init)
+        b.emit_copy(cap_var, b.emit_const_int(16))
+        val target_cap = b.emit_binop(MirBinOp.Mul, mir_operand_copy(m_local), mir_operand_copy(two), MirType.i64())
+        b.terminate_goto(cap_loop_cond)
+
+        b.switch_to_block(cap_loop_cond)
+        val need_grow = b.emit_binop(MirBinOp.Lt, mir_operand_copy(cap_var), mir_operand_copy(target_cap), MirType.bool())
+        b.terminate_if(mir_operand_copy(need_grow), cap_loop_step, alloc_blk)
+
+        b.switch_to_block(cap_loop_step)
+        val doubled = b.emit_binop(MirBinOp.Mul, mir_operand_copy(cap_var), mir_operand_copy(two), MirType.i64())
+        b.emit_copy(cap_var, doubled)
+        b.terminate_goto(cap_loop_cond)
+
+        b.switch_to_block(alloc_blk)
+        val mask_val = b.emit_binop(MirBinOp.Sub, mir_operand_copy(cap_var), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(mask_var, mask_val)
+        val new_arr_fn = _join_rt_fn("rt_array_new", [MirType.i64()], MirType.i64())
+        b.emit_copy(rk0_arr, b.emit_call_value(new_arr_fn, [mir_operand_copy(m_local)], MirType.i64()))
+        b.emit_copy(rk1_arr, b.emit_call_value(new_arr_fn, [mir_operand_copy(m_local)], MirType.i64()))
+        b.emit_copy(next_arr, b.emit_call_value(new_arr_fn, [mir_operand_copy(m_local)], MirType.i64()))
+        b.emit_copy(head_arr, b.emit_call_value(new_arr_fn, [mir_operand_copy(cap_var)], MirType.i64()))
+        b.emit_copy(idx_var, zero)
+        b.terminate_goto(head_init_cond)
+
+        b.switch_to_block(head_init_cond)
+        val head_more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(idx_var), mir_operand_copy(cap_var), MirType.bool())
+        b.terminate_if(mir_operand_copy(head_more), head_init_body, extract_init)
+
+        b.switch_to_block(head_init_body)
+        self.builder = b
+        self._join_emit_scratch_push(head_arr, minus_one)
+        b = self.builder
+        val h_next = b.emit_binop(MirBinOp.Add, mir_operand_copy(idx_var), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(idx_var, h_next)
+        b.terminate_goto(head_init_cond)
+
+        b.switch_to_block(extract_init)
+        b.emit_copy(idx_var, zero)
+        b.terminate_goto(extract_cond)
+
+        b.switch_to_block(extract_cond)
+        val ext_more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(idx_var), mir_operand_copy(m_local), MirType.bool())
+        b.terminate_if(mir_operand_copy(ext_more), extract_body, link_init)
+
+        b.switch_to_block(extract_body)
+        self.builder = b
+        val re_extract = self._join_decode_side_element(cand.right, idx_var)
+        val rks = self._join_extract_key_words(re_extract, cand.right_key)
+        self._join_emit_scratch_push(rk0_arr, rks.0)
+        self._join_emit_scratch_push(rk1_arr, rks.1)
+        self._join_emit_scratch_push(next_arr, minus_one)
+        b = self.builder
+        val e_next = b.emit_binop(MirBinOp.Add, mir_operand_copy(idx_var), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(idx_var, e_next)
+        b.terminate_goto(extract_cond)
+
+        # Reverse link j = m - 1 down to 0 so bucket chains run in ascending j order.
+        b.switch_to_block(link_init)
+        val last_j = b.emit_binop(MirBinOp.Sub, mir_operand_copy(m_local), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(idx_var, last_j)
+        b.terminate_goto(link_cond)
+
+        b.switch_to_block(link_cond)
+        val link_more = b.emit_binop(MirBinOp.Ge, mir_operand_copy(idx_var), mir_operand_copy(zero), MirType.bool())
+        b.terminate_if(mir_operand_copy(link_more), link_body, probe_init)
+
+        b.switch_to_block(link_body)
+        self.builder = b
+        val lk_rk0 = self._join_emit_scratch_get(rk0_arr, idx_var)
+        val lk_rk1 = self._join_emit_scratch_get(rk1_arr, idx_var)
+        val bucket = self._join_emit_hash_slot(lk_rk0, lk_rk1, mask_var)
+        val prev_head = self._join_emit_scratch_get(head_arr, bucket)
+        self._join_emit_scratch_set(next_arr, idx_var, prev_head)
+        self._join_emit_scratch_set(head_arr, bucket, idx_var)
+        b = self.builder
+        val j_prev = b.emit_binop(MirBinOp.Sub, mir_operand_copy(idx_var), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(idx_var, j_prev)
+        b.terminate_goto(link_cond)
+
+        b.switch_to_block(probe_init)
+        b.emit_copy(i_var, zero)
+        b.terminate_goto(probe_outer_cond)
+
+        b.switch_to_block(probe_outer_cond)
+        val outer_more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(i_var), mir_operand_copy(n_local), MirType.bool())
+        b.terminate_if(mir_operand_copy(outer_more), probe_outer_body, cleanup_blk)
+
+        b.switch_to_block(probe_outer_body)
+        self.builder = b
+        val left_elem = self._join_decode_side_element(cand.left, i_var)
+        val lkeys = self._join_extract_key_words(left_elem, cand.left_key)
+        val p_slot = self._join_emit_hash_slot(lkeys.0, lkeys.1, mask_var)
+        val first_cur = self._join_emit_scratch_get(head_arr, p_slot)
+        b = self.builder
+        b.emit_copy(cur_var, first_cur)
+        b.terminate_goto(probe_chain_cond)
+
+        b.switch_to_block(probe_chain_cond)
+        val chain_more = b.emit_binop(MirBinOp.Ge, mir_operand_copy(cur_var), mir_operand_copy(zero), MirType.bool())
+        b.terminate_if(mir_operand_copy(chain_more), probe_chain_test, probe_outer_inc)
+
+        b.switch_to_block(probe_chain_test)
+        self.builder = b
+        val ck0 = self._join_emit_scratch_get(rk0_arr, cur_var)
+        val ck1 = self._join_emit_scratch_get(rk1_arr, cur_var)
+        b = self.builder
+        val ceq0 = b.emit_binop(MirBinOp.Eq, mir_operand_copy(lkeys.0), mir_operand_copy(ck0), MirType.bool())
+        val ceq1 = b.emit_binop(MirBinOp.Eq, mir_operand_copy(lkeys.1), mir_operand_copy(ck1), MirType.bool())
+        val cmatch = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(ceq0), mir_operand_copy(ceq1), MirType.bool())
+        b.terminate_if(mir_operand_copy(cmatch), probe_chain_match, probe_chain_next)
+
+        b.switch_to_block(probe_chain_match)
+        self.builder = b
+        val right_elem = self._join_decode_side_element(cand.right, cur_var)
+        self._join_lower_body_once(cand, left_elem, right_elem)
+        b = self.builder
+        if not b.current_block_has_explicit_terminator():
+            b.terminate_goto(probe_chain_next)
+
+        b.switch_to_block(probe_chain_next)
+        self.builder = b
+        val nxt_cur = self._join_emit_scratch_get(next_arr, cur_var)
+        b = self.builder
+        b.emit_copy(cur_var, nxt_cur)
+        b.terminate_goto(probe_chain_cond)
+
+        b.switch_to_block(probe_outer_inc)
+        val i_next = b.emit_binop(MirBinOp.Add, mir_operand_copy(i_var), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(i_var, i_next)
+        b.terminate_goto(probe_outer_cond)
+
+        b.switch_to_block(cleanup_blk)
+        self.builder = b
+        self._join_free_scratch_arrays([rk0_arr, rk1_arr, next_arr, head_arr])
+        b = self.builder
+        b.terminate_goto(exit_blk)
+
+        b.switch_to_block(exit_blk)
+        val unit_out = b.new_temp(MirType.unit())
+        self.builder = b
+        unit_out
+
+    me _join_emit_ordered_merge_mir(cand: JoinCandidateMatchV1) -> LocalId:
+        """Iterative bottom-up stable merge sort of right permutation + monotonic merge cursor / lower_bound scan."""
+        var b = self.builder
+        val n_local = b.emit_call_value(_join_rt_fn("rt_array_len", [MirType.i64()], MirType.i64()), [mir_operand_copy(cand.left.collection_local)], MirType.i64())
+        val m_local = b.emit_call_value(_join_rt_fn("rt_array_len", [MirType.i64()], MirType.i64()), [mir_operand_copy(cand.right.collection_local)], MirType.i64())
+        val zero = b.emit_const_int(0)
+        val one = b.emit_const_int(1)
+        val two = b.emit_const_int(2)
+        val non_empty_n = b.emit_binop(MirBinOp.Gt, mir_operand_copy(n_local), mir_operand_copy(zero), MirType.bool())
+        val non_empty_m = b.emit_binop(MirBinOp.Gt, mir_operand_copy(m_local), mir_operand_copy(zero), MirType.bool())
+        val both_non_empty = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_empty_n), mir_operand_copy(non_empty_m), MirType.bool())
+
+        val alloc_blk = b.new_block(Some("join_merge_alloc"))
+        val ext_cond = b.new_block(Some("join_merge_ext_cond"))
+        val ext_body = b.new_block(Some("join_merge_ext_body"))
+        val sort_init = b.new_block(Some("join_merge_sort_init"))
+        val sort_width_cond = b.new_block(Some("join_merge_width_cond"))
+        val sort_run_init = b.new_block(Some("join_merge_run_init"))
+        val sort_run_cond = b.new_block(Some("join_merge_run_cond"))
+        val sort_run_setup = b.new_block(Some("join_merge_run_setup"))
+        val merge_loop_cond = b.new_block(Some("join_merge_step_cond"))
+        val merge_both_avail = b.new_block(Some("join_merge_both_avail"))
+        val merge_cmp_keys = b.new_block(Some("join_merge_cmp_keys"))
+        val merge_take_left = b.new_block(Some("join_merge_take_left"))
+        val merge_take_right = b.new_block(Some("join_merge_take_right"))
+        val merge_step_inc = b.new_block(Some("join_merge_step_inc"))
+        val sort_run_next = b.new_block(Some("join_merge_run_next"))
+        val copy_back_init = b.new_block(Some("join_merge_copy_init"))
+        val copy_back_cond = b.new_block(Some("join_merge_copy_cond"))
+        val copy_back_body = b.new_block(Some("join_merge_copy_body"))
+        val sort_width_next = b.new_block(Some("join_merge_width_next"))
+        val probe_init = b.new_block(Some("join_merge_probe_init"))
+        val probe_outer_cond = b.new_block(Some("join_merge_outer_cond"))
+        val probe_outer_body = b.new_block(Some("join_merge_outer_body"))
+        val cursor_check_prev = b.new_block(Some("join_merge_cursor_check"))
+        val cursor_reuse_eq = b.new_block(Some("join_merge_cursor_eq"))
+        val cursor_check_gt = b.new_block(Some("join_merge_cursor_gt"))
+        val bsearch_cond = b.new_block(Some("join_merge_bsearch_cond"))
+        val bsearch_body = b.new_block(Some("join_merge_bsearch_body"))
+        val bsearch_go_right = b.new_block(Some("join_merge_bsearch_right"))
+        val bsearch_go_left = b.new_block(Some("join_merge_bsearch_left"))
+        val bsearch_done = b.new_block(Some("join_merge_bsearch_done"))
+        val scan_cond = b.new_block(Some("join_merge_scan_cond"))
+        val scan_test = b.new_block(Some("join_merge_scan_test"))
+        val scan_match = b.new_block(Some("join_merge_scan_match"))
+        val scan_inc_blk = b.new_block(Some("join_merge_scan_inc"))
+        val probe_outer_inc = b.new_block(Some("join_merge_outer_inc"))
+        val cleanup_blk = b.new_block(Some("join_merge_cleanup"))
+        val exit_blk = b.new_block(Some("join_merge_exit"))
+
+        val rk0_arr = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val rk1_arr = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val perm_arr = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val tmp_arr = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val idx_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val width_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val run_start = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val mid_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val end_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val p_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val q_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val out_k = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val i_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val prev_valid = b.new_local(None, MirType.bool(), LocalKind.Var)
+        val prev_k0 = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val prev_k1 = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val prev_pos = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val lo_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val hi_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val cur_var = b.new_local(None, MirType.i64(), LocalKind.Var)
+
+        b.terminate_if(mir_operand_copy(both_non_empty), alloc_blk, exit_blk)
+
+        b.switch_to_block(alloc_blk)
+        val new_arr_fn = _join_rt_fn("rt_array_new", [MirType.i64()], MirType.i64())
+        b.emit_copy(rk0_arr, b.emit_call_value(new_arr_fn, [mir_operand_copy(m_local)], MirType.i64()))
+        b.emit_copy(rk1_arr, b.emit_call_value(new_arr_fn, [mir_operand_copy(m_local)], MirType.i64()))
+        b.emit_copy(perm_arr, b.emit_call_value(new_arr_fn, [mir_operand_copy(m_local)], MirType.i64()))
+        b.emit_copy(tmp_arr, b.emit_call_value(new_arr_fn, [mir_operand_copy(m_local)], MirType.i64()))
+        b.emit_copy(idx_var, zero)
+        b.terminate_goto(ext_cond)
+
+        b.switch_to_block(ext_cond)
+        val ext_more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(idx_var), mir_operand_copy(m_local), MirType.bool())
+        b.terminate_if(mir_operand_copy(ext_more), ext_body, sort_init)
+
+        b.switch_to_block(ext_body)
+        self.builder = b
+        val re_ext = self._join_decode_side_element(cand.right, idx_var)
+        val rks = self._join_extract_key_words(re_ext, cand.right_key)
+        self._join_emit_scratch_push(rk0_arr, rks.0)
+        self._join_emit_scratch_push(rk1_arr, rks.1)
+        self._join_emit_scratch_push(perm_arr, idx_var)
+        self._join_emit_scratch_push(tmp_arr, idx_var)
+        b = self.builder
+        val ext_next = b.emit_binop(MirBinOp.Add, mir_operand_copy(idx_var), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(idx_var, ext_next)
+        b.terminate_goto(ext_cond)
+
+        # Iterative bottom-up stable merge sort over perm_arr[0..m).
+        b.switch_to_block(sort_init)
+        b.emit_copy(width_var, one)
+        b.terminate_goto(sort_width_cond)
+
+        b.switch_to_block(sort_width_cond)
+        val w_more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(width_var), mir_operand_copy(m_local), MirType.bool())
+        b.terminate_if(mir_operand_copy(w_more), sort_run_init, probe_init)
+
+        b.switch_to_block(sort_run_init)
+        b.emit_copy(run_start, zero)
+        b.terminate_goto(sort_run_cond)
+
+        b.switch_to_block(sort_run_cond)
+        val run_more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(run_start), mir_operand_copy(m_local), MirType.bool())
+        b.terminate_if(mir_operand_copy(run_more), sort_run_setup, copy_back_init)
+
+        b.switch_to_block(sort_run_setup)
+        val raw_mid = b.emit_binop(MirBinOp.Add, mir_operand_copy(run_start), mir_operand_copy(width_var), MirType.i64())
+        val two_w = b.emit_binop(MirBinOp.Mul, mir_operand_copy(width_var), mir_operand_copy(two), MirType.i64())
+        val raw_end = b.emit_binop(MirBinOp.Add, mir_operand_copy(run_start), mir_operand_copy(two_w), MirType.i64())
+        val mid_clamp_blk = b.new_block(Some("join_merge_mid_clamp"))
+        val mid_keep_blk = b.new_block(Some("join_merge_mid_keep"))
+        val end_check_blk = b.new_block(Some("join_merge_end_check"))
+        val end_clamp_blk = b.new_block(Some("join_merge_end_clamp"))
+        val end_keep_blk = b.new_block(Some("join_merge_end_keep"))
+        val setup_done_blk = b.new_block(Some("join_merge_setup_done"))
+        val mid_gt = b.emit_binop(MirBinOp.Gt, mir_operand_copy(raw_mid), mir_operand_copy(m_local), MirType.bool())
+        b.terminate_if(mir_operand_copy(mid_gt), mid_clamp_blk, mid_keep_blk)
+
+        b.switch_to_block(mid_clamp_blk)
+        b.emit_copy(mid_var, m_local)
+        b.terminate_goto(end_check_blk)
+
+        b.switch_to_block(mid_keep_blk)
+        b.emit_copy(mid_var, raw_mid)
+        b.terminate_goto(end_check_blk)
+
+        b.switch_to_block(end_check_blk)
+        val end_gt = b.emit_binop(MirBinOp.Gt, mir_operand_copy(raw_end), mir_operand_copy(m_local), MirType.bool())
+        b.terminate_if(mir_operand_copy(end_gt), end_clamp_blk, end_keep_blk)
+
+        b.switch_to_block(end_clamp_blk)
+        b.emit_copy(end_var, m_local)
+        b.terminate_goto(setup_done_blk)
+
+        b.switch_to_block(end_keep_blk)
+        b.emit_copy(end_var, raw_end)
+        b.terminate_goto(setup_done_blk)
+
+        b.switch_to_block(setup_done_blk)
+        b.emit_copy(p_var, run_start)
+        b.emit_copy(q_var, mid_var)
+        b.emit_copy(out_k, run_start)
+        b.terminate_goto(merge_loop_cond)
+
+        b.switch_to_block(merge_loop_cond)
+        val k_more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(out_k), mir_operand_copy(end_var), MirType.bool())
+        b.terminate_if(mir_operand_copy(k_more), merge_both_avail, sort_run_next)
+
+        b.switch_to_block(merge_both_avail)
+        val p_ok = b.emit_binop(MirBinOp.Lt, mir_operand_copy(p_var), mir_operand_copy(mid_var), MirType.bool())
+        val q_done_check = b.new_block(Some("join_merge_q_done_check"))
+        b.terminate_if(mir_operand_copy(p_ok), q_done_check, merge_take_right)
+
+        b.switch_to_block(q_done_check)
+        val q_ok = b.emit_binop(MirBinOp.Lt, mir_operand_copy(q_var), mir_operand_copy(end_var), MirType.bool())
+        b.terminate_if(mir_operand_copy(q_ok), merge_cmp_keys, merge_take_left)
+
+        b.switch_to_block(merge_cmp_keys)
+        self.builder = b
+        val pi = self._join_emit_scratch_get(perm_arr, p_var)
+        val qi = self._join_emit_scratch_get(perm_arr, q_var)
+        val pk0 = self._join_emit_scratch_get(rk0_arr, pi)
+        val pk1 = self._join_emit_scratch_get(rk1_arr, pi)
+        val qk0 = self._join_emit_scratch_get(rk0_arr, qi)
+        val qk1 = self._join_emit_scratch_get(rk1_arr, qi)
+        b = self.builder
+        val p_lt0 = b.emit_binop(MirBinOp.Lt, mir_operand_copy(pk0), mir_operand_copy(qk0), MirType.bool())
+        val p_eq0 = b.emit_binop(MirBinOp.Eq, mir_operand_copy(pk0), mir_operand_copy(qk0), MirType.bool())
+        val p_le1 = b.emit_binop(MirBinOp.Le, mir_operand_copy(pk1), mir_operand_copy(qk1), MirType.bool())
+        val eq0_le1 = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(p_eq0), mir_operand_copy(p_le1), MirType.bool())
+        val left_wins = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(p_lt0), mir_operand_copy(eq0_le1), MirType.bool())
+        b.terminate_if(mir_operand_copy(left_wins), merge_take_left, merge_take_right)
+
+        b.switch_to_block(merge_take_left)
+        self.builder = b
+        val take_p = self._join_emit_scratch_get(perm_arr, p_var)
+        self._join_emit_scratch_set(tmp_arr, out_k, take_p)
+        b = self.builder
+        val p_inc = b.emit_binop(MirBinOp.Add, mir_operand_copy(p_var), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(p_var, p_inc)
+        b.terminate_goto(merge_step_inc)
+
+        b.switch_to_block(merge_take_right)
+        self.builder = b
+        val take_q = self._join_emit_scratch_get(perm_arr, q_var)
+        self._join_emit_scratch_set(tmp_arr, out_k, take_q)
+        b = self.builder
+        val q_inc = b.emit_binop(MirBinOp.Add, mir_operand_copy(q_var), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(q_var, q_inc)
+        b.terminate_goto(merge_step_inc)
+
+        b.switch_to_block(merge_step_inc)
+        val k_inc = b.emit_binop(MirBinOp.Add, mir_operand_copy(out_k), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(out_k, k_inc)
+        b.terminate_goto(merge_loop_cond)
+
+        b.switch_to_block(sort_run_next)
+        b.emit_copy(run_start, raw_end)
+        b.terminate_goto(sort_run_cond)
+
+        b.switch_to_block(copy_back_init)
+        b.emit_copy(idx_var, zero)
+        b.terminate_goto(copy_back_cond)
+
+        b.switch_to_block(copy_back_cond)
+        val cb_more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(idx_var), mir_operand_copy(m_local), MirType.bool())
+        b.terminate_if(mir_operand_copy(cb_more), copy_back_body, sort_width_next)
+
+        b.switch_to_block(copy_back_body)
+        self.builder = b
+        val tv = self._join_emit_scratch_get(tmp_arr, idx_var)
+        self._join_emit_scratch_set(perm_arr, idx_var, tv)
+        b = self.builder
+        val cb_inc = b.emit_binop(MirBinOp.Add, mir_operand_copy(idx_var), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(idx_var, cb_inc)
+        b.terminate_goto(copy_back_cond)
+
+        b.switch_to_block(sort_width_next)
+        val next_w = b.emit_binop(MirBinOp.Mul, mir_operand_copy(width_var), mir_operand_copy(two), MirType.i64())
+        b.emit_copy(width_var, next_w)
+        b.terminate_goto(sort_width_cond)
+
+        # Outer loop with monotonic merge cursor + lower_bound equal-range scan.
+        b.switch_to_block(probe_init)
+        b.emit_copy(i_var, zero)
+        b.emit_copy(prev_valid, b.emit_const_bool(false))
+        b.emit_copy(prev_k0, zero)
+        b.emit_copy(prev_k1, zero)
+        b.emit_copy(prev_pos, zero)
+        b.terminate_goto(probe_outer_cond)
+
+        b.switch_to_block(probe_outer_cond)
+        val out_more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(i_var), mir_operand_copy(n_local), MirType.bool())
+        b.terminate_if(mir_operand_copy(out_more), probe_outer_body, cleanup_blk)
+
+        b.switch_to_block(probe_outer_body)
+        self.builder = b
+        val left_elem = self._join_decode_side_element(cand.left, i_var)
+        val lkeys = self._join_extract_key_words(left_elem, cand.left_key)
+        b = self.builder
+        b.emit_copy(lo_var, zero)
+        b.emit_copy(hi_var, m_local)
+        b.terminate_if(mir_operand_copy(prev_valid), cursor_check_prev, bsearch_cond)
+
+        b.switch_to_block(cursor_check_prev)
+        val same0 = b.emit_binop(MirBinOp.Eq, mir_operand_copy(lkeys.0), mir_operand_copy(prev_k0), MirType.bool())
+        val same1 = b.emit_binop(MirBinOp.Eq, mir_operand_copy(lkeys.1), mir_operand_copy(prev_k1), MirType.bool())
+        val same_prev = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(same0), mir_operand_copy(same1), MirType.bool())
+        b.terminate_if(mir_operand_copy(same_prev), cursor_reuse_eq, cursor_check_gt)
+
+        b.switch_to_block(cursor_reuse_eq)
+        b.emit_copy(lo_var, prev_pos)
+        b.terminate_goto(bsearch_done)
+
+        b.switch_to_block(cursor_check_gt)
+        val gt0 = b.emit_binop(MirBinOp.Gt, mir_operand_copy(lkeys.0), mir_operand_copy(prev_k0), MirType.bool())
+        val gt1 = b.emit_binop(MirBinOp.Gt, mir_operand_copy(lkeys.1), mir_operand_copy(prev_k1), MirType.bool())
+        val eq0_gt1 = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(same0), mir_operand_copy(gt1), MirType.bool())
+        val mono_gt = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(gt0), mir_operand_copy(eq0_gt1), MirType.bool())
+        val mono_adv_blk = b.new_block(Some("join_merge_mono_adv"))
+        b.terminate_if(mir_operand_copy(mono_gt), mono_adv_blk, bsearch_cond)
+
+        b.switch_to_block(mono_adv_blk)
+        b.emit_copy(lo_var, prev_pos)
+        b.terminate_goto(bsearch_cond)
+
+        b.switch_to_block(bsearch_cond)
+        val bs_more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(lo_var), mir_operand_copy(hi_var), MirType.bool())
+        b.terminate_if(mir_operand_copy(bs_more), bsearch_body, bsearch_done)
+
+        b.switch_to_block(bsearch_body)
+        val sum_lh = b.emit_binop(MirBinOp.Add, mir_operand_copy(lo_var), mir_operand_copy(hi_var), MirType.i64())
+        val bs_mid = b.emit_binop(MirBinOp.Div, mir_operand_copy(sum_lh), mir_operand_copy(two), MirType.i64())
+        self.builder = b
+        val mid_ridx = self._join_emit_scratch_get(perm_arr, bs_mid)
+        val mk0 = self._join_emit_scratch_get(rk0_arr, mid_ridx)
+        val mk1 = self._join_emit_scratch_get(rk1_arr, mid_ridx)
+        b = self.builder
+        val m_lt0 = b.emit_binop(MirBinOp.Lt, mir_operand_copy(mk0), mir_operand_copy(lkeys.0), MirType.bool())
+        val m_eq0 = b.emit_binop(MirBinOp.Eq, mir_operand_copy(mk0), mir_operand_copy(lkeys.0), MirType.bool())
+        val m_lt1 = b.emit_binop(MirBinOp.Lt, mir_operand_copy(mk1), mir_operand_copy(lkeys.1), MirType.bool())
+        val m_eq0_lt1 = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(m_eq0), mir_operand_copy(m_lt1), MirType.bool())
+        val mid_less = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(m_lt0), mir_operand_copy(m_eq0_lt1), MirType.bool())
+        b.terminate_if(mir_operand_copy(mid_less), bsearch_go_right, bsearch_go_left)
+
+        b.switch_to_block(bsearch_go_right)
+        val mid_plus1 = b.emit_binop(MirBinOp.Add, mir_operand_copy(bs_mid), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(lo_var, mid_plus1)
+        b.terminate_goto(bsearch_cond)
+
+        b.switch_to_block(bsearch_go_left)
+        b.emit_copy(hi_var, bs_mid)
+        b.terminate_goto(bsearch_cond)
+
+        b.switch_to_block(bsearch_done)
+        b.emit_copy(prev_valid, b.emit_const_bool(true))
+        b.emit_copy(prev_k0, lkeys.0)
+        b.emit_copy(prev_k1, lkeys.1)
+        b.emit_copy(prev_pos, lo_var)
+        b.emit_copy(cur_var, lo_var)
+        b.terminate_goto(scan_cond)
+
+        b.switch_to_block(scan_cond)
+        val scan_in = b.emit_binop(MirBinOp.Lt, mir_operand_copy(cur_var), mir_operand_copy(m_local), MirType.bool())
+        b.terminate_if(mir_operand_copy(scan_in), scan_test, probe_outer_inc)
+
+        b.switch_to_block(scan_test)
+        self.builder = b
+        val r_orig_idx = self._join_emit_scratch_get(perm_arr, cur_var)
+        val sk0 = self._join_emit_scratch_get(rk0_arr, r_orig_idx)
+        val sk1 = self._join_emit_scratch_get(rk1_arr, r_orig_idx)
+        b = self.builder
+        val seq0 = b.emit_binop(MirBinOp.Eq, mir_operand_copy(sk0), mir_operand_copy(lkeys.0), MirType.bool())
+        val seq1 = b.emit_binop(MirBinOp.Eq, mir_operand_copy(sk1), mir_operand_copy(lkeys.1), MirType.bool())
+        val seq = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(seq0), mir_operand_copy(seq1), MirType.bool())
+        b.terminate_if(mir_operand_copy(seq), scan_match, probe_outer_inc)
+
+        b.switch_to_block(scan_match)
+        self.builder = b
+        val right_elem = self._join_decode_side_element(cand.right, r_orig_idx)
+        self._join_lower_body_once(cand, left_elem, right_elem)
+        b = self.builder
+        if not b.current_block_has_explicit_terminator():
+            b.terminate_goto(scan_inc_blk)
+
+        b.switch_to_block(scan_inc_blk)
+        val cur_next = b.emit_binop(MirBinOp.Add, mir_operand_copy(cur_var), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(cur_var, cur_next)
+        b.terminate_goto(scan_cond)
+
+        b.switch_to_block(probe_outer_inc)
+        val i_next = b.emit_binop(MirBinOp.Add, mir_operand_copy(i_var), mir_operand_copy(one), MirType.i64())
+        b.emit_copy(i_var, i_next)
+        b.terminate_goto(probe_outer_cond)
+
+        b.switch_to_block(cleanup_blk)
+        self.builder = b
+        self._join_free_scratch_arrays([rk0_arr, rk1_arr, perm_arr, tmp_arr])
+        b = self.builder
+        b.terminate_goto(exit_blk)
+
+        b.switch_to_block(exit_blk)
+        val unit_out = b.new_temp(MirType.unit())
+        self.builder = b
+        unit_out
+
+    me try_lower_collection_equijoin_v1(
+        var_: SymbolId,
+        iter: HirExpr,
+        body: HirBlock,
+        source_span: Span
+    ) -> LocalId?:
+        val target = self.target_context
+        if target.collection_memory_budget_bytes < 0 and target.collection_opt_level <= 0:
+            return None
+        val cand_opt = self._join_match_candidate(var_, iter, body)
+        if not cand_opt.?:
+            return None
+        val cand = cand_opt.unwrap()
+
+        var owner = "module"
+        if val function = self.builder.current_function:
+            owner = function.name
+        val identity = "ast://" + self.builder.module.name + "/" + owner + "/equijoin/outer=" + cand.left.collection_name + "/inner=" + cand.right.collection_name + "/key=" + cand.key_kind_tag
+        val ordinal = self.collection_literal_ordinals.get(identity) ?? 0
+        self.collection_literal_ordinals[identity] = ordinal + 1
+        val site = identity + "/" + ordinal.to_text()
+        val target_triple = target.arch + "-" + target.os + "-" + target.abi
+
+        var facts = collection_plan_unproven_facts()
+        facts.collection_kind = "map"
+        facts.policy = target.collection_policy
+        facts.memory_budget_bytes = target.collection_memory_budget_bytes
+        facts.static_size = cand.right.static_len
+        facts.static_lookups = cand.left.static_len
+        facts.hard_size_bound = cand.right.static_len
+
+        if val prior = adaptive_set_feedback_for_site(site, target_triple):
+            if cand.right.static_len < 0 or prior.size_p95 <= cand.right.static_len:
+                facts.profile_admitted = true
+                facts.profile_size_p95 = prior.size_p95
+                facts.profile_lookups_p95 = prior.lookup_count_p95
+                if prior.hash_probe_count_p95 >= 0 and prior.hash_collision_count_p95 >= 0 and prior.hash_collision_count_p95 <= prior.hash_probe_count_p95:
+                    facts.profile_hash_probes_p95 = prior.hash_probe_count_p95
+                    facts.profile_hash_collisions_p95 = prior.hash_collision_count_p95
+
+        val known_target = mir_collection_target_is_supported(target)
+        val effective_m = if facts.profile_admitted and facts.profile_size_p95 >= 0:
+            facts.profile_size_p95
+        else:
+            cand.right.static_len
+        val has_bound = effective_m >= 0
+        val base_ok = cand.key_refusal == "" and cand.equality_pure and cand.mutation_stable and cand.control_flow_safe and known_target and has_bound
+
+        facts.equality_pure = cand.equality_pure
+        facts.duplicate_semantics_preserved = cand.equality_pure and cand.control_flow_safe
+        facts.order_insensitive = cand.equality_pure and cand.control_flow_safe
+        facts.mutation_epoch_stable = cand.mutation_stable
+        facts.key_hashable = cand.key_hashable
+        facts.key_orderable = cand.key_orderable
+        facts.target_has_hash = known_target
+        facts.target_has_ordered = known_target
+        facts.ordered_update_bound_proven = cand.key_orderable and has_bound
+        facts.p0_correctness_ready = base_ok and target.collection_opt_level > 0 and not target.collection_trace_active
+
+        if has_bound and cand.equality_pure and cand.mutation_stable and cand.control_flow_safe:
+            var hash_cap: i64 = 16
+            while hash_cap < effective_m * 2:
+                hash_cap = hash_cap * 2
+            # Extra live bytes above Original:
+            # Linear: O(1) index/key scalar slots (8 * 16 = 128 bytes)
+            # Ordered: 4 scratch arrays of length m (rk0, rk1, perm, tmp) + scalar cursors
+            # Hash: 3 scratch arrays of length m (rk0, rk1, next) + bucket heads of length hash_cap
+            facts.linear_extra_memory_bytes = 128
+            facts.ordered_extra_memory_bytes = (4 * effective_m + 12) * 8
+            facts.hash_extra_memory_bytes = (3 * effective_m + hash_cap + 16) * 8
+
+        val decision = collection_plan_select(facts)
+        var effective_refusal = cand.key_refusal
+        if effective_refusal == "" and decision.selected == CollectionPlanAlgorithm.Original and decision.ordered_rejection == "key-not-orderable":
+            effective_refusal = "ordering-contract-unproved"
+
+        var report = collection_plan_explain(site, target_triple, facts, decision)
+        report = report + "target.admitted={target.collection_target_admitted}\n"
+        report = report + "join_consumer=equijoin-v1\n"
+        report = report + "key_kind={cand.key_kind_tag}\n"
+        if effective_refusal == "":
+            report = report + "key_contract=admitted\n"
+        else:
+            report = report + "key_contract=refused:" + effective_refusal + "\n"
+
+        if decision.selected == CollectionPlanAlgorithm.Original:
+            report = report + "\ntyped_mir=original"
+            var ob = self.builder
+            var om = ob.module
+            om.collection_plan_explanations = om.collection_plan_explanations.push(report)
+            ob.module = om
+            self.builder = ob
+            return None
+
+        val lowered_result = match decision.selected:
+            case CollectionPlanAlgorithm.Linear:
+                self._join_emit_linear_mir(cand)
+            case CollectionPlanAlgorithm.Hash:
+                self._join_emit_hash_mir(cand)
+            case CollectionPlanAlgorithm.Ordered:
+                self._join_emit_ordered_merge_mir(cand)
+            case _:
+                return None
+
+        val lowering_tag = match decision.selected:
+            case CollectionPlanAlgorithm.Linear: "nested-linear-join"
+            case CollectionPlanAlgorithm.Hash: "open-address-hash-join"
+            case CollectionPlanAlgorithm.Ordered: "sorted-merge-join"
+            case _: "original"
+
+        report = report + "\ntyped_mir=consumed\nlowering=" + lowering_tag + "\norder_contract=outer-then-ascending-inner-index"
+        var b_done = self.builder
+        var mod_done = b_done.module
+        mod_done.collection_plan_explanations = mod_done.collection_plan_explanations.push(report)
+        b_done.module = mod_done
+        self.builder = b_done
+        Some(lowered_result)

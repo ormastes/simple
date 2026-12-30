@@ -1,0 +1,127 @@
+# Guarded typed optimizer-to-MIR lowering & differential execution driver (S7-I07-AC05).
+#
+# Lowers Simple source through parse -> HIR -> target-configured MirLowering
+# (emitting physical Linear / Hash / Ordered MIR for admitted aggregate-key
+# membership and equijoin consumers) and executes lowered functions in
+# MirInterpreter with full cross-function call and Option<i64> runtime models.
+
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.interp.mir_interpreter.{MirInterpreter}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use app.optimize.collection_typed_plan_cli.{collection_typed_plan_options}
+
+val _OPTION_INTERP_MODEL_V1: text =
+    "fn __opt_m_enum_new(id: i64, disc: i64, payload: i64) -> i64:\n    1152921504606846976 + payload * 2 + disc\n\n" +
+    "fn __opt_m_enum_id(v: i64) -> i64:\n    if v >= 1152921504606846976:\n        return 1\n    0\n\n" +
+    "fn __opt_m_is_none(v: i64) -> i64:\n    if v == 3:\n        return 1\n    if v >= 1152921504606846976:\n        return (v - 1152921504606846976) % 2\n    0\n\n" +
+    "fn __opt_m_is_some(v: i64) -> i64:\n    1 - __opt_m_is_none(v)\n\n" +
+    "fn __opt_m_payload(v: i64) -> i64:\n    if v >= 1152921504606846976:\n        return (v - 1152921504606846976) / 2\n    v\n\n" +
+    "fn __opt_m_array_copy(src: [i64]) -> [i64]:\n    var out: [i64] = []\n    var idx: i64 = 0\n    while idx < src.len():\n        out.push(src[idx])\n        idx = idx + 1\n    out\n\n" +
+    "fn __opt_m_noop1(v: i64) -> i64:\n    0\n\n"
+
+struct TypedCollectionLoweredV1:
+    module: MirModule
+    receipts: text
+    error: text
+
+struct TypedCollectionExecOutcomeV1:
+    ok: bool
+    value: i64
+    membership_runtime_calls: i64
+    error: text
+
+fn lower_typed_collection_source_v1(
+    source: text,
+    policy: text,
+    budget_text: text,
+    target_triple: text,
+    opt_level: text,
+    include_option_model: bool = true
+) -> TypedCollectionLoweredV1:
+    val full_source = if include_option_model:
+        _OPTION_INTERP_MODEL_V1 + "\n" + source
+    else:
+        source
+    val options = match collection_typed_plan_options(policy, budget_text, target_triple, opt_level):
+        case Ok(admitted): admitted
+        case Err(reason):
+            return TypedCollectionLoweredV1(
+                module: MirModule.empty("err"),
+                receipts: "",
+                error: reason
+            )
+    val parsed = parse_full_frontend(full_source, "testdata/i07_ac05.spl", "i07_ac05", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("testdata/i07_ac05.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(options))
+    val mir_mod = lowering.lower_module(hir)
+    TypedCollectionLoweredV1(
+        module: mir_mod,
+        receipts: mir_mod.collection_plan_explanations.join("\n---\n"),
+        error: ""
+    )
+
+fn execute_typed_collection_mir_fn_v1(
+    lowered: TypedCollectionLoweredV1,
+    fn_name: text
+) -> TypedCollectionExecOutcomeV1:
+    if lowered.error != "":
+        return TypedCollectionExecOutcomeV1(
+            ok: false, value: -1, membership_runtime_calls: 0, error: lowered.error
+        )
+    var table: {text: MirFunction} = {}
+    var target_fn: MirFunction? = None
+    for f in lowered.module.functions.values():
+        table[f.name] = f
+        val parts = f.name.split(".")
+        if parts.len() > 1:
+            val short = parts[parts.len() - 1]
+            if short != "" and not table.contains(short):
+                table[short] = f
+        if f.name == fn_name or f.name.ends_with("." + fn_name):
+            target_fn = Some(f)
+    if not target_fn.?:
+        return TypedCollectionExecOutcomeV1(
+            ok: false, value: -1, membership_runtime_calls: 0,
+            error: "missing function: " + fn_name
+        )
+    if table.contains("__opt_m_enum_new"):
+        table["rt_enum_new"] = table["__opt_m_enum_new"]
+    if table.contains("__opt_m_enum_id"):
+        table["rt_enum_id"] = table["__opt_m_enum_id"]
+    if table.contains("__opt_m_is_none"):
+        table["rt_is_none"] = table["__opt_m_is_none"]
+    if table.contains("__opt_m_is_some"):
+        table["rt_is_some"] = table["__opt_m_is_some"]
+    if table.contains("__opt_m_payload"):
+        table["rt_unwrap_or_self"] = table["__opt_m_payload"]
+        table["rt_enum_payload"] = table["__opt_m_payload"]
+    if table.contains("__opt_m_array_copy"):
+        table["rt_array_copy"] = table["__opt_m_array_copy"]
+    if table.contains("__opt_m_noop1"):
+        table["rt_array_buffer_free"] = table["__opt_m_noop1"]
+
+    var interp = MirInterpreter.create()
+    interp.integer_collection_model = true
+    interp.set_function_table(table)
+    val outcome = interp.execute_function(target_fn.unwrap())
+    if outcome.1.?:
+        return TypedCollectionExecOutcomeV1(
+            ok: false,
+            value: -1,
+            membership_runtime_calls: interp.membership_runtime_calls,
+            error: interp.format_error(outcome.1.unwrap())
+        )
+    TypedCollectionExecOutcomeV1(
+        ok: true,
+        value: outcome.0 ?? 0,
+        membership_runtime_calls: interp.membership_runtime_calls,
+        error: ""
+    )
+
+export TypedCollectionLoweredV1, TypedCollectionExecOutcomeV1
+export lower_typed_collection_source_v1, execute_typed_collection_mir_fn_v1
