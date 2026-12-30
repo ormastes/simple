@@ -1,7 +1,8 @@
 # Self-hosted native: arithmetic on a generic field behind an optional converts to 0
 
-- Status: open. Severity: P2. Date: 2026-12-30.
+- Status: verification_pending (2026-12-30, Wave 5F-37). Severity: P2. Date: 2026-12-30.
 - Related: `native_field_arithmetic_to_int_parses_as_text_2026-12-30` (the same for other fields, fixed)
+- Spec: `test/01_unit/compiler/50.mir/generic_field_optional_arithmetic_to_int_spec.spl`
 
 ```simple
 struct Box<T>:
