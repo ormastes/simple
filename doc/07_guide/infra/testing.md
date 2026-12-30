@@ -1114,7 +1114,7 @@ Six critical operational facts for reliable test execution:
 
 Shared UI contract testing across the **web backend** and **TUI-web proxy** surfaces. Both backends implement the same HTTP-based test API protocol (Protocol Version 1), allowing a single test suite to verify identical semantic behavior on both surfaces.
 
-**Contract reference:** [`doc/04_architecture/ui/shared_ui_contract.md`](../../04_architecture/shared_ui_contract.md)
+**Contract reference:** [`doc/04_architecture/ui/shared_ui_contract.md`](../../04_architecture/ui/shared_ui_contract.md)
 
 **Supported shared surfaces:** web backend (`ui.web`), TUI-web proxy (`ui.tui_web`).
 **Not part of shared claim:** native TUI, Electron, Tauri, headless (different transport/protocol).
