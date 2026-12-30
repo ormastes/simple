@@ -105,6 +105,11 @@ jobs:
             TARGET_COMMIT=$(git rev-parse HEAD)
           fi
           printf '%s\n' "$TARGET_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
+          # The tools release check belongs to this workflow revision: the
+          # target commit may predate it.
+          workflow_owner="$RUNNER_TEMP/workflow-owner"
+          mkdir -p "$workflow_owner"
+          git archive HEAD scripts/release/platform-wide-tools-manifest.shs scripts/lib | tar -xf - -C "$workflow_owner"
           git checkout --detach "$TARGET_COMMIT"
 
           BASE_VER=$(sed 's/-.*$//' VERSION | tr -d ' \r\n')
@@ -254,6 +259,34 @@ jobs:
           PY
           )
 
+          # Building several missing tools inside one assemble job does not fit
+          # its time limit, so refuse now and name them. A platform whose
+          # assembly may fail without failing the run goes on, with a warning.
+          # SimpleOS SDKs take no tools release.
+          if [ -n "$TOOLS_RC_TAG" ]; then
+            gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+              -p platform-wide-tools-rc-manifest.sdn -D "$RUNNER_TEMP/tools-release"
+            required_tools=$(sh scripts/release/assemble-sdk-spk.shs --list-required-tools | tr '\r\n' '  ' | tr -s ' ' ',' | sed 's/^,//; s/,$//')
+            refused=""
+            for platform in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
+              case "$platform" in simpleos-*) continue ;; esac
+              if sh "$workflow_owner/scripts/release/platform-wide-tools-manifest.shs" --check-required \
+                  "$RUNNER_TEMP/tools-release/platform-wide-tools-rc-manifest.sdn" "$platform" "$required_tools"; then
+                continue
+              fi
+              case "$INPUT_CHANNEL:$platform" in
+                *:linux-x86_64|*:linux-aarch64|*:darwin-arm64|*:windows-x86_64|stable:windows-x86_64-msvc)
+                  refused="$refused $platform" ;;
+                *)
+                  echo "::warning::$TOOLS_RC_TAG lacks tools for $platform; its assembly builds them from source, which can exceed the time limit" ;;
+              esac
+            done
+            if [ -n "$refused" ]; then
+              echo "::error::Tools release $TOOLS_RC_TAG is incomplete for:$refused (see above). Publish a tools release that has these tools, pass another tools_rc_tag, or leave these platforms out."
+              exit 1
+            fi
+          fi
+
           echo "target_commit=$TARGET_COMMIT" >> "$GITHUB_OUTPUT"
           echo "channel=$INPUT_CHANNEL" >> "$GITHUB_OUTPUT"
           echo "variant=$INPUT_VARIANT" >> "$GITHUB_OUTPUT"
@@ -388,7 +421,6 @@ jobs:
           SIMPLE_RC_TAG: ${{ needs.select.outputs.simple_rc_tag }}
           TOOLS_RC_TAG: ${{ needs.select.outputs.tools_rc_tag }}
           ALLOW_SIMPLE_FALLBACK: ${{ inputs.simple_rc_tag == '' && needs.select.outputs.channel == 'rc' && 'true' || 'false' }}
-          ALLOW_TOOLS_FALLBACK: ${{ inputs.tools_rc_tag == '' && needs.select.outputs.channel == 'rc' && 'true' || 'false' }}
         run: |
           set -euo pipefail
           . ./scripts/lib/host.shs
@@ -509,9 +541,6 @@ jobs:
           compiler_tag_re="^(rc-${BASE_VER_RE}-rc\\.[0-9]+(\\.[0-9]+)?|compiler-v${BASE_VER_RE}-rc\\.[0-9]+(\\.[0-9]+)?)$"
           compiler_mm_tag_re="^(rc-${BASE_MM_RE}\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?|compiler-v${BASE_MM_RE}\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?)$"
           compiler_any_rc_re="^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?)$"
-          tools_tag_re="^(tools-${BASE_VER_RE}-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?|tools-v${BASE_VER_RE}-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?)$"
-          tools_mm_tag_re="^(tools-${BASE_MM_RE}\\.[0-9]+-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?|tools-v${BASE_MM_RE}\\.[0-9]+-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?)$"
-          tools_any_rc_re="^(tools-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?|tools-v[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[1-9][0-9]*(\\.[1-9][0-9]*)?)$"
 
           # Exclude Phase-1 Rust seed SPKs (seed binaries fail --emit-shared and are refused by assemble-sdk-spk.shs).
           spk_pat="^simple-bootstrap-.*-(${PLATFORM}|${TRIPLE})${var_sfx}\\.spk$"
@@ -557,18 +586,12 @@ jobs:
           tools_asset=""
           tools_dir=""
           if [ -n "$TOOLS_RC_TAG" ]; then
-            if find_release_asset "$TOOLS_RC_TAG" "$ALLOW_TOOLS_FALLBACK" "$tools_tag_re" "$tools_pat" "" "$tools_mm_tag_re"; then
-              tools_tag="$_found_tag"
-              tools_asset="$_found_asset"
-            elif [ "$ALLOW_TOOLS_FALLBACK" = "true" ] && [ "$CHANNEL" = "rc" ] && \
-                 find_release_asset "" "true" "$tools_any_rc_re" "$tools_pat"; then
+            # Only the release that the select job checked.
+            if find_release_asset "$TOOLS_RC_TAG" false "" "$tools_pat"; then
               tools_tag="$_found_tag"
               tools_asset="$_found_asset"
             fi
             if [ -n "$tools_asset" ]; then
-              if [ "$tools_tag" != "$TOOLS_RC_TAG" ]; then
-                echo "::warning::Using tools archive $tools_asset from fallback release $tools_tag for $PLATFORM (preferred $TOOLS_RC_TAG had no match)"
-              fi
               gh release download "$tools_tag" --repo "$GITHUB_REPOSITORY" \
                 -p "$tools_asset" -p "${tools_asset}.sha256" -D "$work/tools_dl"
               verify_sha256_pair "$work/tools_dl/$tools_asset" "$work/tools_dl/${tools_asset}.sha256" || {
@@ -595,7 +618,7 @@ jobs:
               done
             else
               need_fallback_build="true"
-              echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG (fallback=$ALLOW_TOOLS_FALLBACK, channel=$CHANNEL, base=$BASE_VER); will compile missing SDK binaries from pinned source SHA" >&2
+              echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG (channel=$CHANNEL, base=$BASE_VER); will compile missing SDK binaries from pinned source SHA" >&2
             fi
           else
             need_fallback_build="true"
@@ -607,18 +630,11 @@ jobs:
           libs_tag=""
           libs_asset=""
           if [ -n "$libs_pref" ]; then
-            if find_release_asset "$libs_pref" "$ALLOW_TOOLS_FALLBACK" "$tools_tag_re" "$libs_pat" "" "$tools_mm_tag_re"; then
-              libs_tag="$_found_tag"
-              libs_asset="$_found_asset"
-            elif [ "$ALLOW_TOOLS_FALLBACK" = "true" ] && [ "$CHANNEL" = "rc" ] && \
-                 find_release_asset "" "true" "$tools_any_rc_re" "$libs_pat"; then
+            if find_release_asset "$libs_pref" false "" "$libs_pat"; then
               libs_tag="$_found_tag"
               libs_asset="$_found_asset"
             fi
             if [ -n "$libs_asset" ]; then
-              if [ "$libs_tag" != "$libs_pref" ]; then
-                echo "::warning::Using libs archive $libs_asset from fallback release $libs_tag for $PLATFORM (preferred $libs_pref had no match)"
-              fi
               gh release download "$libs_tag" --repo "$GITHUB_REPOSITORY" \
                 -p "$libs_asset" -p "${libs_asset}.sha256" -D "$work/tools_dl"
               verify_sha256_pair "$work/tools_dl/$libs_asset" "$work/tools_dl/${libs_asset}.sha256" || {

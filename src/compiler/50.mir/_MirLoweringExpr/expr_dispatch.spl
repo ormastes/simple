@@ -386,9 +386,9 @@ impl MirLowering:
     # case). A mutable `var` gets a real `LoadGlobal` off the backend's
     # `@g_name` storage; an immutable `val` has no storage at all (see
     # `lower_static`'s `is_mutable` gate) so its read is inlined as an
-    # ordinary `Const`, mirroring the existing OUTPUT_LIMIT hardcoded-name
-    # special case below but general (driven by the registry, not a literal
-    # name match).
+    # ordinary `Const`, driven by the registry and never by the name (a special
+    # case for one name gave a wrong value:
+    # native_name_output_limit_reads_12000_2026-12-30).
 
     me lower_expr(expr: HirExpr) -> LocalId:
         """Lower HIR expression to MIR, return result local.
@@ -1121,11 +1121,6 @@ impl MirLowering:
                 val bad_named_var = b_bad_named_var.emit_const_int(0)
                 self.builder = b_bad_named_var
                 return bad_named_var
-            if named_var_name == "OUTPUT_LIMIT":
-                var b_named_limit = self.builder
-                val named_limit = b_named_limit.emit_const_int(12000)
-                self.builder = b_named_limit
-                return named_limit
             val named_var_symbol_id = mir_expr_symbol_id_value(named_var_symbol)
             if val typed_lambda2 = self.untyped_lambda_read_v1(expr_value, named_var_symbol_id):
                 return typed_lambda2
@@ -1400,31 +1395,25 @@ impl MirLowering:
                 # falling through to the `case _:` catch-all silently
                 # returned nil for any local variable reference.
                 #
-                if name == "OUTPUT_LIMIT":
-                    var b_const = self.builder
-                    val const_tmp = b_const.emit_const_int(12000)
-                    self.builder = b_const
-                    const_tmp
+                val symbol_id = mir_expr_symbol_id_value(symbol)
+                if symbol_id < 0:
+                    self.error_fatal("undefined variable: {name}", Some(expr_value.span))
+                    var b_err3 = self.builder
+                    val err_tmp3 = b_err3.emit_const_int(0)
+                    self.builder = b_err3
+                    err_tmp3
+                elif self.find_local(symbol_id).id >= 0:
+                    self.find_local(symbol_id)
+                elif val global_local2 = self.try_lower_global_read(symbol_id):
+                    global_local2
+                elif val fn_local2 = self.try_lower_function_value(symbol_id, expr_value.span):
+                    fn_local2
                 else:
-                    val symbol_id = mir_expr_symbol_id_value(symbol)
-                    if symbol_id < 0:
-                        self.error_fatal("undefined variable: {name}", Some(expr_value.span))
-                        var b_err3 = self.builder
-                        val err_tmp3 = b_err3.emit_const_int(0)
-                        self.builder = b_err3
-                        err_tmp3
-                    elif self.find_local(symbol_id).id >= 0:
-                        self.find_local(symbol_id)
-                    elif val global_local2 = self.try_lower_global_read(symbol_id):
-                        global_local2
-                    elif val fn_local2 = self.try_lower_function_value(symbol_id, expr_value.span):
-                        fn_local2
-                    else:
-                        self.error_fatal("undefined variable: {name}", Some(expr_value.span))
-                        var b_err2 = self.builder
-                        val err_tmp2 = b_err2.emit_const_int(0)
-                        self.builder = b_err2
-                        err_tmp2
+                    self.error_fatal("undefined variable: {name}", Some(expr_value.span))
+                    var b_err2 = self.builder
+                    val err_tmp2 = b_err2.emit_const_int(0)
+                    self.builder = b_err2
+                    err_tmp2
 
             case Binary(op, left, right):
                 self.lower_binary_expr(expr_value, op, left, right)
